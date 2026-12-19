@@ -1,0 +1,400 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "surface-pending-hint",
+      "op": "evaluate_compile_hint",
+      "input": {
+        "hint": {
+          "version": 1,
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "prompt_path": "prompts/hanoi.prompt.md",
+          "operation": "solve",
+          "expires_at": "2026-12-20T00:00:00Z",
+          "qualifying_runs": 3
+        },
+        "live": {
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "now": "2026-12-19T12:00:00Z"
+        },
+        "already_ready": false,
+        "explicit_promote": false,
+        "auto_promote_opt_in": false
+      },
+      "checks": {
+        "surface-hint-without-silent-spend": [
+          ["result", "/eligible", "=", true],
+          ["result", "/action", "=", "surface-pending"],
+          ["result", "/pending_surface_message", "=", "Ready to promote: prompts/hanoi.prompt.md -> real code"],
+          ["result", "/reason", "=", "approval-required"]
+        ]
+      }
+    },
+    {
+      "id": "explicit-promote-hint",
+      "op": "evaluate_compile_hint",
+      "input": {
+        "hint": {
+          "version": 1,
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "prompt_path": "prompts/hanoi.prompt.md",
+          "operation": "solve",
+          "expires_at": "2026-12-20T00:00:00Z",
+          "qualifying_runs": 3
+        },
+        "live": {
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "now": "2026-12-19T12:00:00Z"
+        },
+        "already_ready": false,
+        "explicit_promote": true,
+        "auto_promote_opt_in": false
+      },
+      "checks": {
+        "surface-hint-without-silent-spend": [
+          ["result", "/eligible", "=", true],
+          ["result", "/action", "=", "promote"],
+          ["result", "/pending_surface_message", "=", "Ready to promote: prompts/hanoi.prompt.md -> real code"],
+          ["result", "/reason", "=", "eligible"]
+        ]
+      }
+    },
+    {
+      "id": "reject-stale-digest",
+      "op": "evaluate_compile_hint",
+      "input": {
+        "hint": {
+          "version": 1,
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-old",
+          "semantic_digest": "sha256:sem-1",
+          "prompt_path": "prompts/hanoi.prompt.md",
+          "operation": "solve",
+          "expires_at": "2026-12-20T00:00:00Z",
+          "qualifying_runs": 3
+        },
+        "live": {
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-new",
+          "semantic_digest": "sha256:sem-1",
+          "now": "2026-12-19T12:00:00Z"
+        },
+        "already_ready": false,
+        "explicit_promote": true,
+        "auto_promote_opt_in": false
+      },
+      "checks": {
+        "reject-stale-or-expired-hints": [
+          ["result", "/eligible", "=", false],
+          ["result", "/action", "=", "skip"],
+          ["result", "/pending_surface_message", "=", null],
+          ["result", "/reason", "=", "stale-hint"]
+        ]
+      }
+    },
+    {
+      "id": "reject-expired-hint",
+      "op": "evaluate_compile_hint",
+      "input": {
+        "hint": {
+          "version": 1,
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "prompt_path": "prompts/hanoi.prompt.md",
+          "operation": "solve",
+          "expires_at": "2026-12-19T12:00:00Z",
+          "qualifying_runs": 3
+        },
+        "live": {
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "now": "2026-12-19T12:00:00Z"
+        },
+        "already_ready": false,
+        "explicit_promote": true,
+        "auto_promote_opt_in": false
+      },
+      "checks": {
+        "reject-stale-or-expired-hints": [
+          ["result", "/eligible", "=", false],
+          ["result", "/action", "=", "skip"],
+          ["result", "/pending_surface_message", "=", null],
+          ["result", "/reason", "=", "hint-expired"]
+        ]
+      }
+    },
+    {
+      "id": "reject-insufficient-runs",
+      "op": "evaluate_compile_hint",
+      "input": {
+        "hint": {
+          "version": 1,
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "prompt_path": "prompts/hanoi.prompt.md",
+          "operation": "solve",
+          "expires_at": "2026-12-20T00:00:00Z",
+          "qualifying_runs": 2
+        },
+        "live": {
+          "project_id": "proj-hanoi",
+          "source_digest": "sha256:src-1",
+          "semantic_digest": "sha256:sem-1",
+          "now": "2026-12-19T12:00:00Z"
+        },
+        "already_ready": false,
+        "explicit_promote": true,
+        "auto_promote_opt_in": false
+      },
+      "checks": {
+        "reject-stale-or-expired-hints": [
+          ["result", "/eligible", "=", false],
+          ["result", "/action", "=", "skip"],
+          ["result", "/pending_surface_message", "=", null],
+          ["result", "/reason", "=", "insufficient-runs"]
+        ]
+      }
+    },
+    {
+      "id": "plan-js-target",
+      "op": "plan_code_promotion_target",
+      "input": {
+        "prompt_path": "prompts/hanoi.prompt.md",
+        "repo_language": "js",
+        "existing_code_path": null,
+        "boundary": "cli"
+      },
+      "checks": {
+        "plan-multilang-targets-with-headers": [
+          ["result", "/ok", "=", true],
+          ["result", "/code_path", "=", "src/hanoi.mjs"],
+          ["result", "/owner_header", "=", "// Prompt: prompts/hanoi.prompt.md"],
+          ["result", "/pdd_json_target_key", "=", "prompts/hanoi.prompt.md"],
+          ["result", "/boundary", "=", "cli"],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "plan-python-target",
+      "op": "plan_code_promotion_target",
+      "input": {
+        "prompt_path": "prompts/orders.prompt.md",
+        "repo_language": "python",
+        "boundary": "http"
+      },
+      "checks": {
+        "plan-multilang-targets-with-headers": [
+          ["result", "/ok", "=", true],
+          ["result", "/code_path", "=", "src/orders.py"],
+          ["result", "/owner_header", "=", "# Prompt: prompts/orders.prompt.md"],
+          ["result", "/pdd_json_target_key", "=", "prompts/orders.prompt.md"],
+          ["result", "/boundary", "=", "http"],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "plan-rust-target",
+      "op": "plan_code_promotion_target",
+      "input": {
+        "prompt_path": "prompts/billing/payments.prompt.md",
+        "repo_language": "rust",
+        "boundary": "mcp"
+      },
+      "checks": {
+        "plan-multilang-targets-with-headers": [
+          ["result", "/ok", "=", true],
+          ["result", "/code_path", "=", "src/payments.rs"],
+          ["result", "/owner_header", "=", "// Prompt: prompts/billing/payments.prompt.md"],
+          ["result", "/pdd_json_target_key", "=", "prompts/billing/payments.prompt.md"],
+          ["result", "/boundary", "=", "mcp"],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "admit-partial-check-ok",
+      "op": "admit_promoted_code",
+      "input": {
+        "unit_id": "hanoi",
+        "prompt_path": "prompts/hanoi.prompt.md",
+        "code_path": "src/hanoi.mjs",
+        "has_owner_header": true,
+        "prompt_hash": "sha256:p1",
+        "dependency_closure_hash": "sha256:d1",
+        "code_hash": "sha256:c1",
+        "story_hash": "sha256:s1",
+        "verified_at": "2026-12-19T12:05:00Z",
+        "target_code_passed": true,
+        "require_parity": true,
+        "parity_passed": true,
+        "story_uses_partial_checks": true
+      },
+      "checks": {
+        "admit-partial-check-story-without-no-vectors": [
+          ["result", "/activated", "=", true],
+          ["result", "/state", "=", "ready"],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/refusal_code", "=", null],
+          ["result", "/failure_detail", "=", null],
+          ["result", "/record/prompt_hash", "=", "sha256:p1"],
+          ["result", "/record/dependency_closure_hash", "=", "sha256:d1"],
+          ["result", "/record/code_hash", "=", "sha256:c1"],
+          ["result", "/record/last_verified_story_hash", "=", "sha256:s1"],
+          ["result", "/record/verified_at", "=", "2026-12-19T12:05:00Z"]
+        ]
+      }
+    },
+    {
+      "id": "refuse-failed-story",
+      "op": "admit_promoted_code",
+      "input": {
+        "unit_id": "hanoi",
+        "prompt_path": "prompts/hanoi.prompt.md",
+        "code_path": "src/hanoi.mjs",
+        "has_owner_header": true,
+        "prompt_hash": "sha256:p1",
+        "dependency_closure_hash": "sha256:d1",
+        "code_hash": "sha256:c2",
+        "story_hash": "sha256:s1",
+        "verified_at": "2026-12-19T12:06:00Z",
+        "target_code_passed": false,
+        "failed_step_id": "solve-3",
+        "failed_check_detail": "/stdout expected 7 moves, got 5",
+        "require_parity": true,
+        "parity_passed": true,
+        "story_uses_partial_checks": true
+      },
+      "checks": {
+        "failed-promotion-never-activates-broken-code": [
+          ["result", "/activated", "=", false],
+          ["result", "/state", "=", "prompt-only"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "story-validation-failed"],
+          ["result", "/failure_detail", "=", "solve-3: /stdout expected 7 moves, got 5"],
+          ["result", "/record", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "refuse-parity-mismatch",
+      "op": "admit_promoted_code",
+      "input": {
+        "unit_id": "hanoi",
+        "prompt_path": "prompts/hanoi.prompt.md",
+        "code_path": "src/hanoi.mjs",
+        "has_owner_header": true,
+        "prompt_hash": "sha256:p1",
+        "dependency_closure_hash": "sha256:d1",
+        "code_hash": "sha256:c3",
+        "story_hash": "sha256:s1",
+        "verified_at": "2026-12-19T12:07:00Z",
+        "target_code_passed": true,
+        "failed_step_id": "solve-3",
+        "failed_check_detail": "/moves differed from interpreter",
+        "require_parity": true,
+        "parity_passed": false,
+        "story_uses_partial_checks": true
+      },
+      "checks": {
+        "failed-promotion-never-activates-broken-code": [
+          ["result", "/activated", "=", false],
+          ["result", "/state", "=", "prompt-only"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "parity-mismatch"],
+          ["result", "/failure_detail", "=", "solve-3: /moves differed from interpreter"],
+          ["result", "/record", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "refuse-missing-header",
+      "op": "admit_promoted_code",
+      "input": {
+        "unit_id": "hanoi",
+        "prompt_path": "prompts/hanoi.prompt.md",
+        "code_path": "src/hanoi.mjs",
+        "has_owner_header": false,
+        "prompt_hash": "sha256:p1",
+        "dependency_closure_hash": "sha256:d1",
+        "code_hash": "sha256:c4",
+        "story_hash": "sha256:s1",
+        "verified_at": "2026-12-19T12:08:00Z",
+        "target_code_passed": true,
+        "require_parity": true,
+        "parity_passed": true,
+        "story_uses_partial_checks": true
+      },
+      "checks": {
+        "failed-promotion-never-activates-broken-code": [
+          ["result", "/activated", "=", false],
+          ["result", "/state", "=", "prompt-only"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/refusal_code", "=", "missing-owner-header"],
+          ["result", "/failure_detail", "=", "Promoted file must include a top-of-file Prompt ownership header."],
+          ["result", "/record", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "e2e-clean-python",
+      "op": "evaluate_six_stage_e2e",
+      "input": {
+        "language": "python",
+        "stages": {
+          "s1_promoted_partial_checks": true,
+          "s2_warm_ai_calls": 0,
+          "s3_stale_old_code_invoked": false,
+          "s3_sibling_ai_calls": 0,
+          "s4_drifted_bug_refused": true,
+          "s5_world_consistent": true,
+          "s5_double_executed_on_timeout": false,
+          "s6_repromoted_ai_calls": 0
+        }
+      },
+      "checks": {
+        "six-stage-e2e-verifies-js-python-rust": [
+          ["result", "/passed", "=", true],
+          ["result", "/language", "=", "python"],
+          ["result", "/failed_stages", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "e2e-broken-rust",
+      "op": "evaluate_six_stage_e2e",
+      "input": {
+        "language": "rust",
+        "stages": {
+          "s1_promoted_partial_checks": true,
+          "s2_warm_ai_calls": 1,
+          "s3_stale_old_code_invoked": true,
+          "s3_sibling_ai_calls": 0,
+          "s4_drifted_bug_refused": true,
+          "s5_world_consistent": true,
+          "s5_double_executed_on_timeout": true,
+          "s6_repromoted_ai_calls": 0
+        }
+      },
+      "checks": {
+        "six-stage-e2e-verifies-js-python-rust": [
+          ["result", "/passed", "=", false],
+          ["result", "/language", "=", "rust"],
+          ["result", "/failed_stages", "=", ["stage-2", "stage-3", "stage-5"]]
+        ]
+      }
+    }
+  ]
+}
