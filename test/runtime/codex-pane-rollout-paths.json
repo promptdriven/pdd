@@ -5,75 +5,53 @@
       "action": "fixture.lookup",
       "cases": [
         {
-          "args": {
-            "db_path": "/home/sam/.codex/state_0.sqlite",
-            "busy_timeout_ms": 1500
-          },
+          "args": {"db_path": "/home/sam/.codex/state_0.sqlite", "busy_timeout_ms": 1500},
           "result": {
             "status": "ok",
             "rows": [
-              {
-                "thread_id": "t-c",
-                "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-c.jsonl"
-              },
-              {
-                "thread_id": "t-m",
-                "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-gone/sessions/2026/12/19/rollout-m.jsonl"
-              }
+              {"thread_id": "t-c", "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-c.jsonl"},
+              {"thread_id": "t-m", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-gone/sessions/2026/12/19/rollout-m.jsonl"}
             ]
           }
         },
         {
-          "args": {
-            "db_path": "/home/sam/.codex/state_1.sqlite",
-            "busy_timeout_ms": 2000
-          },
-          "result": {
-            "status": "missing",
-            "rows": []
-          }
+          "args": {"db_path": "/home/sam/.codex/state_1.sqlite", "busy_timeout_ms": 2000},
+          "result": {"status": "missing", "rows": []}
         },
         {
-          "args": {
-            "db_path": "/home/sam/.codex/state_2.sqlite",
-            "busy_timeout_ms": 2000
-          },
-          "result": {
-            "status": "locked",
-            "rows": []
-          }
+          "args": {"db_path": "/home/sam/.codex/state_2.sqlite", "busy_timeout_ms": 2000},
+          "result": {"status": "locked", "rows": []}
         },
         {
-          "args": {
-            "db_path": "/home/sam/.codex/state_3.sqlite",
-            "busy_timeout_ms": 2000
-          },
+          "args": {"db_path": "/home/sam/.codex/state_2b.sqlite", "busy_timeout_ms": 2000},
+          "result": {"status": "error", "rows": []}
+        },
+        {
+          "args": {"db_path": "/home/sam/.codex/state_3.sqlite", "busy_timeout_ms": 2000},
           "result": {
             "status": "ok",
             "rows": [
-              {
-                "thread_id": "t-0",
-                "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-0.jsonl"
-              },
-              {
-                "thread_id": "t-1",
-                "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl"
-              }
+              {"thread_id": "t-0", "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-0.jsonl"},
+              {"thread_id": "t-1", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl"}
             ]
           }
         },
         {
-          "args": {
-            "db_path": "/home/sam/.codex/state_4.sqlite",
-            "busy_timeout_ms": 1
-          },
+          "args": {"db_path": "/home/sam/.codex/state_4.sqlite", "busy_timeout_ms": 1},
           "result": {
             "status": "ok",
             "rows": [
-              {
-                "thread_id": "t-4",
-                "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-lock/sessions/2026/12/19/rollout-t4.jsonl"
-              }
+              {"thread_id": "t-4", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-lock/sessions/2026/12/19/rollout-t4.jsonl"}
+            ]
+          }
+        },
+        {
+          "args": {"db_path": "/home/sam/.codex/state_5.sqlite", "busy_timeout_ms": 1},
+          "result": {
+            "status": "ok",
+            "rows": [
+              {"thread_id": "t-5c", "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-5c.jsonl"},
+              {"thread_id": "t-5r", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-err/sessions/2026/12/19/rollout-t5.jsonl"}
             ]
           }
         }
@@ -82,30 +60,10 @@
     "fs.is_regular_file": {
       "action": "fixture.lookup",
       "cases": [
-        {
-          "args": {
-            "path": "/home/sam/.codex/sessions/2026/12/19/rollout-m.jsonl"
-          },
-          "result": {
-            "exists": false
-          }
-        },
-        {
-          "args": {
-            "path": "/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"
-          },
-          "result": {
-            "exists": true
-          }
-        },
-        {
-          "args": {
-            "path": "/home/sam/.codex/sessions/2026/12/19/rollout-t4.jsonl"
-          },
-          "result": {
-            "exists": true
-          }
-        }
+        {"args": {"path": "/home/sam/.codex/sessions/2026/12/19/rollout-m.jsonl"}, "result": {"exists": false}},
+        {"args": {"path": "/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"}, "result": {"exists": true}},
+        {"args": {"path": "/home/sam/.codex/sessions/2026/12/19/rollout-t4.jsonl"}, "result": {"exists": true}},
+        {"args": {"path": "/home/sam/.codex/sessions/2026/12/19/rollout-t5.jsonl"}, "result": {"exists": true}}
       ]
     },
     "sqlite.update_thread_rollout_paths": {
@@ -123,10 +81,7 @@
               }
             ]
           },
-          "result": {
-            "status": "ok",
-            "updated": 1
-          }
+          "result": {"status": "ok", "updated": 1}
         },
         {
           "args": {
@@ -140,10 +95,21 @@
               }
             ]
           },
-          "result": {
-            "status": "locked",
-            "updated": 0
-          }
+          "result": {"status": "locked", "updated": 0}
+        },
+        {
+          "args": {
+            "db_path": "/home/sam/.codex/state_5.sqlite",
+            "busy_timeout_ms": 1,
+            "repairs": [
+              {
+                "thread_id": "t-5r",
+                "old_path": "/home/sam/.local/state/pdd/codex-runtime/pane-err/sessions/2026/12/19/rollout-t5.jsonl",
+                "new_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t5.jsonl"
+              }
+            ]
+          },
+          "result": {"status": "error", "updated": 0}
         }
       ]
     }
@@ -156,36 +122,19 @@
         "user_codex_home": "/home/sam/.codex",
         "runtime_root": "/home/sam/.local/state/pdd/codex-runtime",
         "rows": [
-          {
-            "thread_id": "t-3",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-xyz/archived_sessions/2026/12/18/rollout-t3.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-1",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-2",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-501/sessions/2026/12/19/rollout-t2.jsonl",
-            "user_file_exists": true
-          }
+          {"thread_id": "t-3", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-xyz/archived_sessions/2026/12/18/rollout-t3.jsonl", "user_file_exists": true},
+          {"thread_id": "t-1", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl", "user_file_exists": true},
+          {"thread_id": "t-2", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-501/sessions/2026/12/19/rollout-t2.jsonl", "user_file_exists": true}
         ]
       },
       "checks": {
         "pane-and-shared-rollouts-repaired": [
-          ["result", "/repairs", "count", 3],
           ["result", "/skipped", "count", 0],
-          ["result", "/repairs/0/thread_id", "=", "t-1"],
-          ["result", "/repairs/0/old_path", "=", "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl"],
-          ["result", "/repairs/0/new_path", "=", "/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"],
-          ["result", "/repairs/1/thread_id", "=", "t-2"],
-          ["result", "/repairs/1/old_path", "=", "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-501/sessions/2026/12/19/rollout-t2.jsonl"],
-          ["result", "/repairs/1/new_path", "=", "/home/sam/.codex/sessions/2026/12/19/rollout-t2.jsonl"],
-          ["result", "/repairs/2/thread_id", "=", "t-3"],
-          ["result", "/repairs/2/old_path", "=", "/home/sam/.local/state/pdd/codex-runtime/pane-xyz/archived_sessions/2026/12/18/rollout-t3.jsonl"],
-          ["result", "/repairs/2/new_path", "=", "/home/sam/.codex/archived_sessions/2026/12/18/rollout-t3.jsonl"]
+          ["result", "/repairs", "=", [
+            {"thread_id": "t-1", "old_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc123/sessions/2026/12/19/rollout-t1.jsonl", "new_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t1.jsonl"},
+            {"thread_id": "t-2", "old_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-501/sessions/2026/12/19/rollout-t2.jsonl", "new_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t2.jsonl"},
+            {"thread_id": "t-3", "old_path": "/home/sam/.local/state/pdd/codex-runtime/pane-xyz/archived_sessions/2026/12/18/rollout-t3.jsonl", "new_path": "/home/sam/.codex/archived_sessions/2026/12/18/rollout-t3.jsonl"}
+          ]]
         ]
       }
     },
@@ -196,54 +145,25 @@
         "user_codex_home": "/home/sam/.codex",
         "runtime_root": "/home/sam/.local/state/pdd/codex-runtime",
         "rows": [
-          {
-            "thread_id": "t-6",
-            "rollout_path": "/tmp/custom/sessions/2026/12/19/rollout-t6.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-4",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-gone/sessions/2026/12/19/rollout-t4.jsonl",
-            "user_file_exists": false
-          },
-          {
-            "thread_id": "t-5",
-            "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t5.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-6a",
-            "rollout_path": "/home/sam/.codex-other/sessions/r.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-6b",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-/sessions/r.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-6c",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-/sessions/r.jsonl",
-            "user_file_exists": true
-          }
+          {"thread_id": "t-6", "rollout_path": "/tmp/custom/sessions/2026/12/19/rollout-t6.jsonl", "user_file_exists": true},
+          {"thread_id": "t-4", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-gone/sessions/2026/12/19/rollout-t4.jsonl", "user_file_exists": false},
+          {"thread_id": "t-5", "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t5.jsonl", "user_file_exists": true},
+          {"thread_id": "t-6a", "rollout_path": "/home/sam/.codex-other/sessions/r.jsonl", "user_file_exists": true},
+          {"thread_id": "t-6b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-/sessions/r.jsonl", "user_file_exists": true},
+          {"thread_id": "t-6c", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-/sessions/r.jsonl", "user_file_exists": true}
         ]
       },
       "checks": {
-        "missing-and-non-qualifying-paths-skipped": [
+        "missing-canonical-and-external-skipped": [
           ["result", "/repairs", "count", 0],
-          ["result", "/skipped", "count", 6],
-          ["result", "/skipped/0/thread_id", "=", "t-4"],
-          ["result", "/skipped/0/reason", "=", "target-missing"],
-          ["result", "/skipped/1/thread_id", "=", "t-5"],
-          ["result", "/skipped/1/reason", "=", "already-canonical"],
-          ["result", "/skipped/2/thread_id", "=", "t-6"],
-          ["result", "/skipped/2/reason", "=", "outside-runtime-root"],
-          ["result", "/skipped/3/thread_id", "=", "t-6a"],
-          ["result", "/skipped/3/reason", "=", "outside-runtime-root"],
-          ["result", "/skipped/4/thread_id", "=", "t-6b"],
-          ["result", "/skipped/4/reason", "=", "outside-runtime-root"],
-          ["result", "/skipped/5/thread_id", "=", "t-6c"],
-          ["result", "/skipped/5/reason", "=", "outside-runtime-root"]
+          ["result", "/skipped", "=", [
+            {"thread_id": "t-4", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-gone/sessions/2026/12/19/rollout-t4.jsonl", "reason": "target-missing"},
+            {"thread_id": "t-5", "rollout_path": "/home/sam/.codex/sessions/2026/12/19/rollout-t5.jsonl", "reason": "already-canonical"},
+            {"thread_id": "t-6", "rollout_path": "/tmp/custom/sessions/2026/12/19/rollout-t6.jsonl", "reason": "outside-runtime-root"},
+            {"thread_id": "t-6a", "rollout_path": "/home/sam/.codex-other/sessions/r.jsonl", "reason": "outside-runtime-root"},
+            {"thread_id": "t-6b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-/sessions/r.jsonl", "reason": "outside-runtime-root"},
+            {"thread_id": "t-6c", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pdd-codex-/sessions/r.jsonl", "reason": "outside-runtime-root"}
+          ]]
         ]
       }
     },
@@ -254,19 +174,15 @@
         "user_codex_home": "   ",
         "runtime_root": "/home/sam/.local/state/pdd/codex-runtime",
         "rows": [
-          {
-            "thread_id": "t-b",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/rollout.jsonl",
-            "user_file_exists": true
-          }
+          {"thread_id": "t-b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/rollout.jsonl", "user_file_exists": true}
         ]
       },
       "checks": {
-        "missing-and-non-qualifying-paths-skipped": [
+        "blank-root-paths-skipped": [
           ["result", "/repairs", "count", 0],
-          ["result", "/skipped", "count", 1],
-          ["result", "/skipped/0/thread_id", "=", "t-b"],
-          ["result", "/skipped/0/reason", "=", "outside-runtime-root"]
+          ["result", "/skipped", "=", [
+            {"thread_id": "t-b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/rollout.jsonl", "reason": "outside-runtime-root"}
+          ]]
         ]
       }
     },
@@ -277,40 +193,21 @@
         "user_codex_home": "/home/sam/.codex",
         "runtime_root": "/home/sam/.local/state/pdd/codex-runtime",
         "rows": [
-          {
-            "thread_id": "t-7",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/logs/debug.jsonl",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-7b",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-8",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/../../etc/passwd",
-            "user_file_exists": true
-          },
-          {
-            "thread_id": "t-8b",
-            "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/./rollout.jsonl",
-            "user_file_exists": true
-          }
+          {"thread_id": "t-7", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/logs/debug.jsonl", "user_file_exists": true},
+          {"thread_id": "t-7b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions", "user_file_exists": true},
+          {"thread_id": "t-8", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/../../etc/passwd", "user_file_exists": true},
+          {"thread_id": "t-8b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/./rollout.jsonl", "user_file_exists": true}
         ]
       },
       "checks": {
-        "missing-and-non-qualifying-paths-skipped": [
+        "non-session-and-traversal-paths-refused": [
           ["result", "/repairs", "count", 0],
-          ["result", "/skipped", "count", 4],
-          ["result", "/skipped/0/thread_id", "=", "t-7"],
-          ["result", "/skipped/0/reason", "=", "not-session-rollout"],
-          ["result", "/skipped/1/thread_id", "=", "t-7b"],
-          ["result", "/skipped/1/reason", "=", "not-session-rollout"],
-          ["result", "/skipped/2/thread_id", "=", "t-8"],
-          ["result", "/skipped/2/reason", "=", "unsafe-path"],
-          ["result", "/skipped/3/thread_id", "=", "t-8b"],
-          ["result", "/skipped/3/reason", "=", "unsafe-path"]
+          ["result", "/skipped", "=", [
+            {"thread_id": "t-7", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/logs/debug.jsonl", "reason": "not-session-rollout"},
+            {"thread_id": "t-7b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions", "reason": "not-session-rollout"},
+            {"thread_id": "t-8", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/../../etc/passwd", "reason": "unsafe-path"},
+            {"thread_id": "t-8b", "rollout_path": "/home/sam/.local/state/pdd/codex-runtime/pane-abc/sessions/./rollout.jsonl", "reason": "unsafe-path"}
+          ]]
         ]
       }
     },
@@ -321,20 +218,15 @@
         "user_codex_home": "C:\\Users\\sam\\.codex\\",
         "runtime_root": "C:\\Users\\sam\\AppData\\Local\\pdd\\codex-runtime\\",
         "rows": [
-          {
-            "thread_id": "t-9",
-            "rollout_path": "C:\\Users\\sam\\AppData\\Local\\pdd\\codex-runtime\\pane-win\\sessions\\2026\\rollout-w1.jsonl",
-            "user_file_exists": true
-          }
+          {"thread_id": "t-9", "rollout_path": "C:\\Users\\sam\\AppData\\Local\\pdd\\codex-runtime\\pane-win\\sessions\\2026\\rollout-w1.jsonl", "user_file_exists": true}
         ]
       },
       "checks": {
         "windows-separators-normalized": [
-          ["result", "/repairs", "count", 1],
           ["result", "/skipped", "count", 0],
-          ["result", "/repairs/0/thread_id", "=", "t-9"],
-          ["result", "/repairs/0/old_path", "=", "C:\\Users\\sam\\AppData\\Local\\pdd\\codex-runtime\\pane-win\\sessions\\2026\\rollout-w1.jsonl"],
-          ["result", "/repairs/0/new_path", "=", "C:/Users/sam/.codex/sessions/2026/rollout-w1.jsonl"]
+          ["result", "/repairs", "=", [
+            {"thread_id": "t-9", "old_path": "C:\\Users\\sam\\AppData\\Local\\pdd\\codex-runtime\\pane-win\\sessions\\2026\\rollout-w1.jsonl", "new_path": "C:/Users/sam/.codex/sessions/2026/rollout-w1.jsonl"}
+          ]]
         ]
       }
     },
@@ -350,11 +242,9 @@
       "checks": {
         "apply-skips-write-lock-when-unchanged": [
           ["result", "/repaired_count", "=", 0],
-          ["result", "/files", "count", 1],
-          ["result", "/files/0/db_path", "=", "/home/sam/.codex/state_0.sqlite"],
-          ["result", "/files/0/status", "=", "unchanged"],
-          ["result", "/files/0/repaired_count", "=", 0],
-          ["result", "/files/0/skipped_count", "=", 2],
+          ["result", "/files", "=", [
+            {"db_path": "/home/sam/.codex/state_0.sqlite", "status": "unchanged", "repaired_count": 0, "skipped_count": 2}
+          ]],
           ["calls", "sqlite.read_thread_rollouts", "=", 1],
           ["calls", "fs.is_regular_file", "=", 1],
           ["calls", "sqlite.update_thread_rollout_paths", "=", 0]
@@ -370,52 +260,48 @@
         "sqlite_paths": [
           "/home/sam/.codex/state_3.sqlite",
           "/home/sam/.codex/state_1.sqlite",
+          "/home/sam/.codex/state_2b.sqlite",
           "/home/sam/.codex/state_2.sqlite"
         ],
         "busy_timeout_ms": 9000
       },
       "checks": {
-        "apply-handles-multi-db-and-clamps-timeout": [
+        "apply-handles-multi-db-errors-and-clamps-timeout": [
           ["result", "/repaired_count", "=", 1],
-          ["result", "/files", "count", 3],
-          ["result", "/files/0/db_path", "=", "/home/sam/.codex/state_1.sqlite"],
-          ["result", "/files/0/status", "=", "skipped_missing"],
-          ["result", "/files/0/repaired_count", "=", 0],
-          ["result", "/files/0/skipped_count", "=", 0],
-          ["result", "/files/1/db_path", "=", "/home/sam/.codex/state_2.sqlite"],
-          ["result", "/files/1/status", "=", "skipped_locked"],
-          ["result", "/files/1/repaired_count", "=", 0],
-          ["result", "/files/1/skipped_count", "=", 0],
-          ["result", "/files/2/db_path", "=", "/home/sam/.codex/state_3.sqlite"],
-          ["result", "/files/2/status", "=", "repaired"],
-          ["result", "/files/2/repaired_count", "=", 1],
-          ["result", "/files/2/skipped_count", "=", 1],
-          ["calls", "sqlite.read_thread_rollouts", "=", 3],
+          ["result", "/files", "=", [
+            {"db_path": "/home/sam/.codex/state_1.sqlite", "status": "skipped_missing", "repaired_count": 0, "skipped_count": 0},
+            {"db_path": "/home/sam/.codex/state_2.sqlite", "status": "skipped_locked", "repaired_count": 0, "skipped_count": 0},
+            {"db_path": "/home/sam/.codex/state_2b.sqlite", "status": "skipped_error", "repaired_count": 0, "skipped_count": 0},
+            {"db_path": "/home/sam/.codex/state_3.sqlite", "status": "repaired", "repaired_count": 1, "skipped_count": 1}
+          ]],
+          ["calls", "sqlite.read_thread_rollouts", "=", 4],
           ["calls", "fs.is_regular_file", "=", 1],
           ["calls", "sqlite.update_thread_rollout_paths", "=", 1]
         ]
       }
     },
     {
-      "id": "apply-locked-write-fails-open",
+      "id": "apply-locked-or-error-write-fails-open",
       "op": "apply_codex_rollout_path_repairs",
       "input": {
         "user_codex_home": "/home/sam/.codex",
         "runtime_root": "/home/sam/.local/state/pdd/codex-runtime",
-        "sqlite_paths": ["/home/sam/.codex/state_4.sqlite"],
+        "sqlite_paths": [
+          "/home/sam/.codex/state_5.sqlite",
+          "/home/sam/.codex/state_4.sqlite"
+        ],
         "busy_timeout_ms": 0
       },
       "checks": {
-        "apply-fails-open-on-locked-write": [
+        "apply-fails-open-on-locked-or-error-write": [
           ["result", "/repaired_count", "=", 0],
-          ["result", "/files", "count", 1],
-          ["result", "/files/0/db_path", "=", "/home/sam/.codex/state_4.sqlite"],
-          ["result", "/files/0/status", "=", "skipped_locked"],
-          ["result", "/files/0/repaired_count", "=", 0],
-          ["result", "/files/0/skipped_count", "=", 0],
-          ["calls", "sqlite.read_thread_rollouts", "=", 1],
-          ["calls", "fs.is_regular_file", "=", 1],
-          ["calls", "sqlite.update_thread_rollout_paths", "=", 1]
+          ["result", "/files", "=", [
+            {"db_path": "/home/sam/.codex/state_4.sqlite", "status": "skipped_locked", "repaired_count": 0, "skipped_count": 0},
+            {"db_path": "/home/sam/.codex/state_5.sqlite", "status": "skipped_error", "repaired_count": 0, "skipped_count": 1}
+          ]],
+          ["calls", "sqlite.read_thread_rollouts", "=", 2],
+          ["calls", "fs.is_regular_file", "=", 2],
+          ["calls", "sqlite.update_thread_rollout_paths", "=", 2]
         ]
       }
     }
