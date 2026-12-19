@@ -1,0 +1,368 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-router.prompt.md",
+  "steps": [
+    {
+      "id": "plan-try-shell",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "try-shell"
+      },
+      "checks": {
+        "all-surfaces-enable-real-code": [
+          ["result", "/jit_enabled", "=", true],
+          ["result", "/forced_route", "=", null],
+          ["result", "/reason", "=", "enabled"]
+        ]
+      }
+    },
+    {
+      "id": "plan-try-serve",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "try-serve",
+        "target_mode": "interpreter"
+      },
+      "checks": {
+        "all-surfaces-enable-real-code": [
+          ["result", "/jit_enabled", "=", true],
+          ["result", "/forced_route", "=", null],
+          ["result", "/reason", "=", "enabled"]
+        ]
+      }
+    },
+    {
+      "id": "plan-mcp",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "mcp",
+        "server_jit_enabled": true
+      },
+      "checks": {
+        "all-surfaces-enable-real-code": [
+          ["result", "/jit_enabled", "=", true],
+          ["result", "/forced_route", "=", null],
+          ["result", "/reason", "=", "enabled"]
+        ]
+      }
+    },
+    {
+      "id": "plan-no-jit",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "try-shell",
+        "no_jit": true
+      },
+      "checks": {
+        "escape-hatches-force-interpreter": [
+          ["result", "/jit_enabled", "=", false],
+          ["result", "/forced_route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "no-jit-flag"]
+        ]
+      }
+    },
+    {
+      "id": "plan-interpreter-only",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "try-call",
+        "interpreter_only": true
+      },
+      "checks": {
+        "escape-hatches-force-interpreter": [
+          ["result", "/jit_enabled", "=", false],
+          ["result", "/forced_route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "interpreter-only-flag"]
+        ]
+      }
+    },
+    {
+      "id": "plan-target-both",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "check",
+        "target_mode": "both",
+        "server_jit_enabled": true
+      },
+      "checks": {
+        "escape-hatches-force-interpreter": [
+          ["result", "/jit_enabled", "=", false],
+          ["result", "/forced_route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "target-both-parity"]
+        ]
+      }
+    },
+    {
+      "id": "plan-server-disabled",
+      "op": "plan_runner_jit_mode",
+      "input": {
+        "surface": "try-serve",
+        "server_jit_enabled": false
+      },
+      "checks": {
+        "escape-hatches-force-interpreter": [
+          ["result", "/jit_enabled", "=", false],
+          ["result", "/forced_route", "=", "hosted-interpreter"],
+          ["result", "/reason", "=", "server-jit-disabled"]
+        ]
+      }
+    },
+    {
+      "id": "route-hanoi-legal",
+      "op": "route_session_turn",
+      "input": {
+        "unit_id": "hanoi",
+        "freshness_state": "ready",
+        "freshness_reason": "fresh",
+        "jit_enabled": true,
+        "forced_route": null,
+        "boundary_declared": true,
+        "live_hash_matches": true,
+        "world_revision": 0
+      },
+      "checks": {
+        "warm-hanoi-shell-zero-ai-calls": [
+          ["result", "/unit_id", "=", "hanoi"],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/execution_kind", "=", "real-code"],
+          ["result", "/ai_calls", "=", 0],
+          ["result", "/reason", "=", "fresh"],
+          ["result", "/expected_world_revision", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "advance-hanoi-legal",
+      "op": "advance_session_turn",
+      "input": {
+        "world": {
+          "pegs": {
+            "A": [3, 2, 1],
+            "B": [],
+            "C": []
+          },
+          "moves": 0
+        },
+        "world_revision": 0,
+        "turn_route": "real-code",
+        "outcome_status": "returned",
+        "side_effect_started": false,
+        "next_world": {
+          "pegs": {
+            "A": [3, 2],
+            "B": [],
+            "C": [1]
+          },
+          "moves": 1
+        }
+      },
+      "checks": {
+        "warm-hanoi-shell-zero-ai-calls": [
+          ["result", "/accepted", "=", true],
+          ["result", "/world_revision", "=", 1],
+          ["result", "/world/moves", "=", 1],
+          ["result", "/world/pegs/C", "=", [1]],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "advance-hanoi-illegal",
+      "op": "advance_session_turn",
+      "input": {
+        "world": {
+          "$step": "advance-hanoi-legal#/world"
+        },
+        "world_revision": {
+          "$step": "advance-hanoi-legal#/world_revision"
+        },
+        "turn_route": "real-code",
+        "outcome_status": "domain_error",
+        "side_effect_started": false
+      },
+      "checks": {
+        "warm-hanoi-shell-zero-ai-calls": [
+          ["result", "/accepted", "=", true],
+          ["result", "/world_revision", "=", 1],
+          ["result", "/world/moves", "=", 1],
+          ["result", "/world/pegs/A", "=", [3, 2]],
+          ["result", "/world/pegs/C", "=", [1]],
+          ["result", "/retry_allowed", "=", false],
+          ["result", "/fallback_allowed", "=", false],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "route-payments-stale",
+      "op": "route_session_turn",
+      "input": {
+        "unit_id": "payments",
+        "freshness_state": "stale",
+        "freshness_reason": "prompt-changed",
+        "jit_enabled": true,
+        "forced_route": null,
+        "boundary_declared": true,
+        "live_hash_matches": true,
+        "world_revision": {
+          "$step": "advance-hanoi-illegal#/world_revision"
+        }
+      },
+      "checks": {
+        "mid-session-prompt-edit-isolates-fallback": [
+          ["result", "/unit_id", "=", "payments"],
+          ["result", "/route", "=", "hosted-interpreter"],
+          ["result", "/execution_kind", "=", "hosted-interpreter"],
+          ["result", "/ai_calls", "=", 1],
+          ["result", "/reason", "=", "prompt-changed"],
+          ["result", "/expected_world_revision", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "advance-payments-hosted",
+      "op": "advance_session_turn",
+      "input": {
+        "world": {
+          "$step": "advance-hanoi-illegal#/world"
+        },
+        "world_revision": {
+          "$step": "advance-hanoi-illegal#/world_revision"
+        },
+        "turn_route": "hosted-interpreter",
+        "outcome_status": "returned",
+        "side_effect_started": true,
+        "next_world": {
+          "pegs": {
+            "A": [3, 2],
+            "B": [],
+            "C": [1]
+          },
+          "moves": 1,
+          "last_payment": "pay-42"
+        }
+      },
+      "checks": {
+        "mixed-world-continuity-and-effect-safety": [
+          ["result", "/accepted", "=", true],
+          ["result", "/world_revision", "=", 2],
+          ["result", "/world/moves", "=", 1],
+          ["result", "/world/last_payment", "=", "pay-42"],
+          ["result", "/error_code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "route-orders-ready",
+      "op": "route_session_turn",
+      "input": {
+        "unit_id": "orders",
+        "freshness_state": "ready",
+        "freshness_reason": "fresh",
+        "jit_enabled": true,
+        "forced_route": null,
+        "boundary_declared": true,
+        "live_hash_matches": true,
+        "world_revision": {
+          "$step": "advance-payments-hosted#/world_revision"
+        }
+      },
+      "checks": {
+        "mid-session-prompt-edit-isolates-fallback": [
+          ["result", "/unit_id", "=", "orders"],
+          ["result", "/route", "=", "real-code"],
+          ["result", "/execution_kind", "=", "real-code"],
+          ["result", "/ai_calls", "=", 0],
+          ["result", "/reason", "=", "fresh"]
+        ],
+        "mixed-world-continuity-and-effect-safety": [
+          ["result", "/expected_world_revision", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "advance-uncertain-effect",
+      "op": "advance_session_turn",
+      "input": {
+        "world": {
+          "$step": "advance-payments-hosted#/world"
+        },
+        "world_revision": {
+          "$step": "advance-payments-hosted#/world_revision"
+        },
+        "turn_route": "real-code",
+        "outcome_status": "unknown",
+        "side_effect_started": true,
+        "next_world": {
+          "pegs": {
+            "A": [3],
+            "B": [2],
+            "C": [1]
+          },
+          "moves": 2,
+          "last_payment": "pay-42"
+        }
+      },
+      "checks": {
+        "mixed-world-continuity-and-effect-safety": [
+          ["result", "/accepted", "=", false],
+          ["result", "/world_revision", "=", 2],
+          ["result", "/world/moves", "=", 1],
+          ["result", "/world/last_payment", "=", "pay-42"],
+          ["result", "/retry_allowed", "=", false],
+          ["result", "/fallback_allowed", "=", false],
+          ["result", "/error_code", "=", "uncertain-effect"]
+        ]
+      }
+    },
+    {
+      "id": "summarize-accounting",
+      "op": "summarize_session_accounting",
+      "input": {
+        "turns": [
+          {
+            "unit_id": "hanoi",
+            "execution_kind": "real-code",
+            "ai_calls": 0,
+            "reason": "fresh"
+          },
+          {
+            "unit_id": "payments",
+            "execution_kind": "hosted-interpreter",
+            "ai_calls": 1,
+            "reason": "prompt-changed"
+          },
+          {
+            "unit_id": "orders",
+            "execution_kind": "real-code",
+            "ai_calls": 0,
+            "reason": "fresh"
+          },
+          {
+            "unit_id": "billing",
+            "execution_kind": "hosted-interpreter",
+            "ai_calls": 1,
+            "reason": "code-unverified"
+          },
+          {
+            "unit_id": "payments",
+            "execution_kind": "hosted-interpreter",
+            "ai_calls": 1,
+            "reason": "prompt-changed"
+          }
+        ],
+        "provider_cached_token_pct": 95
+      },
+      "checks": {
+        "accounting-separates-real-code-from-token-cache": [
+          ["result", "/total_turns", "=", 5],
+          ["result", "/real_code_turns", "=", 2],
+          ["result", "/hosted_interpreter_turns", "=", 3],
+          ["result", "/ai_calls_spent", "=", 3],
+          ["result", "/ai_calls_saved", "=", 2],
+          ["result", "/provider_cached_token_pct", "=", 95],
+          ["result", "/fallback_reasons", "=", ["code-unverified", "prompt-changed"]]
+        ]
+      }
+    }
+  ]
+}
