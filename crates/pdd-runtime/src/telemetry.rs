@@ -3,18 +3,49 @@
 //! Persisted coding-agent timing telemetry opt-out (`~/.pdd/telemetry.json`) and
 //! PDD Cloud preference sync (`GET`/`PUT /v2/runtime/telemetry-preferences`).
 
-use crate::agent_timing_sync::accounts_endpoint;
 use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use url::Url;
 
+pub const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
 pub const PRIVACY_SUMMARY: &str =
     "Only active time numbers are shared — never code, prompt text, or file names.";
 pub const TELEMETRY_FILE_NAME: &str = "telemetry.json";
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The PDD Cloud accounts endpoint: `https://` only, or plain `http://` to a
+/// loopback host (`127.0.0.1`, `localhost`, `[::1]`), with no user name,
+/// password, query or fragment. `None` means the setting is not safe and
+/// nothing is sent (the GitHub token never goes over plain HTTP to another host).
+pub fn accounts_endpoint(env: &BTreeMap<String, String>) -> Option<String> {
+    let raw = env
+        .get("PDD_ACCOUNTS_URL")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.get("PDD_BYOK_API_URL")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_ACCOUNTS_URL)
+        .trim_end_matches('/');
+    let parsed = Url::parse(raw).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+    (ok && !host.is_empty()).then(|| raw.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetrySource {

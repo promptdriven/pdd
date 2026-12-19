@@ -14,8 +14,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::agent_timing::{now_ms, scan_agent_turns, AgentTurn, ScanInput, MAX_TURNS};
-
-pub const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
+pub use crate::telemetry::{accounts_endpoint, DEFAULT_ACCOUNTS_URL};
 /// The runner creates this file when it really submitted a hosted check.
 pub const HOSTED_CHECK_MARKER_ENV: &str = "PDD_HOSTED_CHECK_MARKER";
 /// After the test ends, waiting for the log scan plus the upload never takes longer than this.
@@ -49,36 +48,6 @@ pub fn telemetry_disabled(env: &BTreeMap<String, String>) -> bool {
             )
         })
         .unwrap_or(false)
-}
-
-/// The upload address: `https://` only, or plain `http://` to a loopback host
-/// (`127.0.0.1`, `localhost`, `[::1]`), with no user name, password, query or fragment.
-/// `None` means the setting is not safe, and nothing is sent (the GitHub token never goes
-/// over plain HTTP to another host).
-pub fn accounts_endpoint(env: &BTreeMap<String, String>) -> Option<String> {
-    let raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            env.get("PDD_BYOK_API_URL")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(DEFAULT_ACCOUNTS_URL)
-        .trim_end_matches('/');
-    let parsed = Url::parse(raw).ok()?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
-    (ok && !host.is_empty()).then(|| raw.to_string())
 }
 
 /// The nearest folder at or above `start` that holds `.git`.
