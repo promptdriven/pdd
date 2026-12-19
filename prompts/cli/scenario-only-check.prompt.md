@@ -39,12 +39,14 @@ flowchart TD
   B -- No --> P["Allow without forwarding"]
   B -- Yes --> C{"Bare flag on hosted test or remote lint?"}
   C -- No --> R["Reject before network"]
-  C -- Yes --> D{"Explicit file targets only?"}
-  D -- No --> R
-  D -- Yes --> E{"Any incompatible flag?"}
-  E -- Yes --> R
-  E -- No --> F["Allow and forward flag"]
+  C -- Yes --> D{"Any incompatible flag?"}
+  D -- Yes --> R
+  D -- No --> E{"Explicit file targets only?"}
+  E -- No --> R
+  E -- Yes --> F["Allow and forward flag"]
 ```
+
+`targets` contains positional operands only; flag values such as `--read BATCH`, `--step ID`, or `--base REF` are excluded from `targets`.
 
 When `scenario_only` is `false` and `scenario_only_value` is absent or `null`, return `{ allowed: true, exit_code: 0, forward_scenario_only: false }` and omit `error_code`.
 
@@ -54,21 +56,20 @@ Otherwise check the following rules from top to bottom and stop at the first mat
 |---|---|---|
 | 1 | `scenario_only_value` is present and not `null` (including `""`) | `error_code: "unexpected_value"` |
 | 2 | `command` is `"lint"` and `remote` is not `true` | `error_code: "remote_required"` |
-| 3 | `command` is neither `"test"` nor `"lint"` | `error_code: "unsupported_command"` |
+| 3 | Any entry in `flags` (comparing the flag name before any `=`) is in the incompatible flag set for `command` | `error_code: "conflicting_flag"` |
 | 4 | `targets` is absent or empty | `error_code: "missing_target"` |
 | 5 | Any target has `is_directory: true`, or its trimmed `raw` is `""`, `"."`, or `".."`, or its trimmed `raw` ends with `"/"` or `"\\"` | `error_code: "directory_target"` |
-| 6 | Any entry in `flags` (comparing the flag name before any `=`) is in the incompatible flag set for `command` | `error_code: "conflicting_flag"` |
-| 7 | None of the above | `{ allowed: true, exit_code: 0, forward_scenario_only: true }` (omit `error_code`) |
+| 6 | None of the above | `{ allowed: true, exit_code: 0, forward_scenario_only: true }` (omit `error_code`) |
 
 Non-empty non-directory scenario or Story target(s) are accepted; directory operands (`is_directory: true`, or trimmed `raw` equal to `""`, `.`, `..`, or ending with `/` or `\`) are always rejected with `directory_target` and exit `2`.
 
-Incompatible flag sets (matching the flag name before any `=`, mirroring `@promptdriven/runtime-client`'s `runCheck` `--scenario-only` guard plus local CLI-only flags on the `test` and `lint` routes):
+Incompatible flag sets (matching the flag name before any `=`, matching the hosted client's `--scenario-only` flag guard plus local CLI-only flags on the `test` and `lint` routes):
 
 - Incompatible on both `test` and `lint --remote`: `--affected`, `--full`, `--dry-run`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--request`, `--explain-bindings`, `--local`, `--lf`, `--step`, `--journeys`, `--journey`, `--parts`, `--samples`, `--screen`, `--drawing`, `--look`, `--live`, `--live-local`, and `--target`.
 - Also incompatible on `test`: `--offline`, `--blind-build`, `--jit`, and `--retry-unresolved`.
 - Also incompatible on `lint --remote`: `--ai`, `--graph`, `--diff`, `--base`, `--no-git`, `--fix`, `--fail-on-warning`, and `--max-warnings`.
 
-`--read` and `--scenario-only` are mutually exclusive on the CLI and fail at rule 6 with exit `2`, because `pdd test --read BATCH` reconstructs `scenario_only`, `omitted_criteria`, and saved check counts directly from the saved batch receipt (`readback: true`) rather than taking `--scenario-only` on the `--read` command line.
+`--read` and `--scenario-only` are mutually exclusive on the CLI and fail at rule 3 with exit `2` even when positional `targets` is empty (such as `pdd test --read BATCH --scenario-only`), because `pdd test --read BATCH` reconstructs `scenario_only`, `omitted_criteria`, and saved check counts directly from the saved batch receipt (`readback: true`) rather than taking `--scenario-only` on the `--read` command line.
 
 Any other flag accepted by the `test` or `lint --remote` catalog route that is not in the incompatible set — including `--no-jit`, `--fresh`, `--cache-clear`, `--json`, `--details`, `--verbose`, `--timeout`, `--batch-timeout`, `--maintenance-timeout`, `--fail-fast`, `--max-calls`, `--max-total-calls`, `--no-open`, `--no-repo-metadata`, `--no-restart-replacement`, and `--remote` on `lint` — is allowed and forwarded unchanged. Offline `pdd lint` without `--remote` already reads sibling files for full Story coverage, so rule 2 rejects `--scenario-only` before running offline lint.
 
@@ -112,7 +113,7 @@ Set `summary` according to the matched rule and whether `omitted_criteria` is no
 - Rule 4 with `partial_story: false` (`all_siblings_run: true` and empty `omitted_criteria`): `"Scenario passed (scenario-only mode; full Story certification skipped)"`
 - Rules 5 and 6: `"Story passed."`
 
-Rule 1 ensures an in-scope failure or empty check batch in `pdd test` always fails (forcing exit `1` even if `client_exit_code` is `0`) even when `--scenario-only` is set. Remote lint (`command: "lint_remote"`) runs `0` checks, so `scenario_checks_total: 0` succeeds there when `scenario_checks_failed` is `0`.
+Rule 1 ensures an in-scope failure or empty check batch in `pdd test` always fails (forcing exit `1` even if `client_exit_code` is `0`), taking precedence over Rule 3 even on an unflagged partial run as well as when `--scenario-only` is set. Remote lint (`command: "lint_remote"`) runs `0` checks, so `scenario_checks_total: 0` succeeds there when `scenario_checks_failed` is `0`.
 
 Rule 2 keeps any refusal, unresolved outcome, auth failure (`client_error_code: "auth_missing"`), or runtime error at its nonzero `client_exit_code` (or forces exit `1` when a non-null `client_error_code` accompanies `client_exit_code: 0`) and never claims a pass.
 

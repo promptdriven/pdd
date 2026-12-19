@@ -154,13 +154,32 @@
       }
     },
     {
+      "id": "reject-flagged-directory",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": "tests", "is_directory": true}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "directory_target"]
+        ]
+      }
+    },
+    {
       "id": "reject-read-with-scenario-only",
       "op": "validate_scenario_only_invocation",
       "input": {
         "command": "test",
         "remote": false,
         "scenario_only": true,
-        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "targets": [],
         "flags": ["--read"]
       },
       "checks": {
