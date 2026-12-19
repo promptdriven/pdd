@@ -1,0 +1,62 @@
+{
+  "schema_version": "pdd.migration-plan.v1",
+  "plan_id": "plan:051b98ce4daa5c9176d87e4ea5a092d66058ccfcf594bc31b380d75bb8ccea2e",
+  "language": "javascript",
+  "limits": {
+    "max_batch_files": 8,
+    "max_batch_bytes": 262144,
+    "max_modules_read": 2000
+  },
+  "selections": [
+    "src/pricing.js"
+  ],
+  "modules": [
+    {
+      "id": "src/pricing.js",
+      "role": "selected",
+      "files": [
+        {
+          "path": "src/pricing.js",
+          "sha256": "00fc6092d7a95a0c87c8d8735a316ecd146e2c6b399e068ee1fde59450c98297",
+          "bytes": 103
+        }
+      ],
+      "operations": [
+        "src/pricing.js#quote"
+      ],
+      "exports": [
+        {
+          "name": "quote",
+          "kind": "function",
+          "signature": "lines"
+        }
+      ],
+      "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
+      "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+    }
+  ],
+  "edges": [],
+  "batches": [
+    {
+      "id": "batch:src/pricing.js",
+      "modules": [
+        "src/pricing.js"
+      ],
+      "cycle": false,
+      "prerequisites": [],
+      "contract_refs": [],
+      "files": 1,
+      "bytes": 103,
+      "key": "d987af127b67c8ba5c40b5b673677b65dcb6f5e69f017962ddb712c1e2f325c0",
+      "blocked": false
+    }
+  ],
+  "blocked": [],
+  "build_inputs": [
+    {
+      "path": "package.json",
+      "sha256": "ad428800e492b1a173fc93813816a59fb3581e3b5b5af0425f6457443e78b335"
+    }
+  ],
+  "diagnostics": []
+}
