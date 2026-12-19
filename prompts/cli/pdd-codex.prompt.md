@@ -39,6 +39,7 @@ Sharing Codex seats across a team must never overwrite personal sign-in files or
 ## Dependencies
 
 - [Codex active seat visibility](codex-seat-visibility.prompt.md)
+- [Codex rollout path repair](codex-rollout-repair.prompt.md)
 - [Wrapper native-parity launch and enrollment policies](wrapper-native-parity.prompt.md#resolve_codex_launch_policy)
 - [Cloud accounts and login pool](login-pool.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
@@ -160,3 +161,5 @@ It says no when:
 ## Reopen a Codex conversation in Herdr
 
 **A Codex pane started through PDD offers Herdr the command to resume its conversation through PDD.** With a Herdr pane environment, an explicit `resume` with an ID supplies the conversation at launch. A new or changed conversation supplies its ID through a `SessionStart` hook scoped to the runtime Codex configuration. Codex applies its normal hook trust rules. Preserve personal hook files and entries. The report uses the [Herdr resume socket](herdr-resume-socket.prompt.md#a-pane-is-ready-to-restore).
+
+Before launching `codex` (including `pdd codex resume --all` and offline subcommands) and again on exit after stopping any pane app-server daemon and before deleting a temporary `pane-*` or pinned runtime folder, `pdd codex` runs [Codex rollout path repair](codex-rollout-repair.prompt.md#repair_codex_rollout_paths) on `~/.codex` (or configured `sqlite_home`) so both newly created and pre-existing Herdr/pinned conversations record durable `~/.codex/sessions/...` and `~/.codex/archived_sessions/...` paths and remain resumable after the pane closes.

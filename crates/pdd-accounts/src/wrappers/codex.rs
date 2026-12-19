@@ -39,6 +39,7 @@ use crate::config::codex_gateway::{
 use crate::config::codex_mirror::{
     build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
 };
+use crate::config::codex_rollout_repair::repair_codex_rollouts_for_env;
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::leases::{
     format_paid_credits_launch_notice, format_preferred_unavailable_fallback_notice,
@@ -211,6 +212,18 @@ fn run_codex(
         if let Some(sig) = sig_guard.received_signal_name() {
             return signal_to_exit_code(sig);
         }
+        if !invocation.has_help_or_version() && invocation.subcommand() == "app" {
+            let u_home = resolve_absolute(&local_codex_home(env));
+            let u_cfg_text = fs::read_to_string(u_home.join("config.toml")).ok();
+            let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+            let _ = repair_codex_rollouts_for_env(
+                &u_home,
+                u_cfg_text.as_deref(),
+                env,
+                Some(&rt_root),
+                &[],
+            );
+        }
         let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
         if let Some(err) = res.spawn_error() {
             let _ = writeln!(
@@ -279,6 +292,11 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         if let Some(sig) = sig_guard.received_signal_name() {
             return signal_to_exit_code(sig);
         }
+        let u_home = resolve_absolute(&local_codex_home(env));
+        let u_cfg_text = fs::read_to_string(u_home.join("config.toml")).ok();
+        let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+        let _ =
+            repair_codex_rollouts_for_env(&u_home, u_cfg_text.as_deref(), env, Some(&rt_root), &[]);
         let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
         if let Some(err) = res.spawn_error() {
             let _ = writeln!(
@@ -360,6 +378,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                         let mut all_args = local_flags;
                         all_args.extend_from_slice(codex_args);
                         let child_env = build_clean_codex_child_env(env, &local_dir, None);
+                        let local_active = [local_dir.clone()];
+                        let _ = repair_codex_rollouts_for_env(
+                            &u_home,
+                            Some(&user_cfg_text),
+                            env,
+                            Some(&root),
+                            &local_active,
+                        );
                         let res = spawn_wrapped_binary(codex_bin, &all_args, cwd, &child_env);
                         normalize_writeback_under_lock(
                             &u_home,
@@ -369,6 +395,13 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                             env,
                         );
                         let _ = write_back_new_codex_runtime_entries(&u_home, &local_dir);
+                        let _ = repair_codex_rollouts_for_env(
+                            &u_home,
+                            Some(&user_cfg_text),
+                            env,
+                            Some(&root),
+                            &local_active,
+                        );
                         if let Some(err) = res.spawn_error() {
                             let _ = writeln!(
                                 stderr,
@@ -420,6 +453,16 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 return signal_to_exit_code(sig);
             }
             if auto_fail_open && is_auto_fail_open_lease_error(&err) {
+                let u_home = resolve_absolute(&local_codex_home(env));
+                let u_cfg_text = fs::read_to_string(u_home.join("config.toml")).ok();
+                let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+                let _ = repair_codex_rollouts_for_env(
+                    &u_home,
+                    u_cfg_text.as_deref(),
+                    env,
+                    Some(&rt_root),
+                    &[],
+                );
                 let res = spawn_wrapped_binary(codex_bin, codex_args, cwd, &passthrough_env);
                 if let Some(se) = res.spawn_error() {
                     let _ = writeln!(
@@ -553,6 +596,19 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         if let Some(id) = invocation.resume_id() {
             super::herdr_socket::report_resume(env, "codex", id);
         }
+        let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+        let active_runtime_dirs = if home == session.runtime_dir() {
+            vec![session.runtime_dir().to_path_buf()]
+        } else {
+            vec![home.to_path_buf(), session.runtime_dir().to_path_buf()]
+        };
+        let _ = repair_codex_rollouts_for_env(
+            session.user_codex_home(),
+            Some(&user_cfg_text),
+            env,
+            Some(&rt_root),
+            &active_runtime_dirs,
+        );
         let res = spawn_wrapped_binary(codex_bin, &full_args, cwd, &child_env);
         if pane.is_some() {
             crate::config::codex_gateway::stop_codex_app_server_daemon(home, env, Some(codex_bin));
@@ -563,6 +619,15 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             session.user_config_path(),
             Some(&user_cfg_text),
             env,
+        );
+        // Canonicalize any threads.rollout_path entries pointing through the
+        // temporary pane or pinned runtime dir BEFORE `pane` TempDir drops.
+        let _ = repair_codex_rollouts_for_env(
+            session.user_codex_home(),
+            Some(&user_cfg_text),
+            env,
+            Some(&rt_root),
+            &active_runtime_dirs,
         );
         hb.stop();
         let spawn_failed = if let Some(err) = res.spawn_error() {

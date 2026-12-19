@@ -1,0 +1,109 @@
+{
+  "entry_path": "prompts/cli/codex-rollout-repair.prompt.md",
+  "steps": [
+    {
+      "id": "rewrite-herdr-pane-rollout",
+      "op": "canonicalize_rollout_path",
+      "input": {
+        "rollout_path": "state/codex-runtime/pane-ab12c/sessions/2026/12/19/rollout-1.jsonl",
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "active_runtime_dirs": ["state/codex-runtime/pane-ab12c"],
+        "existing_user_files": ["home/.codex/sessions/2026/12/19/rollout-1.jsonl"]
+      },
+      "checks": {
+        "rewrite-pane-rollout-on-exit": [
+          ["result", "/rewritten", "=", true],
+          ["result", "/target_path", "=", "home/.codex/sessions/2026/12/19/rollout-1.jsonl"],
+          ["result", "/reason", "=", "rewritten"]
+        ]
+      }
+    },
+    {
+      "id": "auto-heal-batch-rows",
+      "op": "repair_codex_rollout_paths",
+      "input": {
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "rows": [
+          {
+            "id": "thr-pane",
+            "rollout_path": "old-state/codex-runtime/pane-dead9/sessions/2026/12/18/rollout-a.jsonl"
+          },
+          {
+            "id": "thr-pin",
+            "rollout_path": "state/codex-runtime/pdd-codex-pin-77/archived_sessions/2026/12/17/rollout-b.jsonl"
+          },
+          {
+            "id": "thr-durable",
+            "rollout_path": "home/.codex/sessions/2026/12/19/rollout-c.jsonl"
+          }
+        ],
+        "existing_user_files": [
+          "home/.codex/sessions/2026/12/18/rollout-a.jsonl",
+          "home/.codex/archived_sessions/2026/12/17/rollout-b.jsonl",
+          "home/.codex/sessions/2026/12/19/rollout-c.jsonl"
+        ]
+      },
+      "checks": {
+        "auto-heal-vanished-pane-rows": [
+          ["result", "/scanned", "=", 3],
+          ["result", "/repaired", "=", 2],
+          ["result", "/skipped", "=", 1],
+          ["result", "/updates/0/id", "=", "thr-pane"],
+          ["result", "/updates/0/new_path", "=", "home/.codex/sessions/2026/12/18/rollout-a.jsonl"],
+          ["result", "/updates/1/id", "=", "thr-pin"],
+          ["result", "/updates/1/new_path", "=", "home/.codex/archived_sessions/2026/12/17/rollout-b.jsonl"]
+        ]
+      }
+    },
+    {
+      "id": "skip-when-durable-file-missing",
+      "op": "canonicalize_rollout_path",
+      "input": {
+        "rollout_path": "state/codex-runtime/pane-dead9/sessions/2026/12/18/rollout-gone.jsonl",
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "existing_user_files": ["home/.codex/sessions/2026/12/18/rollout-other.jsonl"]
+      },
+      "checks": {
+        "skip-missing-target-file": [
+          ["result", "/rewritten", "=", false],
+          ["result", "/reason", "=", "missing_target"]
+        ]
+      }
+    },
+    {
+      "id": "reject-traversal-attempt",
+      "op": "canonicalize_rollout_path",
+      "input": {
+        "rollout_path": "state/codex-runtime/pane-ab12c/sessions/../../etc/passwd",
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "existing_user_files": ["home/.codex/sessions/2026/12/19/rollout-1.jsonl"]
+      },
+      "checks": {
+        "reject-path-traversal": [
+          ["result", "/rewritten", "=", false],
+          ["result", "/reason", "=", "unsafe_path"]
+        ]
+      }
+    },
+    {
+      "id": "leave-unrelated-path-alone",
+      "op": "canonicalize_rollout_path",
+      "input": {
+        "rollout_path": "custom/other/sessions/rollout-9.jsonl",
+        "user_codex_home": "home/.codex",
+        "runtime_root": "state/codex-runtime",
+        "existing_user_files": ["home/.codex/sessions/rollout-9.jsonl"]
+      },
+      "checks": {
+        "preserve-unrelated-paths": [
+          ["result", "/rewritten", "=", false],
+          ["result", "/reason", "=", "not_runtime_path"]
+        ]
+      }
+    }
+  ]
+}

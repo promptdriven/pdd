@@ -25,6 +25,7 @@ use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
     normalize_codex_config_writeback, write_back_new_codex_runtime_entries,
 };
+use crate::config::codex_rollout_repair::repair_codex_rollouts_for_env;
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -1366,6 +1367,16 @@ pub(super) fn release_pinned_codex_session(
     env: &BTreeMap<String, String>,
 ) {
     let _ = write_back_new_codex_runtime_entries(&session.user_codex_home, &session.runtime_dir);
+    let user_cfg_text = fs::read_to_string(&session.user_config_path).ok();
+    let rt_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+    let active = [session.runtime_dir.clone()];
+    let _ = repair_codex_rollouts_for_env(
+        &session.user_codex_home,
+        user_cfg_text.as_deref(),
+        env,
+        Some(&rt_root),
+        &active,
+    );
     let _ = fs::remove_dir_all(&session.runtime_dir);
     if let Some(ref lid) = session.lease_id {
         let _ = release_cloud_lease(lid, cwd, env, 2500);

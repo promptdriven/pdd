@@ -8,7 +8,7 @@ use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session_for_lease, release_shared_codex_session_pid,
-    start_codex_heartbeat, CodexRuntimeSession,
+    resolve_codex_runtime_root, start_codex_heartbeat, CodexRuntimeSession,
 };
 use super::session::{
     is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, write_misplaced_wrapper_flag_hint,
@@ -22,6 +22,7 @@ use crate::cloud::state::mark_local_account_reauth_required;
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
+use crate::config::codex_rollout_repair::repair_codex_rollouts_for_env;
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
@@ -472,6 +473,15 @@ pub(super) fn run_codex_exec_with_failover(
             }
         };
 
+        let rt_root = resolve_absolute(&resolve_codex_runtime_root(ctx.env, None));
+        let active_runtime_dirs = [session.runtime_dir().to_path_buf()];
+        let _ = repair_codex_rollouts_for_env(
+            session.user_codex_home(),
+            Some(&user_cfg_text),
+            ctx.env,
+            Some(&rt_root),
+            &active_runtime_dirs,
+        );
         let res =
             spawn_wrapped_binary_tee(ctx.codex_bin, &full_args, ctx.cwd, &child_env, stdin_mode);
         normalize_writeback_under_lock(
@@ -480,6 +490,13 @@ pub(super) fn run_codex_exec_with_failover(
             session.user_config_path(),
             Some(&user_cfg_text),
             ctx.env,
+        );
+        let _ = repair_codex_rollouts_for_env(
+            session.user_codex_home(),
+            Some(&user_cfg_text),
+            ctx.env,
+            Some(&rt_root),
+            &active_runtime_dirs,
         );
         hb.stop();
 
