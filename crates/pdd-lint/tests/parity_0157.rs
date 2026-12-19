@@ -405,6 +405,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
         cache_dir: Some(ext_cache.path()),
         workspace_policy: None,
         secrets: &[],
+        security_delta: None,
     };
     let run1 = run_adaptive_ai_lint(&req, &mut runner);
     assert!(run1.ok);
