@@ -345,7 +345,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::hidden_flag("--main")],
-        forms: &[HelpForm { form: "pdd update [--dry-run]", description: "Update pdd through npm, Volta, uv tool, or pipx and refresh skills." }],
+        forms: &[HelpForm { form: "pdd update [--dry-run]", description: "Update pdd through npm, Volta, uv tool, or pipx and refresh skills and global instruction blocks." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -373,7 +373,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd doctor [--json]", description: "Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found." }],
+        forms: &[HelpForm { form: "pdd doctor [--json]", description: "Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, instruction blocks, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found." }],
         hidden_forms: &[],
     },
     RouteSpec {

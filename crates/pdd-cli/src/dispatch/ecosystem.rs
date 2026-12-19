@@ -25,7 +25,10 @@ use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::tool::{run_install_tool_with_stdin, InstallToolOptions};
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
-use pdd_setup::project::{init_project_with_env, preview_repository_setup, InstructionChange};
+use pdd_setup::project::{
+    init_project_with_env, inspect_global_pdd_blocks, preview_repository_setup,
+    InspectedBlockStatus, InstructionChange,
+};
 use pdd_setup::release::{
     check_release_notice, run_detailed_version_with_options, DetailedVersionPorts,
     ReleaseNoticeOptions,
@@ -753,6 +756,31 @@ pub(crate) fn dispatch_init(opts: &RunCliOptions<'_>) -> i32 {
             let _ = write_stdout_epipe_safe(
                 "Next: type /pdd (Claude Code, Antigravity, or Gemini) or $pdd (Codex), or run `pdd status`, `pdd draw`, or `pdd .`.\n",
             );
+            let home_str = home.to_string_lossy();
+            for item in inspect_global_pdd_blocks(&home, opts.env) {
+                let shown = pdd_infra::path::display_path(
+                    &item.path.to_string_lossy(),
+                    (!home_str.is_empty()).then_some(home_str.as_ref()),
+                );
+                match item.status {
+                    InspectedBlockStatus::Stale => {
+                        let detail = if item.deprecated_refs.is_empty() {
+                            "does not match current PDD instructions".to_string()
+                        } else {
+                            format!("references retired: {}", item.deprecated_refs.join(", "))
+                        };
+                        write_stderr_safe(&format!(
+                            "Warning: stale PDD instruction block in {shown} ({detail}). Run `pdd setup` to refresh.\n"
+                        ));
+                    }
+                    InspectedBlockStatus::Malformed => {
+                        write_stderr_safe(&format!(
+                            "Warning: malformed PDD instruction markers in {shown}. Repair the markers and run `pdd setup`.\n"
+                        ));
+                    }
+                    InspectedBlockStatus::Ok => {}
+                }
+            }
             0
         }
         Err(msg) => {
