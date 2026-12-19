@@ -91,13 +91,13 @@ For example: asking for `topic: "prompting"` returns the 6-step guide with `PACK
 
 Checks whether a command word or prefix was retired and returns a one-line replacement hint. **Retired commands are rejected both at top level and right after `help` so they never execute or display help.**
 
-Retired prefixes include `run`, `check`, `check --lint`, `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product`, `product contracts`, `files`, and the retired shell-wrapping enable mode under `accounts auto`. Each returns `{ removed: true, message }` pointing to the current command (`run` returns `pdd run was removed. Use pdd <PROMPT.md|STORY|.> (or bare pdd with "entry" in pdd.json).`); active or unknown prefixes return `{ removed: false }`.
+Retired prefixes include `check`, `check --lint`, `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `autopilot graph`, `contracts`, `product`, `product contracts`, `files`, and the retired shell-wrapping enable mode under `accounts auto`. Each returns `{ removed: true, message }` pointing to the current command; active or unknown prefixes return `{ removed: false }`.
 
 For example: passing `["help", "check"]` returns `{ removed: true, message }` pointing to `pdd test` and `pdd lint`, instead of printing help for a removed word.
 
 ### `command_names`
 
-Returns the canonical everyday verb map `{ test: "test", lint: "lint", draw: "draw", prove: "prove", update: "update" }` used by help, diagnostics, and completion (excluding the removed `run` verb). **All user-facing diagnostics pull their core verb names from this single map so wording never drifts.**
+Returns the canonical everyday verb map `{ test: "test", lint: "lint", draw: "draw", prove: "prove", update: "update" }` used by help, diagnostics, and completion. **All user-facing diagnostics pull their core verb names from this single map so wording never drifts.**
 
 The longest route prefix routes `prove contrast` to contrast-specific flags and help before the `prove` branch-verification route. Branch help describes merge-base configuration as the default (`--trust-base`) and requires `--trust-worktree` for working-tree configuration or a custom focused command. The branch route retains the legacy contrast flags for the compatibility form.
 

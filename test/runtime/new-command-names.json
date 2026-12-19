@@ -134,14 +134,14 @@
       }
     },
     {
-      "id": "retired-run-help-refused",
+      "id": "unknown-run-help-refused",
       "op": "runPdd",
       "input": { "argv": ["run", "--help"] },
       "checks": {
         "direct-help-and-refusals": [
           ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "pdd run was removed"],
-          ["result", "/stderr", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["result", "/stderr", "=", "Unknown command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
           ["result", "/exit_code", "=", 2]
         ]
       }

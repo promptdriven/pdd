@@ -36,7 +36,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--no-wait",
 ];
 const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--product"];
-/// Removed `pdd run` options that were read after a prompt file, each with one value. After the
+/// Removed direct-run options that were read after a prompt file, each with one value. After the
 /// file they say no instead of reaching the program as arguments.
 const RETIRED_DIRECT_TRAILING_OPTIONS: &[&str] = &["--agent", "--app-map"];
 

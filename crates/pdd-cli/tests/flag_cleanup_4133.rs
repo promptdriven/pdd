@@ -1,5 +1,5 @@
 //! Flags that `pdd` refuses or parses differently (#4133): unsupported runtime-client forms
-//! fail closed with exit 2 before any network call, retired `pdd run` / `pdd lint` flags are
+//! fail closed with exit 2 before any network call, retired direct-run / `pdd lint` flags are
 //! unknown options before or after a prompt file, `--serve [PORT]` accepts `0` while refusing
 //! leading zeros, and ordinary program arguments after a prompt file still pass through.
 
@@ -77,7 +77,10 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
             &["prompts/app.prompt.md", "--serve", "070"],
             "Invalid value \"070\" for --serve",
         ),
-        (&["run", "prompts/app.prompt.md"], "pdd run was removed"),
+        (
+            &["run", "prompts/app.prompt.md"],
+            "Unknown command \"run\". Run pdd --help to see the commands.",
+        ),
     ];
     for (words, expected) in cases {
         let out = run_pdd(repo.path(), home.path(), &origin, words);

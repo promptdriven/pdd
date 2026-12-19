@@ -33,18 +33,18 @@ fn pd_direct_entry_bare_pdd_dot_override_and_root_ui_fallback() {
         )
     };
 
-    // 1. Retired `pdd run` fails closed with exit 2 and zero HTTP requests.
-    let retired = run_raw(&["run", "prompts/inbox.prompt.md"]);
-    assert_eq!(retired.code, 2, "err={}", retired.err);
-    assert_eq!(retired.out, "");
-    assert!(
-        retired.err.contains("pdd run was removed"),
-        "{}",
-        retired.err
+    // 1. Unknown `run` fails closed identically to any unknown command with exit 2 and zero HTTP requests.
+    let unknown_run = run_raw(&["run", "prompts/inbox.prompt.md"]);
+    assert_eq!(unknown_run.code, 2, "err={}", unknown_run.err);
+    assert_eq!(unknown_run.out, "");
+    assert_eq!(
+        unknown_run.err,
+        "Unknown command \"run\". Run pdd --help to see the commands.\n",
     );
+    assert!(!unknown_run.err.contains("was removed"));
     assert!(
         srv.reqs().is_empty(),
-        "retired run must not contact runtime"
+        "unknown command must not contact runtime"
     );
 
     // 2. Explicit `--help` ignores `"entry"` and makes zero HTTP requests.

@@ -5,7 +5,6 @@
 use super::{HelpGroup, RemovedCommand};
 
 pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
-    RemovedCommand { words: &["run"], message: "pdd run was removed. Use pdd <PROMPT.md|STORY|.> (or bare pdd with \"entry\" in pdd.json)." },
     RemovedCommand { words: &["simulate"], message: "pdd simulate was removed. Run pdd <PROMPT.md|STORY|.> instead." },
     RemovedCommand { words: &["sim"], message: "pdd sim was removed. Run pdd <PROMPT.md|STORY|.> instead." },
     RemovedCommand { words: &["try"], message: "pdd try was removed. Run pdd <PROMPT.md|STORY|.> instead." },

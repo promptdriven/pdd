@@ -26,10 +26,10 @@
       "op": "runPdd",
       "input": { "argv": ["run", "prompts/inbox.prompt.md"] },
       "checks": {
-        "drop-run-verb": [
+        "run-is-unknown-command": [
           ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "pdd run was removed"],
-          ["result", "/stderr", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["result", "/stderr", "=", "Unknown command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
           ["result", "/exit_code", "=", 2],
           ["calls", "dispatch.startRun", "=", 0]
         ]
@@ -40,9 +40,10 @@
       "op": "runPdd",
       "input": { "argv": ["help", "run"] },
       "checks": {
-        "drop-run-verb": [
+        "run-is-unknown-command": [
           ["result", "/stdout", "=", ""],
-          ["result", "/stderr", "contains", "pdd run was removed"],
+          ["result", "/stderr", "=", "Unknown help command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
           ["result", "/exit_code", "=", 2],
           ["calls", "dispatch.startRun", "=", 0]
         ]

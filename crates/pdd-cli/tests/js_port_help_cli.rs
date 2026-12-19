@@ -327,21 +327,32 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         assert!(row.to_lowercase().contains(state), "{row}");
     }
     assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
-    for retired_run in [
+    for unknown_run in [
         &["run"][..],
         &["run", "--help"],
-        &["help", "run"],
         &["run", "prompts/inbox.prompt.md"],
     ] {
-        let out = pdd(&sb, retired_run);
-        assert_eq!(out.code, 2, "{retired_run:?}");
-        assert_eq!(out.stdout, "", "{retired_run:?}");
+        let out = pdd(&sb, unknown_run);
+        assert_eq!(out.code, 2, "{unknown_run:?}");
+        assert_eq!(out.stdout, "", "{unknown_run:?}");
         assert_eq!(
-            out.stderr,
-            "pdd run was removed. Use pdd <PROMPT.md|STORY|.> (or bare pdd with \"entry\" in pdd.json).\n",
-            "{retired_run:?}"
+            out.stderr, "Unknown command \"run\". Run pdd --help to see the commands.\n",
+            "{unknown_run:?}"
         );
+        assert!(!out.stderr.contains("was removed"), "{unknown_run:?}");
     }
+    let help_run = pdd(&sb, &["help", "run"]);
+    let help_foobar = pdd(&sb, &["help", "foobar"]);
+    assert_eq!(help_run.code, 2);
+    assert_eq!(help_run.stdout, "");
+    assert_eq!(
+        help_run.stderr,
+        "Unknown help command \"run\". Run pdd --help to see the commands.\n"
+    );
+    assert_eq!(
+        help_run.stderr.replace("\"run\"", "\"foobar\""),
+        help_foobar.stderr
+    );
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert_lines_fit("pdd setup --help", &setup_help, 79);
     assert!(setup_help.contains("--skills-dir PATH"));
@@ -549,12 +560,19 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         "{}",
         bad_direct.message
     );
-    for removed in ["sim", "simulate", "run"] {
+    for removed in ["sim", "simulate"] {
         let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);
         assert!(err.message.contains(&format!("pdd {removed} was removed")));
         assert!(err.message.contains("pdd <PROMPT.md|STORY|.>"));
     }
+    let unknown_run = parse_argv(&argv(&["run", "my-story"]), |_| None).unwrap_err();
+    assert_eq!(unknown_run.exit_code, 2);
+    assert_eq!(
+        unknown_run.message,
+        "Unknown command \"run\". Run pdd --help to see the commands."
+    );
+    assert!(!unknown_run.message.contains("was removed"));
 }
 
 /// `test/interpreter-build.vectors.test.mjs`: misused version flags exit 2 with one usage
@@ -863,13 +881,27 @@ fn canonical_pdd_run_help_passthrough_and_removed_targets() {
     assert_eq!(story_passthrough.local, "runtime-try");
     assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
 
-    // 4. Retired `pdd run`, `app-map.json`, and `pdd product` are rejected cleanly (exit 2).
+    // 4. Unknown `run` (no special tombstone), retired `app-map.json`, and `pdd product` fail (exit 2).
     for words in [
         &["run"][..],
         &["run", "--help"],
-        &["help", "run"],
         &["run", "prompts/a.prompt.md"],
-        &["app-map.json"],
+    ] {
+        let err = parse_argv(&argv(words), rt).expect_err(&format!("{words:?} must fail"));
+        assert_eq!(err.exit_code, 2, "{words:?}");
+        assert_eq!(
+            err.message, "Unknown command \"run\". Run pdd --help to see the commands.",
+            "{words:?}"
+        );
+    }
+    let help_run_err = parse_argv(&argv(&["help", "run"]), rt).expect_err("help run must fail");
+    assert_eq!(help_run_err.exit_code, 2);
+    assert_eq!(
+        help_run_err.message,
+        "Unknown help command \"run\". Run pdd --help to see the commands."
+    );
+    for words in [
+        &["app-map.json"][..],
         &["--fresh", "app-map.json"],
         &["product"],
         &["product", "status"],
@@ -1309,22 +1341,42 @@ fn direct_entry_and_drop_run_story_criteria_and_updated_vectors_replay_on_binary
         }
     }
 
-    // 2. Criterion 1 (drop-run-verb): retired `pdd run` forms fail closed with exit 2 and exact stderr.
+    // 2. Criterion 1 (run-is-unknown-command): `run` behaves identically to any unknown command like `foobar`.
     let sb = sandbox();
+    let foobar_out = pdd(&sb, &["foobar"]);
+    let foobar_help_out = pdd(&sb, &["help", "foobar"]);
     for words in [
         &["run"][..],
         &["run", "prompts/inbox.prompt.md"],
         &["run", "--help"],
         &["run", "."],
-        &["help", "run"],
-        &["help", "run", "--all"],
     ] {
         let out = pdd(&sb, words);
         assert_eq!(out.code, 2, "{words:?}");
         assert_eq!(out.stdout, "", "{words:?}");
         assert_eq!(
-            out.stderr,
-            "pdd run was removed. Use pdd <PROMPT.md|STORY|.> (or bare pdd with \"entry\" in pdd.json).\n",
+            out.stderr, "Unknown command \"run\". Run pdd --help to see the commands.\n",
+            "{words:?}"
+        );
+        assert!(!out.stderr.contains("was removed"), "{words:?}");
+        assert_eq!(
+            out.stderr.replace("\"run\"", "\"foobar\""),
+            foobar_out.stderr,
+            "{words:?}"
+        );
+    }
+    for words in [&["help", "run"][..], &["help", "run", "--all"]] {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}");
+        assert_eq!(out.stdout, "", "{words:?}");
+        assert_eq!(
+            out.stderr, "Unknown help command \"run\". Run pdd --help to see the commands.\n",
+            "{words:?}"
+        );
+        assert!(!out.stderr.contains("was removed"), "{words:?}");
+        assert_eq!(
+            out.stderr.replace("\"run\"", "\"foobar\""),
+            foobar_help_out.stderr,
             "{words:?}"
         );
     }

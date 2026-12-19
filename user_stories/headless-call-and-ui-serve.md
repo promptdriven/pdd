@@ -1,6 +1,6 @@
 # Call prompt operations headlessly and serve plain-prose UIs
 
-As a developer running headless Playwright and CI verification scripts, I want `pdd run --call <operation> --json` (and shorthand `pdd <STORY|PROMPT.md> --call <operation> --json`) to invoke a prompt operation cleanly and `pdd run --serve` (and shorthand `pdd --serve`) to serve plain-prose UI prompts on loopback, so that scripts never import private PDD internals or leak hosted session URLs.
+As a developer running headless Playwright and CI verification scripts, I want `pdd <STORY|PROMPT.md> --call <operation> --json` to invoke a prompt operation cleanly and `pdd <PROMPT.md|STORY|.> --serve` to serve plain-prose UI prompts on loopback, so that scripts never import private PDD internals or leak hosted session URLs.
 
 ## Acceptance criteria
 
