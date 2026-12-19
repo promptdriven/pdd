@@ -10,14 +10,16 @@
 <line x1="269.56" y1="587" x2="559.56" y2="587" class="s1a"/>
 <line x1="269.56" y1="741" x2="559.56" y2="741" class="s1a"/>
 <line x1="269.56" y1="810" x2="559.56" y2="810" class="s1a"/>
-<rect x="305.56" y="855" width="165.4" height="18" rx="9" class="fe sf"/>
-<circle cx="315.56" cy="864" r="6" class="fd"/>
-<rect x="305.56" y="877" width="165.4" height="18" rx="9" class="fe sf"/>
-<circle cx="315.56" cy="886" r="6" class="fd"/>
-<rect x="305.56" y="899" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="315.56" cy="908" r="6" class="fd"/>
-<rect x="406.56" y="899" width="133.4" height="18" rx="9" class="fe sf"/>
-<circle cx="416.56" cy="908" r="6" class="fd"/>
+<rect x="305.56" y="844" width="152.6" height="18" rx="9" class="fe sf"/>
+<circle cx="315.56" cy="853" r="6" class="fd"/>
+<rect x="305.56" y="866" width="165.4" height="18" rx="9" class="fe sf"/>
+<circle cx="315.56" cy="875" r="6" class="fd"/>
+<rect x="305.56" y="888" width="165.4" height="18" rx="9" class="fe sf"/>
+<circle cx="315.56" cy="897" r="6" class="fd"/>
+<rect x="305.56" y="910" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="315.56" cy="919" r="6" class="fd"/>
+<rect x="406.56" y="910" width="133.4" height="18" rx="9" class="fe sf"/>
+<circle cx="416.56" cy="919" r="6" class="fd"/>
 <rect x="57.56" y="66" width="174" height="71" rx="7" class="f1h"/>
 <path d="M57.56 90V73A7 7 0 0 1 64.56 66H224.56A7 7 0 0 1 231.56 73V90Z" class="f1j"/>
 <line x1="57.56" y1="90" x2="231.56" y2="90" class="s1b"/>
@@ -155,8 +157,8 @@
 <circle cx="511.22" cy="945" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <g font-size="11.5" text-anchor="end" class="f12"><text x="543.56" y="43">6 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="283.56" y="106">1</text><text x="283.56" y="228.5">2</text><text x="283.56" y="435.5">3</text><text x="283.56" y="668.5">4</text><text x="283.56" y="780">5</text><text x="283.56" y="847">6</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="315.56" y="455.5">P</text><text x="315.56" y="867">P</text><text x="315.56" y="889">P</text><text x="315.56" y="911">P</text><text x="416.56" y="911">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="283.56" y="106">1</text><text x="283.56" y="228.5">2</text><text x="283.56" y="435.5">3</text><text x="283.56" y="668.5">4</text><text x="283.56" y="780">5</text><text x="283.56" y="836">6</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="315.56" y="455.5">P</text><text x="315.56" y="856">P</text><text x="315.56" y="878">P</text><text x="315.56" y="900">P</text><text x="315.56" y="922">P</text><text x="416.56" y="922">P</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="57.56" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="597.56" y="43">OUTPUTS</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="221.56" y="81.5">2 req</text><text x="221.56" y="172.5">3 req · 1 opt</text><text x="221.56" y="326.5">2 req · 8 opt</text><text x="221.56" y="612.5">2 req · 2 opt</text><text x="221.56" y="766.5">1 req</text><text x="221.56" y="835.5">4 req</text><text x="852.44" y="215">1 req</text><text x="852.44" y="766.5">1 req</text><text x="852.44" y="868.5">1 req</text></g>
@@ -168,8 +170,8 @@
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="285.56" y="43">cli/pdd-codex</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="305.56" y="106">parse_pdd_codex_args</text><text x="305.56" y="228.5">resolve_wrapper_flag_hint</text><text x="305.56" y="435.5">acquire_shared_runtime_session</text><text x="305.56" y="668.5">release_shared_runtime_session</text><text x="305.56" y="780">read_live_codex_runtime_leases</text><text x="305.56" y="847">run_pdd_codex</text></g>
-<g font-size="10" class="fh"><text x="326.56" y="456">login-pool</text><text x="326.56" y="867.5">codex-seat-visibility</text><text x="326.56" y="889.5">wrapper-native-parity</text><text x="326.56" y="911.5">login-pool</text><text x="427.56" y="911.5">secret-redaction</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="305.56" y="106">parse_pdd_codex_args</text><text x="305.56" y="228.5">resolve_wrapper_flag_hint</text><text x="305.56" y="435.5">acquire_shared_runtime_session</text><text x="305.56" y="668.5">release_shared_runtime_session</text><text x="305.56" y="780">read_live_codex_runtime_leases</text><text x="305.56" y="836">run_pdd_codex</text></g>
+<g font-size="10" class="fh"><text x="326.56" y="456">login-pool</text><text x="326.56" y="856.5">codex-rollout-paths</text><text x="326.56" y="878.5">codex-seat-visibility</text><text x="326.56" y="900.5">wrapper-native-parity</text><text x="326.56" y="922.5">login-pool</text><text x="427.56" y="922.5">secret-redaction</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="199.06" y="104.7">str[]</text><text x="205.06" y="195.7">str</text><text x="199.06" y="217.7">str[]</text><text x="199.06" y="858.7">str[]</text><text x="810.94" y="238.2">str or null</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="68.56" y="105">argv</text><text x="68.56" y="127">subcommand_mode</text><text x="68.56" y="196">tool</text><text x="68.56" y="218">argv</text><text x="68.56" y="240">exit_code</text><text x="68.56" y="350">env</text><text x="68.56" y="372">cwd</text><text x="68.56" y="636">env</text><text x="68.56" y="658">lease_id</text><text x="68.56" y="790">env</text><text x="68.56" y="859">argv</text><text x="68.56" y="881">cwd</text><text x="68.56" y="903">env</text><text x="68.56" y="925">is_tty</text><text x="608.56" y="238.5">hint</text><text x="608.56" y="790">leases</text><text x="608.56" y="892">exit_code</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="202.06" y="126.7">bool</text><text x="202.06" y="280.7">bool</text><text x="202.06" y="924.7">bool</text></g>
