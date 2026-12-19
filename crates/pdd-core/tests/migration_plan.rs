@@ -130,10 +130,22 @@ fn published_sample_plans_match_the_fixtures() {
         ..Opts::default()
     };
     for (name, selection, opts) in [
-        ("expected-checkout.json", "src/checkout.js", &Opts::default()),
+        (
+            "expected-checkout.json",
+            "src/checkout.js",
+            &Opts::default(),
+        ),
         ("expected-pricing.json", "src/pricing.js", &Opts::default()),
-        ("expected-orders.json", "src/orders/place.js", &Opts::default()),
-        ("expected-checkout-active-pricing.json", "src/checkout.js", &active_pricing),
+        (
+            "expected-orders.json",
+            "src/orders/place.js",
+            &Opts::default(),
+        ),
+        (
+            "expected-checkout-active-pricing.json",
+            "src/checkout.js",
+            &active_pricing,
+        ),
     ] {
         let got = format_migration_plan(&plan_with(&files, &[selection], opts));
         let path = fixture_root().join(name);
@@ -141,7 +153,10 @@ fn published_sample_plans_match_the_fixtures() {
             fs::write(&path, &got).expect("write fixture");
         }
         let want = fs::read_to_string(&path).unwrap_or_default();
-        assert_eq!(got, want, "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample");
+        assert_eq!(
+            got, want,
+            "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
+        );
     }
 }
 
@@ -514,7 +529,10 @@ fn a_code_route_pins_every_file_it_runs() {
     );
     let after = plan(&replaced, &["src/checkout.js"]);
     assert_ne!(inventory(&after).pins, before.pins);
-    assert_eq!(inventory(&after).implementation_digest, before.implementation_digest);
+    assert_eq!(
+        inventory(&after).implementation_digest,
+        before.implementation_digest
+    );
     assert_eq!(after.batches[0].key, base.batches[0].key);
     assert_eq!(after.batches.len(), 1);
     assert!(after
@@ -526,7 +544,10 @@ fn a_code_route_pins_every_file_it_runs() {
     let mut owned = files.clone();
     owned.insert(
         "src/inventory.js".into(),
-        format!("// Prompt: prompts/inventory.prompt.md\n{}", files["src/inventory.js"]),
+        format!(
+            "// Prompt: prompts/inventory.prompt.md\n{}",
+            files["src/inventory.js"]
+        ),
     );
     let prompt_route = inventory(&plan(&owned, &["src/checkout.js"]));
     assert_eq!(prompt_route.route, "prompt");
