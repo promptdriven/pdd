@@ -1,0 +1,346 @@
+{
+  "entry_path": "prompts/cli/scenario-only-check.prompt.md",
+  "steps": [
+    {
+      "id": "accept-test-scenario-only",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": ["--json", "--fresh", "--max-calls=10"]
+      },
+      "checks": {
+        "accept-test-and-remote-lint-flags": [
+          ["result", "/allowed", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/forward_scenario_only", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "accept-remote-lint-scenario-only",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "lint",
+        "remote": true,
+        "scenario_only": true,
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": ["--remote", "--json", "--details"]
+      },
+      "checks": {
+        "accept-test-and-remote-lint-flags": [
+          ["result", "/allowed", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/forward_scenario_only", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-offline-lint",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "lint",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "remote_required"]
+        ]
+      }
+    },
+    {
+      "id": "reject-value-attached",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "scenario_only_value": "foo",
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "unexpected_value"]
+        ]
+      }
+    },
+    {
+      "id": "reject-empty-targets",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "missing_target"]
+        ]
+      }
+    },
+    {
+      "id": "reject-directory-target",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": "tests/", "is_directory": true}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "directory_target"]
+        ]
+      }
+    },
+    {
+      "id": "reject-conflicting-flag",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": ["--affected"]
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "conflicting_flag"]
+        ]
+      }
+    },
+    {
+      "id": "scenario-only-pass-partial",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": true,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue", "return-green"],
+        "scenario_checks_total": 2,
+        "scenario_checks_passed": 2,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 0
+      },
+      "checks": {
+        "scenario-only-pass-preserves-partial-story": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/scenario_passed", "=", true],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", true],
+          ["result", "/scenario_only", "=", true],
+          ["result", "/omitted_criteria", "=", ["return-blue", "return-green"]],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "scenario-only-readback",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": true,
+        "readback": true,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 1,
+        "scenario_checks_passed": 1,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 0
+      },
+      "checks": {
+        "scenario-only-readback-preserves-omitted-criteria": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/scenario_passed", "=", true],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", true],
+          ["result", "/scenario_only", "=", true],
+          ["result", "/omitted_criteria", "=", ["return-blue"]],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "scenario-only-in-scope-failure",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": true,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 2,
+        "scenario_checks_passed": 1,
+        "scenario_checks_failed": 1,
+        "client_exit_code": 1
+      },
+      "checks": {
+        "scenario-only-in-scope-failure-fails": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/scenario_passed", "=", false],
+          ["result", "/story_passed", "=", false],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "unflagged-test-strict-exit-5",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": false,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 1,
+        "scenario_checks_passed": 1,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 5,
+        "client_error_code": "criteria-not-checked"
+      },
+      "checks": {
+        "unflagged-split-file-enforces-strict-default": [
+          ["result", "/exit_code", "=", 5],
+          ["result", "/scenario_passed", "=", false],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", true],
+          ["result", "/omitted_criteria", "=", ["return-blue"]],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false],
+          ["result", "/guidance", "=", "Run the full Story or pass --scenario-only to run this file alone."]
+        ]
+      }
+    },
+    {
+      "id": "unflagged-remote-lint-strict-exit-5",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "lint_remote",
+        "scenario_only": false,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 5,
+        "client_error_code": "criteria-not-checked"
+      },
+      "checks": {
+        "unflagged-split-file-enforces-strict-default": [
+          ["result", "/exit_code", "=", 5],
+          ["result", "/scenario_passed", "=", false],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", true],
+          ["result", "/omitted_criteria", "=", ["return-blue"]],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false],
+          ["result", "/guidance", "=", "Run the full Story or pass --scenario-only to run this file alone."]
+        ]
+      }
+    },
+    {
+      "id": "scenario-only-zero-omitted",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": true,
+        "readback": false,
+        "all_siblings_run": true,
+        "omitted_criteria": [],
+        "scenario_checks_total": 2,
+        "scenario_checks_passed": 2,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 0
+      },
+      "checks": {
+        "scenario-only-zero-omitted-never-caches-or-records": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/scenario_passed", "=", true],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", false],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "full-sibling-test-control",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": false,
+        "readback": false,
+        "all_siblings_run": true,
+        "omitted_criteria": [],
+        "scenario_checks_total": 2,
+        "scenario_checks_passed": 2,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 0
+      },
+      "checks": {
+        "full-sibling-control-populates-cache-and-record": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/scenario_passed", "=", true],
+          ["result", "/story_passed", "=", true],
+          ["result", "/partial_story", "=", false],
+          ["result", "/populate_pass_cache", "=", true],
+          ["result", "/eligible_for_verification_record", "=", true],
+          ["result", "/guidance", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "full-sibling-remote-lint-control",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "lint_remote",
+        "scenario_only": false,
+        "readback": false,
+        "all_siblings_run": true,
+        "omitted_criteria": [],
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 0
+      },
+      "checks": {
+        "full-sibling-control-populates-cache-and-record": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/scenario_passed", "=", true],
+          ["result", "/story_passed", "=", true],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    }
+  ]
+}
