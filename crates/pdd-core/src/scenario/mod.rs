@@ -7,6 +7,7 @@ mod html_selector;
 pub use html_selector::validate_html_selector;
 mod macros;
 pub mod simulation;
+mod step_target;
 pub(crate) mod story_criteria;
 
 use checks::{
@@ -32,6 +33,9 @@ use simulation::{
     simulation_needs_normalization_exact, simulation_needs_normalization_val,
 };
 use std::collections::{HashMap, HashSet};
+use step_target::parse_step_target;
+pub(crate) use step_target::ExactCompileOutput;
+pub use step_target::{CompileResult, CompileTextResult};
 pub use story_criteria::{
     criterion_name, extract_story_criteria, has_acceptance_heading, legacy_criteria,
     normalize_line_endings, numbered_story_criteria,
@@ -67,6 +71,7 @@ const ALLOWED_STEP_KEYS: &[&str] = &[
     "expected_error",
     "simulation_overrides",
     "model",
+    "target",
     "id",
     "op",
     "error",
@@ -74,63 +79,6 @@ const ALLOWED_STEP_KEYS: &[&str] = &[
     "patch",
     "set",
 ];
-
-#[derive(Debug, Clone)]
-pub struct CompileResult {
-    doc: Value,
-    changed: bool,
-    refusal: Option<ScenarioRefusal>,
-    warnings: Vec<PatchNullWarning>,
-}
-
-impl CompileResult {
-    pub fn doc(&self) -> &Value {
-        &self.doc
-    }
-
-    pub fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub fn refusal(&self) -> Option<&ScenarioRefusal> {
-        self.refusal.as_ref()
-    }
-
-    pub fn warnings(&self) -> &[PatchNullWarning] {
-        &self.warnings
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CompileTextResult {
-    text: String,
-    doc: Value,
-    changed: bool,
-    refusal: Option<ScenarioRefusal>,
-    warnings: Vec<PatchNullWarning>,
-}
-
-impl CompileTextResult {
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn doc(&self) -> &Value {
-        &self.doc
-    }
-
-    pub fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub fn refusal(&self) -> Option<&ScenarioRefusal> {
-        self.refusal.as_ref()
-    }
-
-    pub fn warnings(&self) -> &[PatchNullWarning] {
-        &self.warnings
-    }
-}
 
 pub fn criterion_content_id(text: &str, story_path: &str) -> String {
     let payload = format!("{story_path}\0{text}");
@@ -264,6 +212,7 @@ fn is_short_scenario_doc_with_hint(doc: &Value, may_have_dollar: bool) -> bool {
                 || st.contains_key("from")
                 || st.contains_key("patch")
                 || st.contains_key("set")
+                || st.contains_key("target")
                 || st.get("checks").is_some_and(Value::is_object)
                 || (!is_v1
                     && (!st.contains_key("step_id")
@@ -391,6 +340,7 @@ pub(crate) fn is_short_scenario_doc_exact(doc: &ExactJson, may_have_dollar: bool
                 || st.contains_key("from")
                 || st.contains_key("patch")
                 || st.contains_key("set")
+                || st.contains_key("target")
                 || st.get("checks").is_some_and(ExactJson::is_object)
                 || (!is_v1
                     && (!st.contains_key("step_id")
@@ -865,14 +815,8 @@ pub(crate) fn compile_scenario_with_raw_hint(
     raw_has_dollar: bool,
 ) -> CompileResult {
     let exact = from_serde_value(doc);
-    let (out_exact, changed, refusal, warnings) =
-        compile_scenario_exact(&exact, path, story_path, story_source, raw_has_dollar);
-    CompileResult {
-        doc: to_serde_value(&out_exact),
-        changed,
-        refusal,
-        warnings,
-    }
+    let out = compile_scenario_exact(&exact, path, story_path, story_source, raw_has_dollar);
+    CompileResult::from_exact_output(out)
 }
 
 pub(crate) fn compile_scenario_exact(
@@ -881,14 +825,9 @@ pub(crate) fn compile_scenario_exact(
     story_path: Option<&str>,
     story_source: Option<&str>,
     raw_has_dollar: bool,
-) -> (
-    ExactJson,
-    bool,
-    Option<ScenarioRefusal>,
-    Vec<PatchNullWarning>,
-) {
+) -> ExactCompileOutput {
     if !doc.is_object() {
-        return (doc.clone(), false, None, Vec::new());
+        return ExactCompileOutput::unchanged(doc.clone());
     }
     if doc.get("criteria_scope").is_some_and(|scope| {
         scope.as_array().is_none_or(|ids| {
@@ -905,7 +844,7 @@ pub(crate) fn compile_scenario_exact(
             None,
             None,
         );
-        return (doc.clone(), false, Some(refusal), Vec::new());
+        return ExactCompileOutput::refusal(doc.clone(), refusal);
     }
     if !is_short_scenario_doc_exact(doc, raw_has_dollar) {
         if doc.get("schema_version").and_then(ExactJson::as_str) == Some(V1_SCENARIO_SCHEMA)
@@ -915,17 +854,19 @@ pub(crate) fn compile_scenario_exact(
             let (bound_doc, criteria_changed) = bind_omitted_v1_criteria_exact(doc, story_source);
             return match normalize_v1_scenario_exact(&bound_doc) {
                 Ok((norm_doc, norm_changed)) => {
-                    (norm_doc, criteria_changed || norm_changed, None, Vec::new())
+                    ExactCompileOutput::normalized(norm_doc, criteria_changed || norm_changed)
                 }
-                Err(refusal) => (doc.clone(), false, Some(refusal), Vec::new()),
+                Err(refusal) => ExactCompileOutput::refusal(doc.clone(), refusal),
             };
         }
-        return (doc.clone(), false, None, Vec::new());
+        return ExactCompileOutput::unchanged(doc.clone());
     }
 
     match compile_short_scenario_inner(doc, path, story_path, story_source, raw_has_dollar) {
-        Ok((out_doc, warnings)) => (out_doc, true, None, warnings),
-        Err(refusal) => (doc.clone(), false, Some(refusal), Vec::new()),
+        Ok((out_doc, prompt_only_steps, warnings)) => {
+            ExactCompileOutput::compiled(out_doc, prompt_only_steps, warnings)
+        }
+        Err(refusal) => ExactCompileOutput::refusal(doc.clone(), refusal),
     }
 }
 
@@ -964,7 +905,7 @@ fn compile_short_scenario_inner(
     story_path: Option<&str>,
     story_source: Option<&str>,
     raw_has_dollar: bool,
-) -> Result<(ExactJson, Vec<PatchNullWarning>), ScenarioRefusal> {
+) -> Result<(ExactJson, Vec<String>, Vec<PatchNullWarning>), ScenarioRefusal> {
     let obj = doc.as_object().expect("checked object");
     let unknown_top: Vec<String> = obj
         .js_ordered_entries()
@@ -1281,6 +1222,7 @@ fn compile_short_scenario_inner(
     }
 
     let mut compiled_steps = Vec::with_capacity(steps_arr.len());
+    let mut prompt_only_steps: Vec<String> = Vec::new();
     for (index, step_val) in steps_arr.iter().enumerate() {
         let section = format!("steps[{index}]");
         let step_num = Some(index + 1);
@@ -1405,6 +1347,7 @@ fn compile_short_scenario_inner(
             },
             None => format!("step-{}", index + 1),
         };
+        parse_step_target(step, &step_id, &section, step_num, &mut prompt_only_steps)?;
         let entry_path = match step.get("entry_path") {
             Some(v) => v.as_str().filter(|s| !s.trim().is_empty()),
             None => default_entry_path,
@@ -1859,7 +1802,11 @@ fn compile_short_scenario_inner(
     }
     out_doc.insert("steps".into(), ExactJson::Array(compiled_steps));
 
-    Ok((ExactJson::Object(out_doc), ctx.into_warnings()))
+    Ok((
+        ExactJson::Object(out_doc),
+        prompt_only_steps,
+        ctx.into_warnings(),
+    ))
 }
 
 /// Bind compatibility rows for transport without changing their authored file.
@@ -1934,28 +1881,20 @@ pub fn compile_scenario_text(
 ) -> Result<CompileTextResult, String> {
     let exact_parsed = parse_exact_json(text)?;
     let raw_has_dollar = text.contains('$');
-    let (out_exact, changed, refusal, warnings) = compile_scenario_exact(
+    let out = compile_scenario_exact(
         &exact_parsed,
         path,
         story_path,
         story_source,
         raw_has_dollar,
     );
-    if refusal.is_some() || !changed {
-        return Ok(CompileTextResult {
-            text: text.to_string(),
-            doc: to_serde_value(&exact_parsed),
-            changed: false,
-            refusal,
-            warnings,
-        });
+    if out.refusal.is_some() || !out.changed {
+        return Ok(CompileTextResult::unchanged(
+            text.to_string(),
+            to_serde_value(&exact_parsed),
+            out,
+        ));
     }
-    let out_text = format!("{}\n", stringify_exact_json(&out_exact, Some(2)));
-    Ok(CompileTextResult {
-        text: out_text,
-        doc: to_serde_value(&out_exact),
-        changed: true,
-        refusal: None,
-        warnings,
-    })
+    let out_text = format!("{}\n", stringify_exact_json(&out.doc, Some(2)));
+    Ok(CompileTextResult::compiled(out_text, out))
 }

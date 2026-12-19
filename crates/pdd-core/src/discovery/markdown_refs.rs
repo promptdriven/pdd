@@ -1475,7 +1475,7 @@ pub fn story_complexity_warning_line(
         })
         .unwrap_or(test_path);
     Some(format!(
-        "Warning: oversized Story: {story_label} ({test_path}) has {}. Keep prompt scenarios focused on policy and authority boundaries and move multi-step state-machine or wire-protocol sequences to native tests (see the pdd skill references stories.md and verification.md, or run pdd help prompting).",
+        "Warning: oversized Story: {story_label} ({test_path}) has {}. Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks); see skills/pdd/references/stories.md.",
         reasons.join(" and ")
     ))
 }

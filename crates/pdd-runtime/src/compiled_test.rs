@@ -25,12 +25,13 @@ use pdd_core::discovery::story_plan::{
     MIGRATION_WARNING,
 };
 use pdd_core::discovery::{
-    discover_project, read_prompt, select_tests, DiscoveredProject, MatchedTest,
+    discover_project, read_prompt, select_tests, AffectedCiMode, DiscoveredProject, MatchedTest,
 };
 use pdd_core::ownership::normalize_candidate_rel;
 use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::{git_root, resolve_commit};
 use pdd_infra::subprocess::{run_direct_command, write_stderr_safe, write_stdout_epipe_safe};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -47,6 +48,63 @@ pub struct CodeTestOptions {
     pub implementation_root: Option<PathBuf>,
     pub dry: bool,
     pub ports: Option<String>,
+    pub affected_mode: Option<AffectedCiMode>,
+    pub selected_code_scenarios: Option<Vec<String>>,
+    pub affected_fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodeScenarioStepPlan {
+    pub runnable_step_ids: Vec<String>,
+    pub skipped_prompt_only_ids: Vec<String>,
+    pub skipped_prompt_only: usize,
+    pub eligible_for_code_record: bool,
+    pub empty_exit_code: i32,
+}
+
+/// Partitions a scenario's ordered `steps` for `pdd test --target code` into code-runnable
+/// steps and inline `"target": "prompt"` steps, and determines whether the scenario may
+/// emit a `code` verification record.
+pub fn plan_code_scenario_steps(
+    steps: &[Value],
+    affected_mode: Option<AffectedCiMode>,
+) -> CodeScenarioStepPlan {
+    if affected_mode == Some(AffectedCiMode::PromptOnly) {
+        return CodeScenarioStepPlan {
+            runnable_step_ids: Vec::new(),
+            skipped_prompt_only_ids: Vec::new(),
+            skipped_prompt_only: 0,
+            eligible_for_code_record: false,
+            empty_exit_code: 0,
+        };
+    }
+
+    let mut runnable_step_ids = Vec::new();
+    let mut skipped_prompt_only_ids = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let step_id = step
+            .get("step_id")
+            .or_else(|| step.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("step-{}", index + 1));
+        if step.get("target").and_then(Value::as_str) == Some("prompt") {
+            skipped_prompt_only_ids.push(step_id);
+        } else {
+            runnable_step_ids.push(step_id);
+        }
+    }
+    let skipped_prompt_only = skipped_prompt_only_ids.len();
+    let eligible_for_code_record = skipped_prompt_only == 0 && !runnable_step_ids.is_empty();
+    let empty_exit_code = if runnable_step_ids.is_empty() { 5 } else { 0 };
+    CodeScenarioStepPlan {
+        runnable_step_ids,
+        skipped_prompt_only_ids,
+        skipped_prompt_only,
+        eligible_for_code_record,
+        empty_exit_code,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +148,25 @@ fn unrun_step(step_id: &str, reason: &str) -> ExactValue {
             ExactValue::String("not run".to_string()),
         ),
         ("reason".to_string(), ExactValue::String(reason.to_string())),
+    ])
+}
+
+fn skipped_prompt_only_step(step_id: &str) -> ExactValue {
+    ExactValue::Object(vec![
+        (
+            "step_id".to_string(),
+            ExactValue::String(step_id.to_string()),
+        ),
+        (
+            "status".to_string(),
+            ExactValue::String("skipped_prompt_only".to_string()),
+        ),
+        (
+            "reason".to_string(),
+            ExactValue::String(
+                "Step marked \"target\": \"prompt\" (Prompt-Space-only).".to_string(),
+            ),
+        ),
     ])
 }
 
@@ -602,25 +679,28 @@ pub fn write_local_report(repo_root: &Path, rel_parts: &[&str], body: &str) -> b
 fn build_story_entries_report(
     commit: Option<String>,
     dirty: Option<bool>,
-    ports_mode: Option<&str>,
+    opts: &CodeTestOptions,
     groups: &BTreeMap<String, Vec<(Option<String>, ExactValue)>>,
 ) -> (ExactValue, bool) {
     let mut stories = Vec::with_capacity(groups.len());
     let mut all_passed = true;
+    let mut total_skipped_prompt_only: usize = 0;
     for (story, entries) in groups {
         let mut steps = Vec::with_capacity(entries.len());
         let mut has_failed = false;
-        let mut all_steps_passed = !entries.is_empty();
+        let mut has_not_run = false;
+        let mut passed_count = 0usize;
+        let mut skipped_prompt_only_count = 0usize;
         for (scenario, step) in entries {
             let st = step
                 .get("status")
                 .and_then(ExactValue::as_str)
                 .unwrap_or("not run");
-            if st == "failed" {
-                has_failed = true;
-            }
-            if st != "passed" {
-                all_steps_passed = false;
+            match st {
+                "passed" => passed_count += 1,
+                "failed" => has_failed = true,
+                "skipped_prompt_only" => skipped_prompt_only_count += 1,
+                _ => has_not_run = true,
             }
             if let Some(sc) = scenario {
                 let mut obj_entries = step.as_object().unwrap_or(&[]).to_vec();
@@ -630,21 +710,33 @@ fn build_story_entries_report(
                 steps.push(step.clone());
             }
         }
+        total_skipped_prompt_only += skipped_prompt_only_count;
         let status = if has_failed {
             "failed"
-        } else if all_steps_passed {
+        } else if has_not_run {
+            "not run"
+        } else if passed_count > 0 {
             "passed"
+        } else if skipped_prompt_only_count > 0 {
+            "skipped_prompt_only"
         } else {
             "not run"
         };
-        if status != "passed" {
+        if !matches!(status, "passed" | "skipped_prompt_only") {
             all_passed = false;
         }
-        stories.push(ExactValue::Object(vec![
+        let mut story_fields = vec![
             ("story".to_string(), ExactValue::String(story.clone())),
             ("status".to_string(), ExactValue::String(status.to_string())),
-            ("steps".to_string(), ExactValue::Array(steps)),
-        ]));
+        ];
+        if skipped_prompt_only_count > 0 {
+            story_fields.push((
+                "skipped_prompt_only".to_string(),
+                ExactValue::Int(BigInt::from_u64(skipped_prompt_only_count as u64)),
+            ));
+        }
+        story_fields.push(("steps".to_string(), ExactValue::Array(steps)));
+        stories.push(ExactValue::Object(story_fields));
     }
     let mut top = vec![
         ("target".to_string(), ExactValue::String("code".to_string())),
@@ -658,8 +750,42 @@ fn build_story_entries_report(
         ),
         ("ai_calls".to_string(), ExactValue::Int(BigInt::zero())),
     ];
-    if ports_mode == Some("real") {
+    if opts.ports.as_deref() == Some("real") {
         top.push(("ports".to_string(), ExactValue::String("real".to_string())));
+    }
+    if let Some(mode) = opts.affected_mode {
+        top.push((
+            "affected_mode".to_string(),
+            ExactValue::String(mode.as_str().to_string()),
+        ));
+        top.push(("run_prompt_space".to_string(), ExactValue::Bool(true)));
+        top.push((
+            "run_code_space".to_string(),
+            ExactValue::Bool(mode != AffectedCiMode::PromptOnly),
+        ));
+        if let Some(ref selected) = opts.selected_code_scenarios {
+            top.push((
+                "selected_code_scenarios".to_string(),
+                ExactValue::Array(
+                    selected
+                        .iter()
+                        .map(|s| ExactValue::String(s.clone()))
+                        .collect(),
+                ),
+            ));
+        }
+        if let Some(ref reason) = opts.affected_fallback_reason {
+            top.push((
+                "fallback_reason".to_string(),
+                ExactValue::String(reason.clone()),
+            ));
+        }
+    }
+    if total_skipped_prompt_only > 0 {
+        top.push((
+            "skipped_prompt_only".to_string(),
+            ExactValue::Int(BigInt::from_u64(total_skipped_prompt_only as u64)),
+        ));
     }
     top.push(("stories".to_string(), ExactValue::Array(stories)));
     (ExactValue::Object(top), all_passed)
@@ -830,6 +956,41 @@ fn execute_code_test(
         .implementation_root
         .clone()
         .unwrap_or_else(|| real_root.clone());
+
+    if opts.affected_mode == Some(AffectedCiMode::PromptOnly)
+        || (opts.affected_mode == Some(AffectedCiMode::CodeAffected) && words.is_empty())
+    {
+        let commit = resolve_commit(&real_root, "HEAD");
+        let dirty_out = run_direct_command(
+            "git",
+            &[
+                "status".to_string(),
+                "--porcelain".to_string(),
+                "--untracked-files=normal".to_string(),
+            ],
+            &real_root,
+            env,
+            10_000,
+        );
+        let dirty = if dirty_out.exit_code() == Some(0) {
+            Some(!dirty_out.stdout().trim().is_empty())
+        } else {
+            None
+        };
+        let groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
+        let (report, _) = build_story_entries_report(commit, dirty, opts, &groups);
+        return CodeTestExecution {
+            legacy_criteria: false,
+            exit: 0,
+            report: Some(report),
+            runs: Vec::new(),
+            error: None,
+            root: Some(real_root),
+            found: None,
+            selected: Vec::new(),
+            verification: None,
+        };
+    }
 
     let exclude_fixture_projects = words.is_empty();
     let found = match discover_project(&real_root, exclude_fixture_projects) {
@@ -1036,6 +1197,25 @@ fn execute_code_test(
 
         let mut sessions: HashMap<String, ActiveSession> = HashMap::new();
         let mut prior_results: HashMap<String, PriorStepOutcome> = HashMap::new();
+        let authored_step_plan = file
+            .authored
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|doc_val| doc_val.get("steps").and_then(Value::as_array).cloned())
+            .map(|steps| plan_code_scenario_steps(&steps, opts.affected_mode));
+        let prompt_only_set: HashSet<&str> = match authored_step_plan.as_ref() {
+            Some(plan) => plan
+                .skipped_prompt_only_ids
+                .iter()
+                .map(String::as_str)
+                .collect(),
+            None => file
+                .inspection
+                .prompt_only_steps()
+                .iter()
+                .map(String::as_str)
+                .collect(),
+        };
 
         for step in doc
             .get("steps")
@@ -1046,6 +1226,14 @@ fn execute_code_test(
                 .get("step_id")
                 .and_then(ExactValue::as_str)
                 .unwrap_or("");
+            if prompt_only_set.contains(step_id) {
+                prior_results.insert(step_id.to_string(), PriorStepOutcome::NotRun);
+                steps_out.push((
+                    Some(test.path().to_string()),
+                    skipped_prompt_only_step(step_id),
+                ));
+                continue;
+            }
             let plan = match validate_step_plan(
                 step,
                 &doc,
@@ -1210,8 +1398,7 @@ fn execute_code_test(
         }
     }
 
-    let (mut report, all_passed) =
-        build_story_entries_report(commit.clone(), dirty, opts.ports.as_deref(), &groups);
+    let (mut report, all_passed) = build_story_entries_report(commit.clone(), dirty, opts, &groups);
     append_story_results(&mut report, &story_plan);
     let story_incomplete = story_plan.stories.iter().any(|(path, story)| {
         story
@@ -1232,24 +1419,26 @@ fn execute_code_test(
                 .unwrap_or(&[]);
             !steps.is_empty()
                 && steps.iter().all(|step| {
-                    step.get("status").and_then(ExactValue::as_str) == Some("not run")
-                        && !step
-                            .get("checks")
-                            .and_then(ExactValue::as_array)
-                            .unwrap_or(&[])
-                            .iter()
-                            .any(|c| {
-                                matches!(
-                                    c.get("status").and_then(ExactValue::as_str),
-                                    Some("passed" | "failed")
-                                )
-                            })
+                    matches!(
+                        step.get("status").and_then(ExactValue::as_str),
+                        Some("not run" | "skipped_prompt_only")
+                    ) && !step
+                        .get("checks")
+                        .and_then(ExactValue::as_array)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|c| {
+                            matches!(
+                                c.get("status").and_then(ExactValue::as_str),
+                                Some("passed" | "failed")
+                            )
+                        })
                 })
         });
-    let exit = if all_passed && !story_incomplete {
-        0
-    } else if none_ran {
+    let exit = if none_ran {
         5
+    } else if all_passed && !story_incomplete {
+        0
     } else {
         1
     };
@@ -1328,16 +1517,28 @@ pub fn run_compiled_test_with_verbose(
     ports: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let exec = execute_code_test(
+    run_compiled_test_with_options(
         cwd,
         words,
+        json,
+        verbose,
         &CodeTestOptions {
             ports: ports.map(String::from),
             ..CodeTestOptions::default()
         },
         env,
-        true,
-    );
+    )
+}
+
+pub fn run_compiled_test_with_options(
+    cwd: &Path,
+    words: &[String],
+    json: bool,
+    verbose: bool,
+    opts: &CodeTestOptions,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    let exec = execute_code_test(cwd, words, opts, env, true);
     if let Some(err) = exec.error {
         write_stderr_safe(&format!("{err}\n"));
         return exec.exit;
@@ -1374,12 +1575,26 @@ pub fn run_compiled_test_with_verbose(
             Some(true) => "dirty",
             Some(false) => "clean",
         };
-        let mut any_not_run = false;
-        for story in report
+        let stories_arr = report
             .get("stories")
             .and_then(ExactValue::as_array)
-            .unwrap_or(&[])
-        {
+            .unwrap_or(&[]);
+        if stories_arr.is_empty() {
+            match report.get("affected_mode").and_then(ExactValue::as_str) {
+                Some("prompt-only") => {
+                    let _ =
+                        write_stdout_epipe_safe("SKIP  prompt-only diff (0 code scenarios run)\n");
+                }
+                Some("code-affected") => {
+                    let _ = write_stdout_epipe_safe(
+                        "SKIP  no affected code scenarios (0 code scenarios run)\n",
+                    );
+                }
+                _ => {}
+            }
+        }
+        let mut any_not_run = false;
+        for story in stories_arr {
             let status = story
                 .get("status")
                 .and_then(ExactValue::as_str)
@@ -1400,7 +1615,8 @@ pub fn run_compiled_test_with_verbose(
                 .and_then(ExactValue::as_array)
                 .unwrap_or(&[])
             {
-                if step.get("status").and_then(ExactValue::as_str) == Some("not run") {
+                let step_status = step.get("status").and_then(ExactValue::as_str);
+                if step_status == Some("not run") {
                     any_not_run = true;
                 }
                 let step_id = step
@@ -1411,6 +1627,14 @@ pub fn run_compiled_test_with_verbose(
                     .get("checks")
                     .and_then(ExactValue::as_array)
                     .unwrap_or(&[]);
+                if step_status == Some("skipped_prompt_only") {
+                    let reason = step
+                        .get("reason")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("Step marked \"target\": \"prompt\".");
+                    check_details.push(format!("  {step_id}: skipped (prompt-only): {reason}\n"));
+                    continue;
+                }
                 if let Some(reason) = step.get("reason").and_then(ExactValue::as_str) {
                     if checks.is_empty() {
                         if verbose {
@@ -1518,7 +1742,9 @@ mod tests {
                 {"scenario":"complete.json","status":"passed","checks":[]},
                 {"scenario":"complete.json","status":"passed","checks":[{"status":"passed"}]},
                 {"scenario":"unchecked.json","status":"passed","checks":[]},
-                {"scenario":"partial.json","status":"not run"}
+                {"scenario":"partial.json","status":"not run"},
+                {"scenario":"prompt_only_mixed.json","status":"passed","checks":[{"status":"passed"}]},
+                {"scenario":"prompt_only_mixed.json","status":"skipped_prompt_only"}
             ]}]}"#,
         )
         .unwrap();
@@ -1526,6 +1752,44 @@ mod tests {
             checked_scenarios(&report),
             BTreeSet::from(["complete.json".to_string()])
         );
+    }
+
+    #[test]
+    fn plan_code_scenario_steps_partitions_prompt_only_and_affected_modes() {
+        let steps = vec![
+            serde_json::json!({ "id": "s1", "op": "place_order" }),
+            serde_json::json!({ "id": "s2-coupon", "op": "apply_coupon", "target": "prompt" }),
+            serde_json::json!({ "step_id": "s3-both", "op": "ship", "target": "both" }),
+        ];
+        let mixed = plan_code_scenario_steps(&steps, Some(AffectedCiMode::CodeAffected));
+        assert_eq!(mixed.runnable_step_ids, vec!["s1", "s3-both"]);
+        assert_eq!(mixed.skipped_prompt_only_ids, vec!["s2-coupon"]);
+        assert_eq!(mixed.skipped_prompt_only, 1);
+        assert!(!mixed.eligible_for_code_record);
+        assert_eq!(mixed.empty_exit_code, 0);
+
+        let prompt_only = plan_code_scenario_steps(&steps, Some(AffectedCiMode::PromptOnly));
+        assert!(prompt_only.runnable_step_ids.is_empty());
+        assert!(prompt_only.skipped_prompt_only_ids.is_empty());
+        assert_eq!(prompt_only.skipped_prompt_only, 0);
+        assert!(!prompt_only.eligible_for_code_record);
+        assert_eq!(prompt_only.empty_exit_code, 0);
+
+        let all_prompt_steps =
+            vec![serde_json::json!({ "id": "p1", "op": "x", "target": "prompt" })];
+        let none_runnable =
+            plan_code_scenario_steps(&all_prompt_steps, Some(AffectedCiMode::CodeFull));
+        assert!(none_runnable.runnable_step_ids.is_empty());
+        assert_eq!(none_runnable.skipped_prompt_only, 1);
+        assert!(!none_runnable.eligible_for_code_record);
+        assert_eq!(none_runnable.empty_exit_code, 5);
+
+        let all_code_steps = vec![serde_json::json!({ "id": "c1", "op": "x" })];
+        let eligible = plan_code_scenario_steps(&all_code_steps, None);
+        assert_eq!(eligible.runnable_step_ids, vec!["c1"]);
+        assert_eq!(eligible.skipped_prompt_only, 0);
+        assert!(eligible.eligible_for_code_record);
+        assert_eq!(eligible.empty_exit_code, 0);
     }
 
     #[cfg(unix)]

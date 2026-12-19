@@ -55,7 +55,10 @@
           "crates/pdd-cli/src/catalog/**",
           "crates/pdd-cli/src/dispatch/authoring.rs",
           "crates/pdd-cli/tests/js_port_runtime_cli.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/affected_ci.rs",
+          "crates/pdd-core/src/discovery/affected_ci.rs",
           "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/compiled_test.rs",
           "runtime-jit/runtime-runner.mjs",
           "test/affected-checks/**"
         ],

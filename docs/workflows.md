@@ -46,6 +46,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - Run `pdd prove --base origin/main` for offline diff lint, diff hygiene, matched `verify.checks`, and native repository tests. It trusts merge-base configuration by default (`--trust-base`); pass `--trust-worktree` to opt into local configuration, or `--isolated` to run in a disposable Git worktree. For bug fixes, run `pdd prove contrast --base origin/main --test "CMD" --expect "DEFECT_TEXT"`.
    - On non-trivial changes, run a writable Fresh Verifier (with a Deliberate-Break Probe) plus a Blind Read-Only Reviewer using clean file paths only.
    - Open one PR when ready (or a staged prompt PR when `product/plan.md` sets `Through: prompt-pr`); merge only on an explicit human request under [Prompting guide §5](../skills/pdd/references/prompting.md#5-expected-values-approvals-and-merges).
+   - For `Through: prompt-pr` and multi-wave brownfield workflows, edit the Story's single `tests/<name>.json` file directly in place (never create `.delta.json` companion forks): prompt-only PRs run Prompt Space only, code PRs scope `pdd test --target code --affected` strictly to changed modules, rare mixed-module edits mark an unimplemented step with 1 line `"target": "prompt"` until Code Space catches up, and `pdd lint --diff` enforces `dropped-negative-probes` on surviving criteria.
 
 ## Live testing
 
