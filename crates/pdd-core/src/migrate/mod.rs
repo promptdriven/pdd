@@ -114,6 +114,9 @@ pub struct PlannedEdge {
     pub line: usize,
     pub specifier: String,
     pub names: Vec<String>,
+    /// The file the specifier resolved to, used to check imported names against that file.
+    #[serde(skip)]
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -169,6 +172,8 @@ pub struct BuildInput {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MigrationPlan {
     pub schema_version: &'static str,
+    /// Empty while the plan is hashed, so the hash covers the plan without this field.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub plan_id: String,
     pub language: &'static str,
     pub limits: PlanLimits,
@@ -192,6 +197,9 @@ fn skipped(path: &str) -> bool {
 struct ModuleData {
     files: Vec<PinnedFile>,
     exports: Vec<ExportEntry>,
+    /// Exports of each file, and the files each one re-exports with `export * from`. `None` is a
+    /// star re-export the planner cannot follow, so any name may come from it.
+    file_exports: BTreeMap<String, (Vec<ExportEntry>, Vec<Option<String>>)>,
     domain_errors: BTreeSet<String>,
     externals: BTreeSet<String>,
     owner_prompt: Option<String>,
@@ -225,25 +233,55 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let mut module_of: BTreeMap<String, String> = BTreeMap::new();
     let mut module_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut diagnostics: Vec<PlanDiagnostic> = Vec::new();
+    // Errors in an explicit module mapping. They block the module like its own scan errors.
+    let mut mapping_errors: BTreeMap<String, Vec<PlanDiagnostic>> = BTreeMap::new();
+    let mut map_error = |id: &str, code: &'static str, path: &str, message: String| {
+        let mut d = diag(code, "error", id, message);
+        d.path = Some(path.to_string());
+        mapping_errors.entry(id.to_string()).or_default().push(d);
+    };
     for (id, paths) in req.modules {
         for path in paths {
             if !file_set.contains(path.as_str()) {
-                let mut d = diag(
-                    "unknown-module-file",
-                    "error",
+                map_error(
                     id,
+                    "unknown-module-file",
+                    path,
                     format!("Module {id} lists {path}, which is not in the repository."),
                 );
-                d.path = Some(path.clone());
-                diagnostics.push(d);
                 continue;
             }
-            module_of.insert(path.clone(), id.clone());
+            if !is_source_path(path) || skipped(path) {
+                map_error(
+                    id,
+                    "unsupported-module-file",
+                    path,
+                    format!("Module {id} lists {path}, which is not a source file the planner can migrate."),
+                );
+                continue;
+            }
+            if let Some(other) = module_of.get(path).filter(|o| *o != id).cloned() {
+                for (a, b) in [(id.as_str(), other.as_str()), (other.as_str(), id.as_str())] {
+                    map_error(
+                        a,
+                        "conflicting-module-file",
+                        path,
+                        format!(
+                            "Modules {a} and {b} both list {path}. A file belongs to one module."
+                        ),
+                    );
+                }
+            } else {
+                module_of.insert(path.clone(), id.clone());
+            }
             module_files
                 .entry(id.clone())
                 .or_default()
                 .push(path.clone());
         }
+    }
+    for errors in mapping_errors.values() {
+        diagnostics.extend(errors.iter().cloned());
     }
     for path in req.files {
         if is_source_path(path) && !skipped(path) && !module_of.contains_key(path) {
@@ -269,7 +307,10 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     selections.sort();
     selections.dedup();
     for sel in &selections {
-        let target = sel.split('#').next().unwrap_or(sel);
+        let (target, operation) = match sel.split_once('#') {
+            Some((t, op)) => (t, Some(op)),
+            None => (sel.as_str(), None),
+        };
         let module = if module_files.contains_key(target) {
             Some(target.to_string())
         } else {
@@ -277,6 +318,25 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         };
         match module {
             Some(m) => {
+                if let Some(op) = operation {
+                    let md = read_module(&m, &module_files[&m], req, &file_set, &module_of);
+                    let ops: Vec<String> = operation_names(&md.exports).collect();
+                    if !ops.iter().any(|o| o == op) {
+                        diagnostics.push(PlanDiagnostic {
+                            code: "unknown-operation",
+                            severity: "error",
+                            module: None,
+                            path: None,
+                            line: None,
+                            specifier: None,
+                            message: format!(
+                                "{m} has no operation named {op}, so {sel} is not planned."
+                            ),
+                            options: ops.iter().map(|o| format!("{m}#{o}")).collect(),
+                        });
+                        continue;
+                    }
+                }
                 selected_roots.insert(m);
             }
             None => diagnostics.push(PlanDiagnostic {
@@ -304,7 +364,10 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             truncated = true;
             break;
         }
-        let md = read_module(&id, &module_files[&id], req, &file_set, &module_of);
+        let mut md = read_module(&id, &module_files[&id], req, &file_set, &module_of);
+        if let Some(errors) = mapping_errors.get(&id) {
+            md.errors.extend(errors.iter().cloned());
+        }
         for edge in &md.edges {
             if !seen.contains(&edge.to) && module_files.contains_key(&edge.to) {
                 seen.insert(edge.to.clone());
@@ -329,8 +392,27 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         });
     }
 
-    let is_prompt =
-        |id: &str, md: &ModuleData| md.owner_prompt.is_some() || req.active.contains(id);
+    // A header is only a hint. The module runs as a prompt when that prompt file exists, or
+    // when the caller says it is active.
+    let is_prompt = |id: &str, md: &ModuleData| {
+        req.active.contains(id)
+            || md
+                .owner_prompt
+                .as_deref()
+                .is_some_and(|p| file_set.contains(p))
+    };
+    for (id, md) in &data {
+        if let Some(prompt) = md.owner_prompt.as_deref() {
+            if !file_set.contains(prompt) && !req.active.contains(id) {
+                diagnostics.push(diag(
+                    "missing-owner-prompt",
+                    "warning",
+                    id,
+                    format!("{id} names {prompt} as its prompt, but that file is not in the repository, so {id} still runs as code."),
+                ));
+            }
+        }
+    }
 
     // Strongly connected components over required edges between read modules.
     let ids: Vec<String> = data.keys().cloned().collect();
@@ -361,26 +443,41 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let comp_name = |c: usize| -> String { comp_members[&c][0].clone() };
 
     // A selection expands to its whole cycle, except members already in prompt space.
+    // A root that is already a prompt is skipped with its cycle. A cycle that is part prompt,
+    // part code has no clear boundary, so its code members are blocked.
     let mut selected: BTreeSet<String> = BTreeSet::new();
+    let mut mixed: BTreeSet<String> = BTreeSet::new();
     for root in &selected_roots {
         let Some(&i) = index_of.get(root.as_str()) else {
             continue;
         };
-        for member in &comp_members[&comp[i]] {
-            if is_prompt(member, &data[member]) {
-                if member == root {
-                    diagnostics.push(diag(
-                        "already-prompt",
-                        "warning",
-                        member,
-                        format!(
-                            "{member} is already owned by a prompt, so it is not planned again."
-                        ),
-                    ));
-                }
-                continue;
-            }
+        if is_prompt(root, &data[root]) {
+            diagnostics.push(diag(
+                "already-prompt",
+                "warning",
+                root,
+                format!("{root} is already owned by a prompt, so it is not planned again."),
+            ));
+            continue;
+        }
+        let members = &comp_members[&comp[i]];
+        let owned: Vec<&String> = members.iter().filter(|m| is_prompt(m, &data[*m])).collect();
+        for member in members.iter().filter(|m| !is_prompt(m, &data[*m])) {
             selected.insert(member.clone());
+            if !owned.is_empty() {
+                mixed.insert(member.clone());
+            }
+        }
+        if !owned.is_empty() {
+            diagnostics.push(diag(
+                "mixed-cycle",
+                "error",
+                root,
+                format!(
+                    "{root} is in an import cycle with {}, which is already a prompt. Add a contract boundary inside the cycle before migrating the rest.",
+                    owned.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" and ")
+                ),
+            ));
         }
     }
 
@@ -388,7 +485,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let mut blocked: BTreeSet<String> = if truncated {
         selected.clone()
     } else {
-        BTreeSet::new()
+        mixed.clone()
     };
     for id in &selected {
         for e in &data[id].errors {
@@ -410,18 +507,77 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         }
     }
 
-    // Missing contracts: a selected module imports a name its code dependency does not export.
-    for id in &selected {
-        for edge in data[id].edges.iter().filter(|e| e.required) {
-            let Some(dep) = data.get(&edge.to) else {
-                continue;
-            };
-            if selected.contains(&edge.to) {
+    // A code dependency that cannot run (its own error, or one in the code it needs) blocks the
+    // selected modules that need it. Prompt dependencies are contracts, so the walk stops there.
+    let own_error = |id: &str| data[id].errors.iter().any(|e| e.severity == "error");
+    let mut broken: BTreeMap<String, String> = data
+        .keys()
+        .filter(|id| !selected.contains(*id) && !is_prompt(id, &data[*id]) && own_error(id))
+        .map(|id| (id.clone(), id.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (id, md) in &data {
+            if broken.contains_key(id) || selected.contains(id) || is_prompt(id, md) {
                 continue;
             }
-            let has_star = dep.exports.iter().any(|x| x.name.starts_with('*'));
+            let cause = md
+                .edges
+                .iter()
+                .filter(|e| e.required)
+                .find_map(|e| broken.get(&e.to).cloned());
+            if let Some(cause) = cause {
+                broken.insert(id.clone(), cause);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for id in &selected {
+        for edge in data[id].edges.iter().filter(|e| e.required) {
+            let Some(cause) = broken.get(&edge.to) else {
+                continue;
+            };
+            diagnostics.extend(data[cause].errors.iter().cloned());
+            let mut d = diag(
+                "broken-dependency",
+                "error",
+                id,
+                if cause == &edge.to {
+                    format!("{id} needs {}, which cannot run as code.", edge.to)
+                } else {
+                    format!(
+                        "{id} needs {}, which needs {cause}, which cannot run as code.",
+                        edge.to
+                    )
+                },
+            );
+            d.path = Some(edge.path.clone());
+            d.line = Some(edge.line);
+            d.specifier = Some(edge.specifier.clone());
+            diagnostics.push(d);
+            blocked.insert(id.clone());
+        }
+    }
+
+    // Missing contracts: a selected module imports a name the file it imports does not export,
+    // directly or through `export * from`. This covers code, prompt, selected and same-cycle
+    // dependencies alike.
+    let file_info: BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)> = data
+        .values()
+        .flat_map(|md| md.file_exports.iter().map(|(p, v)| (p.as_str(), v)))
+        .collect();
+    for id in &selected {
+        for edge in data[id].edges.iter().filter(|e| e.required) {
+            let Some(info) = file_info.get(edge.target.as_str()) else {
+                continue;
+            };
             for name in &edge.names {
-                if name == "*" || has_star || dep.exports.iter().any(|x| &x.name == name) {
+                if name == "*"
+                    || file_exports_name(&file_info, &edge.target, name, &mut BTreeSet::new())
+                {
                     continue;
                 }
                 let mut d = diag(
@@ -430,7 +586,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                     id,
                     format!(
                         "{id} imports {name} from {}, but {} has no export named {name}.",
-                        edge.to, edge.to
+                        edge.target, edge.target
                     ),
                 );
                 d.path = Some(edge.path.clone());
@@ -438,19 +594,19 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                 d.specifier = Some(edge.specifier.clone());
                 d.options = vec![format!(
                     "Add an explicit module mapping or export {name} from {}.",
-                    edge.to
+                    edge.target
                 )];
                 diagnostics.push(d);
                 blocked.insert(id.clone());
             }
-            if dep.exports.is_empty() && edge.names.iter().any(|n| n == "*") {
+            if info.0.is_empty() && info.1.is_empty() && edge.names.iter().any(|n| n == "*") {
                 let mut d = diag(
                     "missing-contract",
                     "error",
                     id,
                     format!(
                         "{} exports nothing the planner can read, so {id} has no contract to call.",
-                        edge.to
+                        edge.target
                     ),
                 );
                 d.path = Some(edge.path.clone());
@@ -556,6 +712,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             .collect();
         let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
         let mut prerequisites: BTreeSet<String> = BTreeSet::new();
+        let mut prerequisite_contracts: BTreeSet<(String, String)> = BTreeSet::new();
         let mut refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for m in &members {
             for e in data[m].edges.iter().filter(|e| e.required) {
@@ -564,6 +721,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                 }
                 if selected.contains(&e.to) {
                     prerequisites.insert(batch_id(comp[index_of[e.to.as_str()]]));
+                    prerequisite_contracts.insert((e.to.clone(), module_digests(&e.to).0));
                 } else if data.contains_key(&e.to) {
                     refs.entry(e.to.clone())
                         .or_default()
@@ -608,6 +766,10 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         for p in &prerequisites {
             key_src.push_str(&format!("after {p}\n"));
         }
+        // A prerequisite's interface is part of what the caller is written against.
+        for (module, digest) in &prerequisite_contracts {
+            key_src.push_str(&format!("uses {module} {digest}\n"));
+        }
         batches.push(PlannedBatch {
             id: batch_id(c),
             cycle: members.len() > 1,
@@ -646,11 +808,8 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                 id: id.clone(),
                 role,
                 files: md.files.clone(),
-                operations: md
-                    .exports
-                    .iter()
-                    .filter(|x| matches!(x.kind, "function" | "class") || x.name == "default")
-                    .map(|x| format!("{id}#{}", x.name))
+                operations: operation_names(&md.exports)
+                    .map(|name| format!("{id}#{name}"))
                     .collect(),
                 exports: md
                     .exports
@@ -749,6 +908,37 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     plan
 }
 
+/// Exports a caller can select as an operation: functions, classes and the default export.
+fn operation_names(exports: &[ExportEntry]) -> impl Iterator<Item = String> + '_ {
+    exports
+        .iter()
+        .filter(|x| matches!(x.kind, "function" | "class") || x.name == "default")
+        .map(|x| x.name.clone())
+}
+
+/// Whether `file` exports `name`, itself or through `export * from`. A star re-export the
+/// planner cannot follow may hold any name.
+fn file_exports_name(
+    info: &BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)>,
+    file: &str,
+    name: &str,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    if !seen.insert(file.to_string()) {
+        return false;
+    }
+    let Some((exports, stars)) = info.get(file) else {
+        return true;
+    };
+    if exports.iter().any(|x| x.name == name) {
+        return true;
+    }
+    stars.iter().any(|star| match star {
+        None => true,
+        Some(target) => name != "default" && file_exports_name(info, target, name, seen),
+    })
+}
+
 fn contract_digest(exports: &[ExportEntry]) -> String {
     let mut src = String::new();
     for x in exports {
@@ -781,6 +971,7 @@ fn read_module(
     let mut md = ModuleData {
         files: Vec::new(),
         exports: Vec::new(),
+        file_exports: BTreeMap::new(),
         domain_errors: BTreeSet::new(),
         externals: BTreeSet::new(),
         owner_prompt: None,
@@ -817,15 +1008,28 @@ fn read_module(
         }
         let facts = scan_module(&text);
         md.domain_errors.extend(facts.domain_errors);
+        let mut stars: Vec<Option<String>> = Vec::new();
+        let own_exports: Vec<ExportEntry> = facts
+            .exports
+            .iter()
+            .filter(|x| !x.name.starts_with('*'))
+            .cloned()
+            .collect();
         for x in facts.exports {
             if !md.exports.iter().any(|e| e.name == x.name) {
                 md.exports.push(x);
             }
         }
         for issue in facts.issues {
+            // `require(expr)` runs at load time, so it blocks; `import(expr)` is optional.
+            let severity = if issue.code == "dynamic-import" {
+                "warning"
+            } else {
+                "error"
+            };
             let mut d = diag(
                 issue.code,
-                "error",
+                severity,
                 id,
                 format!("{path}:{} loads a module whose name is not a string literal: {}. Add an explicit mapping or a static import.", issue.line, issue.text),
             );
@@ -867,6 +1071,10 @@ fn read_module(
                 md.externals.insert(package_name(&spec));
                 Ok(None)
             };
+            let is_star = import.kind == js::ImportKind::Reexport && import.names == ["*"];
+            if is_star {
+                stars.push(target_file.as_ref().ok().cloned().flatten());
+            }
             match target_file {
                 Ok(None) => {}
                 Ok(Some(file)) => {
@@ -891,6 +1099,7 @@ fn read_module(
                         line: import.line,
                         specifier: spec.clone(),
                         names: import.names.clone(),
+                        target: file.clone(),
                     });
                 }
                 Err(candidates) => {
@@ -925,6 +1134,7 @@ fn read_module(
                 }
             }
         }
+        md.file_exports.insert(path.clone(), (own_exports, stars));
     }
     md.exports.sort();
     md.edges

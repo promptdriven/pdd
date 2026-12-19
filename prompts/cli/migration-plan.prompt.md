@@ -7,7 +7,7 @@ Moving a large codebase into prompts all at once costs too much. Teams want to m
 **In short**
 - Starts when a host asks for a plan with `plan_prompt_batches`. There is no CLI command yet.
 - Limits: reads at most `max_modules_read` modules (default 2,000). A batch holds at most `max_batch_files` files (default 8) and `max_batch_bytes` bytes (default 256 KiB). Skips `node_modules/`, `dist/`, `build/`, `coverage/`, `vendor/`, `.pdd/`, `.git/`, `fixtures/` and test files.
-- When it says no: a selected module with an import it cannot resolve, a non-literal `require` or `import()`, a missing export, or a cycle over the batch limit is listed in `blocked` with an `error` diagnostic. Modules that import it are blocked too. Other batches still plan.
+- When it says no: a selected module with an import it cannot resolve, a non-literal `require`, a missing export, a code dependency that cannot run, or a cycle over the batch limit is listed in `blocked` with an `error` diagnostic. Modules that import it are blocked too. Other batches still plan.
 
 ![Inputs, outputs and dependencies of cli/migration-plan](../../.pdd/cards/cli/migration-plan.prompt.svg)
 
@@ -38,9 +38,11 @@ The plan has one batch: `src/checkout.js` alone. It calls `pricing.js#quote` and
 
 ## Modules and imports
 
-**A module is one source file, unless `modules` groups files under one ID.** A selection names a module ID, a file path, or `module#operation`. A selection that names nothing gives `unknown-selection`.
+**A module is one source file, unless `modules` groups files under one ID.** A selection names a module ID, a file path, or `module#operation`. A selection that names nothing gives `unknown-selection`. A `module#operation` whose operation the module does not export gives `unknown-operation` and plans nothing for it, so a typo never widens the plan to the whole file.
 
-The scanner removes comments first. Then it reads these forms when the module name is a string literal:
+**A file belongs to at most one module.** A file listed under two IDs gives `conflicting-module-file` on both, and both are blocked. A listed file must be a source file outside the skipped folders, or it gives `unsupported-module-file`. A listed file that does not exist gives `unknown-module-file`. Each of these blocks the module that lists it.
+
+The scanner splits the text into tokens, so comments, strings, template literals and regular expressions are never read as imports. Spacing does not matter: `import{b}from'./b.js'` is an import, and `"See require('./x')"` is a string. It reads these forms when the module name is one string literal:
 
 | Form | Edge kind | Required |
 |---|---|---|
@@ -58,7 +60,7 @@ A relative name resolves by trying the exact path, the TypeScript source for a `
 |---|---|
 | No file matches | `unresolved-import` |
 | Two files match, such as `util.js` and `util.ts` | `ambiguous-import`, with both in `options` |
-| `require(name)` or `import(path)` with a non-literal name | `dynamic-require` or `dynamic-import` |
+| `require(…)` or `import(…)` whose argument is not one string literal, such as `require(name)` or `import('./plugins/' + name)` | `dynamic-require` or `dynamic-import` |
 | The target is a test or non-source file | `unsupported-target` |
 
 These are `error` for a required edge and `warning` for an optional one.
@@ -69,13 +71,17 @@ For example: `src/twice.js` imports `./util`, and both `src/util.js` and `src/ut
 
 Each module's `exports` lists every exported name with its kind (`function`, `class`, `value`, `type`, `reexport`), its parameter list, and its TypeScript return type when written. The `contract_digest` covers only these. The `implementation_digest` covers the bytes of every file.
 
-**An edit inside a function body changes the implementation digest but not the contract digest, so batches that call it keep the same `key`.** An edit to a parameter list or an export name changes both.
+**An edit inside a function body changes the implementation digest but not the contract digest, so batches that call it keep the same `key`.** An edit to a parameter list, a return type or an export name changes both. A batch's `key` also covers the contract digest of each prerequisite module it calls. So when checkout and pricing are both selected, changing `quote(lines)` to `quote(lines, tax)` changes checkout's key, but a body-only edit to `quote` does not.
 
-When a selected module imports a name that its code dependency does not export, the plan gives `missing-contract` and blocks the module.
+**An imported name must come from the file the import names.** It counts if that file exports it, itself or through `export * from`. Otherwise the plan gives `missing-contract` and blocks the importer. This holds for every dependency: code, prompt, another selected module, or a module in the same cycle. In a module of several files, another file's export does not count.
+
+**A code dependency that cannot run blocks the modules that need it.** A code module has an error of its own, such as an import that matches no file, or it needs such a module through other code. Then each selected module that needs it gets `broken-dependency`, and the first error is listed too. The walk stops at prompt dependencies, which are called by contract. For example: `src/db.js` imports `./driver.js`, which does not exist. Selecting checkout and report blocks checkout, which needs `inventory.js` → `db.js`. Report runs, because it only needs pricing.
 
 ## Cycles and batches
 
-**A selection grows only to the import cycle it sits in.** The planner finds strongly connected components over required edges. Every module in the selected module's cycle joins the same batch. Modules outside the cycle stay as code, or as prompts if they already have a `// Prompt:` header or are listed in `active`. Their route is `code` or `prompt` in the batch's `contract_refs`.
+**A selection grows only to the import cycle it sits in.** The planner finds strongly connected components over required edges. Every module in the selected module's cycle joins the same batch. Modules outside the cycle stay as code, or as prompts if they are listed in `active` or have a `// Prompt:` header whose prompt file exists. Their route is `code` or `prompt` in the batch's `contract_refs`. A header is only a hint: when it names a prompt file that does not exist, the module stays code, with a `missing-owner-prompt` warning.
+
+**A selected module that is already a prompt is skipped, with its cycle.** It gives `already-prompt`, and none of its cycle peers are planned. When a selected module's cycle holds a member that is already a prompt, the cycle has no clear boundary: the code members are blocked with `mixed-cycle` until a contract boundary is added inside it.
 
 Batches come in dependency order. A batch lists the batches it imports as `prerequisites`.
 
@@ -85,19 +91,24 @@ For example: `src/orders/place.js` and `src/orders/notify.js` import each other.
 
 ## Plan identity
 
-**The same files, selections and options give byte-identical JSON, in any file order.** All lists are sorted. `plan_id` is the sha256 of the plan's JSON without `plan_id`. Files the selection never reaches do not change the plan.
+**The same files, selections and options give byte-identical JSON, in any file order.** All lists are sorted. `plan_id` is `plan:` plus the sha256 of the plan's JSON with the `plan_id` field left out (not set to empty). Files the selection never reaches do not change the plan.
 
 `format_migration_plan` writes 2-space JSON with a trailing newline. Optional fields that are empty are left out.
 
 The planner says no when:
 
 - the selection names no module → `unknown-selection`
+- the selection names an operation the module does not export → `unknown-operation`
 - the selection reaches more than `max_modules_read` modules → `read-limit`, and every selected module is blocked
-- a required import cannot be followed → `unresolved-import`, `ambiguous-import`, `dynamic-require`, `dynamic-import`, `unsupported-target`
-- a called name is not exported → `missing-contract`
+- a required import cannot be followed → `unresolved-import`, `ambiguous-import`, `dynamic-require`, `unsupported-target`
+- a called name is not exported by the file it is imported from → `missing-contract`
+- a code module it needs cannot run → `broken-dependency`
+- its cycle is partly in prompt space → `mixed-cycle`
 - a cycle is over the batch limit → `component-over-budget`
 - a selected module waits on a blocked one → `blocked-prerequisite`
 - a module lists a file that does not exist → `unknown-module-file`
+- a module lists a file another module lists → `conflicting-module-file`
+- a module lists a test, fixture or non-source file → `unsupported-module-file`
 - a file is not UTF-8 text → `unreadable-file`
 
-A selected module that already has a prompt is skipped with the `already-prompt` warning.
+Warnings do not block: `already-prompt` for a selected module that is already a prompt, `missing-owner-prompt` for a header that names a missing prompt, and `dynamic-import` or an optional edge that cannot be followed.

@@ -198,8 +198,8 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | selections | array | yes | Sorted, de-duplicated selections as given: module ID, file path, or `module#operation`. |
 | modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`), `contract_digest`, `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
 | edges | array | yes | Import edges of selected modules: `from`, `to`, `kind` (`import`, `type`, `reexport`, `require`, `dynamic`), `required`, `path`, `line`, `specifier`, `names`. |
-| batches | array | yes | Dependency order. Each has `id`, `modules`, `cycle`, `prerequisites`, `contract_refs` (`module`, `route` `code` or `prompt`, `names`, digests), `files`, `bytes`, `key`, `blocked`. `key` changes only when the batch's own files or the contracts it calls change. |
+| batches | array | yes | Dependency order. Each has `id`, `modules`, `cycle`, `prerequisites`, `contract_refs` (`module`, `route` `code` or `prompt`, `names`, digests), `files`, `bytes`, `key`, `blocked`. `key` changes only when the batch's own files, the contracts it calls, or the contracts of the prerequisite modules it calls change. |
 | blocked | array | yes | Sorted selected module IDs that cannot be migrated yet. |
 | build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` of selected files, with `sha256`. |
-| diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that imports it. |
+| diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
