@@ -1,0 +1,158 @@
+{
+  "schema_version": "pdd.migration-plan.v1",
+  "plan_id": "plan:d9717b80a899ffa140ef4558987a296dafcb33694bf5f431ede44f656b09961b",
+  "language": "javascript",
+  "limits": {
+    "max_batch_files": 8,
+    "max_batch_bytes": 262144,
+    "max_modules_read": 2000
+  },
+  "selections": [
+    "src/orders/place.js"
+  ],
+  "modules": [
+    {
+      "id": "src/orders/notify.js",
+      "role": "selected",
+      "files": [
+        {
+          "path": "src/orders/notify.js",
+          "sha256": "91105d98bbf8364541d38667732fac89457ff27a59bd0169ca7a555e97f1e7cb",
+          "bytes": 126
+        }
+      ],
+      "operations": [
+        "src/orders/notify.js#notify"
+      ],
+      "exports": [
+        {
+          "name": "notify",
+          "kind": "function",
+          "signature": "id"
+        }
+      ],
+      "contract_digest": "2766b1c96c73b91f14f053392607cfb621968a75742d0e4f1b8cf233664af8f3",
+      "implementation_digest": "48a8058b68dd492e3942f1faa372c2b5d6eff28df57fa2685f67483edc6dc9f5",
+      "scc": "scc:src/orders/notify.js"
+    },
+    {
+      "id": "src/orders/place.js",
+      "role": "selected",
+      "files": [
+        {
+          "path": "src/orders/place.js",
+          "sha256": "9d5787de0bd94df151924a96163bc1599feb41d745df45b22749fb7b3416a450",
+          "bytes": 160
+        }
+      ],
+      "operations": [
+        "src/orders/place.js#place"
+      ],
+      "exports": [
+        {
+          "name": "place",
+          "kind": "function",
+          "signature": "order"
+        }
+      ],
+      "contract_digest": "b664af7f639d647c9763437fa4a56f60e2c79028a013f3fa18cba3cd1c01b80f",
+      "implementation_digest": "608cfad63bc1f697acab99f0b897be652676f16a11a5e5cb33efed70bff3b9f9",
+      "scc": "scc:src/orders/notify.js"
+    },
+    {
+      "id": "src/pricing.js",
+      "role": "code",
+      "files": [
+        {
+          "path": "src/pricing.js",
+          "sha256": "00fc6092d7a95a0c87c8d8735a316ecd146e2c6b399e068ee1fde59450c98297",
+          "bytes": 103
+        }
+      ],
+      "operations": [
+        "src/pricing.js#quote"
+      ],
+      "exports": [
+        {
+          "name": "quote",
+          "kind": "function",
+          "signature": "lines"
+        }
+      ],
+      "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
+      "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+    }
+  ],
+  "edges": [
+    {
+      "from": "src/orders/notify.js",
+      "to": "src/orders/place.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/orders/notify.js",
+      "line": 1,
+      "specifier": "./place.js",
+      "names": [
+        "place"
+      ]
+    },
+    {
+      "from": "src/orders/place.js",
+      "to": "src/orders/notify.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/orders/place.js",
+      "line": 1,
+      "specifier": "./notify.js",
+      "names": [
+        "notify"
+      ]
+    },
+    {
+      "from": "src/orders/place.js",
+      "to": "src/pricing.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/orders/place.js",
+      "line": 2,
+      "specifier": "../pricing.js",
+      "names": [
+        "quote"
+      ]
+    }
+  ],
+  "batches": [
+    {
+      "id": "batch:src/orders/notify.js",
+      "modules": [
+        "src/orders/notify.js",
+        "src/orders/place.js"
+      ],
+      "cycle": true,
+      "prerequisites": [],
+      "contract_refs": [
+        {
+          "module": "src/pricing.js",
+          "route": "code",
+          "names": [
+            "quote"
+          ],
+          "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
+          "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+        }
+      ],
+      "files": 2,
+      "bytes": 286,
+      "key": "622b9c406c6f043868b7b790d92c45f7ae97790f2fe963b21e1988d5f63bb7b4",
+      "blocked": false
+    }
+  ],
+  "blocked": [],
+  "build_inputs": [
+    {
+      "path": "package.json",
+      "sha256": "ad428800e492b1a173fc93813816a59fb3581e3b5b5af0425f6457443e78b335"
+    }
+  ],
+  "diagnostics": []
+}

@@ -122,18 +122,21 @@ fn checkout_alone_keeps_pricing_and_inventory_as_code() {
 }
 
 #[test]
-fn published_checkout_plan_matches_the_fixture() {
+fn published_sample_plans_match_the_fixtures() {
     let files = shop();
-    let got = format_migration_plan(&plan(&files, &["src/checkout.js"]));
-    let path = fixture_root().join("expected-checkout.json");
-    if std::env::var_os("PDD_WRITE_FIXTURES").is_some() {
-        fs::write(&path, &got).expect("write fixture");
+    for (name, selection) in [
+        ("expected-checkout.json", "src/checkout.js"),
+        ("expected-pricing.json", "src/pricing.js"),
+        ("expected-orders.json", "src/orders/place.js"),
+    ] {
+        let got = format_migration_plan(&plan(&files, &[selection]));
+        let path = fixture_root().join(name);
+        if std::env::var_os("PDD_WRITE_FIXTURES").is_some() {
+            fs::write(&path, &got).expect("write fixture");
+        }
+        let want = fs::read_to_string(&path).unwrap_or_default();
+        assert_eq!(got, want, "{name}: run with PDD_WRITE_FIXTURES=1 to refresh the published sample");
     }
-    let want = fs::read_to_string(&path).expect("expected-checkout.json");
-    assert_eq!(
-        got, want,
-        "run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
-    );
 }
 
 #[test]
