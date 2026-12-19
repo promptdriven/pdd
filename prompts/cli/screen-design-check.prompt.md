@@ -38,7 +38,7 @@ Tessa registers an HTML screen `"ledger"` in `app/maps/ledger.json` with stylesh
 
 Audits screen manifests (`appMaps`), supplied stylesheet texts (`stylesheets`), and prompt entries (`prompts`) and returns deduplicated advisory `{ warnings }` sorted in ascending code-unit order.
 
-**Only HTML operation screens whose prompt links at least one `.ui.svg` drawing are checked; SVG mockup screens and HTML screens without drawings emit zero warnings.**
+**Only HTML operation screens whose prompt links at least one `.ui.svg` drawing are checked; SVG mockup screens and HTML screens without drawings emit zero warnings.** Plain-prose UI screen prompts authored without external screen manifests require no CSS class names; this stylesheet advisory applies only when screen manifests and stylesheets are supplied.
 
 An eligible screen has `source` equal to `"operation"`, `format` equal to `"html"`, a matching prompt entry for `screen.prompt_path`, and a non-empty `prompt.drawings` list. For each eligible screen, pick the lexicographically smallest `firstDrawing` from `prompt.drawings` and build deduplicated `effectiveStylesheets` from `appMap.stylesheets` followed by `screen.stylesheets` in first-seen order.
 
