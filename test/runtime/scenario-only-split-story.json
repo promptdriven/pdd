@@ -77,6 +77,26 @@
       }
     },
     {
+      "id": "reject-empty-value-attached",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "scenario_only_value": "",
+        "targets": [{"raw": "tests/echo.json", "is_directory": false}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "unexpected_value"]
+        ]
+      }
+    },
+    {
       "id": "reject-empty-targets",
       "op": "validate_scenario_only_invocation",
       "input": {
@@ -102,7 +122,26 @@
         "command": "test",
         "remote": false,
         "scenario_only": true,
-        "targets": [{"raw": "tests/", "is_directory": false}],
+        "targets": [{"raw": "tests/ ", "is_directory": false}],
+        "flags": []
+      },
+      "checks": {
+        "reject-invalid-scenario-only-invocations": [
+          ["result", "/allowed", "=", false],
+          ["result", "/exit_code", "=", 2],
+          ["result", "/forward_scenario_only", "=", false],
+          ["result", "/error_code", "=", "directory_target"]
+        ]
+      }
+    },
+    {
+      "id": "reject-dot-directory",
+      "op": "validate_scenario_only_invocation",
+      "input": {
+        "command": "test",
+        "remote": false,
+        "scenario_only": true,
+        "targets": [{"raw": ".", "is_directory": false}],
         "flags": []
       },
       "checks": {

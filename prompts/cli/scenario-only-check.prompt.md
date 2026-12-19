@@ -56,13 +56,13 @@ Otherwise check the following rules from top to bottom and stop at the first mat
 | 2 | `command` is `"lint"` and `remote` is not `true` | `error_code: "remote_required"` |
 | 3 | `command` is neither `"test"` nor `"lint"` | `error_code: "unsupported_command"` |
 | 4 | `targets` is absent or empty | `error_code: "missing_target"` |
-| 5 | Any target has `is_directory: true`, trimmed `raw` equal to `""`, `"."`, or `".."`, or `raw` ending with `"/"` or `"\\"` | `error_code: "directory_target"` |
+| 5 | Any target has `is_directory: true`, or its trimmed `raw` is `""`, `"."`, or `".."`, or its trimmed `raw` ends with `"/"` or `"\\"` | `error_code: "directory_target"` |
 | 6 | Any entry in `flags` (comparing the flag name before any `=`) is in the incompatible flag set for `command` | `error_code: "conflicting_flag"` |
 | 7 | None of the above | `{ allowed: true, exit_code: 0, forward_scenario_only: true }` (omit `error_code`) |
 
-Non-empty non-directory scenario or Story target(s) are accepted; directory operands (`is_directory: true`, `.`, `..`, or a trailing `/` or `\`) are always rejected with `directory_target` and exit `2`.
+Non-empty non-directory scenario or Story target(s) are accepted; directory operands (`is_directory: true`, or trimmed `raw` equal to `""`, `.`, `..`, or ending with `/` or `\`) are always rejected with `directory_target` and exit `2`.
 
-Incompatible flag sets (matching the flag name before any `=`):
+Incompatible flag sets (matching the flag name before any `=`, mirroring `@promptdriven/runtime-client`'s `runCheck` `--scenario-only` guard plus local CLI-only flags on the `test` and `lint` routes):
 
 - Incompatible on both `test` and `lint --remote`: `--affected`, `--full`, `--dry-run`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--request`, `--explain-bindings`, `--local`, `--lf`, `--step`, `--journeys`, `--journey`, `--parts`, `--samples`, `--screen`, `--drawing`, `--look`, `--live`, `--live-local`, and `--target`.
 - Also incompatible on `test`: `--offline`, `--blind-build`, `--jit`, and `--retry-unresolved`.
@@ -80,7 +80,7 @@ For example: passing `command: "lint"`, `remote: false`, `scenario_only: true`, 
 
 **Preserve strict exit `5` on unflagged split-Story runs, allow exit `0` only for passing `--scenario-only` or full-sibling runs, and restrict pass-cache and verification-record eligibility to live unflagged full-sibling `pdd test` passes.**
 
-This operation returns structured exit and status fields rather than throwing errors, passing through `client_error_code`-driven refusals and runtime errors as nonzero `exit_code`.
+This operation returns structured exit and status fields rather than throwing errors, passing through `client_error_code`-driven refusals and runtime errors as nonzero `exit_code`. When `command: "lint"` and `remote: true` pass validation, `run_runtime_command` reconciles the result with `command: "lint_remote"`.
 
 Set three fields identically across every outcome:
 
@@ -95,7 +95,7 @@ Evaluate the following rules from top to bottom and stop at the first match:
 | # | Condition | `exit_code` | `scenario_passed` | `story_passed` | `populate_pass_cache` | `eligible_for_verification_record` | `guidance` |
 |---|---|---|---|---|---|---|---|
 | 1 | `scenario_checks_failed` is greater than `0`, or (`command` is `"test"` and (`scenario_checks_total` is `0` or less, or `scenario_checks_passed` is less than `scenario_checks_total`)) | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
-| 2 | `client_exit_code` is nonzero, except when `client_exit_code` is `5` and `scenario_only` is `false` and `partial_story` is `true` and `client_error_code` is absent, `null`, or `"criteria-not-checked"` | `client_exit_code` | `false` | `false` | `false` | `false` | `null` |
+| 2 | `client_exit_code` is nonzero, or `client_error_code` is present and non-null, except when `client_exit_code` is `5` or `0` and `scenario_only` is `false` and `partial_story` is `true` and `client_error_code` is absent, `null`, or `"criteria-not-checked"` | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
 | 3 | `scenario_only` is `false` and `partial_story` is `true` | `5` | `false` | `false` | `false` | `false` | `"Run the full Story or pass --scenario-only to run this file alone."` |
 | 4 | `scenario_only` is `true` | `0` | `true` | `false` | `false` | `false` | `null` |
 | 5 | `readback` is `true` or `command` is `"lint_remote"` | `0` | `true` | `true` | `false` | `false` | `null` |
@@ -114,7 +114,7 @@ Set `summary` according to the matched rule and whether `omitted_criteria` is no
 
 Rule 1 ensures an in-scope failure or empty check batch in `pdd test` always fails (forcing exit `1` even if `client_exit_code` is `0`) even when `--scenario-only` is set. Remote lint (`command: "lint_remote"`) runs `0` checks, so `scenario_checks_total: 0` succeeds there when `scenario_checks_failed` is `0`.
 
-Rule 2 keeps any refusal, unresolved outcome, auth failure (`client_error_code: "auth_missing"`), or runtime error at its nonzero `client_exit_code` and never claims a pass.
+Rule 2 keeps any refusal, unresolved outcome, auth failure (`client_error_code: "auth_missing"`), or runtime error at its nonzero `client_exit_code` (or forces exit `1` when a non-null `client_error_code` accompanies `client_exit_code: 0`) and never claims a pass.
 
 Rule 3 enforces the strict unflagged default on both `pdd test` and `pdd lint --remote`: missing sibling coverage preserves exit `5` instead of silently turning green, even when `all_siblings_run` is `false` and `omitted_criteria` is empty.
 
