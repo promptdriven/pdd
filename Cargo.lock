@@ -883,7 +883,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "pdd-accounts"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dirs",
  "pdd-accounts",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dirs",
  "hex",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-draw"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "pdd-infra",
  "regex",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-infra"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dirs",
  "hex",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-lint"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "libc",
  "pdd-core",
@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-metrics"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "dirs",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-prove"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "libc",
  "pdd-core",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-runtime"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "dirs",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "pdd-setup"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "dirs",
