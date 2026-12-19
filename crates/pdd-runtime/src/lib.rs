@@ -9,6 +9,7 @@ pub mod compiled_test;
 pub mod jit;
 pub mod manager;
 pub mod runners;
+pub mod telemetry;
 
 pub use bridge::{
     capture_source_summary, classify_plain_ui_serve, exit_for, is_valid_uuid,

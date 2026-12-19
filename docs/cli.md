@@ -47,6 +47,10 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd install <tool> [--yes] [--dry-run] [--json]` | Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; asks [y/N] on an interactive TTY unless --yes is passed; pass --dry-run to preview the command without executing. |
 | `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 | `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
+| `pdd telemetry [--json]` | Show coding-agent timing sync status (local ~/.pdd/telemetry.json, PDD_TELEMETRY env override, and PDD Cloud preference). Only active time numbers are shared — never code, prompt text, or file names. |
+| `pdd telemetry status [--json]` | Show coding-agent timing sync status (local ~/.pdd/telemetry.json, PDD_TELEMETRY env override, and PDD Cloud preference). |
+| `pdd telemetry off [--json]` | Disable coding-agent timing sync locally (~/.pdd/telemetry.json, mode 0600) so pdd test never reads local coding-agent logs or uploads turns, and sync account opt-out to PDD Cloud when signed in. |
+| `pdd telemetry on [--json]` | Re-enable coding-agent timing sync locally (~/.pdd/telemetry.json, mode 0600) and sync account preference to PDD Cloud when signed in. |
 | `pdd uninstall [--yes] [--dry-run] [--verbose] [--skills-dir PATH]` | Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data. Summarizes cache/state directories by path, file count, and size by default; pass --verbose to list every individual file. |
 <!-- END GENERATED: cli-commands:setup -->
 
