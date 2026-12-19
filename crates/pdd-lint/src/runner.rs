@@ -603,6 +603,41 @@ fn run_lint(
                 diff_warnings.push(formatted);
             }
         }
+        for warn in dr.warnings() {
+            if project.ignores_path(warn.path()) || disabled.contains(warn.code()) {
+                continue;
+            }
+            let sev = severities
+                .get(warn.code())
+                .map(String::as_str)
+                .unwrap_or("warn");
+            if sev == "off" {
+                continue;
+            }
+            let formatted = if sev == "error" {
+                if let Some(rest) = warn.formatted().strip_prefix("Warning:") {
+                    format!("Error:{rest}")
+                } else {
+                    warn.formatted().to_string()
+                }
+            } else {
+                warn.formatted().to_string()
+            };
+            diff_findings.push(LintFinding::new(
+                warn.path(),
+                warn.line(),
+                warn.code(),
+                "diff gate",
+                sev,
+                &formatted,
+                &formatted,
+            ));
+            if sev == "error" {
+                diff_problems.push(formatted);
+            } else {
+                diff_warnings.push(formatted);
+            }
+        }
     }
 
     let mut problems = project.errors().to_vec();
