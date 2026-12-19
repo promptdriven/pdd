@@ -11,12 +11,12 @@ To see the same list in your terminal, run `pdd --help` or `pdd <command> --help
 | `pdd setup` | Install the PDD skill for your agents and offer repository setup in an interactive Git worktree. |
 | `pdd doctor` | Check your install. It prints the fix for each problem. |
 | `pdd status` | See the prompts, Stories and tests of this repo. It works offline. |
-| `pdd run .` | Open a live preview of the whole project (shorthand: `pdd .`). |
+| `pdd .` | Open a live preview of the whole project (or bare `pdd` with `"entry"` in `pdd.json`). |
 | `pdd test` | Check your Stories against your prompts. |
 | `pdd prove` | Check that the real code does what the prompts say. |
 | `pdd update` | Update pdd and the skill. |
 
-`pdd run` and `pdd test` run on the Prompt Interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
+`pdd <PROMPT.md|STORY|.>` and `pdd test` run on the Prompt Interpreter, so they need a [sign-in](USAGE.md#2-sign-in-for-live-previews-optional). The other five need no account.
 
 ## All commands
 
@@ -25,7 +25,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | Group | Commands |
 |---|---|
 | [Set up your machine and repo](#set-up-your-machine-and-repo) | `pdd setup`, `pdd init`, `pdd status`, `pdd owner`, `pdd update`, `pdd install`, `pdd doctor` |
-| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd run <PROMPT.md\|STORY\|.>` |
+| [Check, run and prove prompts](#check-run-and-prove-prompts) | `pdd lint`, `pdd draw`, `pdd test`, `pdd prove`, `pdd <PROMPT.md\|STORY\|.>` |
 | [Autopilot on this machine](#autopilot-on-this-machine) | `pdd autopilot`, `pdd metrics` |
 | [Prompt Interpreter MCP tools](#prompt-interpreter-mcp-tools) | `pdd mcp` |
 | [Other commands](#other-commands) | `pdd help`, `pdd --version`, `pdd completion`, `pdd jobs`, `pdd vector export` |
@@ -79,18 +79,18 @@ The forms that people use most:
 | `pdd test --lf` | Re-run the last failures |
 | `pdd test --files` | List the exact files a check uploads (offline) |
 | `pdd test --read` | Read saved results |
-| `pdd run place-order` | Open one Story in the live preview |
-| `pdd run .` | Open the whole project in the live preview |
-| `pdd run --stop place-order` | Close the preview link for that Story |
+| `pdd place-order` | Open one Story in the live preview |
+| `pdd .` | Open the whole project (or `pdd.json` `"entry"`) in the live preview |
+| `pdd --stop place-order` | Close the preview link for that Story |
 | `pdd prove --base origin/main` | Prove the code against `main` |
 | `pdd prove contrast --base origin/main --test CMD --expect TEXT` | Prove a regression on base and its fix on head |
 
-`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd run <PROMPT.md|STORY|.>` (shorthand: `pdd <PROMPT.md|STORY|.>`) run on the Prompt Interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
+`pdd lint` and `pdd prove` run on your machine. `pdd test` and `pdd <PROMPT.md|STORY|.>` (or bare `pdd` when root `pdd.json` sets `"entry"`) run on the Prompt Interpreter with your `gh` sign-in. A preview link ends after 24 hours. Keep the link private: anyone who has it can use it.
 
 `pdd prove` uses merge-base verification config by default. Use `--trust-worktree` to try local changes. `pdd prove` prints a reminder when the repository has a `.pdd/live-test.md` runbook. [Live testing](workflows.md#live-testing)
 
 <details>
-<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd run</code></b></summary>
+<summary><b>Every form of <code>pdd test</code>, <code>pdd lint</code>, <code>pdd prove</code> and <code>pdd &lt;PROMPT.md|STORY|.&gt;</code></b></summary>
 
 <!-- BEGIN GENERATED: cli-commands:interpreter -->
 | Command | What it does |
@@ -121,15 +121,15 @@ The forms that people use most:
 | `pdd prove [--base REF] [--focused [CMD]] [--include-untracked] [--trust-base \| --trust-worktree] [--isolated] [--require-clean] [--timeout MIN] [--verbose] [--json]` | Run diff-scoped offline lint, diff hygiene, matched verify.checks, and repository tests against REF. Use merge-base configuration by default (--trust-base). Opt in to local configuration with --trust-worktree. --isolated runs in a disposable Git worktree. --include-untracked includes non-ignored untracked files. --focused skips full tests or runs CMD with --trust-worktree. --require-clean requires a clean checkout. --timeout MIN overrides verify.timeout_minutes and the 10-minute default. Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
 | `pdd prove --base REF --test CMD --expect TEXT [--expect-match MODE] [--exact-base \| --no-overlay] [--overlay GLOB] [--setup CMD] [--include-untracked] [--require-clean] [--timeout MIN] [--json]` | Compatibility form of pdd prove contrast. It accepts the same contrast options. |
 | `pdd prove contrast --base REF --test CMD --expect TEXT [--expect-match MODE] [--exact-base \| --no-overlay] [--overlay GLOB] [--setup CMD] [--include-untracked] [--require-clean] [--timeout MIN] [--json]` | Run CMD in isolated base and head worktrees. Prove that it fails on base with the expected substring, regex, or nonzero exit and passes on head. --exact-base or --no-overlay runs base without overlaying modified tests. --overlay adds extra files alongside changed tests. --setup runs before each test. --require-clean requires a clean checkout. Exits 0 Proved, 1 Failed, 2 Usage, 3 Not proved. |
-| `pdd run [OPTIONS] <PROMPT.md> [ARGS...]` | Run a prompt program directly on the Prompt Interpreter (options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, and -q/--quiet. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --no-open, --no-wait, and --stop. |
-| `pdd run <PROMPT.md\|STORY\|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call\|screen\|terminal\|world] [--new] [--fresh] [--no-open] [--no-repo-metadata] [--no-wait]` | Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter: a command-line program opens a shell, HTTP routes start on localhost with an example request, screens open the Prompt Interpreter Screen page, and typed operations open its Form tab. Uses your gh sign-in; sessions end after 24 hours and default to 400 calls (--max-calls 1..1000). --fresh requests uncached execution; --no-repo-metadata (or PDD_NO_REPO_METADATA=1 / PDD_TELEMETRY=0) suppresses X-PDD-Repo-Slug and X-PDD-Project-Id headers; --no-wait skips waiting for saved cases in interactive terminals. |
-| `pdd run <STORY\|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
-| `pdd run <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
-| `pdd run <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
-| `pdd run <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve HTTP routes or plain-prose UI screens (render / handle_event) through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
-| `pdd run <STORY\|PROMPT.md> --call <operation> [--input JSON \| --input-file PATH \| --stdin] [--prompt REL_PATH] [--fresh] [--new] [--max-calls N] [--no-repo-metadata] [--json] [--quiet]` | Invoke one operation on a Story or prompt headlessly through the Prompt Interpreter without opening a browser or printing private hosted session URLs. Reuses an open Prompt Interpreter session (or starts a fresh one with --new), reads JSON input (default {}), and emits strictly machine-readable JSON ({"ok": true, "result": ...} or {"ok": false, "error": ...}) on stdout with --json. |
-| `pdd run --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
-| `pdd run --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter session for a Story, prompt, or run ID. |
+| `pdd [OPTIONS] <PROMPT.md> [ARGS...]` | Run a prompt program directly on the Prompt Interpreter (options before the file belong to pdd; trailing args pass verbatim to CLI or typed prompts, or use -- to force passthrough). Direct CLI prefix options: --fresh, --data FILE, --show-data, and -q/--quiet. Session options (without trailing program args): --new, --page, --cli, --shell, --serve [PORT], --allow-origins CSV, --trust-proxy, --serve-token TOKEN, --serve-header NAME, --max-calls N, --tab, --no-open, --no-wait, and --stop. |
+| `pdd <PROMPT.md\|STORY\|.> [--max-calls N] [--maintenance-timeout S] [--fail-fast] [--tab call\|screen\|terminal\|world] [--new] [--fresh] [--no-open] [--no-repo-metadata] [--no-wait]` | Open the prompt, Story, or whole project (.) automatically on the Prompt Interpreter (bare pdd and pdd . launch root pdd.json "entry" when configured): a command-line program opens a shell, HTTP routes start on localhost with an example request, screens open the Prompt Interpreter Screen page, and typed operations open its Form tab. Uses your gh sign-in; sessions end after 24 hours and default to 400 calls (--max-calls 1..1000). --fresh requests uncached execution; --no-repo-metadata (or PDD_NO_REPO_METADATA=1 / PDD_TELEMETRY=0) suppresses X-PDD-Repo-Slug and X-PDD-Project-Id headers; --no-wait skips waiting for saved cases in interactive terminals. |
+| `pdd <STORY\|.> --live-local --command-manifest PATH [--allow-live-writes] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session on the Prompt Interpreter against allow-listed local commands defined in PATH on your machine (stays in the foreground; read-only by default; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
+| `pdd <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
+| `pdd <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
+| `pdd <PROMPT.md\|STORY\|.> --serve [PORT] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--max-calls N] [--new] [--fresh]` | Serve HTTP routes or plain-prose UI screens (render / handle_event) through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, and --serve-token (with optional --serve-header) gates requests behind a bearer or header token. |
+| `pdd <STORY\|PROMPT.md> --call <operation> [--input JSON \| --input-file PATH \| --stdin] [--prompt REL_PATH] [--fresh] [--new] [--max-calls N] [--no-repo-metadata] [--json] [--quiet]` | Invoke one operation on a Story or prompt headlessly through the Prompt Interpreter without opening a browser or printing private hosted session URLs. Reuses an open Prompt Interpreter session (or starts a fresh one with --new), reads JSON input (default {}), and emits strictly machine-readable JSON ({"ok": true, "result": ...} or {"ok": false, "error": ...}) on stdout with --json. |
+| `pdd --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
+| `pdd --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter session for a Story, prompt, or run ID. |
 <!-- END GENERATED: cli-commands:interpreter -->
 
 </details>
@@ -185,7 +185,7 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 | `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
 | `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
-| `pdd` | Show local commands. |
+| `pdd` | Launch root pdd.json "entry" when configured, or show local commands. |
 | `pdd --help` | Show local commands. |
 | `pdd -h` | Show local commands. |
 | `pdd help` | Show local commands. |

@@ -5,9 +5,9 @@
 use super::{HelpGroup, RemovedCommand};
 
 pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
-    RemovedCommand { words: &["simulate"], message: "pdd simulate was removed. Run pdd run <PROMPT.md|STORY> (or pdd <PROMPT.md|STORY>) instead." },
-    RemovedCommand { words: &["sim"], message: "pdd sim was removed. Run pdd run <PROMPT.md|STORY> (or pdd <PROMPT.md|STORY>) instead." },
-    RemovedCommand { words: &["try"], message: "pdd try was removed. Run pdd run <PROMPT.md|STORY> (or pdd <PROMPT.md|STORY>) instead." },
+    RemovedCommand { words: &["simulate"], message: "pdd simulate was removed. Run pdd <PROMPT.md|STORY|.> instead." },
+    RemovedCommand { words: &["sim"], message: "pdd sim was removed. Run pdd <PROMPT.md|STORY|.> instead." },
+    RemovedCommand { words: &["try"], message: "pdd try was removed. Run pdd <PROMPT.md|STORY|.> instead." },
     RemovedCommand { words: &["workflow"], message: "pdd workflow was removed. Use /pdd (or $pdd) in your coding agent, pdd prove for base-vs-head proof, or /autopilot (run pdd autopilot for details)." },
     RemovedCommand { words: &["approve"], message: "pdd approve was removed. Review and approve prompt changes directly in chat or GitHub PR review." },
     RemovedCommand { words: &["graph"], message: "pdd graph was removed. Use /autopilot triage ($autopilot in Codex) or GitHub native issue dependencies instead." },
@@ -28,7 +28,7 @@ pub const REMOVED_COMMANDS: &[RemovedCommand] = &[
 
 pub const HELP_HEADING: &str = "PDD: prompt-driven development for your coding agent.";
 pub const HELP_USAGE_LINE: &str =
-    "Usage: pdd run <PROMPT.md|STORY|.> [args...]  |  pdd <command> [options]";
+    "Usage: pdd <PROMPT.md|STORY|.> [args...]  |  pdd <command> [options]";
 pub const HELP_QUICK_START: &[&str] = &[
     "  1. pdd setup                   Install /pdd and offer repo setup.",
     "  2. pdd doctor                  Check Node, PATH, skills, MCP & gh health.",
@@ -47,7 +47,8 @@ pub const HELP_GROUPS: &[HelpGroup] = &[
             "  pdd lint --ai [--diff]         AI prompt & Story review (recommended).",
             "  pdd draw [PATH...] [--check]   Render <stem>.prompt.svg visual cards.",
             "  pdd test [STORY...]            Run Story tests on the Prompt Interpreter.",
-            "  pdd run <PROMPT.md|STORY|.>    Run prompts live on the Prompt Interpreter.",
+            "  pdd <PROMPT.md|STORY|.>        Run prompts live on the Prompt Interpreter.",
+            "                                 Bare pdd launches pdd.json \"entry\" if set.",
             "  pdd prove [--base REF]         Run lint, checks and tests before a PR.",
             "  pdd vector export [INPUT]      Export formal cases/ITF to Short JSON.",
             "  pdd update                     Update global pdd & installed /pdd skill.",
@@ -100,7 +101,7 @@ pub const HELP_ADVANCED_GROUP: HelpGroup = HelpGroup {
 };
 
 pub const HELP_FOCUSED_LINES: &[&str] =
-    &["Run pdd <command> --help for options (e.g., pdd run --help, pdd test --help)."];
+    &["Run pdd <command> --help for options (e.g., pdd . --help, pdd test --help)."];
 pub const HELP_CLOSING_LINES: &[&str] = &[];
 pub const HELP_LEARN_LINES: &[&str] = &[
     "Learn PDD: run pdd help prompting, or read the skill and prompting guide.",
@@ -114,7 +115,8 @@ pub const HELP_PROMPTING_LINES: &[&str] = &[
     "3. Story & Test: user_stories/STORY.md (## Acceptance criteria) +",
     "   tests/STORY.json (or tests/runtime/ when native tests live in tests/).",
     "   Begin a criterion with **done-task** and group its checks under \"done-task\".",
-    "4. Check: run pdd lint, pdd lint --ai (recommended), pdd test, and pdd run.",
+    "4. Check: run pdd lint, pdd lint --ai (recommended), pdd test,",
+    "   and pdd <PROMPT.md|STORY|.>.",
     "5. Review: review each changed prompt in chat or GitHub PR review.",
     "6. Build & Prove: code from approved prompts, then run pdd prove.",
 ];
@@ -446,11 +448,11 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  5  Not run (auth, server, or missing browser)   6  Screen not ready\n",
             "More (--retry, --affected, --journeys, --blind-build): `pdd test --help --all`.",
         )),
-        "run" | "." => Some(concat!(
-            "Usage: pdd run [options] <PROMPT.md|STORY|.> [args...]\n",
+        "." => Some(concat!(
+            "Usage: pdd [options] <PROMPT.md|STORY|.> [args...]\n",
             "\n",
             "Run a prompt, Story, or whole project live on the Prompt Interpreter\n",
-            "(uses your gh sign-in; shorthand `pdd <PROMPT.md|STORY|.>` also works).\n",
+            "(uses your gh sign-in; bare `pdd` uses `\"entry\"` in `pdd.json` when set).\n",
             "\n",
             "Options:\n",
             "  --page           Open the browser Screen/Form page.\n",
@@ -464,11 +466,11 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --stop [TARGET]  Stop an open session.\n",
             "\n",
             "Examples:\n",
-            "  pdd run prompts/app.prompt.md arg1   Run a prompt directly\n",
-            "  pdd run place-order --page           Open a Story in the browser\n",
-            "  pdd run . --serve 8080               Serve the project on localhost:8080\n",
+            "  pdd prompts/app.prompt.md arg1       Run a prompt directly\n",
+            "  pdd place-order --page               Open a Story in the browser\n",
+            "  pdd . --serve 8080                   Serve the project on localhost:8080\n",
             "\n",
-            "More (--call, --live-local, --no-repo-metadata): `pdd run --help --all`.",
+            "More (--call, --live-local, --no-repo-metadata): `pdd . --help --all`.",
         )),
         "mcp" => Some(concat!(
             "Usage: pdd mcp\n",

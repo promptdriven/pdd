@@ -557,6 +557,8 @@ mod headless_call_and_ui_serve {
     #[test]
     fn pdd_run_call_help_no_top_level_call_and_local_validation_exit_2_before_node() {
         let tmp = tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("user_stories")).unwrap();
+        fs::write(tmp.path().join("user_stories/orders.md"), "# Orders\n").unwrap();
 
         // Top-level `pdd call` does not exist and root help does not advertise it.
         let root_help = Command::new(pdd_bin())
@@ -582,21 +584,21 @@ mod headless_call_and_ui_serve {
             String::from_utf8_lossy(&removed_top_call.stderr)
         );
 
-        // Focused `pdd run --help` shows --call OP concisely, and --help --all shows full options.
+        // Focused `pdd . --help` shows --call OP concisely, and --help --all shows full options.
         let help = Command::new(pdd_bin())
-            .args(["run", "--help"])
+            .args([".", "--help"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
         assert!(help.status.success());
         let help_out = String::from_utf8_lossy(&help.stdout);
-        assert!(help_out.contains("Usage: pdd run [options] <PROMPT.md|STORY|.> [args...]"));
+        assert!(help_out.contains("Usage: pdd [options] <PROMPT.md|STORY|.> [args...]"));
         assert!(help_out.contains("--call OP"));
         assert!(help_out.lines().count() <= 22);
         assert!(help.stderr.is_empty());
 
         let help_all = Command::new(pdd_bin())
-            .args(["run", "--help", "--all"])
+            .args([".", "--help", "--all"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
@@ -612,7 +614,6 @@ mod headless_call_and_ui_serve {
         // Conflicting input sources with --json emit structured JSON on stdout, empty stderr, exit 2.
         let conflict = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -631,7 +632,7 @@ mod headless_call_and_ui_serve {
         assert_eq!(doc["ok"], Value::Bool(false));
         assert_eq!(doc["error"]["code"], "conflicting_input_sources");
 
-        // Invalid inline JSON fails closed before starting Node (also via shorthand `pdd <prompt> --call`).
+        // Invalid inline JSON fails closed before starting Node (via `pdd <prompt> --call`).
         let bad_json = Command::new(pdd_bin())
             .args([
                 "prompts/orders.prompt.md",
@@ -654,7 +655,6 @@ mod headless_call_and_ui_serve {
         // Traversal --prompt fails closed before starting Node.
         let bad_prompt = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -675,7 +675,6 @@ mod headless_call_and_ui_serve {
         // Unreadable --input-file fails closed before starting Node.
         let bad_file = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -696,7 +695,6 @@ mod headless_call_and_ui_serve {
         // Incompatible run flags with --call fail closed before starting Node.
         for bad_args in [
             vec![
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -704,17 +702,9 @@ mod headless_call_and_ui_serve {
                 "8080",
                 "--json",
             ],
-            vec!["run", "orders", "--call", "place_order", "--stop", "--json"],
+            vec!["orders", "--call", "place_order", "--stop", "--json"],
+            vec!["orders", "--call", "place_order", "--trust-proxy", "--json"],
             vec![
-                "run",
-                "orders",
-                "--call",
-                "place_order",
-                "--trust-proxy",
-                "--json",
-            ],
-            vec![
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -723,7 +713,6 @@ mod headless_call_and_ui_serve {
                 "--json",
             ],
             vec![
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -763,7 +752,7 @@ mod headless_call_and_ui_serve {
         // Unknown flags alongside --call (--status, --open, --host, --port) fail closed with exit 2.
         for unknown_flag in ["--status", "--open", "--host", "--port"] {
             let out = Command::new(pdd_bin())
-                .args(["run", "orders", "--call", "place_order", unknown_flag, "x"])
+                .args(["orders", "--call", "place_order", unknown_flag, "x"])
                 .env("PDD_RUNTIME_RUNNER_PATH", "/nonexistent/runner.mjs")
                 .current_dir(tmp.path())
                 .output()
@@ -771,13 +760,13 @@ mod headless_call_and_ui_serve {
             assert_eq!(out.status.code(), Some(2), "flag={unknown_flag}");
         }
 
-        // Call-only flags without --call on `pdd run` fail closed with exit 2 before Node.
+        // Call-only flags without --call fail closed with exit 2 before Node.
         for call_only in [
-            vec!["run", "orders", "--json"],
-            vec!["run", "orders", "--stdin"],
-            vec!["run", "orders", "--input", "{}"],
-            vec!["run", "orders", "--input-file", "in.json"],
-            vec!["run", "orders", "--prompt", "prompts/orders.prompt.md"],
+            vec!["orders", "--json"],
+            vec!["orders", "--stdin"],
+            vec!["orders", "--input", "{}"],
+            vec!["orders", "--input-file", "in.json"],
+            vec!["orders", "--prompt", "prompts/orders.prompt.md"],
         ] {
             let out = Command::new(pdd_bin())
                 .args(&call_only)
@@ -896,10 +885,9 @@ export async function runDoorCall(descriptor, input) {
 
         let runner = repo_root().join("runtime-jit/runtime-runner.mjs");
 
-        // 1. Story target via `pdd run <STORY> --call <op> --input-file ... --json`
+        // 1. Story target via `pdd <STORY> --call <op> --input-file ... --json`
         let story_ok = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -1002,10 +990,9 @@ export async function runDoorCall(descriptor, input) {
         assert_eq!(doc["prompt"], "prompts/orders.prompt.md");
         assert_eq!(doc["result"]["input"]["item"], "espresso");
 
-        // 2b. Leading options `pdd run --call <op> <PROMPT.md> --input ... --json` works identically
+        // 2b. Leading options `pdd --call <op> <PROMPT.md> --input ... --json` works identically
         let leading_ok = Command::new(pdd_bin())
             .args([
-                "run",
                 "--call",
                 "place_order",
                 "prompts/orders.prompt.md",
@@ -1029,7 +1016,6 @@ export async function runDoorCall(descriptor, input) {
         // 3. Program error returns exit 1 with redacted JSON error envelope
         let refusal = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "place_order",
@@ -1054,7 +1040,7 @@ export async function runDoorCall(descriptor, input) {
 
         // 4. Ambiguous op requires --prompt (exit 2), and --prompt disambiguates (exit 0)
         let ambig = Command::new(pdd_bin())
-            .args(["run", "orders", "--call", "dup_op", "--json"])
+            .args(["orders", "--call", "dup_op", "--json"])
             .current_dir(&repo)
             .env("HOME", &home)
             .env("PDD_STATE_DIR", &state)
@@ -1068,7 +1054,6 @@ export async function runDoorCall(descriptor, input) {
 
         let disambig = Command::new(pdd_bin())
             .args([
-                "run",
                 "orders",
                 "--call",
                 "dup_op",
@@ -1090,7 +1075,7 @@ export async function runDoorCall(descriptor, input) {
 
         // 5. Unknown operation exits 4
         let unknown = Command::new(pdd_bin())
-            .args(["run", "orders", "--call", "missing_op", "--json"])
+            .args(["orders", "--call", "missing_op", "--json"])
             .current_dir(&repo)
             .env("HOME", &home)
             .env("PDD_STATE_DIR", &state)

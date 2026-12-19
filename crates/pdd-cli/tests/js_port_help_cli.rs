@@ -169,7 +169,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
     assert!(help.lines().count() <= 55, "root help is too long");
     assert_lines_fit("root help", help, 80);
     assert!(help.starts_with("PDD: prompt-driven development"));
-    assert!(help.contains("Usage: pdd run <PROMPT.md|STORY|.>"));
+    assert!(help.contains("Usage: pdd <PROMPT.md|STORY|.>"));
 
     // Groups and the Quick start steps keep their order.
     let order = |text: &str, needles: &[&str]| {
@@ -195,7 +195,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
             "  pdd lint [TARGET...] [--diff]",
             "  pdd lint --ai [--diff]",
             "  pdd test [STORY...]",
-            "  pdd run <PROMPT.md|STORY|.>",
+            "  pdd <PROMPT.md|STORY|.>",
             "  pdd prove [--base REF]",
             "  pdd vector export [INPUT]",
             "  pdd update",
@@ -213,6 +213,7 @@ fn root_help_is_grouped_short_wrapped_and_identical_for_every_alias() {
     );
     let lower = help.to_lowercase();
     for word in [
+        "pdd run",
         "simulat",
         "pdd sim ",
         "approve",
@@ -269,7 +270,6 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         "test",
         "lint",
         "prove",
-        "run",
         ".",
         "setup",
         "init",
@@ -299,7 +299,7 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
             .iter()
             .filter(|r| {
                 if family == "." {
-                    r.id == "run"
+                    r.id == "try"
                 } else {
                     r.prefix.first() == Some(&family)
                 }
@@ -327,13 +327,31 @@ fn family_help_fits_80_columns_and_lists_every_catalog_form() {
         assert!(row.to_lowercase().contains(state), "{row}");
     }
     assert!(pdd(&sb, &[".", "--help"]).stdout.lines().count() <= 22);
+    for unknown_run in [
+        &["run"][..],
+        &["run", "--help"],
+        &["run", "prompts/inbox.prompt.md"],
+    ] {
+        let out = pdd(&sb, unknown_run);
+        assert_eq!(out.code, 2, "{unknown_run:?}");
+        assert_eq!(out.stdout, "", "{unknown_run:?}");
+        assert_eq!(
+            out.stderr, "Unknown command \"run\". Run pdd --help to see the commands.\n",
+            "{unknown_run:?}"
+        );
+        assert!(!out.stderr.contains("was removed"), "{unknown_run:?}");
+    }
+    let help_run = pdd(&sb, &["help", "run"]);
+    let help_foobar = pdd(&sb, &["help", "foobar"]);
+    assert_eq!(help_run.code, 2);
+    assert_eq!(help_run.stdout, "");
     assert_eq!(
-        pdd(&sb, &["run", "--help"]).stdout,
-        pdd(&sb, &[".", "--help"]).stdout
+        help_run.stderr,
+        "Unknown help command \"run\". Run pdd --help to see the commands.\n"
     );
     assert_eq!(
-        pdd(&sb, &["run"]).stdout,
-        pdd(&sb, &["run", "--help"]).stdout
+        help_run.stderr.replace("\"run\"", "\"foobar\""),
+        help_foobar.stderr
     );
     let setup_help = pdd(&sb, &["setup", "--help"]).stdout;
     assert_lines_fit("pdd setup --help", &setup_help, 79);
@@ -522,13 +540,12 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
             false,
         ),
         (
-            &["run", "prompts/app.prompt.md", "arg1"][..],
+            &["prompts/app.prompt.md", "arg1"][..],
             &["prompts/app.prompt.md", "arg1"][..],
             false,
         ),
-        (&["run", "."][..], &[][..], false),
-        (&["run", "my-story", "--page"][..], &["my-story"][..], false),
-        (&["run", "--stop", "my-story"][..], &["my-story"][..], true),
+        (&["."][..], &[][..], false),
+        (&["--page", "my-story"][..], &["my-story"][..], false),
         (&["--stop", "my-story"], &["my-story"], true),
     ] {
         let plan = parse_argv(&argv(words), |_| None).unwrap();
@@ -536,19 +553,26 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         assert_eq!(plan.operands, operands, "{words:?}");
         assert_eq!(plan.options.contains_key("--stop"), stop, "{words:?}");
     }
-    let bad_run = parse_argv(&argv(&["run", "--bogus"]), |_| None).unwrap_err();
-    assert_eq!(bad_run.exit_code, 2);
+    let bad_direct = parse_argv(&argv(&[".", "--bogus"]), |_| None).unwrap_err();
+    assert_eq!(bad_direct.exit_code, 2);
     assert!(
-        bad_run.message.contains("pdd run --help"),
+        bad_direct.message.contains("pdd --help"),
         "{}",
-        bad_run.message
+        bad_direct.message
     );
     for removed in ["sim", "simulate"] {
         let err = parse_argv(&argv(&[removed, "my-story"]), |_| None).unwrap_err();
         assert_eq!(err.exit_code, 2);
         assert!(err.message.contains(&format!("pdd {removed} was removed")));
-        assert!(err.message.contains("pdd <PROMPT.md|STORY>"));
+        assert!(err.message.contains("pdd <PROMPT.md|STORY|.>"));
     }
+    let unknown_run = parse_argv(&argv(&["run", "my-story"]), |_| None).unwrap_err();
+    assert_eq!(unknown_run.exit_code, 2);
+    assert_eq!(
+        unknown_run.message,
+        "Unknown command \"run\". Run pdd --help to see the commands."
+    );
+    assert!(!unknown_run.message.contains("was removed"));
 }
 
 /// `test/interpreter-build.vectors.test.mjs`: misused version flags exit 2 with one usage
@@ -801,70 +825,84 @@ fn canonical_pdd_run_help_passthrough_and_removed_targets() {
         _ => None,
     };
 
-    // 1. pdd run --help <target> and pdd run --fresh --help <target> print run help (no bogus unknown option).
+    // 1. `pdd . --help`, `pdd help .`, and `pdd --fresh --help` print focused direct help (exit 0).
     for words in [
-        &["run", "--help"][..],
-        &["run", "-h"],
-        &["run", "--help", "prompts/a.prompt.md"],
-        &["run", "--fresh", "--help", "prompts/a.prompt.md"],
-        &["run", ".", "--help"],
+        &[".", "--help"][..],
+        &[".", "-h"],
+        &["help", "."],
+        &["--fresh", "--help", "prompts/a.prompt.md"],
+        &["--page", ".", "--help"],
     ] {
         let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
         assert_eq!(p.local, "help", "{words:?}");
-        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert_eq!(p.help_prefix, vec![".".to_string()], "{words:?}");
         assert!(!p.show_all, "{words:?}");
     }
 
-    // 2. pdd run --help --all, pdd run . --help --all, pdd run . --all --help all set show_all=true
-    //    and render identically to pdd . --help --all.
+    // 2. `pdd . --help --all`, `pdd . --all --help`, and `pdd help . --all` set show_all=true.
     for words in [
-        &["run", "--help", "--all"][..],
-        &["run", "--all", "--help"],
-        &["run", ".", "--help", "--all"],
-        &["run", ".", "--all", "--help"],
+        &[".", "--help", "--all"][..],
+        &[".", "--all", "--help"],
+        &["help", ".", "--all"],
     ] {
         let p = parse_argv(&argv(words), rt).unwrap_or_else(|e| panic!("{words:?}: {}", e.message));
         assert_eq!(p.local, "help", "{words:?}");
-        assert_eq!(p.help_prefix, vec!["run".to_string()], "{words:?}");
+        assert_eq!(p.help_prefix, vec![".".to_string()], "{words:?}");
         assert!(p.show_all, "{words:?}");
     }
     let sb = sandbox();
-    let run_all = pdd(&sb, &["run", "--help", "--all"]);
     let dot_all = pdd(&sb, &[".", "--help", "--all"]);
-    assert_eq!(run_all.code, 0);
     assert_eq!(dot_all.code, 0);
-    assert_eq!(
-        run_all.stdout, dot_all.stdout,
-        "pdd run --help --all must match pdd . --help --all"
+    assert!(
+        !dot_all.stdout.contains("app-map.json"),
+        "app-map.json must not appear in pdd . --help --all:\n{}",
+        dot_all.stdout
     );
     assert!(
-        !run_all.stdout.contains("app-map.json"),
-        "app-map.json must not appear in pdd run --help --all:\n{}",
-        run_all.stdout
+        !dot_all.stdout.contains("--product"),
+        "--product must not appear in pdd . --help --all:\n{}",
+        dot_all.stdout
     );
     assert!(
-        !run_all.stdout.contains("--product"),
-        "--product must not appear in pdd run --help --all:\n{}",
-        run_all.stdout
+        !dot_all.stdout.contains("pdd run"),
+        "pdd run must not appear in pdd . --help --all:\n{}",
+        dot_all.stdout
     );
 
     // 3. Post-target --help passes through for prompt targets and after `--` for Story targets.
-    let prompt_help = parse_argv(&argv(&["run", "prompts/a.prompt.md", "--help"]), rt).unwrap();
+    let prompt_help = parse_argv(&argv(&["prompts/a.prompt.md", "--help"]), rt).unwrap();
     assert_eq!(prompt_help.local, "runtime-try");
     assert_eq!(prompt_help.operands, vec!["prompts/a.prompt.md", "--help"]);
-    let slug_help = parse_argv(&argv(&["run", "todo", "--help"]), rt).unwrap();
+    let slug_help = parse_argv(&argv(&["todo", "--help"]), rt).unwrap();
     assert_eq!(slug_help.local, "runtime-try");
     assert_eq!(slug_help.operands, vec!["prompts/todo.prompt.md", "--help"]);
 
-    let story_passthrough = parse_argv(&argv(&["run", "my-story", "--", "--help"]), rt).unwrap();
+    let story_passthrough = parse_argv(&argv(&["my-story", "--", "--help"]), rt).unwrap();
     assert_eq!(story_passthrough.local, "runtime-try");
     assert_eq!(story_passthrough.operands, vec!["my-story", "--help"]);
 
-    // 4. app-map.json and pdd product are rejected cleanly (exit 2).
+    // 4. Unknown `run` (no special tombstone), retired `app-map.json`, and `pdd product` fail (exit 2).
     for words in [
-        &["run", "app-map.json"][..],
-        &["app-map.json"],
-        &["run", "--fresh", "app-map.json"],
+        &["run"][..],
+        &["run", "--help"],
+        &["run", "prompts/a.prompt.md"],
+    ] {
+        let err = parse_argv(&argv(words), rt).expect_err(&format!("{words:?} must fail"));
+        assert_eq!(err.exit_code, 2, "{words:?}");
+        assert_eq!(
+            err.message, "Unknown command \"run\". Run pdd --help to see the commands.",
+            "{words:?}"
+        );
+    }
+    let help_run_err = parse_argv(&argv(&["help", "run"]), rt).expect_err("help run must fail");
+    assert_eq!(help_run_err.exit_code, 2);
+    assert_eq!(
+        help_run_err.message,
+        "Unknown help command \"run\". Run pdd --help to see the commands."
+    );
+    for words in [
+        &["app-map.json"][..],
+        &["--fresh", "app-map.json"],
         &["product"],
         &["product", "status"],
     ] {
@@ -975,7 +1013,6 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
 
     let p_call = parse_argv(
         &argv(&[
-            "run",
             "prompts/app.prompt.md",
             "--call=render",
             "--input={\"a\":\"x=y\"}",
@@ -987,7 +1024,7 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
     assert_eq!(p_call.options["--input"].as_str(), Some("{\"a\":\"x=y\"}"));
 
     let p_passthrough = parse_argv(
-        &argv(&["run", "prompts/app.prompt.md", "--", "--timeout=5"]),
+        &argv(&["prompts/app.prompt.md", "--", "--timeout=5"]),
         |_| None,
     )
     .unwrap();
@@ -1206,11 +1243,10 @@ fn no_repo_metadata_parses_across_test_run_shorthand_and_call() {
     for words in [
         &["test", "--no-repo-metadata"][..],
         &["test", "my-story", "--fresh", "--no-repo-metadata"],
-        &["run", "--no-repo-metadata", "prompts/a.prompt.md"],
-        &["run", "prompts/a.prompt.md", "--no-repo-metadata"],
+        &["--no-repo-metadata", "prompts/a.prompt.md"],
         &["prompts/a.prompt.md", "--no-repo-metadata"],
         &["my-story", "--no-repo-metadata"],
-        &["run", "my-story", "--call", "ping", "--no-repo-metadata"],
+        &[".", "--no-repo-metadata"],
         &["my-story", "--call", "ping", "--no-repo-metadata"],
     ] {
         let plan =
@@ -1224,4 +1260,254 @@ fn no_repo_metadata_parses_across_test_run_shorthand_and_call() {
     assert!(pdd_cli::dispatch::build_test_check_options(&test_plan).no_repo_metadata);
     let run_plan = parse_argv(&argv(&["prompts/a.prompt.md", "--no-repo-metadata"]), rt).unwrap();
     assert!(pdd_cli::dispatch::build_try_options(&run_plan).no_repo_metadata);
+}
+
+#[test]
+fn direct_entry_and_drop_run_story_criteria_and_updated_vectors_replay_on_binary() {
+    use pdd_cli::parse_argv_with_entry;
+    use pdd_core::project_entry::{resolve_project_entry, ProjectEntryResolution};
+
+    // 1. Replay updated scenario JSONs (name-the-interpreter, new-command-names, cli-ux-polish)
+    //    directly against the compiled `pdd` binary.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (scenario_rel, story_rel) in [
+        (
+            "runtime/name-the-interpreter.json",
+            "user_stories/name-the-interpreter.md",
+        ),
+        (
+            "runtime/new-command-names.json",
+            "user_stories/new-command-names.md",
+        ),
+        (
+            "runtime/cli-ux-polish.json",
+            "user_stories/cli-ux-polish.md",
+        ),
+    ] {
+        let raw = fs::read_to_string(js_fixture(scenario_rel)).unwrap();
+        let story = fs::read_to_string(repo_root.join(story_rel)).unwrap();
+        let raw_doc: Value = serde_json::from_str(&raw).unwrap();
+        let compiled = pdd_core::scenario::compile_scenario(
+            &raw_doc,
+            &format!("test/{scenario_rel}"),
+            Some(story_rel),
+            Some(&story),
+        );
+        assert!(
+            compiled.refusal().is_none(),
+            "{scenario_rel} compile refused: {:?}",
+            compiled.refusal()
+        );
+        for step in compiled.doc()["steps"].as_array().unwrap() {
+            let id = step["step_id"].as_str().unwrap();
+            assert_eq!(step["operation"], "runPdd", "{scenario_rel}:{id}");
+            let words: Vec<&str> = step["input"]["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w.as_str().unwrap())
+                .collect();
+            let sb = sandbox();
+            let out = pdd(&sb, &words);
+            let result = serde_json::json!({
+                "exit_code": out.code,
+                "stdout": out.stdout,
+                "stderr": out.stderr,
+            });
+            for check in step["checks"].as_array().unwrap() {
+                if check["target"] != "result" {
+                    continue;
+                }
+                let path = check["path"].as_str().unwrap();
+                let actual = result.pointer(path).unwrap();
+                let want = &check["value"];
+                let label = format!(
+                    "{scenario_rel}:{id} {path} {} {want}: {actual}",
+                    check["op"]
+                );
+                match check["op"].as_str().unwrap() {
+                    "equals" => assert_eq!(actual, want, "{label}"),
+                    "contains" => assert!(
+                        actual.as_str().unwrap().contains(want.as_str().unwrap()),
+                        "{label}"
+                    ),
+                    "not_contains" => assert!(
+                        !actual.as_str().unwrap().contains(want.as_str().unwrap()),
+                        "{label}"
+                    ),
+                    other => panic!("unmapped op {other} in {scenario_rel}:{id}"),
+                }
+            }
+        }
+    }
+
+    // 2. Criterion 1 (run-is-unknown-command): `run` behaves identically to any unknown command like `foobar`.
+    let sb = sandbox();
+    let foobar_out = pdd(&sb, &["foobar"]);
+    let foobar_help_out = pdd(&sb, &["help", "foobar"]);
+    for words in [
+        &["run"][..],
+        &["run", "prompts/inbox.prompt.md"],
+        &["run", "--help"],
+        &["run", "."],
+    ] {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}");
+        assert_eq!(out.stdout, "", "{words:?}");
+        assert_eq!(
+            out.stderr, "Unknown command \"run\". Run pdd --help to see the commands.\n",
+            "{words:?}"
+        );
+        assert!(!out.stderr.contains("was removed"), "{words:?}");
+        assert_eq!(
+            out.stderr.replace("\"run\"", "\"foobar\""),
+            foobar_out.stderr,
+            "{words:?}"
+        );
+    }
+    for words in [&["help", "run"][..], &["help", "run", "--all"]] {
+        let out = pdd(&sb, words);
+        assert_eq!(out.code, 2, "{words:?}");
+        assert_eq!(out.stdout, "", "{words:?}");
+        assert_eq!(
+            out.stderr, "Unknown help command \"run\". Run pdd --help to see the commands.\n",
+            "{words:?}"
+        );
+        assert!(!out.stderr.contains("was removed"), "{words:?}");
+        assert_eq!(
+            out.stderr.replace("\"run\"", "\"foobar\""),
+            foobar_help_out.stderr,
+            "{words:?}"
+        );
+    }
+
+    // 3. Criterion 2, 3, 4 (bare-pdd-uses-entry, bare-pdd-without-entry-prints-help, explicit-target-overrides-entry)
+    let valid_entry = ProjectEntryResolution::ok("prompts/inbox.prompt.md".to_string());
+    let bare_plan = parse_argv_with_entry(&[], Some(&valid_entry), |_| None).unwrap();
+    assert_eq!(bare_plan.local, "runtime-try");
+    assert_eq!(bare_plan.operands, vec!["prompts/inbox.prompt.md"]);
+
+    let dot_page_plan =
+        parse_argv_with_entry(&argv(&[".", "--page"]), Some(&valid_entry), |_| None).unwrap();
+    assert_eq!(dot_page_plan.local, "runtime-try");
+    assert_eq!(dot_page_plan.operands, vec!["prompts/inbox.prompt.md"]);
+    assert!(dot_page_plan.options.contains_key("--page"));
+
+    let page_dot_plan =
+        parse_argv_with_entry(&argv(&["--page", "."]), Some(&valid_entry), |_| None).unwrap();
+    assert_eq!(page_dot_plan.local, "runtime-try");
+    assert_eq!(page_dot_plan.operands, vec!["prompts/inbox.prompt.md"]);
+    assert!(page_dot_plan.options.contains_key("--page"));
+
+    let explicit_plan = parse_argv_with_entry(
+        &argv(&["prompts/settings.prompt.md"]),
+        Some(&valid_entry),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(explicit_plan.local, "runtime-try");
+    assert_eq!(explicit_plan.operands, vec!["prompts/settings.prompt.md"]);
+
+    let help_ignores_entry =
+        parse_argv_with_entry(&argv(&["--help"]), Some(&valid_entry), |_| None).unwrap();
+    assert_eq!(help_ignores_entry.local, "help");
+
+    // 4. Criterion 5 (validate-pdd-json-entry): pure resolution rules.
+    assert_eq!(
+        resolve_project_entry(
+            Some(r#"{"entry": "./prompts/inbox.prompt.md"}"#),
+            Some(&["prompts/inbox.prompt.md".to_string()])
+        ),
+        ProjectEntryResolution::ok("prompts/inbox.prompt.md".to_string())
+    );
+    assert_eq!(
+        resolve_project_entry(Some(r#"{"verify": {"test": "cargo test"}}"#), None),
+        ProjectEntryResolution::absent()
+    );
+    for bad in [
+        r#"{"entry": "../secrets.prompt.md"}"#,
+        r#"{"entry": "prompts\\inbox.prompt.md"}"#,
+        r#"{"entry": "/etc/passwd.prompt.md"}"#,
+        r#"{"entry": "src/app.ts"}"#,
+        r#"{"entry": 123}"#,
+        "{not valid json",
+    ] {
+        let res = resolve_project_entry(Some(bad), None);
+        assert!(res.present && !res.valid, "{bad}: {res:?}");
+    }
+    let missing_res = resolve_project_entry(
+        Some(r#"{"entry": "prompts/missing.prompt.md"}"#),
+        Some(&["prompts/inbox.prompt.md".to_string()]),
+    );
+    assert!(missing_res.present && !missing_res.valid);
+
+    // 5. Criterion 6 (invalid-entry-blocks-bare-run) & explicit help always works offline on binary.
+    for (pdd_json_content, expected_needles) in [
+        (
+            r#"{"entry": "prompts/missing.prompt.md"}"#,
+            &["pdd.json", "\"entry\"", "prompts/missing.prompt.md"][..],
+        ),
+        (
+            r#"{"entry": "../secrets.prompt.md"}"#,
+            &["pdd.json", "\"entry\""][..],
+        ),
+        (r#"{"entry": "src/app.ts"}"#, &["pdd.json", "\"entry\""][..]),
+        ("{not valid json", &["pdd.json"][..]),
+    ] {
+        let dir = sandbox();
+        fs::write(dir.cwd.path().join("pdd.json"), pdd_json_content).unwrap();
+
+        for blocked in [&[][..], &["."], &[".", "--page"], &["--page", "."]] {
+            let out = pdd(&dir, blocked);
+            assert_eq!(
+                out.code, 2,
+                "{pdd_json_content} {blocked:?}: {}",
+                out.stderr
+            );
+            assert_eq!(out.stdout, "", "{pdd_json_content} {blocked:?}");
+            for needle in expected_needles {
+                assert!(
+                    out.stderr.contains(needle),
+                    "{pdd_json_content} {blocked:?} stderr lacks {needle:?}: {}",
+                    out.stderr
+                );
+            }
+        }
+
+        // Explicit help flags always work offline even when pdd.json is invalid/malformed.
+        for help_args in [
+            &["--help"][..],
+            &["-h"],
+            &["help"],
+            &[".", "--help"],
+            &["help", "."],
+            &["--page", ".", "--help"],
+        ] {
+            let out = pdd(&dir, help_args);
+            assert_eq!(
+                out.code, 0,
+                "{pdd_json_content} {help_args:?}: {}",
+                out.stderr
+            );
+            assert_eq!(out.stderr, "", "{pdd_json_content} {help_args:?}");
+            assert!(
+                out.stdout.contains("<PROMPT.md|STORY|.>"),
+                "{pdd_json_content} {help_args:?}: {}",
+                out.stdout
+            );
+        }
+    }
+
+    // Bare `pdd` with pdd.json omitting `"entry"` prints root help offline (exit 0).
+    let no_entry_dir = sandbox();
+    fs::write(
+        no_entry_dir.cwd.path().join("pdd.json"),
+        r#"{"verify": {"test": "cargo test"}}"#,
+    )
+    .unwrap();
+    let bare_out = pdd(&no_entry_dir, &[]);
+    assert_eq!(bare_out.code, 0);
+    assert_eq!(bare_out.stderr, "");
+    assert!(bare_out.stdout.contains("pdd <PROMPT.md|STORY|.>"));
+    assert!(!bare_out.stdout.contains("pdd run"));
 }

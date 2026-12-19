@@ -28,7 +28,10 @@ use crate::dispatch::ecosystem::{
 };
 pub use crate::dispatch::jit::jit_request_for_plan;
 use crate::dispatch::jit::{dispatch_jit, refuse_offline_without_jit};
-use crate::parser::{parse_argv, OptionValue, ResolvedDirectTarget};
+use crate::parser::{parse_argv, parse_argv_with_entry, OptionValue, ResolvedDirectTarget};
+use pdd_core::project_entry::{
+    resolve_project_entry_in_dir, select_root_ui_prompt_in_dir, ProjectEntryResolution,
+};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::{posix_basename, rel_posix};
 use pdd_infra::subprocess::{lookup_env_ci, write_stderr_safe, write_stdout_epipe_safe};
@@ -221,13 +224,31 @@ fn find_local_project_root(cwd: &Path) -> Option<PathBuf> {
         dir = parent.to_path_buf();
     }
     let base = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if ["user_stories", "tests", "test", "prompts"]
+    if ["user_stories", "tests", "test", "prompts", "pdd.json"]
         .iter()
         .any(|sub| base.join(sub).exists())
     {
         return Some(base);
     }
     None
+}
+
+fn entry_operand_for_cwd(root: &Path, cwd: &Path, entry: &str) -> String {
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let real_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let abs_entry = real_root.join(entry);
+    relative_posix_between(&real_cwd, &abs_entry).unwrap_or_else(|| entry.to_string())
+}
+
+fn resolve_entry_for_cwd(cwd: &Path) -> (PathBuf, ProjectEntryResolution) {
+    let root = find_local_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let mut resolved = resolve_project_entry_in_dir(&root);
+    if resolved.present && resolved.valid {
+        if let Some(entry) = resolved.entry.as_deref() {
+            resolved.entry = Some(entry_operand_for_cwd(&root, cwd, entry));
+        }
+    }
+    (root, resolved)
 }
 
 fn walk_project_rel_files(
@@ -485,13 +506,59 @@ pub fn resolve_help_doc_paths(opts: &RunCliOptions<'_>) -> Option<(PathBuf, Path
 }
 
 pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
-    let plan = match parse_argv(argv, |w| resolve_local_direct_target(w, opts.cwd)) {
-        Ok(p) => p,
-        Err(err) => {
-            write_stderr_safe(&format!("{}\n", err.message));
-            return err.exit_code;
+    let mut plan = if argv.is_empty() {
+        let (_root, entry_res) = resolve_entry_for_cwd(opts.cwd);
+        match parse_argv_with_entry(argv, Some(&entry_res), |w| {
+            resolve_local_direct_target(w, opts.cwd)
+        }) {
+            Ok(p) => p,
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
+            }
+        }
+    } else {
+        match parse_argv(argv, |w| resolve_local_direct_target(w, opts.cwd)) {
+            Ok(p) => p,
+            Err(err) => {
+                write_stderr_safe(&format!("{}\n", err.message));
+                return err.exit_code;
+            }
         }
     };
+
+    if plan.local == "runtime-try"
+        && plan.operands.is_empty()
+        && !plan.options.contains_key("--call")
+        && !plan.options.contains_key("--stop")
+        && !plan.options.contains_key("--save-last")
+        && !plan.options.contains_key("--product")
+    {
+        let (root, entry_res) = resolve_entry_for_cwd(opts.cwd);
+        if entry_res.present {
+            if !entry_res.valid {
+                write_stderr_safe(&format!(
+                    "{}\n",
+                    entry_res
+                        .error
+                        .as_deref()
+                        .unwrap_or("Invalid pdd.json \"entry\".")
+                ));
+                return 2;
+            }
+            if let Some(entry) = entry_res.entry {
+                plan.operands.push(entry);
+            }
+        } else if !plan.options.contains_key("--cli")
+            && !plan.options.contains_key("--shell")
+            && !plan.options.contains_key("--live-local")
+        {
+            if let Some(ui_entry) = select_root_ui_prompt_in_dir(&root) {
+                plan.operands
+                    .push(entry_operand_for_cwd(&root, opts.cwd, &ui_entry));
+            }
+        }
+    }
 
     if matches!(
         plan.local.as_str(),

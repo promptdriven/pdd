@@ -1,6 +1,6 @@
 # Attach architecture graph and parse world writers
 
-As a developer using the hosted Debugger Architecture View, I want `pdd run` and `pdd test` to attach a valid `.pdd/arch-graph.json` path (skipping dry-run and non-session invocations) and parse `contracts/world.md` writers for product composition and hygiene checks, so that live sessions show the architecture graph and check world ownership accurately.
+As a developer using the hosted Debugger Architecture View, I want `pdd <PROMPT.md|STORY|.>` and `pdd test` to attach a valid `.pdd/arch-graph.json` path (skipping dry-run and non-session invocations) and parse `contracts/world.md` writers for product composition and hygiene checks, so that live sessions show the architecture graph and check world ownership accurately.
 
 ## Acceptance criteria
 

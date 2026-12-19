@@ -112,7 +112,7 @@ An interactive decision to decline the MCP registration preview leaves the Promp
 
 Writing inserts or updates the managed `<!-- pdd:start -->...<!-- pdd:end -->` block only for detected agents (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`) and keeps the person's own text. For example, an offline run with Codex detected prints `Updated Prompt Space instructions in ~/.codex/AGENTS.md.` after writing there. A file error names that file, explains the fix, and sets exit code `1`. Successful writes to the other targets still appear.
 
-Every normal run ends by saying how to start and what is left. Step 6 never dumps CLI subcommands (`pdd draw`, `pdd lint`, `pdd test`, `pdd run`) and never just says to run `pdd setup` again.
+Every normal run ends by saying how to start and what is left. Step 6 never dumps CLI subcommands (`pdd draw`, `pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY|.>`) and never just says to run `pdd setup` again.
 
 When a step is left, setup prints `Step 6/6 — Next` and a `Start:` line that names the installed agent commands (``Start: open a project folder and run `codex` or `claude`.``). Three lines for an AI agent follow, word for word:
 

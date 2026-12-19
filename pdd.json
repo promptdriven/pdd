@@ -36,7 +36,7 @@
           "crates/pdd-runtime/src/compiled_test/target_both.rs",
           "crates/pdd-setup/src/project.rs",
           "crates/pdd-cli/tests/js_port_runtime_cli.rs",
-          "crates/pdd-cli/tests/js_port_runtime_cli_2.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/**",
           "crates/pdd-cli/tests/parity/verification_records.rs",
           "crates/pdd-infra/src/test_paths.rs",
           "runtime-jit/runtime-runner.mjs",
