@@ -7,6 +7,7 @@ mod html_selector;
 pub use html_selector::validate_html_selector;
 mod macros;
 pub mod simulation;
+mod step_target;
 pub(crate) mod story_criteria;
 
 use checks::{
@@ -32,6 +33,9 @@ use simulation::{
     simulation_needs_normalization_exact, simulation_needs_normalization_val,
 };
 use std::collections::{HashMap, HashSet};
+use step_target::parse_step_target;
+pub(crate) use step_target::ExactCompileOutput;
+pub use step_target::{CompileResult, CompileTextResult};
 pub use story_criteria::{
     criterion_name, extract_story_criteria, has_acceptance_heading, legacy_criteria,
     normalize_line_endings, numbered_story_criteria,
@@ -75,82 +79,6 @@ const ALLOWED_STEP_KEYS: &[&str] = &[
     "patch",
     "set",
 ];
-
-#[derive(Debug, Clone)]
-pub(crate) struct ExactCompileOutput {
-    pub doc: ExactJson,
-    pub changed: bool,
-    pub prompt_only_steps: Vec<String>,
-    pub refusal: Option<ScenarioRefusal>,
-    pub warnings: Vec<PatchNullWarning>,
-}
-
-#[derive(Debug, Clone)]
-pub struct CompileResult {
-    doc: Value,
-    changed: bool,
-    prompt_only_steps: Vec<String>,
-    refusal: Option<ScenarioRefusal>,
-    warnings: Vec<PatchNullWarning>,
-}
-
-impl CompileResult {
-    pub fn doc(&self) -> &Value {
-        &self.doc
-    }
-
-    pub fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub fn prompt_only_steps(&self) -> &[String] {
-        &self.prompt_only_steps
-    }
-
-    pub fn refusal(&self) -> Option<&ScenarioRefusal> {
-        self.refusal.as_ref()
-    }
-
-    pub fn warnings(&self) -> &[PatchNullWarning] {
-        &self.warnings
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CompileTextResult {
-    text: String,
-    doc: Value,
-    changed: bool,
-    prompt_only_steps: Vec<String>,
-    refusal: Option<ScenarioRefusal>,
-    warnings: Vec<PatchNullWarning>,
-}
-
-impl CompileTextResult {
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn doc(&self) -> &Value {
-        &self.doc
-    }
-
-    pub fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub fn prompt_only_steps(&self) -> &[String] {
-        &self.prompt_only_steps
-    }
-
-    pub fn refusal(&self) -> Option<&ScenarioRefusal> {
-        self.refusal.as_ref()
-    }
-
-    pub fn warnings(&self) -> &[PatchNullWarning] {
-        &self.warnings
-    }
-}
 
 pub fn criterion_content_id(text: &str, story_path: &str) -> String {
     let payload = format!("{story_path}\0{text}");
@@ -888,13 +816,7 @@ pub(crate) fn compile_scenario_with_raw_hint(
 ) -> CompileResult {
     let exact = from_serde_value(doc);
     let out = compile_scenario_exact(&exact, path, story_path, story_source, raw_has_dollar);
-    CompileResult {
-        doc: to_serde_value(&out.doc),
-        changed: out.changed,
-        prompt_only_steps: out.prompt_only_steps,
-        refusal: out.refusal,
-        warnings: out.warnings,
-    }
+    CompileResult::from_exact_output(out)
 }
 
 pub(crate) fn compile_scenario_exact(
@@ -905,13 +827,7 @@ pub(crate) fn compile_scenario_exact(
     raw_has_dollar: bool,
 ) -> ExactCompileOutput {
     if !doc.is_object() {
-        return ExactCompileOutput {
-            doc: doc.clone(),
-            changed: false,
-            prompt_only_steps: Vec::new(),
-            refusal: None,
-            warnings: Vec::new(),
-        };
+        return ExactCompileOutput::unchanged(doc.clone());
     }
     if doc.get("criteria_scope").is_some_and(|scope| {
         scope.as_array().is_none_or(|ids| {
@@ -928,13 +844,7 @@ pub(crate) fn compile_scenario_exact(
             None,
             None,
         );
-        return ExactCompileOutput {
-            doc: doc.clone(),
-            changed: false,
-            prompt_only_steps: Vec::new(),
-            refusal: Some(refusal),
-            warnings: Vec::new(),
-        };
+        return ExactCompileOutput::refusal(doc.clone(), refusal);
     }
     if !is_short_scenario_doc_exact(doc, raw_has_dollar) {
         if doc.get("schema_version").and_then(ExactJson::as_str) == Some(V1_SCENARIO_SCHEMA)
@@ -943,46 +853,20 @@ pub(crate) fn compile_scenario_exact(
         {
             let (bound_doc, criteria_changed) = bind_omitted_v1_criteria_exact(doc, story_source);
             return match normalize_v1_scenario_exact(&bound_doc) {
-                Ok((norm_doc, norm_changed)) => ExactCompileOutput {
-                    doc: norm_doc,
-                    changed: criteria_changed || norm_changed,
-                    prompt_only_steps: Vec::new(),
-                    refusal: None,
-                    warnings: Vec::new(),
-                },
-                Err(refusal) => ExactCompileOutput {
-                    doc: doc.clone(),
-                    changed: false,
-                    prompt_only_steps: Vec::new(),
-                    refusal: Some(refusal),
-                    warnings: Vec::new(),
-                },
+                Ok((norm_doc, norm_changed)) => {
+                    ExactCompileOutput::normalized(norm_doc, criteria_changed || norm_changed)
+                }
+                Err(refusal) => ExactCompileOutput::refusal(doc.clone(), refusal),
             };
         }
-        return ExactCompileOutput {
-            doc: doc.clone(),
-            changed: false,
-            prompt_only_steps: Vec::new(),
-            refusal: None,
-            warnings: Vec::new(),
-        };
+        return ExactCompileOutput::unchanged(doc.clone());
     }
 
     match compile_short_scenario_inner(doc, path, story_path, story_source, raw_has_dollar) {
-        Ok((out_doc, prompt_only_steps, warnings)) => ExactCompileOutput {
-            doc: out_doc,
-            changed: true,
-            prompt_only_steps,
-            refusal: None,
-            warnings,
-        },
-        Err(refusal) => ExactCompileOutput {
-            doc: doc.clone(),
-            changed: false,
-            prompt_only_steps: Vec::new(),
-            refusal: Some(refusal),
-            warnings: Vec::new(),
-        },
+        Ok((out_doc, prompt_only_steps, warnings)) => {
+            ExactCompileOutput::compiled(out_doc, prompt_only_steps, warnings)
+        }
+        Err(refusal) => ExactCompileOutput::refusal(doc.clone(), refusal),
     }
 }
 
@@ -1463,29 +1347,7 @@ fn compile_short_scenario_inner(
             },
             None => format!("step-{}", index + 1),
         };
-        if let Some(target_val) = step.get("target") {
-            match target_val.as_str() {
-                Some("prompt") => {
-                    prompt_only_steps.push(step_id.clone());
-                }
-                Some("both") => {}
-                _ => {
-                    return Err(ScenarioRefusal::new(
-                        "invalid-document",
-                        format!("{section}.target"),
-                        format!(
-                            "Step \"target\" must be \"prompt\" or \"both\", found {}.",
-                            stringify_exact_json(target_val, None)
-                        ),
-                        Some(
-                            "Use \"target\": \"prompt\" for a Prompt-Space-only step or omit \"target\" (default \"both\")."
-                                .to_string(),
-                        ),
-                        step_num,
-                    ));
-                }
-            }
-        }
+        parse_step_target(step, &step_id, &section, step_num, &mut prompt_only_steps)?;
         let entry_path = match step.get("entry_path") {
             Some(v) => v.as_str().filter(|s| !s.trim().is_empty()),
             None => default_entry_path,
@@ -2027,102 +1889,12 @@ pub fn compile_scenario_text(
         raw_has_dollar,
     );
     if out.refusal.is_some() || !out.changed {
-        return Ok(CompileTextResult {
-            text: text.to_string(),
-            doc: to_serde_value(&exact_parsed),
-            changed: false,
-            prompt_only_steps: out.prompt_only_steps,
-            refusal: out.refusal,
-            warnings: out.warnings,
-        });
+        return Ok(CompileTextResult::unchanged(
+            text.to_string(),
+            to_serde_value(&exact_parsed),
+            out,
+        ));
     }
     let out_text = format!("{}\n", stringify_exact_json(&out.doc, Some(2)));
-    Ok(CompileTextResult {
-        text: out_text,
-        doc: to_serde_value(&out.doc),
-        changed: true,
-        prompt_only_steps: out.prompt_only_steps,
-        refusal: None,
-        warnings: out.warnings,
-    })
-}
-
-#[cfg(test)]
-mod step_target_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn inline_prompt_target_compiles_wire_clean_and_preserves_check_target() {
-        let story = "# Orders\n\n## Acceptance criteria\n\n1. **create-order** Creates order.\n2. **apply-coupon** Applies coupon.\n";
-        let doc = json!({
-            "entry_path": "prompts/orders.prompt.md",
-            "steps": [
-                {
-                    "id": "s1",
-                    "op": "place_order",
-                    "target": "both",
-                    "input": { "id": "ord-1" },
-                    "checks": { "create-order": [{ "target": "result", "path": "/ok", "op": "=", "value": true }] }
-                },
-                {
-                    "id": "s2-coupon",
-                    "op": "apply_coupon",
-                    "target": "prompt",
-                    "input": { "code": "SAVE10" },
-                    "checks": { "apply-coupon": [["result", "/discount", "=", 10]] }
-                }
-            ]
-        });
-        let res = compile_scenario(
-            &doc,
-            "tests/orders.json",
-            Some("user_stories/orders.md"),
-            Some(story),
-        );
-        assert!(res.changed());
-        assert!(res.refusal().is_none(), "{:?}", res.refusal());
-        assert_eq!(res.prompt_only_steps(), &["s2-coupon".to_string()]);
-        let steps = res.doc()["steps"].as_array().unwrap();
-        assert!(steps[0].get("target").is_none());
-        assert!(steps[1].get("target").is_none());
-        // Check objects retain their assertion-surface "target" field without collision.
-        assert_eq!(steps[0]["checks"][0]["target"], "result");
-        assert_eq!(steps[1]["checks"][0]["target"], "result");
-    }
-
-    #[test]
-    fn rejects_unknown_step_level_target_with_invalid_document() {
-        for bad_target in [
-            json!("code-only"),
-            json!(""),
-            json!(123),
-            json!(null),
-            json!(true),
-        ] {
-            let doc = json!({
-                "entry_path": "prompts/orders.prompt.md",
-                "steps": [{
-                    "id": "s1",
-                    "op": "place_order",
-                    "target": bad_target,
-                    "input": { "id": "ord-1" },
-                    "checks": { "1": [["result", "/ok", "=", true]] }
-                }]
-            });
-            let res = compile_scenario(&doc, "tests/orders.json", None, None);
-            assert!(!res.changed(), "bad target {bad_target}");
-            let refusal = res.refusal().expect("refusal expected");
-            assert_eq!(
-                refusal.code(),
-                "invalid-document",
-                "bad target {bad_target}"
-            );
-            assert!(
-                refusal.message().contains("\"target\""),
-                "message should name target: {}",
-                refusal.message()
-            );
-        }
-    }
+    Ok(CompileTextResult::compiled(out_text, out))
 }
