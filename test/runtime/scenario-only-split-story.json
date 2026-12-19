@@ -283,7 +283,7 @@
       "checks": {
         "unflagged-split-file-enforces-strict-default": [
           ["result", "/exit_code", "=", 5],
-          ["result", "/scenario_passed", "=", false],
+          ["result", "/scenario_passed", "=", true],
           ["result", "/story_passed", "=", false],
           ["result", "/partial_story", "=", true],
           ["result", "/omitted_criteria", "=", ["return-blue"]],

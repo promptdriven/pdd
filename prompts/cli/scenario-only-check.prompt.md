@@ -46,7 +46,7 @@ flowchart TD
   E -- Yes --> F["Allow and forward flag"]
 ```
 
-`targets` contains positional operands only; flag values such as `--read BATCH`, `--step ID`, or `--base REF` are excluded from `targets`.
+The flowchart above is a high-level overview of the full top-to-bottom decision table below. `targets` contains positional operands only; flag values such as `--read BATCH`, `--step ID`, or `--base REF` are excluded from `targets`.
 
 When `scenario_only` is `false` and `scenario_only_value` is absent or `null`, return `{ allowed: true, exit_code: 0, forward_scenario_only: false }` and omit `error_code`.
 
@@ -87,40 +87,39 @@ Set three fields identically across every outcome:
 
 - `scenario_only`: exact boolean from input.
 - `omitted_criteria`: exact copy of the input `omitted_criteria` list in Story order (empty list `[]` when omitted).
-- `partial_story`: `true` when `all_siblings_run` is `false` or `omitted_criteria` is non-empty; `false` when `all_siblings_run` is `true` and `omitted_criteria` is empty.
+- `partial_story`: derived as `true` when `all_siblings_run` is `false` or `omitted_criteria` is non-empty, and `false` when `all_siblings_run` is `true` and `omitted_criteria` is empty.
 
 Treat a missing `readback` field as `false`. When `readback` is `true`, the check counts (`scenario_checks_total`, `scenario_checks_passed`, `scenario_checks_failed`), `all_siblings_run`, `omitted_criteria`, and `scenario_only` come directly from the saved batch receipt, so a saved passing `test` batch carries its original non-zero check total under Rule 1 while a saved `lint_remote` batch keeps the `lint_remote` zero-check exemption.
 
-Evaluate the following rules from top to bottom and stop at the first match:
+Evaluate the following 5 rules from top to bottom and stop at the first match:
 
 | # | Condition | `exit_code` | `scenario_passed` | `story_passed` | `populate_pass_cache` | `eligible_for_verification_record` | `guidance` |
 |---|---|---|---|---|---|---|---|
-| 1 | `scenario_checks_failed` is greater than `0`, or (`command` is `"test"` and (`scenario_checks_total` is `0` or less, or `scenario_checks_passed` is less than `scenario_checks_total`)) | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
-| 2 | `client_exit_code` is nonzero, or `client_error_code` is present and non-null, except when `client_exit_code` is `5` or `0` and `scenario_only` is `false` and `partial_story` is `true` and `client_error_code` is absent, `null`, or `"criteria-not-checked"` | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
-| 3 | `scenario_only` is `false` and `partial_story` is `true` | `5` | `false` | `false` | `false` | `false` | `"Run the full Story or pass --scenario-only to run this file alone."` |
-| 4 | `scenario_only` is `true` | `0` | `true` | `false` | `false` | `false` | `null` |
-| 5 | `readback` is `true` or `command` is `"lint_remote"` | `0` | `true` | `true` | `false` | `false` | `null` |
-| 6 | Otherwise (`command` is `"test"`, `scenario_only` is `false`, `partial_story` is `false`, `readback` is `false`, `client_exit_code` is `0`, and all checks passed) | `0` | `true` | `true` | `true` | `true` | `null` |
+| 1 | `scenario_checks_failed` is greater than `0`, or (`command` is `"test"` and `client_exit_code` is `0` and `client_error_code` is absent or `null` and (`scenario_checks_total` is `0` or less, or `scenario_checks_passed` is less than `scenario_checks_total`)) | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
+| 2 | `scenario_only` is `false` and `partial_story` is `true` and `client_exit_code` is `0` or `5` and `client_error_code` is absent, `null`, or `"criteria-not-checked"` | `5` | `true` if `command` is `"lint_remote"` or (`scenario_checks_total` is greater than `0` and `scenario_checks_passed` equals `scenario_checks_total`), else `false` | `false` | `false` | `false` | `"Run the full Story or pass --scenario-only to run this file alone."` |
+| 3 | `client_exit_code` is nonzero, or `client_error_code` is present and non-null | `client_exit_code` if nonzero, else `1` | `false` | `false` | `false` | `false` | `null` |
+| 4 | `scenario_only` is `true` | `0` | `true` | `false` when `partial_story` is `true`, else `true` | `false` | `false` | `null` |
+| 5 | Otherwise (`scenario_only` is `false` and `partial_story` is `false`) | `0` | `true` | `true` | `true` when `command` is `"test"` and `readback` is `false`, else `false` | `true` when `command` is `"test"` and `readback` is `false`, else `false` | `null` |
 
 Set `summary` according to the matched rule and whether `omitted_criteria` is non-empty:
 
 - Rule 1: `"Scenario checks failed."`
-- Rule 2: `"Check did not complete."`
-- Rule 3 with non-empty `omitted_criteria`: `"Incomplete Story (omitted: <omitted_criteria joined by ', '>); run the full Story or pass --scenario-only."`
-- Rule 3 with `all_siblings_run: false` and empty `omitted_criteria`: `"Incomplete Story (unselected sibling scenarios not run); run the full Story or pass --scenario-only."`
+- Rule 2 with non-empty `omitted_criteria`: `"Incomplete Story (omitted: <omitted_criteria joined by ', '>); run the full Story or pass --scenario-only."`
+- Rule 2 with `all_siblings_run: false` and empty `omitted_criteria`: `"Incomplete Story (unselected sibling scenarios not run); run the full Story or pass --scenario-only."`
+- Rule 3: `"Check did not complete."`
 - Rule 4 with non-empty `omitted_criteria`: `"Scenario passed (Story partial; omitted: <omitted_criteria joined by ', '>)"`
 - Rule 4 with `all_siblings_run: false` and empty `omitted_criteria`: `"Scenario passed (Story partial; unselected sibling scenarios not run)"`
-- Rule 4 with `partial_story: false` (`all_siblings_run: true` and empty `omitted_criteria`): `"Scenario passed (scenario-only mode; full Story certification skipped)"`
-- Rules 5 and 6: `"Story passed."`
+- Rule 4 with `partial_story: false` (`all_siblings_run: true` and empty `omitted_criteria`): `"Story passed (scenario-only mode; cache and verification records skipped)"`
+- Rule 5: `"Story passed."`
 
-Rule 1 ensures an in-scope failure or empty check batch in `pdd test` always fails (forcing exit `1` even if `client_exit_code` is `0`), taking precedence over Rule 3 even on an unflagged partial run as well as when `--scenario-only` is set. Remote lint (`command: "lint_remote"`) runs `0` checks, so `scenario_checks_total: 0` succeeds there when `scenario_checks_failed` is `0`.
+Rule 1 ensures an in-scope check failure or an empty passing `pdd test` batch always fails (forcing exit `1` when `client_exit_code` is `0`) — taking precedence over Rule 2 even on an unflagged partial run, while letting pre-execution `0`-check refusals and `criteria-not-checked` exits fall through to Rules 2 and 3. Remote lint (`command: "lint_remote"`) runs `0` checks, so `scenario_checks_total: 0` succeeds there when `scenario_checks_failed` is `0`.
 
-Rule 2 keeps any refusal, unresolved outcome, auth failure (`client_error_code: "auth_missing"`), or runtime error at its nonzero `client_exit_code` (or forces exit `1` when a non-null `client_error_code` accompanies `client_exit_code: 0`) and never claims a pass.
+Rule 2 enforces the strict unflagged default on both `pdd test` and `pdd lint --remote`: missing sibling coverage preserves exit `5` with omitted criteria and guidance instead of silently turning green, even when `scenario_checks_total` is `0` or when `all_siblings_run` is `false` with an empty `omitted_criteria` list.
 
-Rule 3 enforces the strict unflagged default on both `pdd test` and `pdd lint --remote`: missing sibling coverage preserves exit `5` instead of silently turning green, even when `all_siblings_run` is `false` and `omitted_criteria` is empty.
+Rule 3 keeps any client refusal (such as exit `4`), unresolved outcome, auth failure (`client_error_code: "auth_missing"`), runtime error, or unexpected non-zero error — including a `--scenario-only` run where the client still returned exit `5` (`criteria-not-checked`), indicating the flag was not honored — at its nonzero `client_exit_code` (or exit `1` if a non-null `client_error_code` accompanied `client_exit_code: 0`) and never claims a pass.
 
-Rule 4 handles both live `--scenario-only` passes and saved `--read` readbacks (`readback: true`) of a `--scenario-only` batch, preserving `omitted_criteria` in Story order, handling unselected siblings with an empty omitted list without printing an empty list, and blocking pass caches and verification records even when `omitted_criteria` is empty and `all_siblings_run` is `true`.
+Rule 4 handles both live `--scenario-only` passes and saved `--read` readbacks (`readback: true`) of a `--scenario-only` batch, preserving `omitted_criteria` in Story order, handling unselected siblings with an empty omitted list without printing an empty list, setting `story_passed` to `false` when `partial_story` is `true` and `true` when `partial_story` is `false`, and always blocking pass caches and verification records even when `omitted_criteria` is empty and `all_siblings_run` is `true`.
 
-Rule 5 keeps full-sibling `--read` readbacks and full-sibling `pdd lint --remote` runs ineligible for pass-cache population and verification records because readbacks replay saved batches and remote lint runs `0` checks.
+Rule 5 grants pass-cache and verification-record eligibility solely to live unflagged full-sibling `pdd test` passes, while keeping full-sibling `--read` readbacks and full-sibling `pdd lint --remote` runs ineligible because readbacks replay saved batches and remote lint runs `0` checks.
 
 For example: Maya runs `pdd test tests/echo.json --scenario-only` where `return-red` passes (`1` of `1` checks), `all_siblings_run` is `false`, `omitted_criteria` is `["return-blue"]`, and `client_exit_code` is `0`; rule 4 returns `exit_code: 0`, `scenario_passed: true`, `story_passed: false`, `partial_story: true`, `scenario_only: true`, `omitted_criteria: ["return-blue"]`, `populate_pass_cache: false`, `eligible_for_verification_record: false`, `summary: "Scenario passed (Story partial; omitted: return-blue)"`, and `guidance: null`.

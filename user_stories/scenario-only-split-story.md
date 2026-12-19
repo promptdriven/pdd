@@ -12,7 +12,7 @@ As a developer working on a multi-file Story, I want to pass `--scenario-only` t
 6. **unflagged-split-file-enforces-strict-default** Running a single companion file without `--scenario-only` on either `pdd test` or `pdd lint --remote` when criteria or sibling files are omitted preserves exit code 5, marks the Story partial, leaves caches and verification records untouched, and guides the caller to run the full Story or pass `--scenario-only`.
 7. **scenario-only-zero-omitted-never-caches-or-records** Even when a `--scenario-only` run has zero omitted criteria and all siblings ran, it never populates pass caches or qualifies for verification records.
 8. **full-sibling-control-populates-cache-and-record** A live unflagged full-sibling `pdd test` pass exits with code 0, marks the Story passed, and qualifies for pass-cache and verification-record writes, while full-sibling `--read` readbacks and `pdd lint --remote` passes exit with code 0 and mark the Story passed without populating test pass caches or verification records.
-9. **preserve-refusal-and-auth-errors** Refusals (exit code 4) and auth or runtime errors (exit code 5 with `auth_missing`) preserve their nonzero exit codes, report neither scenario nor Story as passed, and never populate pass caches or verification records.
+9. **preserve-refusal-and-auth-errors** Refusals (exit code 4), auth or runtime errors (exit code 5 with `auth_missing`), and unexpected client exit 5 errors during `--scenario-only` preserve their nonzero exit codes even with zero executed checks, report neither scenario nor Story as passed, and never populate pass caches or verification records.
 
 ## What must not change
 

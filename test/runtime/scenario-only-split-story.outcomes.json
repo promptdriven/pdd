@@ -91,10 +91,38 @@
       "checks": {
         "unflagged-split-file-enforces-strict-default": [
           ["result", "/exit_code", "=", 5],
-          ["result", "/scenario_passed", "=", false],
+          ["result", "/scenario_passed", "=", true],
           ["result", "/story_passed", "=", false],
           ["result", "/partial_story", "=", true],
           ["result", "/summary", "=", "Incomplete Story (unselected sibling scenarios not run); run the full Story or pass --scenario-only."],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "unflagged-test-strict-exit-5-zero-checks",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": false,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 5,
+        "client_error_code": "criteria-not-checked"
+      },
+      "checks": {
+        "unflagged-split-file-enforces-strict-default": [
+          ["result", "/exit_code", "=", 5],
+          ["result", "/scenario_passed", "=", false],
+          ["result", "/story_passed", "=", false],
+          ["result", "/partial_story", "=", true],
+          ["result", "/summary", "=", "Incomplete Story (omitted: return-blue); run the full Story or pass --scenario-only."],
+          ["result", "/guidance", "=", "Run the full Story or pass --scenario-only to run this file alone."],
           ["result", "/populate_pass_cache", "=", false],
           ["result", "/eligible_for_verification_record", "=", false]
         ]
@@ -157,8 +185,8 @@
         "readback": false,
         "all_siblings_run": false,
         "omitted_criteria": ["return-blue"],
-        "scenario_checks_total": 1,
-        "scenario_checks_passed": 1,
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
         "scenario_checks_failed": 0,
         "client_exit_code": 4
       },
@@ -167,6 +195,7 @@
           ["result", "/exit_code", "=", 4],
           ["result", "/scenario_passed", "=", false],
           ["result", "/story_passed", "=", false],
+          ["result", "/summary", "=", "Check did not complete."],
           ["result", "/populate_pass_cache", "=", false],
           ["result", "/eligible_for_verification_record", "=", false]
         ]
@@ -181,8 +210,8 @@
         "readback": false,
         "all_siblings_run": false,
         "omitted_criteria": ["return-blue"],
-        "scenario_checks_total": 1,
-        "scenario_checks_passed": 1,
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
         "scenario_checks_failed": 0,
         "client_exit_code": 5,
         "client_error_code": "auth_missing"
@@ -192,6 +221,34 @@
           ["result", "/exit_code", "=", 5],
           ["result", "/scenario_passed", "=", false],
           ["result", "/story_passed", "=", false],
+          ["result", "/summary", "=", "Check did not complete."],
+          ["result", "/guidance", "=", null],
+          ["result", "/populate_pass_cache", "=", false],
+          ["result", "/eligible_for_verification_record", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "scenario-only-unexpected-exit-5-preserves-error",
+      "op": "reconcile_split_story_outcome",
+      "input": {
+        "command": "test",
+        "scenario_only": true,
+        "readback": false,
+        "all_siblings_run": false,
+        "omitted_criteria": ["return-blue"],
+        "scenario_checks_total": 0,
+        "scenario_checks_passed": 0,
+        "scenario_checks_failed": 0,
+        "client_exit_code": 5,
+        "client_error_code": "criteria-not-checked"
+      },
+      "checks": {
+        "preserve-refusal-and-auth-errors": [
+          ["result", "/exit_code", "=", 5],
+          ["result", "/scenario_passed", "=", false],
+          ["result", "/story_passed", "=", false],
+          ["result", "/summary", "=", "Check did not complete."],
           ["result", "/guidance", "=", null],
           ["result", "/populate_pass_cache", "=", false],
           ["result", "/eligible_for_verification_record", "=", false]
@@ -216,7 +273,7 @@
         "scenario-only-zero-omitted-never-caches-or-records": [
           ["result", "/exit_code", "=", 0],
           ["result", "/scenario_passed", "=", true],
-          ["result", "/story_passed", "=", false],
+          ["result", "/story_passed", "=", true],
           ["result", "/partial_story", "=", false],
           ["result", "/populate_pass_cache", "=", false],
           ["result", "/eligible_for_verification_record", "=", false]
