@@ -1,0 +1,270 @@
+{
+  "entry_path": "prompts/cli/ui-screen-connectivity.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/phone/inbox.prompt.md"},
+          "result": {
+            "content": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Start Work](start-work.prompt.md) or [Settings](settings.prompt.md).\n",
+            "text": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Start Work](start-work.prompt.md) or [Settings](settings.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/start-work.prompt.md"},
+          "result": {
+            "content": "# Start Work\n\n## Appearance\n\n![Start Work](views/start-work.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md) or [Settings](settings.prompt.md).\n",
+            "text": "# Start Work\n\n## Appearance\n\n![Start Work](views/start-work.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md) or [Settings](settings.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/settings.prompt.md"},
+          "result": {
+            "content": "# Settings\n\n## Appearance\n\n![Settings](views/settings.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md) or [Start Work](start-work.prompt.md).\n",
+            "text": "# Settings\n\n## Appearance\n\n![Settings](views/settings.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md) or [Start Work](start-work.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/detached/inbox.prompt.md"},
+          "result": {
+            "content": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Start Work](start-work.prompt.md).\n",
+            "text": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Start Work](start-work.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/detached/start-work.prompt.md"},
+          "result": {
+            "content": "# Start Work\n\n## Appearance\n\n![Start Work](views/start-work.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md).\n",
+            "text": "# Start Work\n\n## Appearance\n\n![Start Work](views/start-work.ui.svg)\n\n## Navigation\n\nTap [Inbox](inbox.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/flow/inbox.prompt.md"},
+          "result": {
+            "content": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Session](../session.prompt.md).\n",
+            "text": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Session](../session.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/session.prompt.md"},
+          "result": {
+            "content": "# Session\n\n## Appearance\n\n![Session](views/session.ui.svg)\n\n## Dependencies\n\n- [Design](../../product/design.md)\n",
+            "text": "# Session\n\n## Appearance\n\n![Session](views/session.ui.svg)\n\n## Dependencies\n\n- [Design](../../product/design.md)\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/exit/inbox.prompt.md"},
+          "result": {
+            "content": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Goodbye](../goodbye.prompt.md).\n",
+            "text": "# Inbox\n\n## Appearance\n\n![Inbox](views/inbox.ui.svg)\n\n## Navigation\n\nTap [Goodbye](../goodbye.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/phone/goodbye.prompt.md"},
+          "result": {
+            "content": "# Goodbye\n\n## Appearance\n\n![Goodbye](views/goodbye.ui.svg)\n\n<!-- pdd:terminal-screen -->\n\nSession ended.\n",
+            "text": "# Goodbye\n\n## Appearance\n\n![Goodbye](views/goodbye.ui.svg)\n\n<!-- pdd:terminal-screen -->\n\nSession ended.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/counter.prompt.md"},
+          "result": {
+            "content": "# Counter\n\n## Appearance\n\n![Counter](views/counter.ui.svg)\n\nCounts clicks.\n",
+            "text": "# Counter\n\n## Appearance\n\n![Counter](views/counter.ui.svg)\n\nCounts clicks.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/billing.prompt.md"},
+          "result": {
+            "content": "# Billing\n\nComputes invoice totals in cents.\n\n## Dependencies\n\nNone.\n",
+            "text": "# Billing\n\nComputes invoice totals in cents.\n\n## Dependencies\n\nNone.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/app/welcome.prompt.md"},
+          "result": {
+            "content": "# Welcome\n\n## Appearance\n\n![Welcome](views/welcome.ui.svg)\n\n<!-- pdd:terminal-screen -->\n\nWelcome screen.\n",
+            "text": "# Welcome\n\n## Appearance\n\n![Welcome](views/welcome.ui.svg)\n\n<!-- pdd:terminal-screen -->\n\nWelcome screen.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/app/home.prompt.md"},
+          "result": {
+            "content": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\n## Navigation\n\nTap [Welcome](welcome.prompt.md).\n",
+            "text": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\n## Navigation\n\nTap [Welcome](welcome.prompt.md).\n"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "connected-tabs",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/phone/inbox.prompt.md",
+          "prompts/phone/start-work.prompt.md",
+          "prompts/phone/settings.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/phone/inbox.prompt.md",
+          "prompts/phone/start-work.prompt.md",
+          "prompts/phone/settings.prompt.md"
+        ]
+      },
+      "checks": {
+        "connected-tabs-pass": [
+          ["result", "/findings", "=", []],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts/phone"],
+          ["result", "/surfaces/0/entry_paths", "=", ["prompts/phone/inbox.prompt.md"]],
+          ["result", "/surfaces/0/screen_count", "=", 3],
+          ["result", "/surfaces/0/reachable_count", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "unreachable-screen",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/phone/detached/inbox.prompt.md",
+          "prompts/phone/detached/start-work.prompt.md",
+          "prompts/phone/settings.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/phone/detached/inbox.prompt.md",
+          "prompts/phone/detached/start-work.prompt.md",
+          "prompts/phone/settings.prompt.md"
+        ]
+      },
+      "checks": {
+        "unreachable-screen-warns": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-unreachable-screen"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/category", "=", "svg layout"],
+          ["result", "/findings/0/path", "=", "prompts/phone/settings.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/screen_count", "=", 3],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "dead-end-screen",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "product/design.md",
+          "prompts/phone/flow/inbox.prompt.md",
+          "prompts/phone/session.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/phone/flow/inbox.prompt.md",
+          "prompts/phone/session.prompt.md"
+        ]
+      },
+      "checks": {
+        "dead-end-screen-warns": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-dead-end-screen"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/category", "=", "svg layout"],
+          ["result", "/findings/0/path", "=", "prompts/phone/session.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/screen_count", "=", 2],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "terminal-screen",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/phone/exit/inbox.prompt.md",
+          "prompts/phone/goodbye.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/phone/exit/inbox.prompt.md",
+          "prompts/phone/goodbye.prompt.md"
+        ]
+      },
+      "checks": {
+        "terminal-screen-exempt": [
+          ["result", "/findings", "=", []],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/screen_count", "=", 2],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "single-screen-and-non-ui",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/counter.prompt.md",
+          "prompts/billing.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/counter.prompt.md",
+          "prompts/billing.prompt.md"
+        ]
+      },
+      "checks": {
+        "single-screen-and-non-ui-pass": [
+          ["result", "/findings", "=", []],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts"],
+          ["result", "/surfaces/0/entry_paths", "=", ["prompts/counter.prompt.md"]],
+          ["result", "/surfaces/0/screen_count", "=", 1],
+          ["result", "/surfaces/0/reachable_count", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "explicit-entry",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/app/welcome.prompt.md",
+          "prompts/app/home.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/app/welcome.prompt.md",
+          "prompts/app/home.prompt.md"
+        ],
+        "entry_paths": [
+          "prompts/app/welcome.prompt.md"
+        ]
+      },
+      "checks": {
+        "explicit-entry-overrides-default": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-unreachable-screen"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/category", "=", "svg layout"],
+          ["result", "/findings/0/path", "=", "prompts/app/home.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts/app"],
+          ["result", "/surfaces/0/entry_paths", "=", ["prompts/app/welcome.prompt.md"]],
+          ["result", "/surfaces/0/screen_count", "=", 2],
+          ["result", "/surfaces/0/reachable_count", "=", 1]
+        ]
+      }
+    }
+  ]
+}
