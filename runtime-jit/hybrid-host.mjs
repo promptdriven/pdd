@@ -1,0 +1,601 @@
+// Prompt: prompts/cli/hybrid-host.prompt.md
+
+// Hybrid scenario execution for Prompt-JIT (#4138). A migrated prompt can call other prompts and the
+// code that has not moved yet in one test. This module gives the host side of that:
+// - resolveHybrid: per migrated operation, its declared dependencies, called interfaces and resource
+//   bindings, from a migration plan and the person's approved resource settings.
+// - createCodeExecutor: runs a declared code dependency in an offline child Node process, after its
+//   pinned files, build inputs and resources match. Declared adapter modules (such as `src/db.js`)
+//   are swapped for a stub that sends each call to a resource the host owns.
+// - createHybridDispatcher: routes each nested call to local JIT or pinned code and records the route.
+// The Runtime Client still chooses eligible routes and owns the validation decision.
+
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { fault, parseJson, stringifyJson } from './module-host.mjs';
+import { PLAN_SCHEMA, targetPrompt } from './migration-batch.mjs';
+
+export const HYBRID_SCHEMA = 'pdd.hybrid-bindings.v1';
+export const DEFAULT_LIMITS = Object.freeze({ timeMs: 5_000, outputBytes: 256 * 1024, maxDepth: 8, effects: 256 });
+const KINDS = new Set(['simulation', 'sqlite', 'remote']);
+const ADAPTER_OPS = new Set(['query', 'all', 'get', 'run']);
+
+const plainObject = value => value !== null && typeof value === 'object' &&
+  [null, Object.prototype].includes(Object.getPrototypeOf(value));
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const byString = (a, b) => (a > b) - (a < b);
+const jsonValue = (value, depth = 0) => depth <= 64 && (value === null || typeof value === 'string' ||
+  typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
+  (Array.isArray(value) ? value.every(item => jsonValue(item, depth + 1))
+    : plainObject(value) && Object.values(value).every(item => jsonValue(item, depth + 1))));
+
+function diag(code, message, extra = {}) {
+  return { code, severity: 'error', message, ...extra };
+}
+
+function readBytes(root, path) {
+  try {
+    const full = isAbsolute(path) ? path : join(root, path);
+    if (!lstatSync(full).isFile()) return null;
+    return readFileSync(full);
+  } catch {
+    return null;
+  }
+}
+
+/** The isolation this Node can enforce for pinned code, or null when it cannot. */
+export function isolationLevel(flags = process.allowedNodeEnvironmentFlags) {
+  if (!flags.has('--permission')) return null;
+  return flags.has('--allow-net') ? 'permission+net' : 'permission+guard';
+}
+
+// ---------------------------------------------------------------------------
+// Resources: the person's approved settings stay in the host. Only opaque IDs, digests and
+// capability metadata leave it.
+// ---------------------------------------------------------------------------
+
+function resourceDigest(root, name, config) {
+  const parts = { name, kind: config.kind, adapter: config.adapter, grants: [...(config.grants ?? ['read'])].sort() };
+  if (config.kind === 'simulation') parts.seed = config.seed ?? null;
+  if (config.kind === 'sqlite') {
+    const bytes = readBytes(root, config.database ?? '');
+    parts.database = bytes ? sha256(bytes) : null;
+  }
+  if (config.kind === 'remote') parts.remote = sha256(String(config.url ?? ''));
+  return sha256(stringifyJson(parts));
+}
+
+function publicResource(root, name, config) {
+  const digest = resourceDigest(root, name, config);
+  return {
+    binding_id: 'bind:' + sha256(name + '\n' + digest).slice(0, 16), resource: name,
+    mode: config.kind === 'sqlite' ? 'local' : config.kind, grants: [...(config.grants ?? ['read'])].sort(), digest,
+  };
+}
+
+// Problems with one resource setting, before any code runs. Live access is not offered here.
+function resourceProblem(root, name, config) {
+  if (!plainObject(config) || !KINDS.has(config.kind) || typeof config.adapter !== 'string') {
+    return diag('resource-invalid', `Resource ${name} needs a kind (simulation, sqlite or remote) and an adapter module.`, { resource: name });
+  }
+  if (config.kind === 'remote') {
+    return diag('remote-binding-offline', `Resource ${name} is a remote database. Offline runs refuse it. A live run is separate and not supported here.`, { resource: name });
+  }
+  if (config.kind === 'sqlite' && !readBytes(root, config.database ?? '')) {
+    return diag('resource-unavailable', `Resource ${name} names a local SQLite file that is not there. PDD does not swap in a simulation.`, { resource: name });
+  }
+  if (config.kind === 'simulation' && !plainObject(config.seed?.tables) && typeof config.seed?.sql !== 'string') {
+    return diag('resource-unavailable', `Resource ${name} is a simulation with no declared seed tables or SQL.`, { resource: name });
+  }
+  return null;
+}
+
+// One fresh database per scenario: a seeded in-memory simulation, or the local file inside a
+// transaction that is rolled back when the scenario closes.
+async function openResource(root, config) {
+  const { DatabaseSync } = await import('node:sqlite');
+  if (config.kind === 'sqlite') {
+    const db = new DatabaseSync(isAbsolute(config.database) ? config.database : join(root, config.database));
+    db.exec('BEGIN');
+    return { db, close() { try { db.exec('ROLLBACK'); } finally { db.close(); } } };
+  }
+  const db = new DatabaseSync(':memory:');
+  if (typeof config.seed.sql === 'string') db.exec(config.seed.sql);
+  for (const [table, spec] of Object.entries(config.seed.tables ?? {}).sort(([a], [b]) => byString(a, b))) {
+    const columns = spec.columns.map(column => '"' + String(column).replaceAll('"', '""') + '"');
+    db.exec(`CREATE TABLE "${table.replaceAll('"', '""')}" (${columns.join(', ')})`);
+    const insert = db.prepare(`INSERT INTO "${table.replaceAll('"', '""')}" VALUES (${columns.map(() => '?').join(', ')})`);
+    for (const row of spec.rows ?? []) insert.run(...row);
+  }
+  return { db, close() { db.close(); } };
+}
+
+// ---------------------------------------------------------------------------
+// resolveHybrid
+// ---------------------------------------------------------------------------
+
+/**
+ * The hybrid bindings for one batch of a migration plan: for each migrated operation, the calls it
+ * may make (staged peers and active prompts as `prompt`, the rest as pinned `code`), their
+ * interfaces and the resources they reach. A route that cannot run blocks only its consumers.
+ */
+export function resolveHybrid({ root, plan, batch: batchId, resources = {} }) {
+  const diagnostics = [];
+  if (!plainObject(plan) || plan.schema_version !== PLAN_SCHEMA) {
+    return { schema: HYBRID_SCHEMA, ok: false, operations: [], routes: {}, resources: [], diagnostics: [diag('plan-invalid', 'The plan is not a pdd.migration-plan.v1 record.')] };
+  }
+  const batch = (plan.batches ?? []).find(item => item.id === batchId);
+  if (!batch) {
+    return { schema: HYBRID_SCHEMA, ok: false, plan_id: plan.plan_id, operations: [], routes: {}, resources: [], diagnostics: [diag('unknown-batch', `${batchId} is not a batch of this plan.`)] };
+  }
+  const modules = new Map((plan.modules ?? []).map(module => [module.id, module]));
+  const promptPath = id => modules.get(id)?.owner_prompt ?? targetPrompt(id);
+
+  // Resources: public metadata, adapters by file, and per-resource problems.
+  const publicByName = {};
+  const adapterOf = new Map();
+  const resourceProblems = new Map();
+  for (const [name, config] of Object.entries(resources).sort(([a], [b]) => byString(a, b))) {
+    const problem = resourceProblem(root, name, config);
+    if (problem) {
+      diagnostics.push(problem);
+      resourceProblems.set(name, problem.code);
+    }
+    if (plainObject(config) && typeof config.adapter === 'string') {
+      if (adapterOf.has(config.adapter)) {
+        diagnostics.push(diag('resource-invalid', `Two resources use the adapter ${config.adapter}.`, { resource: name }));
+        resourceProblems.set(name, 'resource-invalid');
+      }
+      adapterOf.set(config.adapter, name);
+      if (KINDS.has(config.kind)) publicByName[name] = publicResource(root, name, config);
+    }
+  }
+
+  // Code routes: one per (module, name) the batch calls as code.
+  const routes = {};
+  for (const ref of batch.contract_refs ?? []) {
+    if (ref.route !== 'code') continue;
+    const module = modules.get(ref.module);
+    const pins = ref.pins?.length ? ref.pins : module?.files ?? [];
+    const adapters = Object.fromEntries(pins.filter(pin => adapterOf.has(pin.path)).map(pin => [pin.path, adapterOf.get(pin.path)]));
+    const used = [...new Set(Object.values(adapters))].sort();
+    const blocked = [];
+    for (const name of used) if (resourceProblems.has(name)) blocked.push(resourceProblems.get(name));
+    // Outside effects need a declared adapter. Pinned code never reaches them on its own.
+    if ((ref.effects ?? []).length && !used.length) {
+      blocked.push('undeclared-effect');
+      diagnostics.push(diag('undeclared-effect', `${ref.module} reaches ${ref.effects.join(', ')} with no declared adapter, so it cannot run offline. Its consumers are blocked.`, { module: ref.module }));
+    }
+    const evidence_key = sha256(stringifyJson({
+      pins: pins.map(pin => [pin.path, pin.sha256]), build: (plan.build_inputs ?? []).map(input => [input.path, input.sha256]),
+      resources: used.map(name => publicByName[name]?.digest ?? null),
+    }));
+    for (const name of ref.names) {
+      const exported = module?.exports?.find(item => item.name === name);
+      routes[`${ref.module}#${name}`] = {
+        route: 'code', module: ref.module, operation: name, file: module?.files?.[0]?.path ?? ref.module,
+        params: paramNames(exported?.signature), domain_errors: [...(module?.domain_errors ?? [])].sort(),
+        contract_digest: ref.contract_digest, pins, adapters, resources: used, evidence_key,
+        ...(blocked.length ? { blocked: [...new Set(blocked)].sort() } : {}),
+      };
+    }
+  }
+
+  // Migrated operations: their calls, from the plan's import edges.
+  const members = new Set(batch.modules);
+  const operations = [];
+  for (const id of batch.modules) {
+    const module = modules.get(id);
+    const path = promptPath(id);
+    const dependencies = {};
+    const called_interfaces = {};
+    const bindings = {};
+    const declared_resources = {};
+    const blocked = new Set();
+    const keys = [];
+    for (const edge of (plan.edges ?? []).filter(item => item.from === id && item.required)) {
+      for (const name of edge.names ?? []) {
+        if (members.has(edge.to)) {
+          const peer = modules.get(edge.to);
+          dependencies[`${promptPath(edge.to)}#${name}`] = { route: 'prompt', module: edge.to, operation: name, candidate: true, contract_digest: peer?.contract_digest };
+        } else {
+          const ref = (batch.contract_refs ?? []).find(item => item.module === edge.to);
+          if (!ref) continue;
+          if (ref.route === 'prompt') {
+            dependencies[`${promptPath(edge.to)}#${name}`] = { route: 'prompt', module: edge.to, operation: name, contract_digest: ref.contract_digest };
+          } else {
+            const route = routes[`${edge.to}#${name}`];
+            dependencies[`${edge.to}#${name}`] = { route: 'code', module: edge.to, operation: name, contract_digest: ref.contract_digest, evidence_key: route.evidence_key };
+            keys.push(route.evidence_key);
+            for (const code of route.blocked ?? []) blocked.add(code);
+            for (const resource of route.resources) {
+              const meta = publicByName[resource];
+              if (!meta) continue;
+              bindings[resource] = { id: meta.binding_id };
+              declared_resources[resource] = meta;
+            }
+          }
+        }
+      }
+    }
+    for (const [key, dep] of Object.entries(dependencies)) {
+      const target = modules.get(dep.module);
+      const exported = target?.exports?.find(item => item.name === dep.operation);
+      called_interfaces[key] = {
+        route: dep.route, params: paramNames(exported?.signature) ?? [], domain_errors: [...(target?.domain_errors ?? [])].sort(),
+        contract_digest: dep.contract_digest,
+      };
+    }
+    for (const operation of module?.exports?.filter(item => item.kind === 'function').map(item => item.name) ?? []) {
+      operations.push({
+        path, operation, module: id, dependencies, called_interfaces, declared_resources, bindings,
+        evidence_key: sha256(stringifyJson([...keys].sort())),
+        ...(blocked.size ? { blocked: [...blocked].sort() } : {}),
+      });
+    }
+  }
+  return {
+    schema: HYBRID_SCHEMA, ok: !diagnostics.length, plan_id: plan.plan_id, batch: batch.id, root_candidates: operations.map(op => `${op.path}#${op.operation}`),
+    operations, routes, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
+  };
+}
+
+function paramNames(signature) {
+  if (typeof signature !== 'string') return null;
+  const names = signature.split(',').map(item => item.trim()).filter(Boolean);
+  return names.every(name => /^[A-Za-z_$][\w$]*$/.test(name)) ? names : null;
+}
+
+// ---------------------------------------------------------------------------
+// The child process that runs pinned code.
+// ---------------------------------------------------------------------------
+
+// Runs in `node --permission --allow-fs-read=<root>`: no writes, child processes, workers or
+// native addons. The guard also turns off network calls on Node versions whose permission model
+// does not cover the network yet. Each module file loaded from the workspace must match its pin.
+const CHILD = String.raw`
+'use strict';
+const { registerHooks, syncBuiltinESMExports } = require('node:module');
+const { createHash } = require('node:crypto');
+const offline = () => { const error = new Error('Network access is off for pinned code.'); error.code = 'ERR_PDD_OFFLINE'; throw error; };
+for (const name of ['net', 'tls', 'http', 'https', 'http2', 'dgram', 'dns']) {
+  const mod = require('node:' + name);
+  for (const key of ['connect', 'createConnection', 'request', 'get', 'createSocket', 'lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'reverse']) {
+    if (typeof mod[key] === 'function') mod[key] = offline;
+  }
+  if (mod.promises) for (const key of Object.keys(mod.promises)) if (typeof mod.promises[key] === 'function') mod.promises[key] = offline;
+}
+require('node:net').Socket.prototype.connect = offline;
+require('node:dgram').Socket.prototype.send = offline;
+syncBuiltinESMExports();
+for (const key of ['fetch', 'WebSocket', 'EventSource']) if (key in globalThis) globalThis[key] = offline;
+let seq = 0;
+const pending = new Map();
+const effect = (resource, op, args) => new Promise((resolve, reject) => {
+  const id = ++seq;
+  pending.set(id, { resolve, reject });
+  process.send({ effect: { id, resource, op, args } });
+});
+const jsonValue = (value, depth = 0) => depth <= 64 && (value === null || typeof value === 'string' ||
+  typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
+  (Array.isArray(value) ? value.every(item => jsonValue(item, depth + 1))
+    : value !== null && typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value)) &&
+      Object.values(value).every(item => jsonValue(item, depth + 1))));
+const done = outcome => { process.send({ done: outcome }); setImmediate(() => process.exit(0)); };
+process.on('message', async message => {
+  if (message.reply) {
+    const entry = pending.get(message.reply.id);
+    pending.delete(message.reply.id);
+    if (!entry) return;
+    if (message.reply.ok) entry.resolve(message.reply.value);
+    else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
+    return;
+  }
+  const { url, name, args, adapters, pins, root, domain } = message.start;
+  Object.defineProperty(globalThis, '__pddEffect', { value: effect });
+  registerHooks({
+    resolve(specifier, context, next) {
+      const found = next(specifier, context);
+      if (Object.hasOwn(adapters, found.url)) return { url: 'pdd-adapter:' + encodeURIComponent(found.url), shortCircuit: true };
+      return found;
+    },
+    load(target, context, next) {
+      if (target.startsWith('pdd-adapter:')) {
+        const adapter = adapters[decodeURIComponent(target.slice('pdd-adapter:'.length))];
+        const source = adapter.names.map(item => 'export const ' + item + ' = (...args) => globalThis.__pddEffect(' +
+          JSON.stringify(adapter.resource) + ', ' + JSON.stringify(item) + ', args);').join('\n');
+        return { format: 'module', source, shortCircuit: true };
+      }
+      const loaded = next(target, context);
+      if (target.startsWith('file:') && !target.includes('/node_modules/')) {
+        const bytes = typeof loaded.source === 'string' ? Buffer.from(loaded.source) : Buffer.from(loaded.source ?? []);
+        if (!Object.hasOwn(pins, target) || pins[target] !== createHash('sha256').update(bytes).digest('hex')) {
+          const error = new Error('unpinned');
+          error.code = 'ERR_PDD_UNPINNED';
+          error.url = target;
+          throw error;
+        }
+      }
+      return loaded;
+    },
+  });
+  let mod;
+  try { mod = await import(url); }
+  catch (error) {
+    if (error?.code === 'ERR_PDD_UNPINNED') return done({ status: 'refused', error: { code: 'source-changed', reason: 'A file it loads does not match the plan.' } });
+    return done({ status: 'unavailable', error: { code: 'load-failed', reason: 'The module did not load.' } });
+  }
+  if (typeof mod[name] !== 'function') return done({ status: 'refused', error: { code: 'export-missing', reason: 'The module does not export this function.' } });
+  try {
+    let result = await mod[name](...args);
+    if (result === undefined) result = null;
+    if (!jsonValue(result)) return done({ status: 'unknown', error: { code: 'result-invalid', reason: 'The result is not a JSON value.' } });
+    return done({ status: 'returned', result });
+  } catch (error) {
+    const code = typeof error?.code === 'string' && domain.includes(error.code) ? error.code
+      : typeof error?.message === 'string' && domain.includes(error.message) ? error.message : null;
+    if (code) return done({ status: 'domain-error', error: { code } });
+    if (error?.code === 'ERR_PDD_OFFLINE' || error?.code === 'ERR_ACCESS_DENIED') {
+      return done({ status: 'refused', error: { code: 'isolation-refused', reason: 'The code tried to reach the network, files or processes.' } });
+    }
+    if (error?.code === 'ERR_PDD_EFFECT') return done({ status: 'refused', error: { code: error.effectCode ?? 'effect-refused', reason: 'A resource call was refused.' } });
+    return done({ status: 'unavailable', error: { code: 'code-error', reason: 'The code threw ' + (typeof error?.name === 'string' ? error.name : 'a value') + ' that is not a domain error.' } });
+  }
+});
+`;
+
+// ---------------------------------------------------------------------------
+// createCodeExecutor
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs declared code routes from `resolveHybrid`. `openScenario()` gives fresh resources for one
+ * scenario; its `call()` never retries and never switches routes.
+ */
+export function createCodeExecutor({ root, hybrid, resources = {}, limits: given = {}, onSpawn } = {}) {
+  const limits = { ...DEFAULT_LIMITS, ...given };
+  // Node resolves modules by their real path, so pins and adapters are keyed by it too.
+  const rootDir = realpathSync(resolve(root));
+  const rootUrl = pathToFileURL(rootDir + '/').href;
+  const isolation = isolationLevel();
+
+  function check(route) {
+    if (!isolation) return fault('refused', 'isolation-unavailable', 'This Node cannot run code with the permission model, so the code route is off.');
+    for (const pin of route.pins) {
+      const bytes = readBytes(rootDir, pin.path);
+      if (!bytes || sha256(bytes) !== pin.sha256) return fault('refused', 'source-changed', `${pin.path} does not match the plan.`);
+    }
+    for (const input of hybrid.build_inputs ?? []) {
+      const bytes = readBytes(rootDir, input.path);
+      if (!bytes || sha256(bytes) !== input.sha256) return fault('refused', 'source-changed', `${input.path} does not match the plan.`);
+    }
+    for (const name of route.resources) {
+      const meta = hybrid.resources.find(item => item.resource === name);
+      if (!meta || !resources[name] || resourceDigest(rootDir, name, resources[name]) !== meta.digest) {
+        return fault('refused', 'resource-changed', `Resource ${name} does not match the approved binding.`);
+      }
+    }
+    return null;
+  }
+
+  async function openScenario() {
+    const open = new Map();
+    const receipts = [];
+    const scenario = {
+      receipts,
+      async call({ path, operation, input, call_id, depth = 0, signal }) {
+        const route = hybrid.routes[`${path}#${operation}`];
+        const evidence = { route: 'code', path, operation, call_id, depth, isolation };
+        const finish = outcome => ({ outcome, evidence: { ...evidence, ...(route ? { evidence_key: route.evidence_key } : {}), status: outcome.status } });
+        if (!route) return finish(fault('refused', 'undeclared-call', `${path}#${operation} is not a declared code route.`));
+        if (route.blocked) return finish(fault('refused', route.blocked[0], `${path}#${operation} is blocked: ${route.blocked.join(', ')}.`));
+        if (depth > limits.maxDepth) return finish(fault('refused', 'depth-limit', 'The call is nested too deeply.'));
+        if (!route.params) return finish(fault('refused', 'input-invalid', 'Its parameters are not plain names, so the input cannot be mapped.'));
+        if (!plainObject(input) || !jsonValue(input) || !Object.keys(input).every(key => route.params.includes(key))) {
+          return finish(fault('refused', 'input-invalid', 'The input is not a JSON object whose keys are the parameter names.'));
+        }
+        const problem = check(route);
+        if (problem) return finish(problem);
+        for (const name of route.resources) if (!open.has(name)) open.set(name, await openResource(rootDir, resources[name]));
+        const adapters = {};
+        for (const [file, resource] of Object.entries(route.adapters)) {
+          adapters[pathToFileURL(join(rootDir, file)).href] = { resource, names: adapterExports(rootDir, file) };
+        }
+        const pins = Object.fromEntries(route.pins.map(pin => [pathToFileURL(join(rootDir, pin.path)).href, pin.sha256]));
+        const run = await runChild({
+          start: {
+            url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args: route.params.map(name => input[name]),
+            adapters, pins, root: rootUrl, domain: route.domain_errors,
+          },
+        }, { route, open, receipts, call_id, signal });
+        return finish(run);
+      },
+      close() {
+        for (const handle of open.values()) handle.close();
+        open.clear();
+      },
+    };
+    return scenario;
+  }
+
+  function runChild(message, { route, open, receipts, call_id, signal }) {
+    return new Promise(resolvePromise => {
+      let settled = false;
+      let wrote = false;
+      let effects = 0;
+      const flags = ['--permission', '--allow-fs-read=' + rootDir];
+      if (route.file.endsWith('.ts') && !process.features?.typescript) flags.push('--experimental-strip-types');
+      const child = spawn(process.execPath, [...flags, '-e', CHILD], {
+        cwd: rootDir, env: {}, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'json',
+      });
+      onSpawn?.({ path: route.module, operation: message.start.name });
+      let size = 0;
+      const finish = outcome => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+        resolvePromise(outcome);
+      };
+      // An unknown end after a write is never retried: the write may have happened.
+      const uncertain = code => wrote
+        ? { ...fault('unknown', 'uncertain-effect', 'It stopped after a write, so the write may have happened. It is not retried.'), retry: false, cause: code }
+        : { ...fault('unknown', code, 'The code did not finish.'), retry: false };
+      const timer = setTimeout(() => finish(uncertain('timeout')), limits.timeMs);
+      const onAbort = () => finish(wrote ? uncertain('cancelled') : fault('cancelled', 'cancelled', 'The run was cancelled.'));
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.stderr.on('data', () => {});
+      child.on('error', () => finish(fault('unavailable', 'executor-failed', 'The code process could not start.')));
+      child.on('close', () => finish(uncertain('executor-exited')));
+      child.on('message', reply => {
+        size += Buffer.byteLength(stringifyJson(reply));
+        if (size > limits.outputBytes) return finish(uncertain('output-limit'));
+        if (plainObject(reply?.done)) return finish(reply.done);
+        if (!plainObject(reply?.effect)) return finish(fault('unknown', 'executor-reply-malformed', 'The code process wrote a malformed message.'));
+        const { id, resource, op, args } = reply.effect;
+        const answer = (value, error) => { if (!settled) child.send({ reply: error ? { id, ok: false, code: 'ERR_PDD_EFFECT', message: error } : { id, ok: true, value } }); };
+        effects += 1;
+        if (effects > limits.effects) return answer(null, 'effect-limit');
+        if (!route.resources.includes(resource) || !ADAPTER_OPS.has(op) || !Array.isArray(args) || typeof args[0] !== 'string') {
+          receipts.push({ call_id, resource, op, ok: false, code: 'undeclared-effect' });
+          return answer(null, 'undeclared-effect');
+        }
+        const config = resources[resource];
+        const meta = hybrid.resources.find(item => item.resource === resource);
+        const [sql, params = []] = args;
+        const write = !/^\s*(?:select|with)\b/i.test(sql);
+        const receipt = { call_id, binding_id: meta.binding_id, op, access: write ? 'write' : 'read', statement: sha256(sql).slice(0, 16) };
+        if (write && !(config.grants ?? ['read']).includes('write')) {
+          receipts.push({ ...receipt, ok: false, code: 'grant-denied' });
+          return answer(null, 'grant-denied');
+        }
+        try {
+          const statement = open.get(resource).db.prepare(sql);
+          const list = Array.isArray(params) ? params : [params];
+          if (write) {
+            const info = statement.run(...list);
+            wrote = true;
+            receipts.push({ ...receipt, ok: true, changes: Number(info.changes) });
+            return answer({ changes: Number(info.changes) });
+          }
+          const rows = op === 'get' ? [statement.get(...list)].filter(Boolean) : statement.all(...list);
+          receipts.push({ ...receipt, ok: true, rows: rows.length });
+          return answer(op === 'get' ? rows[0] ?? null : rows.map(row => ({ ...row })));
+        } catch {
+          receipts.push({ ...receipt, ok: false, code: 'statement-failed' });
+          return answer(null, 'statement-failed');
+        }
+      });
+      child.send(message);
+    });
+  }
+
+  return { isolation, openScenario, check: key => (hybrid.routes[key] ? check(hybrid.routes[key]) : fault('refused', 'undeclared-call', `${key} is not a declared code route.`)) };
+}
+
+// The names an adapter module exports. Each becomes a stub; the host answers only query, all, get and run.
+function adapterExports(root, file) {
+  const text = readBytes(root, file)?.toString('utf8') ?? '';
+  const names = [...text.matchAll(/export\s+(?:async\s+)?(?:function\s*\*?\s*|const\s+|let\s+)([A-Za-z_$][\w$]*)/g)].map(match => match[1]);
+  return [...new Set(names)].sort();
+}
+
+// ---------------------------------------------------------------------------
+// createHybridDispatcher
+// ---------------------------------------------------------------------------
+
+/**
+ * Routes calls in one scenario. The root must be a migrated candidate and runs as a prompt only: an
+ * unavailable candidate never falls back to the original code. Nested calls must be declared by
+ * their caller. `prompts.run({ path, operation, input, capabilities, signal })` runs a local JIT
+ * artifact; the dispatcher gives it `invokePrompt` and `invokeEffect` for its own calls.
+ */
+export function createHybridDispatcher({ hybrid, scenario, prompts, limits: given = {} }) {
+  const limits = { ...DEFAULT_LIMITS, ...given };
+  const candidates = new Map(hybrid.operations.map(op => [`${op.path}#${op.operation}`, op]));
+  const log = [];
+  let next = 0;
+
+  async function runPrompt(key, path, operation, input, depth, parent, signal, candidate) {
+    const call_id = 'call-' + (++next);
+    const entry = { call_id, parent, depth, path, operation, route: 'local-jit', ...(candidate ? { candidate: true } : {}) };
+    log.push(entry);
+    const op = candidates.get(key);
+    if (op?.blocked) return done(entry, fault('refused', op.blocked[0], `${key} is blocked: ${op.blocked.join(', ')}.`));
+    if (!prompts?.has(path, operation)) {
+      return done(entry, fault(candidate ? 'refused' : 'unavailable', candidate ? 'candidate-unavailable' : 'prompt-unavailable',
+        `${key} has no local artifact. ${candidate ? 'A migrated candidate never falls back to its original code.' : ''}`.trim()));
+    }
+    const declared = op?.dependencies ?? {};
+    entry.grants = Object.values(op?.declared_resources ?? {}).map(item => ({ resource: item.resource, grants: item.grants }));
+    const capabilities = {
+      invokePrompt: (childPath, childOperation, args) => invoke(childPath, childOperation, args, { declared, depth: depth + 1, parent: call_id, signal }),
+      invokeEffect: async () => fault('refused', 'undeclared-effect', 'Prompt operations reach resources only through declared code routes here.'),
+    };
+    const outcome = await prompts.run({ path, operation, input, capabilities, signal });
+    return done(entry, outcome);
+  }
+
+  function done(entry, outcome) {
+    entry.status = outcome.status;
+    if (outcome.error?.code) entry.code = outcome.error.code;
+    return outcome;
+  }
+
+  async function invoke(path, operation, input, { declared, depth, parent, signal }) {
+    const key = `${path}#${operation}`;
+    if (depth > limits.maxDepth) return logged(path, operation, depth, parent, fault('refused', 'depth-limit', 'The call is nested too deeply.'));
+    const dep = declared[key];
+    if (!dep) return logged(path, operation, depth, parent, fault('refused', 'undeclared-call', `${key} is not a declared dependency of its caller.`));
+    if (dep.route === 'prompt') return runPrompt(key, path, operation, input, depth, parent, signal, Boolean(dep.candidate));
+    // The original code of a module being migrated never answers for its own replacement.
+    if (hybrid.operations.some(op => op.module === path)) {
+      return logged(path, operation, depth, parent, fault('refused', 'self-validation', `${path} is being migrated, so its original code cannot stand in.`));
+    }
+    const { outcome, evidence } = await scenario.call({ path, operation, input, call_id: 'call-' + (++next), depth, signal });
+    const route = hybrid.routes[key];
+    log.push({ call_id: evidence.call_id, parent, depth, path, operation, route: 'code', status: outcome.status,
+      ...(outcome.error?.code ? { code: outcome.error.code } : {}), evidence_key: evidence.evidence_key, isolation: evidence.isolation,
+      grants: (route?.resources ?? []).map(name => ({ resource: name, grants: hybrid.resources.find(item => item.resource === name)?.grants ?? [] })) });
+    return outcome;
+  }
+
+  function logged(path, operation, depth, parent, outcome) {
+    log.push({ call_id: 'call-' + (++next), parent, depth, path, operation, route: 'none', status: outcome.status, code: outcome.error.code });
+    return outcome;
+  }
+
+  return {
+    log,
+    // Run one root step: a migrated candidate, as a prompt.
+    async run({ path, operation, input, signal }) {
+      const key = `${path}#${operation}`;
+      if (!candidates.has(key)) return logged(path, operation, 0, null, fault('refused', 'not-a-candidate', `${key} is not migrated in this batch.`));
+      return runPrompt(key, path, operation, input, 0, null, signal, true);
+    },
+  };
+}
+
+/** Prompts backed by local sim-ast artifacts, run with the PDD module host. */
+export function artifactPrompts({ moduleHost, artifacts, limits }) {
+  return {
+    has: (path, operation) => Object.hasOwn(artifacts, `${path}#${operation}`),
+    run: ({ path, operation, input, capabilities, signal }) => moduleHost.execute({
+      bytes: artifacts[`${path}#${operation}`], target: { path, operation }, input, capabilities, limits, signal,
+    }),
+  };
+}
+
+/** Read a hybrid resources file: `{ "<name>": { kind, adapter, grants?, seed? | database? | url? } }`. */
+export function loadResources(root, path) {
+  const bytes = readBytes(root, path);
+  if (!bytes) return {};
+  const value = parseJson(bytes.toString('utf8'));
+  return plainObject(value) ? value : {};
+}
+

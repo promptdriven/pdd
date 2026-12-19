@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.migration-plan.v1",
-  "plan_id": "plan:d9717b80a899ffa140ef4558987a296dafcb33694bf5f431ede44f656b09961b",
+  "plan_id": "plan:970d44e866b3b55f5d9e05609fde02bb2c983c1e218a01cb1bf08f716406f4ee",
   "language": "javascript",
   "limits": {
     "max_batch_files": 8,
@@ -138,7 +138,14 @@
             "quote"
           ],
           "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
-          "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+          "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e",
+          "pins": [
+            {
+              "path": "src/pricing.js",
+              "sha256": "00fc6092d7a95a0c87c8d8735a316ecd146e2c6b399e068ee1fde59450c98297",
+              "bytes": 103
+            }
+          ]
         }
       ],
       "files": 2,

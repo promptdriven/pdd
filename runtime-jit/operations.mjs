@@ -266,6 +266,9 @@ export function expandScenario(json, path, files) {
     return {
       step_id: step.step_id ?? step.id ?? 'step-' + (index + 1), entry_path: step.entry_path ?? json.entry_path, operation: step.operation ?? step.op,
       input: step.input ?? {}, checks,
+      // Validator-only outcomes for the step's nested calls and effects (#4138).
+      ...(plainObject(step.dependencies) ? { dependencies: step.dependencies } : {}),
+      ...(plainObject(step.effects) ? { effects: step.effects } : {}),
     };
   });
   return {
@@ -316,6 +319,8 @@ function stepVector({ step, first, initial }, { readFields, writes }) {
   }
   if (Object.hasOwn(vector, 'expected') === Object.hasOwn(vector, 'expected_error')) return null;
   if (writes && !Object.hasOwn(vector, 'expected_world')) return null;
+  if (plainObject(step.dependencies)) vector.dependencies = step.dependencies;
+  if (plainObject(step.effects)) vector.effects = step.effects;
   if (reads || writes) {
     vector.world = initial;
     vector.world_fields = [...new Set([...Object.keys(initial), ...readFields])];
@@ -354,8 +359,9 @@ function worldFields(items, set) {
 }
 
 // Rows for the Runtime Client's config.operations({ source_digest, sources }) port: one row for each
-// (prompt, operation) that a Story scenario step or a vector file names.
-export function discoverOperations({ sources }) {
+// (prompt, operation) that a Story scenario step or a vector file names. With `hybrid` bindings from
+// hybrid-host.mjs, a migrated operation also carries its dependencies, interfaces and resources.
+export function discoverOperations({ sources, hybrid }) {
   const files = new Map(sources.map(({ path, bytes }) => [path, Buffer.from(bytes)]));
   const vectors = vectorSets(files);
   const stories = scenarioSteps(files);
@@ -382,26 +388,46 @@ export function discoverOperations({ sources }) {
     const inputs = [...items.map(item => item.step.input), ...approved.map(vector => vector.input)];
     const objectInput = inputs.length > 0 && inputs.every(plainObject);
     const codes = Array.isArray(set?.errors) ? set.errors.filter(code => typeof code === 'string') : null;
+    const bound = hybridFor(hybrid, path, operation);
+    const baseProfile = set?.profile ?? ['value', ...(readFields.length ? ['world-read'] : []), ...(writes ? ['world-write'] : [])];
     rows.push({
-      path, operation, files: closure(path, files), called_interfaces: {}, declared_resources: {},
+      path, operation, files: closure(path, files),
+      called_interfaces: bound?.called_interfaces ?? {}, declared_resources: bound?.declared_resources ?? {},
       declaration: {
         validateInput: value => (objectInput ? plainObject(value) : true) && jsonValue(value),
         validateResult: value => jsonValue(value),
         validateError: error => plainObject(error) && typeof error.code === 'string' && error.code.length > 0 &&
           (!codes || codes.includes(error.code)) && jsonValue(error),
-        bindings: {}, dependencies: {}, readFields,
+        bindings: bound?.bindings ?? {}, dependencies: bound?.dependencies ?? {}, readFields,
         writeFields: Object.fromEntries(writeFields.map(field => [field, value => jsonValue(value)])),
         deleteFields, clock: false, randomness: false, domainErrorWrites: false,
       },
       vectors: approved,
       vector_source,
-      profile: set?.profile ?? ['value', ...(readFields.length ? ['world-read'] : []), ...(writes ? ['world-write'] : [])],
+      profile: bound ? hybridProfile(baseProfile, bound) : baseProfile,
+      ...(bound ? { evidence_key: bound.evidence_key, ...(bound.blocked ? { blocked: bound.blocked } : {}) } : {}),
     });
   }
   return rows.sort((a, b) => (a.path + '#' + a.operation > b.path + '#' + b.operation) -
     (a.path + '#' + a.operation < b.path + '#' + b.operation));
 }
 
-export function createOperationsPort() {
-  return async ({ sources }) => discoverOperations({ sources });
+function hybridFor(hybrid, path, operation) {
+  return Array.isArray(hybrid?.operations)
+    ? hybrid.operations.find(item => item.path === path && item.operation === operation) ?? null : null;
+}
+
+// Nested calls need `nested-call`; a bound resource needs the profile of its mode.
+function hybridProfile(profile, bound) {
+  const out = new Set(profile);
+  if (Object.keys(bound.dependencies ?? {}).length) out.add('nested-call');
+  for (const meta of Object.values(bound.declared_resources ?? {})) {
+    if (meta.mode === 'remote') out.add(meta.grants.includes('write') ? 'live-write' : 'live-read');
+    else out.add('simulated-resource');
+  }
+  return [...out];
+}
+
+export function createOperationsPort({ hybrid } = {}) {
+  return async ({ sources }) => discoverOperations({ sources, hybrid });
 }

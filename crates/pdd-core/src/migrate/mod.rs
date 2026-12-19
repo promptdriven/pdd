@@ -124,6 +124,13 @@ pub struct ContractRef {
     pub names: Vec<String>,
     pub contract_digest: String,
     pub implementation_digest: String,
+    /// For a `code` route: every file that runs when it is called, following required imports
+    /// until a prompt. A host checks these before it runs the code.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<PinnedFile>,
+    /// For a `code` route: outside resources reached anywhere in `pins`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -478,6 +485,32 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             implementation_digest(&md.files),
         )
     };
+    // The files and effects of a code dependency, following required imports until a prompt.
+    let code_closure = |start: &str| -> (Vec<PinnedFile>, Vec<&'static str>) {
+        let mut files: BTreeMap<String, PinnedFile> = BTreeMap::new();
+        let mut effects: BTreeSet<&'static str> = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let md = &data[id];
+            if id != start && is_prompt(id, md) {
+                continue;
+            }
+            for f in &md.files {
+                files.insert(f.path.clone(), f.clone());
+            }
+            effects.extend(md.externals.iter().filter_map(|p| js::effect_of(p)));
+            for e in md.edges.iter().filter(|e| e.required) {
+                if data.contains_key(&e.to) {
+                    stack.push(e.to.as_str());
+                }
+            }
+        }
+        (files.into_values().collect(), effects.into_iter().collect())
+    };
 
     // Size limits and blocking spread to consumers.
     for &c in &ordered {
@@ -575,16 +608,20 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             .into_iter()
             .map(|(module, names)| {
                 let (cd, id) = module_digests(&module);
+                let prompt = is_prompt(&module, &data[&module]);
+                let (pins, effects) = if prompt {
+                    (Vec::new(), Vec::new())
+                } else {
+                    code_closure(&module)
+                };
                 ContractRef {
-                    route: if is_prompt(&module, &data[&module]) {
-                        "prompt"
-                    } else {
-                        "code"
-                    },
+                    route: if prompt { "prompt" } else { "code" },
                     module,
                     names: names.into_iter().collect(),
                     contract_digest: cd,
                     implementation_digest: id,
+                    pins,
+                    effects,
                 }
             })
             .collect();

@@ -77,6 +77,8 @@ When a selected module imports a name that its code dependency does not export, 
 
 **A selection grows only to the import cycle it sits in.** The planner finds strongly connected components over required edges. Every module in the selected module's cycle joins the same batch. Modules outside the cycle stay as code, or as prompts if they already have a `// Prompt:` header or are listed in `active`. Their route is `code` or `prompt` in the batch's `contract_refs`.
 
+**A `code` route pins every file it runs.** Its `pins` list each file reached by required imports, with `sha256`, stopping at a module that is already a prompt. Its `effects` list the outside resources reached anywhere in those files. A host checks the pins before it runs the code. For example: checkout's `src/inventory.js` route pins `src/db.js` and `src/inventory.js`. Replacing `src/db.js` changes those pins but not the batch `key`, and plans no batch for `src/db.js`.
+
 Batches come in dependency order. A batch lists the batches it imports as `prerequisites`.
 
 **A cycle over the batch limit is never split.** It gives `component-over-budget`, and `options` lists each import inside the cycle as a place to add a contract boundary.

@@ -1,0 +1,167 @@
+{
+  "schema_version": "pdd.migration-plan.v1",
+  "plan_id": "plan:ae3ae518aaeb01f822bddf1caec4f492010c4c21cfc128165e32a2a8b9a8ead8",
+  "language": "javascript",
+  "limits": {
+    "max_batch_files": 8,
+    "max_batch_bytes": 262144,
+    "max_modules_read": 2000
+  },
+  "selections": [
+    "src/checkout.js"
+  ],
+  "modules": [
+    {
+      "id": "src/checkout.js",
+      "role": "selected",
+      "files": [
+        {
+          "path": "src/checkout.js",
+          "sha256": "2092dda99bac1a8ed365bc2776961b68b109d7940a3c1813283b8da5081a868f",
+          "bytes": 229
+        }
+      ],
+      "operations": [
+        "src/checkout.js#checkout"
+      ],
+      "exports": [
+        {
+          "name": "checkout",
+          "kind": "function",
+          "signature": "cart"
+        }
+      ],
+      "contract_digest": "1250abf74c54bd53e7a2cbbe1e2a8dcb99195751c6482299ce33c1f74de6d3ab",
+      "implementation_digest": "bd2d940df91f3b4a0f915e5a334894eeeb426999c36b179c19323e75ad812881"
+    },
+    {
+      "id": "src/inventory.js",
+      "role": "code",
+      "files": [
+        {
+          "path": "src/inventory.js",
+          "sha256": "d5f18218b0cde7a9499212fed286a546613e9ba076056654720c28b241dcd3a3",
+          "bytes": 298
+        }
+      ],
+      "operations": [
+        "src/inventory.js#reserve"
+      ],
+      "exports": [
+        {
+          "name": "reserve",
+          "kind": "function",
+          "signature": "sku, qty"
+        }
+      ],
+      "contract_digest": "60bcbca8f89eb490cc52888ba98381bfa630a294a540050f9634c5c4af2edbd4",
+      "implementation_digest": "37b45e354e150df122c6f7e58e74e5d571457f5f1a08002d01e933db4f14a65b",
+      "domain_errors": [
+        "OUT_OF_STOCK"
+      ]
+    },
+    {
+      "id": "src/pricing.js",
+      "role": "prompt",
+      "files": [
+        {
+          "path": "src/pricing.js",
+          "sha256": "00fc6092d7a95a0c87c8d8735a316ecd146e2c6b399e068ee1fde59450c98297",
+          "bytes": 103
+        }
+      ],
+      "operations": [
+        "src/pricing.js#quote"
+      ],
+      "exports": [
+        {
+          "name": "quote",
+          "kind": "function",
+          "signature": "lines"
+        }
+      ],
+      "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
+      "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+    }
+  ],
+  "edges": [
+    {
+      "from": "src/checkout.js",
+      "to": "src/inventory.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/checkout.js",
+      "line": 2,
+      "specifier": "./inventory.js",
+      "names": [
+        "reserve"
+      ]
+    },
+    {
+      "from": "src/checkout.js",
+      "to": "src/pricing.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/checkout.js",
+      "line": 1,
+      "specifier": "./pricing.js",
+      "names": [
+        "quote"
+      ]
+    }
+  ],
+  "batches": [
+    {
+      "id": "batch:src/checkout.js",
+      "modules": [
+        "src/checkout.js"
+      ],
+      "cycle": false,
+      "prerequisites": [],
+      "contract_refs": [
+        {
+          "module": "src/inventory.js",
+          "route": "code",
+          "names": [
+            "reserve"
+          ],
+          "contract_digest": "60bcbca8f89eb490cc52888ba98381bfa630a294a540050f9634c5c4af2edbd4",
+          "implementation_digest": "37b45e354e150df122c6f7e58e74e5d571457f5f1a08002d01e933db4f14a65b",
+          "pins": [
+            {
+              "path": "src/db.js",
+              "sha256": "05a37682d82e2dedee7f80278415ec7e57a75cad85e0e4bc0efccc5e1c524e7b",
+              "bytes": 118
+            },
+            {
+              "path": "src/inventory.js",
+              "sha256": "d5f18218b0cde7a9499212fed286a546613e9ba076056654720c28b241dcd3a3",
+              "bytes": 298
+            }
+          ]
+        },
+        {
+          "module": "src/pricing.js",
+          "route": "prompt",
+          "names": [
+            "quote"
+          ],
+          "contract_digest": "58ef3751b59a53557c02d3a0ed322f075e42d8c0292f1db934dc4808aa898601",
+          "implementation_digest": "af5ed774d5da1721bfe2b6636992b3bdf37735b6d4da0b0c8397646b6b17900e"
+        }
+      ],
+      "files": 1,
+      "bytes": 229,
+      "key": "6a00d3757acce47cd86701a926df96e964624ef1987baaf57fb9fff20cd96c53",
+      "blocked": false
+    }
+  ],
+  "blocked": [],
+  "build_inputs": [
+    {
+      "path": "package.json",
+      "sha256": "ad428800e492b1a173fc93813816a59fb3581e3b5b5af0425f6457443e78b335"
+    }
+  ],
+  "diagnostics": []
+}
