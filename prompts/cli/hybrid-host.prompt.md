@@ -28,6 +28,7 @@ A migrated prompt still calls code that stays behind, and that code may reach a 
 | `openScenario().call` | `{ path, operation, input, call_id?, depth?, signal? }` | `{ outcome, evidence }` | — | `node.exec`, `sqlite.open` |
 | `createHybridDispatcher` | `{ hybrid, scenario, prompts, limits? }` | `{ run, log }` | — | — |
 | `artifactPrompts` | `{ moduleHost, artifacts, limits? }` | `{ has, run }` | — | `vm.exec` |
+| `paramNames` | `signature: text` | `text[] \| null` | — | — |
 
 ## External ports
 

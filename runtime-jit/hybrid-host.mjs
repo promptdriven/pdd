@@ -252,7 +252,8 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   };
 }
 
-function paramNames(signature) {
+/** Plain parameter names of a signature, or null when one is destructured, defaulted or rest. */
+export function paramNames(signature) {
   if (typeof signature !== 'string') return null;
   const names = signature.split(',').map(item => item.trim()).filter(Boolean);
   return names.every(name => /^[A-Za-z_$][\w$]*$/.test(name)) ? names : null;
