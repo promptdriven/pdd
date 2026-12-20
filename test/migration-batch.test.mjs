@@ -1,12 +1,14 @@
-// #4137: staged prompt, Story and scenario JSON for one migration batch, grounded in evidence.
+// #4137: staged prompt, Story and scenario JSON for one migration batch, grounded only in a frozen
+// pdd.case-inventory.v1 record (#4262). The provider writes prose; it never sees a case.
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generatePromptBatch, stagedSources, targetPrompt } from '../runtime-jit/migration-batch.mjs';
+import { CASES_SCHEMA, generatePromptBatch, inventoryId, stagedSources, targetPrompt } from '../runtime-jit/migration-batch.mjs';
 import { discoverOperations } from '../runtime-jit/operations.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/migration-plan/shop/', import.meta.url));
@@ -22,26 +24,61 @@ function repo(t) {
   return root;
 }
 
-const LINES = { lines: [{ sku: 'tea', qty: 2, price: 3 }] };
-const CASES = {
-  'src/checkout.js': [
-    { name: 'checkout-total', operation: 'checkout', input: { cart: LINES }, summary: 'Checking out 2 teas at $3 gives a total of 6.' },
-    { name: 'checkout-out-of-stock', operation: 'checkout', input: { cart: { lines: [{ sku: 'gone', qty: 1, price: 5 }] } }, summary: 'Checking out a sold-out item fails with OUT_OF_STOCK.' },
-  ],
-  'src/pricing.js': [
-    { name: 'quote-two-lines', operation: 'quote', input: { lines: [{ qty: 2, price: 3 }, { qty: 1, price: 4 }] }, summary: 'Two lines cost 10.' },
-    { name: 'quote-empty', operation: 'quote', input: { lines: [] }, summary: 'An empty order costs 0.' },
-  ],
-  'src/orders/place.js': [
-    { name: 'place-order', operation: 'place', input: { order: { id: 'o1', lines: [] } }, summary: 'Placing an empty order costs 0.' },
-  ],
-  'src/orders/notify.js': [
-    { name: 'notify-sent', operation: 'notify', input: { id: 'o1' }, summary: 'Notifying order o1 says it was sent.' },
-  ],
-};
+// --- Frozen cases, as #4262 would capture them from the original code ----------------------
 
-// A deterministic fake provider: prose and inputs only. It records every request it sees.
-function fakeProvider({ only, onCall } = {}) {
+const sha = path => createHash('sha256').update(readFileSync(join(FIXTURE, 'repo', path))).digest('hex');
+
+function freeze(record, batchId, cases) {
+  const batch = record.batches.find(b => b.id === batchId);
+  const files = [...batch.modules, ...batch.contract_refs.map(ref => ref.module)]
+    .flatMap(id => record.modules.find(m => m.id === id).files.map(f => f.path));
+  const body = {
+    schema: CASES_SCHEMA, plan_id: record.plan_id, batch: batch.id, batch_key: batch.key,
+    sources: [...new Set(files)].sort().map(path => ({ path, sha256: sha(path) })), rules: {}, cases,
+  };
+  return { ...body, inventory_id: inventoryId(body) };
+}
+
+const step = (operation, input, outcome, effects) => ({ step_id: 'run', operation, input, outcome, ...(effects ? { effects } : {}) });
+const returned = result => ({ status: 'returned', result });
+const failed = code => ({ status: 'domain-error', error: { code } });
+const kase = (case_id, module, summary, steps, more = {}) => ({
+  case_id, module, origin: 'request', ref: 'request: keep checkout working', summary,
+  held_out: false, initial_world: {}, resources: [], runs: 2, steps, ...more,
+});
+const seed = teas => [{ resource: 'inventory-db', mode: 'simulation', digest: `seed:${teas}-teas` }];
+const reads = (read, write) => [{ resource: 'inventory-db', access: 'read', count: read }, { resource: 'inventory-db', access: 'write', count: write }];
+const cart = (...lines) => ({ cart: { lines } });
+const tea = (qty, price) => ({ sku: 'tea', qty, price });
+
+const CHECKOUT_CASES = [
+  kase('buy-two-of-three', 'src/checkout.js', 'With three teas, buying two at $7 gives a total of 14 and leaves one.',
+    [step('checkout', cart(tea(2, 7)), returned({ total: 14 }), reads(1, 1))], { resources: seed(3) }),
+  kase('buy-two-of-one', 'src/checkout.js', 'With only one tea, buying two fails with OUT_OF_STOCK and writes nothing.',
+    [step('checkout', cart(tea(2, 7)), failed('OUT_OF_STOCK'), reads(1, 0))], { resources: seed(1) }),
+  kase('two-single-lines', 'src/checkout.js', 'Two lines of one tea each at $7 give a total of 14.',
+    [step('checkout', cart(tea(1, 7), tea(1, 7)), returned({ total: 14 }), reads(2, 2))],
+    { resources: seed(3), origin: 'challenge', ref: 'challenge: split lines', held_out: true }),
+];
+const PRICING_CASES = [
+  kase('quote-two-lines', 'src/pricing.js', 'Two lines cost 10.', [step('quote', { lines: [{ qty: 2, price: 3 }, { qty: 1, price: 4 }] }, returned(10))]),
+  kase('quote-empty', 'src/pricing.js', 'An empty order costs 0.', [step('quote', { lines: [] }, returned(0))]),
+  kase('quote-three', 'src/pricing.js', 'Three at $5 cost 15.', [step('quote', { lines: [{ qty: 3, price: 5 }] }, returned(15))],
+    { origin: 'challenge', ref: 'challenge: one line', held_out: true }),
+];
+const ORDERS_CASES = [
+  kase('place-empty', 'src/orders/place.js', 'Placing an empty order costs 0.', [step('place', { order: { id: 'o1', lines: [] } }, returned(0))]),
+  kase('place-one', 'src/orders/place.js', 'Placing one line at $4 costs 4.', [step('place', { order: { id: 'o2', lines: [{ qty: 1, price: 4 }] } }, returned(4))]),
+  kase('notify-o1', 'src/orders/notify.js', 'Notifying o1 says it was sent.', [step('notify', { id: 'o1' }, returned('sent o1'))]),
+  kase('notify-o2', 'src/orders/notify.js', 'Notifying o2 says it was sent.', [step('notify', { id: 'o2' }, returned('sent o2'))],
+    { origin: 'challenge', ref: 'challenge: another id', held_out: true }),
+];
+const CHECKOUT_FROZEN = freeze(CHECKOUT, 'batch:src/checkout.js', CHECKOUT_CASES);
+const PRICING_FROZEN = freeze(PRICING, 'batch:src/pricing.js', PRICING_CASES);
+const ORDERS_FROZEN = freeze(ORDERS, ORDERS.batches[0].id, ORDERS_CASES);
+
+// A deterministic fake provider: prose only. It records every request it sees.
+function fakeProvider({ only, onCall, extra = {} } = {}) {
   const calls = [];
   const provider = async ({ request, signal, attempt }) => {
     calls.push(request);
@@ -51,18 +88,14 @@ function fakeProvider({ only, onCall } = {}) {
         module: m.module,
         prompt: `# ${m.module}\n\nMoved from ${m.module}.\n`,
         story: { title: `Use ${m.module}`, role: 'As a shop owner, I want this step to keep working, so that orders go through.' },
-        cases: CASES[m.module],
+        ...extra,
       })),
     };
   };
   return { provider, calls };
 }
 
-const CHECKOUT_EXAMPLES = [
-  { module: 'src/checkout.js', operation: 'checkout', input: { cart: LINES }, expected: { total: 6 }, label: 'reviewed: tea order' },
-  { module: 'src/checkout.js', operation: 'checkout', input: { cart: { lines: [{ sku: 'gone', qty: 1, price: 5 }] } },
-    expected_error: { code: 'OUT_OF_STOCK' }, label: 'reviewed: sold out' },
-];
+const never = async () => { throw new Error('the provider must not be called'); };
 
 function listFiles(root, dir) {
   const out = [];
@@ -76,170 +109,196 @@ function listFiles(root, dir) {
   return out.sort();
 }
 
-test('checkout is staged with Story and test JSON, and its code dependencies stay untouched', async t => {
+const refreeze = (frozen, change) => {
+  const { inventory_id: _id, ...body } = structuredClone(frozen);
+  change(body);
+  return { ...body, inventory_id: inventoryId(body) };
+};
+
+test('nothing is generated without frozen cases that cover the batch', async t => {
+  const root = repo(t);
+  const codes = async cases => {
+    const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: never, cases });
+    assert.equal(out.provider_calls, 0);
+    return [out.status, ...out.diagnostics.map(d => d.code)];
+  };
+
+  assert.deepEqual(await codes(undefined), ['blocked', 'cases-required']);
+  const edited = structuredClone(CHECKOUT_FROZEN);
+  edited.cases[0].steps[0].outcome = returned({ total: 15 });
+  assert.deepEqual(await codes(edited), ['blocked', 'cases-invalid'], 'a case edited after freezing');
+  assert.deepEqual(await codes(PRICING_FROZEN), ['blocked', 'cases-stale'], 'cases of another batch');
+  assert.deepEqual(await codes(refreeze(CHECKOUT_FROZEN, r => { r.cases[0].runs = 1; })), ['blocked', 'unconfirmed-case']);
+  assert.deepEqual(await codes(refreeze(CHECKOUT_FROZEN, r => {
+    r.cases[0].steps[0].outcome = { status: 'partial', checks: [{ target: 'result', path: '/total', op: 'equals', value: 14 }] };
+  })), ['blocked', 'cases-invalid'], 'a partial-only expectation');
+  assert.deepEqual(await codes(refreeze(CHECKOUT_FROZEN, r => { delete r.cases[1].steps[0].effects; })),
+    ['blocked', 'missing-effect-observation'], 'a database case with no observed reads and writes');
+  // An empty-cart-only suite: every case starts from the same state with the same input.
+  const empty = [0, 1].map(i => kase(`empty-${i}`, 'src/checkout.js', 'An empty cart costs 0.', [step('checkout', cart(), returned({ total: 0 }), reads(0, 0))],
+    { resources: seed(3), ...(i ? { origin: 'challenge', held_out: true } : {}) }));
+  assert.deepEqual(await codes(freeze(CHECKOUT, 'batch:src/checkout.js', empty)), ['blocked', 'thin-coverage']);
+  assert.deepEqual(await codes(freeze(CHECKOUT, 'batch:src/checkout.js', CHECKOUT_CASES.slice(0, 2))), ['blocked', 'missing-challenge']);
+  assert(!existsSync(join(root, '.pdd')));
+});
+
+test('checkout is staged from its frozen cases, and its code dependencies stay untouched', async t => {
   const root = repo(t);
   const before = listFiles(root, 'src');
   const { provider, calls } = fakeProvider();
-  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples: CHECKOUT_EXAMPLES });
+  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: CHECKOUT_FROZEN });
   assert.equal(out.status, 'staged', JSON.stringify(out.diagnostics));
   assert.equal(out.provider_calls, 1);
   assert.equal(calls.length, 1);
-  assert.deepEqual(out.staged.map(f => f.target), ['prompts/checkout.prompt.md', 'tests/runtime/checkout.json', 'user_stories/checkout.md']);
+  assert.equal(out.inventory_id, CHECKOUT_FROZEN.inventory_id);
+  assert.deepEqual(out.staged.map(f => f.target), [
+    'prompts/checkout.prompt.md',
+    'tests/runtime/checkout.buy-two-of-one.json',
+    'tests/runtime/checkout.buy-two-of-three.json',
+    'tests/runtime/checkout.two-single-lines.json',
+    'user_stories/checkout.md',
+  ]);
   assert.equal(out.stage_dir, '.pdd/migrate/staged/src-checkout.js');
   assert.deepEqual(listFiles(root, 'src'), before, 'pricing, inventory and the rest of the code are unchanged');
   assert(!existsSync(join(root, 'prompts')) && !existsSync(join(root, 'user_stories')), 'nothing outside the stage folder');
-  assert.deepEqual(out.operations[0].evidence.map(e => [e.case, e.source]), [['checkout-total', 'example'], ['checkout-out-of-stock', 'example']]);
+  assert.deepEqual(out.operations, [{
+    module: 'src/checkout.js', operation: 'checkout', entry_path: 'prompts/checkout.prompt.md', story_path: 'user_stories/checkout.md',
+    test_paths: ['tests/runtime/checkout.buy-two-of-three.json', 'tests/runtime/checkout.buy-two-of-one.json', 'tests/runtime/checkout.two-single-lines.json'],
+    cases: ['buy-two-of-three', 'buy-two-of-one', 'two-single-lines'], held_out: ['two-single-lines'],
+  }]);
+
+  const scenario = JSON.parse(readFileSync(join(root, out.stage_dir, 'tests/runtime/checkout.buy-two-of-one.json'), 'utf8'));
+  assert.deepEqual(scenario.steps, [{
+    step_id: 'run', entry_path: 'prompts/checkout.prompt.md', operation: 'checkout', input: cart(tea(2, 7)),
+    checks: [{ criterion_id: 'buy-two-of-one', target: 'error', path: '/code', op: 'equals', value: 'OUT_OF_STOCK' }],
+    effects: reads(1, 0),
+  }], 'the expected error and the observed effects come from the frozen case');
   const manifest = JSON.parse(readFileSync(join(root, out.stage_dir, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.plan_id, CHECKOUT.plan_id);
+  assert.equal(manifest.inventory_id, CHECKOUT_FROZEN.inventory_id);
   assert.deepEqual(manifest.contracts.map(c => [c.module, c.route]), [['src/inventory.js', 'code'], ['src/pricing.js', 'code']]);
   const story = readFileSync(join(root, out.stage_dir, 'user_stories/checkout.md'), 'utf8');
-  assert.match(story, /^1\. \*\*checkout-total\*\* /m);
-  assert.match(story, /^2\. \*\*checkout-out-of-stock\*\* /m);
+  assert.match(story, /^1\. \*\*buy-two-of-three\*\* With three teas, buying two at \$7 gives a total of 14 and leaves one\.$/m);
+  assert.match(story, /^2\. \*\*buy-two-of-one\*\* /m);
 
   // A second selection does not regenerate the first.
   const { provider: second, calls: secondCalls } = fakeProvider();
-  const pricing = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: second });
+  const pricing = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: second, cases: PRICING_FROZEN });
   assert.equal(pricing.status, 'staged', JSON.stringify(pricing.diagnostics));
   assert.deepEqual(secondCalls.map(r => r.modules.map(m => m.module)), [['src/pricing.js']]);
   assert.equal(readFileSync(join(root, out.stage_dir, 'user_stories/checkout.md'), 'utf8'), story);
 });
 
-test('discovery derives vectors from whole-result and domain-error cases', async t => {
+test('discovery derives vectors from the staged tests', async t => {
   const root = repo(t);
-  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: fakeProvider().provider, examples: CHECKOUT_EXAMPLES });
+  const out = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: fakeProvider().provider, cases: PRICING_FROZEN });
   const [row] = discoverOperations({ sources: stagedSources(root, out.stage_dir) });
-  assert.equal(row.path, targetPrompt('src/checkout.js'));
-  assert.equal(row.operation, 'checkout');
+  assert.equal(row.path, targetPrompt('src/pricing.js'));
+  assert.equal(row.operation, 'quote');
   assert.equal(row.vector_source, 'stories');
-  assert.deepEqual(row.vectors, [
-    { input: { cart: LINES }, expected: { total: 6 } },
-    { input: { cart: { lines: [{ sku: 'gone', qty: 1, price: 5 }] } }, expected_error: { code: 'OUT_OF_STOCK' } },
+  assert.deepEqual(row.vectors.map(v => [v.input, v.expected]), [
+    [{ lines: [] }, 0],
+    [{ lines: [{ qty: 3, price: 5 }] }, 15],
+    [{ lines: [{ qty: 2, price: 3 }, { qty: 1, price: 4 }] }, 10],
   ]);
   assert(row.files.every(f => !f.path.startsWith('tests/')), 'test files are not compiler input');
 });
 
-test('the current code grounds expected values when it can run', async t => {
-  const root = repo(t);
-  const out = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: fakeProvider().provider });
-  assert.equal(out.status, 'staged', JSON.stringify(out.diagnostics));
-  assert.deepEqual(out.operations[0].evidence.map(e => [e.case, e.source, e.ref]),
-    [['quote-two-lines', 'implementation', 'src/pricing.js#quote'], ['quote-empty', 'implementation', 'src/pricing.js#quote']]);
-  const [row] = discoverOperations({ sources: stagedSources(root, out.stage_dir) });
-  assert.deepEqual(row.vectors.map(v => v.expected), [10, 0]);
-
-  // Code that cannot run here (checkout reaches the database) is missing evidence, never a guess.
-  const checkout = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: fakeProvider().provider });
-  assert.equal(checkout.status, 'blocked');
-  assert.deepEqual(checkout.diagnostics.map(d => d.code), ['missing-evidence', 'missing-evidence', 'no-cases']);
-  assert.match(checkout.diagnostics[0].message, /no database configured/);
-});
-
-test('a partial-only case is staged but cannot become validated', async t => {
-  const root = repo(t);
-  const examples = [{ module: 'src/checkout.js', operation: 'checkout', input: { cart: LINES }, label: 'reviewed: total only',
-    checks: [{ target: 'result', path: '/total', op: 'equals', value: 6 }] }];
-  const provider = async ({ request }) => ({ modules: request.modules.map(m => ({ module: m.module, prompt: '# Checkout\n',
-    story: { title: 'Check out', role: 'As a shop owner, I want checkout to work, so that I get paid.' }, cases: [CASES['src/checkout.js'][0]] })) });
-  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples });
-  assert.equal(out.status, 'staged');
-  assert.deepEqual(out.diagnostics.map(d => d.code), ['missing-complete-outcome']);
-  assert.equal(out.operations[0].validatable, false);
-  const [row] = discoverOperations({ sources: stagedSources(root, out.stage_dir) });
-  assert.deepEqual(row.vectors, []);
-  assert.equal(row.vector_source, null);
-});
-
-test('a conflict, a cancel, an incomplete cycle or a source edit stages nothing', async t => {
-  const root = repo(t);
-  const stageRoot = join(root, '.pdd');
-  // Conflict: a reviewed example disagrees with the current code.
-  const conflict = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: fakeProvider().provider,
-    examples: [{ module: 'src/pricing.js', operation: 'quote', input: { lines: [] }, expected: 1, label: 'reviewed: wrong' }] });
-  assert.equal(conflict.status, 'blocked');
-  assert.deepEqual(conflict.diagnostics.map(d => d.code), ['expectation-conflict']);
-  assert.deepEqual(conflict.diagnostics[0].evidence.map(e => [e.source, e.expected]), [['example', 1], ['implementation', 0]]);
-  assert(!existsSync(stageRoot));
-
-  // Cancel during generation.
-  const controller = new AbortController();
-  const cancelled = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', signal: controller.signal,
-    provider: fakeProvider({ onCall: () => controller.abort() }).provider });
-  assert.equal(cancelled.status, 'cancelled');
-  assert(!existsSync(stageRoot));
-
-  // A cycle is staged together or not at all.
-  const partial = await generatePromptBatch({ root, plan: ORDERS, batch: ORDERS.batches[0].id, provider: fakeProvider({ only: ['src/orders/place.js'] }).provider });
-  assert.equal(partial.status, 'blocked');
-  assert.deepEqual(partial.diagnostics.map(d => [d.code, d.modules]), [['incomplete-cycle', ['src/orders/notify.js']]]);
-  assert.equal(partial.provider_calls, 1, 'an incomplete cycle is not retried');
-  assert(!existsSync(stageRoot));
-  const whole = await generatePromptBatch({ root, plan: ORDERS, batch: ORDERS.batches[0].id, provider: fakeProvider().provider });
-  assert.equal(whole.status, 'staged', JSON.stringify(whole.diagnostics));
-  assert.deepEqual(whole.staged.filter(f => f.target.endsWith('.prompt.md')).map(f => f.target), ['prompts/orders/notify.prompt.md', 'prompts/orders/place.prompt.md']);
-  rmSync(stageRoot, { recursive: true, force: true });
-
-  // The code changes while the provider runs.
-  const edited = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js',
-    provider: fakeProvider({ onCall: () => writeFileSync(join(root, 'src/pricing.js'), 'export function quote() { return 1; }\n') }).provider });
-  assert.equal(edited.status, 'blocked');
-  assert.deepEqual(edited.diagnostics.map(d => [d.code, d.path]), [['source-changed', 'src/pricing.js']]);
-  assert(!existsSync(stageRoot));
-  // And a stale plan is refused before any spending.
-  const stale = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: fakeProvider().provider });
-  assert.deepEqual([stale.status, stale.provider_calls, stale.diagnostics[0].code], ['blocked', 0, 'source-changed']);
-});
-
-test('the provider never sees checks, expected values or test files', async t => {
+test('the provider never sees a case, an expected value or a test file', async t => {
   const root = repo(t);
   const { provider, calls } = fakeProvider();
-  await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples: CHECKOUT_EXAMPLES });
+  await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: CHECKOUT_FROZEN });
   const seen = JSON.stringify(calls);
-  for (const word of ['expected', 'checks', '"total":6', 'reviewed:', 'test/checkout.test.js', 'tests/runtime']) {
+  for (const word of ['buy-two-of', 'two-single-lines', 'With three teas', 'held_out', 'challenge', '"total":14', 'inventory_id',
+    'test/checkout.test.js', 'tests/runtime', 'expected', 'checks']) {
     assert(!seen.includes(word), `the provider request contains ${word}`);
   }
   assert.deepEqual(calls[0].modules[0].files.map(f => f.path), ['src/checkout.js']);
   assert.deepEqual(calls[0].dependencies.map(d => d.module), ['src/inventory.js', 'src/pricing.js']);
 
-  // A reply that tries to carry its own expected value is refused.
-  const cheat = async ({ request }) => ({ modules: request.modules.map(m => ({ module: m.module, prompt: '# x\n',
-    story: { title: 't', role: 'r' }, cases: [{ ...CASES['src/checkout.js'][0], expected: { total: 6 } }] })) });
-  const refused = await generatePromptBatch({ root: repo(t), plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: cheat, examples: CHECKOUT_EXAMPLES, limits: { max_attempts: 1 } });
+  // A reply that brings its own cases is refused.
+  const cheat = fakeProvider({ extra: { cases: [{ name: 'easy', operation: 'checkout', input: cart(), summary: 'free' }] } }).provider;
+  const refused = await generatePromptBatch({ root: repo(t), plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: cheat, cases: CHECKOUT_FROZEN, limits: { max_attempts: 1 } });
   assert.deepEqual([refused.status, refused.diagnostics[0].code], ['blocked', 'reply-invalid']);
+});
+
+test('a conflict, a cancel, an incomplete cycle or a source edit stages nothing', async t => {
+  const root = repo(t);
+  const stageRoot = join(root, '.pdd');
+  // An approved test disagrees with a frozen case. It is refused before any provider call.
+  mkdirSync(join(root, 'tests/runtime'), { recursive: true });
+  writeFileSync(join(root, 'tests/runtime/approved-pricing.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/approved.md', criteria: [{ id: 'free', text: 'free' }],
+    initial_world: {}, context: [], steps: [{ step_id: 's', entry_path: 'prompts/pricing.prompt.md', operation: 'quote', input: { lines: [] },
+      checks: [{ criterion_id: 'free', target: 'result', path: '', op: 'equals', value: 1 }] }],
+  }));
+  const conflict = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: never, cases: PRICING_FROZEN });
+  assert.deepEqual([conflict.status, conflict.provider_calls], ['blocked', 0]);
+  assert.deepEqual(conflict.diagnostics.map(d => d.code), ['expectation-conflict']);
+  assert.deepEqual(conflict.diagnostics[0].evidence.map(e => [e.source, e.expected]), [['existing-test', 1], ['case', 0]]);
+  assert(!existsSync(stageRoot));
+  rmSync(join(root, 'tests'), { recursive: true });
+
+  // Cancel during generation.
+  const controller = new AbortController();
+  const cancelled = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', signal: controller.signal, cases: PRICING_FROZEN,
+    provider: fakeProvider({ onCall: () => controller.abort() }).provider });
+  assert.equal(cancelled.status, 'cancelled');
+  assert(!existsSync(stageRoot));
+
+  // A cycle is staged together or not at all.
+  const partial = await generatePromptBatch({ root, plan: ORDERS, batch: ORDERS.batches[0].id, cases: ORDERS_FROZEN, provider: fakeProvider({ only: ['src/orders/place.js'] }).provider });
+  assert.equal(partial.status, 'blocked');
+  assert.deepEqual(partial.diagnostics.map(d => [d.code, d.modules]), [['incomplete-cycle', ['src/orders/notify.js']]]);
+  assert.equal(partial.provider_calls, 1, 'an incomplete cycle is not retried');
+  assert(!existsSync(stageRoot));
+  const whole = await generatePromptBatch({ root, plan: ORDERS, batch: ORDERS.batches[0].id, cases: ORDERS_FROZEN, provider: fakeProvider().provider });
+  assert.equal(whole.status, 'staged', JSON.stringify(whole.diagnostics));
+  assert.deepEqual(whole.staged.filter(f => f.target.endsWith('.prompt.md')).map(f => f.target), ['prompts/orders/notify.prompt.md', 'prompts/orders/place.prompt.md']);
+  rmSync(stageRoot, { recursive: true, force: true });
+
+  // The code changes while the provider runs.
+  const edited = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', cases: PRICING_FROZEN,
+    provider: fakeProvider({ onCall: () => writeFileSync(join(root, 'src/pricing.js'), 'export function quote() { return 1; }\n') }).provider });
+  assert.equal(edited.status, 'blocked');
+  assert.deepEqual(edited.diagnostics.map(d => [d.code, d.path]), [['source-changed', 'src/pricing.js']]);
+  assert(!existsSync(stageRoot));
+  // And stale cases are refused before any spending.
+  const stale = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: never, cases: PRICING_FROZEN });
+  assert.deepEqual([stale.status, stale.provider_calls, stale.diagnostics[0].code], ['blocked', 0, 'source-changed']);
 });
 
 test('a retry reuses staged work, keeps a person\'s edits and stops after the attempt limit', async t => {
   const root = repo(t);
   const { provider, calls } = fakeProvider();
-  const first = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples: CHECKOUT_EXAMPLES });
-  const again = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples: CHECKOUT_EXAMPLES });
+  const first = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: CHECKOUT_FROZEN });
+  const again = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: CHECKOUT_FROZEN });
   assert.equal(again.status, 'reused');
   assert.equal(again.provider_calls, 0);
   assert.equal(calls.length, 1);
   assert.deepEqual(again.staged, first.staged);
-  const test = JSON.parse(readFileSync(join(root, first.stage_dir, 'tests/runtime/checkout.json'), 'utf8'));
-  assert.equal(test.steps.length, 2, 'no duplicated steps');
 
   const storyPath = join(root, first.stage_dir, 'user_stories/checkout.md');
   writeFileSync(storyPath, readFileSync(storyPath, 'utf8') + '\nA note from the reviewer.\n');
-  const kept = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, examples: CHECKOUT_EXAMPLES.slice(0, 1) });
+  const more = freeze(CHECKOUT, 'batch:src/checkout.js', [...CHECKOUT_CASES, kase('buy-one-of-three', 'src/checkout.js', 'Buying one of three costs 7.',
+    [step('checkout', cart(tea(1, 7)), returned({ total: 7 }), reads(1, 1))], { resources: seed(3) })]);
+  const kept = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: more });
   assert.deepEqual([kept.status, kept.diagnostics[0].code, calls.length], ['blocked', 'staged-edited', 1]);
   assert.match(readFileSync(storyPath, 'utf8'), /A note from the reviewer/);
 
   let failures = 0;
   const failing = async () => { failures += 1; throw new Error('agent offline'); };
-  const failed = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: failing, limits: { max_attempts: 2 } });
+  const failed = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: failing, cases: PRICING_FROZEN, limits: { max_attempts: 2 } });
   assert.deepEqual([failed.status, failed.provider_calls, failures, failed.diagnostics[0].code], ['blocked', 2, 2, 'provider-failed']);
 });
 
 test('a blocked or unknown batch and an existing prompt are refused before any provider call', async t => {
   const root = repo(t);
-  const never = async () => { throw new Error('must not be called'); };
-  const unknown = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:nope', provider: never });
+  const unknown = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:nope', provider: never, cases: CHECKOUT_FROZEN });
   assert.deepEqual([unknown.status, unknown.diagnostics[0].code], ['blocked', 'unknown-batch']);
   const blocked = structuredClone(CHECKOUT);
   blocked.batches[0].blocked = true;
-  assert.equal((await generatePromptBatch({ root, plan: blocked, batch: 'batch:src/checkout.js', provider: never })).diagnostics[0].code, 'batch-blocked');
+  assert.equal((await generatePromptBatch({ root, plan: blocked, batch: 'batch:src/checkout.js', provider: never, cases: CHECKOUT_FROZEN })).diagnostics[0].code, 'batch-blocked');
   cpSync(join(root, 'src/checkout.js'), join(root, 'prompts/checkout.prompt.md'), { recursive: true });
-  const exists = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: never });
+  const exists = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: never, cases: CHECKOUT_FROZEN });
   assert.deepEqual([exists.status, exists.diagnostics[0].code, exists.provider_calls], ['blocked', 'target-exists', 0]);
 });

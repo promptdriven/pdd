@@ -203,3 +203,21 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` of selected files, with `sha256`. |
 | diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
+
+### CaseInventory
+
+Taken by `generatePromptBatch` (`pdd.case-inventory.v1`) and written by the capture of #4262: the cases the original code was seen to pass, frozen for one batch of a [MigrationPlan](#migrationplan) before any prompt is written. Never sent to the provider that writes the prompt.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema | text | yes | `pdd.case-inventory.v1`. |
+| inventory_id | text | yes | `cases:` plus the sha256 of the record without this field. Any later edit makes it invalid. |
+| plan_id | text | yes | The plan the cases were captured for. |
+| batch | text | yes | The batch ID. |
+| batch_key | text | yes | The batch's `key` at capture time. A different key means the cases are stale. |
+| sources | array | yes | `{ path, sha256 }` of every file the capture ran. A changed file makes the cases stale. |
+| rules | object | yes | Reviewed comparison rules. Empty means exact comparison only. |
+| cases | array | yes | In order. Each has `case_id` (kebab-case, unique), `module` (in the batch), `origin` (`existing-test`, `contract`, `request`, `reviewed`, `challenge`), `ref`, `summary`, `held_out`, `initial_world` (object), `resources` (`{ resource, mode, digest }` it ran with), `runs` (identical runs from a clean state, at least 2) and `steps`. |
+| cases[].steps | array | yes | At least 1. Each has `step_id` (kebab-case), `operation` (exported by the case's module), `input` (literal object keyed by parameter name), `outcome` and, when the case uses a resource, `effects`. |
+| cases[].steps[].outcome | object | yes | Whole outcome only: `{ status: "returned", result }` or `{ status: "domain-error", error: { code } }`. |
+| cases[].steps[].effects | array | when the case has resources | `{ resource, access: "read" \| "write", count }` as observed. An empty count is `0`, never left out. |
