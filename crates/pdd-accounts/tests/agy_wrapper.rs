@@ -2,21 +2,24 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pdd_accounts::cli::agy_auth::decode_agy_bundle;
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::{AccountsCliInput, AccountsOptionValue};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+
+#[path = "support/agy_exec_guard.rs"]
+mod agy_exec_guard;
+use agy_exec_guard::*;
 
 const GRANT: &str = "pddg_fake_lease_grant";
 const LEASE: &str = "lse_abcdef1234";
@@ -352,144 +355,8 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// Serializes executable script writes against subprocess `fork()+exec` across
-/// the entire `agy_wrapper` test binary so Linux `execve` never observes a
-/// sibling thread's transiently inherited write FD (`ETXTBSY`).
-static SCRIPT_EXEC_LOCK: RwLock<()> = RwLock::new(());
-
-fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
-    let _write_guard = SCRIPT_EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
-    let path = dir.join(name);
-    let tmp = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
-    {
-        let mut file = fs::File::create(&tmp).unwrap();
-        file.write_all(format!("#!/bin/sh\nset -eu\n{script}\n").as_bytes())
-            .unwrap();
-        file.set_permissions(fs::Permissions::from_mode(0o700))
-            .unwrap();
-    }
-    fs::rename(&tmp, &path).unwrap();
-    path
-}
-
 fn fake_script(dir: &Path, script: &str) -> PathBuf {
     write_executable_script(dir, "agy-fixture", script)
-}
-
-fn with_exec_read_lock<R>(f: impl FnOnce() -> R) -> R {
-    let _read_guard = SCRIPT_EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    f()
-}
-
-fn run_accounts_cli_guarded(input: &AccountsCliInput<'_>) -> pdd_accounts::cli::AccountsCliResult {
-    with_exec_read_lock(|| run_accounts_cli(input))
-}
-
-struct GuardedCommand {
-    cmd: Command,
-    stdin_set: bool,
-    stdout_set: bool,
-    stderr_set: bool,
-}
-
-fn guarded_command(program: impl AsRef<OsStr>) -> GuardedCommand {
-    GuardedCommand {
-        cmd: Command::new(program),
-        stdin_set: false,
-        stdout_set: false,
-        stderr_set: false,
-    }
-}
-
-impl GuardedCommand {
-    fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
-        self.cmd.arg(arg);
-        self
-    }
-
-    fn args<I, S>(&mut self, args: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.cmd.args(args);
-        self
-    }
-
-    fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
-        self.cmd.env(key, val);
-        self
-    }
-
-    fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.cmd.envs(vars);
-        self
-    }
-
-    fn env_clear(&mut self) -> &mut Self {
-        self.cmd.env_clear();
-        self
-    }
-
-    fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
-        self.cmd.current_dir(dir);
-        self
-    }
-
-    fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.stdin_set = true;
-        self.cmd.stdin(cfg);
-        self
-    }
-
-    fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.stdout_set = true;
-        self.cmd.stdout(cfg);
-        self
-    }
-
-    fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.stderr_set = true;
-        self.cmd.stderr(cfg);
-        self
-    }
-
-    unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
-    where
-        F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
-    {
-        use std::os::unix::process::CommandExt;
-        self.cmd.pre_exec(f);
-        self
-    }
-
-    fn spawn(&mut self) -> std::io::Result<Child> {
-        with_exec_read_lock(|| self.cmd.spawn())
-    }
-
-    fn output(&mut self) -> std::io::Result<Output> {
-        if !self.stdin_set {
-            self.cmd.stdin(Stdio::null());
-        }
-        if !self.stdout_set {
-            self.cmd.stdout(Stdio::piped());
-        }
-        if !self.stderr_set {
-            self.cmd.stderr(Stdio::piped());
-        }
-        let child = with_exec_read_lock(|| self.cmd.spawn())?;
-        child.wait_with_output()
-    }
-
-    fn status(&mut self) -> std::io::Result<ExitStatus> {
-        let mut child = with_exec_read_lock(|| self.cmd.spawn())?;
-        child.wait()
-    }
 }
 
 fn run_wrapper(env: &BTreeMap<String, String>, fixture: &Path) -> GuardedCommand {
