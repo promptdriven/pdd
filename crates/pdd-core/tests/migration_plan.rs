@@ -409,6 +409,7 @@ fn prompt_owned_dependencies_are_prompt_ports() {
             files["src/pricing.js"]
         ),
     );
+    files.insert("prompts/pricing.prompt.md".into(), "# pricing\n".into());
     let plan = plan(&files, &["src/checkout.js", "src/pricing.js"]);
     assert_eq!(
         codes(&plan),
@@ -483,4 +484,338 @@ fn effects_and_typescript_returns_are_part_of_the_boundary() {
     assert_eq!(store.effects, ["filesystem"]);
     assert_eq!(store.externals, ["better-sqlite3", "fs"]);
     assert_eq!(store.exports[0].returns.as_deref(), Some("Promise<string>"));
+}
+
+// Review of #4250: each case below reproduced a wrong plan before the fix.
+
+fn repo(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(p, t)| (p.to_string(), t.to_string()))
+        .collect()
+}
+
+fn batch_of<'a>(
+    plan: &'a MigrationPlan,
+    module: &str,
+) -> Option<&'a pdd_core::migrate::PlannedBatch> {
+    plan.batches
+        .iter()
+        .find(|b| b.modules.iter().any(|m| m == module))
+}
+
+fn has(plan: &MigrationPlan, code: &str, module: &str) -> bool {
+    plan.diagnostics
+        .iter()
+        .any(|d| d.code == code && d.module.as_deref() == Some(module))
+}
+
+#[test]
+fn an_import_without_spaces_keeps_the_cycle_whole() {
+    let files = repo(&[
+        (
+            "a.js",
+            "import{b}from'./b.js';export function a(){return b()}\n",
+        ),
+        (
+            "b.js",
+            "import { a } from './a.js';\nexport function b() { return a(); }\n",
+        ),
+    ]);
+    let plan = self::plan(&files, &["a.js"]);
+    assert_eq!(plan.batches.len(), 1, "{:?}", plan.batches);
+    assert_eq!(plan.batches[0].modules, ["a.js", "b.js"]);
+    assert!(plan.batches[0].cycle);
+}
+
+#[test]
+fn concatenated_specifiers_are_reported_and_strings_are_not_imports() {
+    let files = repo(&[
+        (
+            "load.js",
+            "export function load(name) { return require('./plugins/' + name); }\n",
+        ),
+        (
+            "lazy.js",
+            "export function lazy(name) { return import('./plugins/' + name); }\n",
+        ),
+        (
+            "doc.js",
+            "export const help = \"See require('./missing')\";\nexport const tpl = `import x from './gone.js'`;\n",
+        ),
+    ]);
+    let plan = self::plan(&files, &["load.js", "lazy.js", "doc.js"]);
+    assert_eq!(
+        codes(&plan),
+        [
+            ("dynamic-import", "warning", Some("lazy.js")),
+            ("dynamic-require", "error", Some("load.js")),
+        ]
+    );
+    assert_eq!(plan.blocked, ["load.js"]);
+    assert!(plan.edges.is_empty(), "{:?}", plan.edges);
+}
+
+#[test]
+fn a_regex_literal_does_not_hide_the_next_import() {
+    let files = repo(&[
+        (
+            "a.js",
+            "const re = /a\\/*b/;\nimport { b } from './b.js';\nexport function a(s) { return re.test(s) && b(); }\n",
+        ),
+        ("b.js", "export function b() { return 1; } // */\n"),
+    ]);
+    let plan = self::plan(&files, &["a.js"]);
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+    assert_eq!(plan.batches[0].contract_refs[0].module, "b.js");
+}
+
+#[test]
+fn a_broken_code_dependency_blocks_its_consumer_but_not_a_separate_module() {
+    let mut files = shop();
+    files.insert(
+        "src/db.js".into(),
+        "import { open } from './driver.js';\nexport function query(sql, args) { return open().all(sql, args); }\n".into(),
+    );
+    let plan = self::plan(&files, &["src/checkout.js", "src/report.js"]);
+    assert!(
+        has(&plan, "broken-dependency", "src/checkout.js"),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(has(&plan, "unresolved-import", "src/db.js"));
+    assert_eq!(plan.blocked, ["src/checkout.js"]);
+    assert!(batch_of(&plan, "src/checkout.js").unwrap().blocked);
+    assert!(!batch_of(&plan, "src/report.js").unwrap().blocked);
+}
+
+#[test]
+fn a_module_with_a_missing_file_is_blocked() {
+    let files = shop();
+    let opts = Opts {
+        modules: BTreeMap::from([(
+            "pricing".to_string(),
+            vec!["src/pricing.js".to_string(), "src/gone.js".to_string()],
+        )]),
+        ..Opts::default()
+    };
+    let plan = plan_with(&files, &["pricing"], &opts);
+    assert!(has(&plan, "unknown-module-file", "pricing"));
+    assert_eq!(plan.blocked, ["pricing"]);
+}
+
+#[test]
+fn selecting_a_dependency_still_checks_the_names_it_exports() {
+    let mut files = shop();
+    files.insert(
+        "src/pricing.js".into(),
+        "export function price(lines) { return 0; }\n".into(),
+    );
+    let plan = self::plan(&files, &["src/checkout.js", "src/pricing.js"]);
+    assert!(
+        has(&plan, "missing-contract", "src/checkout.js"),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(plan.blocked.contains(&"src/checkout.js".to_string()));
+}
+
+#[test]
+fn a_name_must_come_from_the_imported_file_or_its_reexports() {
+    let mut files = shop();
+    files.insert(
+        "src/price.js".into(),
+        "export function base() { return 1; }\n".into(),
+    );
+    files.insert(
+        "src/unrelated.js".into(),
+        "export function quote() { return 2; }\n".into(),
+    );
+    files.insert(
+        "src/checkout.js".into(),
+        "import { quote } from './price.js';\nexport function checkout(cart) { return quote(cart); }\n".into(),
+    );
+    let opts = Opts {
+        modules: BTreeMap::from([(
+            "pricing".to_string(),
+            vec!["src/price.js".to_string(), "src/unrelated.js".to_string()],
+        )]),
+        ..Opts::default()
+    };
+    let plan = plan_with(&files, &["src/checkout.js"], &opts);
+    assert!(
+        has(&plan, "missing-contract", "src/checkout.js"),
+        "{:?}",
+        plan.diagnostics
+    );
+
+    // A star re-export of a file that has the name is fine.
+    files.insert("src/price.js".into(), "export * from './impl.js';\n".into());
+    files.insert(
+        "src/impl.js".into(),
+        "export function quote() { return 3; }\n".into(),
+    );
+    let plan = self::plan(&files, &["src/checkout.js"]);
+    assert!(
+        !has(&plan, "missing-contract", "src/checkout.js"),
+        "{:?}",
+        plan.diagnostics
+    );
+}
+
+#[test]
+fn a_file_can_belong_to_only_one_module_and_must_be_eligible() {
+    let mut files = shop();
+    files.insert(
+        "fixtures/price.js".into(),
+        "export function quote() { return 1; }\n".into(),
+    );
+    let opts = Opts {
+        modules: BTreeMap::from([
+            ("cart".to_string(), vec!["src/pricing.js".to_string()]),
+            ("shipping".to_string(), vec!["src/pricing.js".to_string()]),
+            ("fixture".to_string(), vec!["fixtures/price.js".to_string()]),
+        ]),
+        ..Opts::default()
+    };
+    let plan = plan_with(&files, &["cart", "shipping", "fixture"], &opts);
+    assert!(
+        has(&plan, "conflicting-module-file", "cart"),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(has(&plan, "conflicting-module-file", "shipping"));
+    assert!(has(&plan, "unsupported-module-file", "fixture"));
+    assert!(plan.batches.iter().all(|b| b.blocked), "{:?}", plan.batches);
+}
+
+#[test]
+fn an_unknown_operation_is_reported_and_not_planned() {
+    let files = shop();
+    let plan = self::plan(&files, &["src/checkout.js#typo"]);
+    assert_eq!(codes(&plan), [("unknown-operation", "error", None)]);
+    assert!(plan.batches.is_empty());
+    let plan = self::plan(&files, &["src/checkout.js#checkout"]);
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+    assert_eq!(plan.batches[0].modules, ["src/checkout.js"]);
+}
+
+#[test]
+fn a_caller_key_follows_its_prerequisites_interface_but_not_its_body() {
+    let base = shop();
+    let key = |files: &BTreeMap<String, String>| {
+        batch_of(
+            &self::plan(files, &["src/checkout.js", "src/pricing.js"]),
+            "src/checkout.js",
+        )
+        .unwrap()
+        .key
+        .clone()
+    };
+    let before = key(&base);
+    let mut body = base.clone();
+    body.insert(
+        "src/pricing.js".into(),
+        "export function quote(lines) {\n  return 0;\n}\n".into(),
+    );
+    assert_eq!(key(&body), before);
+    let mut sig = base.clone();
+    sig.insert(
+        "src/pricing.js".into(),
+        "export function quote(lines, tax) {\n  return 0;\n}\n".into(),
+    );
+    assert_ne!(key(&sig), before);
+}
+
+#[test]
+fn a_typed_arrow_return_is_part_of_the_contract() {
+    let ret = |t: &str| {
+        let files = repo(&[
+            (
+                "p.ts",
+                &format!("export const quote = (qty: number): {t} => qty as any;\n"),
+            ),
+            (
+                "c.ts",
+                "import { quote } from './p';\nexport function c() { return quote(1); }\n",
+            ),
+        ]);
+        let plan = self::plan(&files, &["c.ts"]);
+        let p = plan
+            .modules
+            .iter()
+            .find(|m| m.id == "p.ts")
+            .unwrap()
+            .clone();
+        (p.exports[0].returns.clone(), p.contract_digest)
+    };
+    let (num, a) = ret("number");
+    let (_, b) = ret("string");
+    assert_eq!(num.as_deref(), Some("number"));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn an_owned_root_does_not_schedule_its_cycle_peer() {
+    let files = repo(&[
+        ("a.js", "import { b } from './b.js';\nexport function a() { return b(); }\n"),
+        (
+            "b.js",
+            "// Prompt: prompts/b.prompt.md\nimport { a } from './a.js';\nexport function b() { return a(); }\n",
+        ),
+        ("prompts/b.prompt.md", "# b\n"),
+    ]);
+    let plan = self::plan(&files, &["b.js"]);
+    assert_eq!(codes(&plan), [("already-prompt", "warning", Some("b.js"))]);
+    assert!(plan.batches.is_empty(), "{:?}", plan.batches);
+
+    let plan = self::plan(&files, &["a.js"]);
+    assert!(has(&plan, "mixed-cycle", "a.js"), "{:?}", plan.diagnostics);
+    assert_eq!(plan.blocked, ["a.js"]);
+}
+
+#[test]
+fn a_header_naming_a_missing_prompt_is_not_a_prompt_route() {
+    let mut files = shop();
+    files.insert(
+        "src/pricing.js".into(),
+        format!(
+            "// Prompt: prompts/pricing.prompt.md\n\n{}",
+            files["src/pricing.js"]
+        ),
+    );
+    let plan = self::plan(&files, &["src/checkout.js"]);
+    assert!(
+        has(&plan, "missing-owner-prompt", "src/pricing.js"),
+        "{:?}",
+        plan.diagnostics
+    );
+    let pricing = plan.batches[0]
+        .contract_refs
+        .iter()
+        .find(|r| r.module == "src/pricing.js")
+        .unwrap();
+    assert_eq!(pricing.route, "code");
+}
+
+#[test]
+fn plan_id_is_the_hash_of_the_plan_without_the_field() {
+    let files = shop();
+    let plan = self::plan(&files, &["src/checkout.js"]);
+    let mut value = serde_json::to_value(&plan).unwrap();
+    let id = value.as_object_mut().unwrap().remove("plan_id").unwrap();
+    let without = serde_json::to_string(&plan_without_id(&plan)).unwrap();
+    use sha2::Digest;
+    let want = format!(
+        "plan:{}",
+        hex::encode(sha2::Sha256::digest(without.as_bytes()))
+    );
+    assert_eq!(id, serde_json::Value::String(want));
+    assert!(!without.contains("plan_id"));
+}
+
+fn plan_without_id(plan: &MigrationPlan) -> MigrationPlan {
+    let mut p = plan.clone();
+    p.plan_id = String::new();
+    p
 }
