@@ -9,6 +9,7 @@
 
 mod arch_graph;
 mod call;
+mod comparison;
 pub(crate) mod metadata;
 mod scope;
 pub(crate) mod verification;
@@ -31,6 +32,8 @@ use crate::manager::{
 use crate::runners::{
     collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
 };
+use comparison::capture_story_results;
+pub(crate) use comparison::run_check_for_comparison;
 use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
 use pdd_core::runtime_scope::load_runtime_upload_policy;
@@ -862,37 +865,6 @@ fn spawn_runner(
     code
 }
 
-const STORY_RESULTS_PREFIX: &str = "pdd: internal Story results ";
-/// The runner's measured interpreter checks, for `--target both`. Kept as raw text so
-/// the comparator can parse integers above 2^53 exactly.
-const MEASURED_CHECKS_PREFIX: &str = "pdd: internal measured checks ";
-
-fn capture_story_results<R: Read>(
-    reader: R,
-    capture: bool,
-    capture_measured: bool,
-) -> (Option<Vec<Value>>, Option<String>) {
-    if !capture && !capture_measured {
-        forward_lines(reader, io::stderr());
-        return (None, None);
-    }
-    let mut results = None;
-    let mut measured = None;
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX).filter(|_| capture) {
-            results = serde_json::from_str(value).ok();
-        } else if let Some(value) = line
-            .strip_prefix(MEASURED_CHECKS_PREFIX)
-            .filter(|_| capture_measured)
-        {
-            measured = Some(value.to_string());
-        } else {
-            write_err(&format!("{}\n", redact_secrets(&line, &[])));
-        }
-    }
-    (results, measured)
-}
-
 fn report_story_results(
     plan: &ReportingPlan,
     rows: &[Value],
@@ -1100,42 +1072,6 @@ pub fn run_check_ext(
         }
     }
     code
-}
-
-/// What one interpreter run for `--target both` returns: its exit code, its `--json`
-/// summary, and the runner's measured checks (raw JSON text, integers kept as digits).
-pub(crate) struct ComparisonRun {
-    pub exit: i32,
-    pub summary: Option<String>,
-    pub measured: Option<String>,
-}
-
-pub(crate) fn run_check_for_comparison(
-    cwd: &Path,
-    words: &[String],
-    ext: &CheckOptionsExt,
-    env: &BTreeMap<String, String>,
-) -> ComparisonRun {
-    let output = CheckOutput::default();
-    let measured = CheckOutput::default();
-    let exit = run_check_command(
-        cwd,
-        words,
-        ext,
-        env,
-        None,
-        Some((output.clone(), measured.clone())),
-    );
-    let take = |slot: CheckOutput| {
-        Arc::into_inner(slot)
-            .and_then(|slot| slot.into_inner().ok())
-            .flatten()
-    };
-    ComparisonRun {
-        exit,
-        summary: take(output),
-        measured: take(measured),
-    }
 }
 
 fn run_check_command(
