@@ -122,7 +122,7 @@ async function openResource(root, config) {
  * may make (staged peers and active prompts as `prompt`, the rest as pinned `code`), their
  * interfaces and the resources they reach. A route that cannot run blocks only its consumers.
  */
-export function resolveHybrid({ root, plan, batch: batchId, resources = {} }) {
+export function resolveHybrid({ root, plan, batch: batchId, resources = {}, results = {} }) {
   const diagnostics = [];
   if (!plainObject(plan) || plan.schema_version !== PLAN_SCHEMA) {
     return { schema: HYBRID_SCHEMA, ok: false, operations: [], routes: {}, resources: [], diagnostics: [diag('plan-invalid', 'The plan is not a pdd.migration-plan.v1 record.')] };
@@ -169,19 +169,28 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {} }) {
       blocked.push('undeclared-effect');
       diagnostics.push(diag('undeclared-effect', `${ref.module} reaches ${ref.effects.join(', ')} with no declared adapter, so it cannot run offline. Its consumers are blocked.`, { module: ref.module }));
     }
-    const evidence_key = sha256(stringifyJson({
+    const evidence = {
       pins: pins.map(pin => [pin.path, pin.sha256]), build: (plan.build_inputs ?? []).map(input => [input.path, input.sha256]),
       resources: used.map(name => publicByName[name]?.digest ?? null),
-    }));
+    };
     for (const name of ref.names) {
       const exported = module?.exports?.find(item => item.name === name);
+      // JS undefined is not JSON null. It maps to null only when the person's settings declare it.
+      const rule = plainObject(results) ? results[`${ref.module}#${name}`] : undefined;
+      const undefined_result = plainObject(rule) && Object.keys(rule).length === 1 && rule.undefined === 'null' ? 'null' : undefined;
+      const evidence_key = sha256(stringifyJson(undefined_result ? { ...evidence, undefined_result } : evidence));
       routes[`${ref.module}#${name}`] = {
         route: 'code', module: ref.module, operation: name, file: module?.files?.[0]?.path ?? ref.module,
         params: paramNames(exported?.signature), domain_errors: [...(module?.domain_errors ?? [])].sort(),
         contract_digest: ref.contract_digest, pins, adapters, resources: used, evidence_key,
+        ...(undefined_result ? { undefined_result } : {}),
         ...(blocked.length ? { blocked: [...new Set(blocked)].sort() } : {}),
       };
     }
+  }
+  for (const key of Object.keys(plainObject(results) ? results : {}).sort(byString)) {
+    if (!routes[key]) diagnostics.push(diag('result-rule-invalid', `${key} is not a code route of this batch, so its result rule cannot apply.`, { operation: key }));
+    else if (!routes[key].undefined_result) diagnostics.push(diag('result-rule-invalid', `The result rule for ${key} is not { "undefined": "null" }.`, { operation: key }));
   }
 
   // Migrated operations: their calls, from the plan's import edges.
@@ -294,7 +303,7 @@ process.on('message', async message => {
     else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
     return;
   }
-  const { url, name, args, adapters, pins, root, domain } = message.start;
+  const { url, name, args, adapters, pins, root, domain, undefinedResult } = message.start;
   Object.defineProperty(globalThis, '__pddEffect', { value: effect });
   registerHooks({
     resolve(specifier, context, next) {
@@ -331,7 +340,10 @@ process.on('message', async message => {
   if (typeof mod[name] !== 'function') return done({ status: 'refused', error: { code: 'export-missing', reason: 'The module does not export this function.' } });
   try {
     let result = await mod[name](...args);
-    if (result === undefined) result = null;
+    if (result === undefined) {
+      if (undefinedResult !== 'null') return done({ status: 'unknown', error: { code: 'result-undefined', reason: 'The code returned undefined, and this operation does not declare it as null.' } });
+      result = null;
+    }
     if (!jsonValue(result)) return done({ status: 'unknown', error: { code: 'result-invalid', reason: 'The result is not a JSON value.' } });
     return done({ status: 'returned', result });
   } catch (error) {
@@ -408,7 +420,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const run = await runChild({
           start: {
             url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args: route.params.map(name => input[name]),
-            adapters, pins, root: rootUrl, domain: route.domain_errors,
+            adapters, pins, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
           },
         }, { route, open, receipts, call_id, signal });
         return finish(run);

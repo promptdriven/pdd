@@ -16,6 +16,8 @@ import { discoverOperations } from '../runtime-jit/operations.mjs';
 const SHOP = fileURLToPath(new URL('./fixtures/migration-plan/shop/', import.meta.url));
 const needsPython = findExecutable('python3') ? false : 'python3 runs the local JIT artifacts';
 const CHECKOUT = 'batch:src/checkout.js';
+// reserve(sku, qty) returns nothing. These tests declare that its undefined result is JSON null.
+const RESERVE_NULL = { 'src/inventory.js#reserve': { undefined: 'null' } };
 const sha = text => createHash('sha256').update(text).digest('hex');
 const plan = name => JSON.parse(readFileSync(join(SHOP, name), 'utf8'));
 const simulation = (stock = 3) => ({
@@ -70,7 +72,7 @@ test('one run calls local JIT and pinned code and reports the route of each call
   const root = repo(t);
   const record = plan('expected-checkout-active-pricing.json');
   const resources = simulation();
-  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: RESERVE_NULL });
   assert.deepEqual(hybrid.diagnostics, []);
   const host = createPddModuleHost();
   const prompts = artifactPrompts({
@@ -125,7 +127,7 @@ test('a local SQLite file, a simulation, a missing resource and a remote binding
   file.exec("CREATE TABLE items (sku, stock); INSERT INTO items VALUES ('tea', 1)");
   file.close();
   const local = { 'inventory-db': { kind: 'sqlite', adapter: 'src/db.js', database: 'data/shop.db', grants: ['read', 'write'] } };
-  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources: local });
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources: local, results: RESERVE_NULL });
   assert.deepEqual(hybrid.diagnostics, []);
   assert.equal(hybrid.resources[0].mode, 'local');
   const scenario = await createCodeExecutor({ root, hybrid, resources: local }).openScenario();
@@ -137,7 +139,7 @@ test('a local SQLite file, a simulation, a missing resource and a remote binding
   after.close();
 
   const sim = simulation(5);
-  const simulated = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources: sim });
+  const simulated = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources: sim, results: RESERVE_NULL });
   assert.equal(simulated.resources[0].mode, 'simulation');
   const simScenario = await createCodeExecutor({ root, hybrid: simulated, resources: sim }).openScenario();
   assert.equal((await simScenario.call({ path: 'src/inventory.js', operation: 'reserve', input: { sku: 'tea', qty: 5 } })).outcome.status, 'returned');
@@ -173,7 +175,7 @@ test('writes stay in their scenario, and a timeout after a write is never repeat
   const root = repo(t);
   const record = plan('expected-checkout.json');
   const resources = simulation(3);
-  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: RESERVE_NULL });
   const executor = createCodeExecutor({ root, hybrid, resources });
   const reserve = (scenario, qty) => scenario.call({ path: 'src/inventory.js', operation: 'reserve', input: { sku: 'tea', qty } });
   const first = await executor.openScenario();
@@ -192,7 +194,7 @@ test('writes stay in their scenario, and a timeout after a write is never repeat
     '}',
     '',
   ].join('\n'));
-  const slow = resolveHybrid({ root, plan: hang, batch: CHECKOUT, resources });
+  const slow = resolveHybrid({ root, plan: hang, batch: CHECKOUT, resources, results: RESERVE_NULL });
   const { executor: slowExecutor, spawns } = counting(root, slow, resources, { timeMs: 1500 });
   const scenario = await slowExecutor.openScenario();
   t.after(() => scenario.close());
@@ -262,10 +264,10 @@ test('db.js needs a binding, and replacing it invalidates checkout evidence', as
   assert.deepEqual(thrown.outcome.error.code, 'code-error', 'db.js throws without a binding: not evidence');
 
   const resources = simulation(2);
-  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: RESERVE_NULL });
   const scenario = await createCodeExecutor({ root, hybrid, resources }).openScenario();
   t.after(() => scenario.close());
-  // reserve(sku, qty) returns undefined, which becomes the JSON result null. A thrown OUT_OF_STOCK is a domain error.
+  // reserve(sku, qty) returns undefined, declared above as the JSON result null. A thrown OUT_OF_STOCK is a domain error.
   for (const line of [{ sku: 'tea', qty: 1 }, { sku: 'tea', qty: 1 }]) {
     assert.deepEqual((await scenario.call({ path: 'src/inventory.js', operation: 'reserve', input: line })).outcome, { status: 'returned', result: null });
   }
@@ -276,7 +278,7 @@ test('db.js needs a binding, and replacing it invalidates checkout evidence', as
   const replaced = edit(root, record, 'src/db.js', 'export async function query(sql, params) {\n  return [];\n}\n');
   const stale = await scenario.call({ path: 'src/inventory.js', operation: 'reserve', input: { sku: 'tea', qty: 1 } });
   assert.equal(stale.outcome.error.code, 'source-changed');
-  const fresh = resolveHybrid({ root, plan: replaced, batch: CHECKOUT, resources });
+  const fresh = resolveHybrid({ root, plan: replaced, batch: CHECKOUT, resources, results: RESERVE_NULL });
   assert.notEqual(fresh.operations[0].evidence_key, hybrid.operations[0].evidence_key);
   assert.deepEqual(fresh.root_candidates, hybrid.root_candidates, 'db.js is not scheduled for migration');
 });
@@ -317,4 +319,33 @@ test('a staged cycle peer runs as a prompt, and an unavailable candidate never f
   const none = createHybridDispatcher({ hybrid, scenario, prompts: artifactPrompts({ moduleHost: host, artifacts: {} }) });
   assert.equal((await none.run({ path: 'prompts/orders/place.prompt.md', operation: 'place', input: order })).error.code, 'candidate-unavailable');
   assert.deepEqual(spawns.map(call => call.path), ['src/pricing.js'], 'no original code ran in place of a candidate');
+});
+
+test('undefined becomes null only when the operation declares it', async t => {
+  // #4138: JS undefined is not JSON null. Without a declared rule the outcome is refused, not guessed.
+  const root = repo(t);
+  const record = plan('expected-checkout.json');
+  const resources = simulation(3);
+  const line = { sku: 'tea', qty: 1 };
+
+  const strict = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  assert.equal(strict.routes['src/inventory.js#reserve'].undefined_result, undefined);
+  const plain = await createCodeExecutor({ root, hybrid: strict, resources }).openScenario();
+  t.after(() => plain.close());
+  assert.deepEqual((await plain.call({ path: 'src/inventory.js', operation: 'reserve', input: line })).outcome,
+    { status: 'unknown', error: { code: 'result-undefined', reason: 'The code returned undefined, and this operation does not declare it as null.' } });
+
+  const declared = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: { 'src/inventory.js#reserve': { undefined: 'null' } } });
+  assert.deepEqual(declared.diagnostics, []);
+  assert.equal(declared.routes['src/inventory.js#reserve'].undefined_result, 'null');
+  assert.notEqual(declared.operations[0].evidence_key, strict.operations[0].evidence_key, 'the rule is part of the evidence');
+  const mapped = await createCodeExecutor({ root, hybrid: declared, resources }).openScenario();
+  t.after(() => mapped.close());
+  assert.deepEqual((await mapped.call({ path: 'src/inventory.js', operation: 'reserve', input: line })).outcome, { status: 'returned', result: null });
+
+  for (const results of [{ 'src/inventory.js#reserve': { undefined: 'zero' } }, { 'src/nowhere.js#reserve': { undefined: 'null' } }]) {
+    const bad = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results });
+    assert.deepEqual(bad.diagnostics.map(d => d.code), ['result-rule-invalid']);
+    assert.equal(bad.ok, false);
+  }
 });

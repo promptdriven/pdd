@@ -10,7 +10,7 @@ Lets a migrated prompt call other prompts and the code that has not moved yet, i
 A migrated prompt still calls code that stays behind, and that code may reach a database. If the host ran whatever is on disk, a changed file or a hidden network call could pass as evidence. If it quietly swapped a missing database for test data, a test could pass against the wrong thing. So every call must be declared, every code file must match the plan, and every resource must be one the person approved.
 
 **In short**
-- Starts when a host calls `resolveHybrid` with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID and approved resources. There is no CLI command yet.
+- Starts when a host calls `resolveHybrid` with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID, approved resources and result rules. There is no CLI command yet.
 - Limits: 5,000 ms and 256 KiB of messages per code call, call depth 8, 256 resource calls per code call, by default.
 - When it says no: the call gets a `refused`, `unavailable` or `unknown` outcome with a named code. Nothing falls back to another route, and an unknown end after a write is never retried.
 
@@ -23,7 +23,7 @@ A migrated prompt still calls code that stays behind, and that code may reach a 
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `resolveHybrid` | `{ root, plan: MigrationPlan, batch, resources }` | `{ schema: "pdd.hybrid-bindings.v1", ok, plan_id, batch, root_candidates, operations, routes, resources, build_inputs, diagnostics }` | — | `fs.read` |
+| `resolveHybrid` | `{ root, plan: MigrationPlan, batch, resources, results }` | `{ schema: "pdd.hybrid-bindings.v1", ok, plan_id, batch, root_candidates, operations, routes, resources, build_inputs, diagnostics }` | — | `fs.read` |
 | `createCodeExecutor` | `{ root, hybrid, resources, limits? }` | `{ isolation, openScenario, check }` | — | `node.exec`, `sqlite.open` |
 | `openScenario().call` | `{ path, operation, input, call_id?, depth?, signal? }` | `{ outcome, evidence }` | — | `node.exec`, `sqlite.open` |
 | `createHybridDispatcher` | `{ hybrid, scenario, prompts, limits? }` | `{ run, log }` | — | — |
@@ -87,12 +87,15 @@ The call runs in `node --permission --allow-fs-read=<root>`, with an empty envir
 
 An adapter module is replaced by a stub. Each of its exports sends the call to the host, which runs it against the scenario's database: `query`, `all` and `run` give rows or `{ "changes": n }`, and `get` gives one row or `null`. A statement that does not start with `select` or `with` is a write and needs the `write` grant.
 
+**JS `undefined` is not JSON `null`.** A host maps it to `null` only for an operation listed in `results`, keyed `path#operation`, such as `{ "src/inventory.js#reserve": { "undefined": "null" } }`. The rule is part of that route's `undefined_result` and its `evidence_key`. Without a rule, the outcome is refused, not guessed.
+
 Input keys fill the parameters with the same names. An input with any other key gives `input-invalid`.
 
 | The code | Outcome |
 |---|---|
 | Returns a JSON value | `returned` with that value |
-| Returns `undefined` | `returned` with `null` |
+| Returns `undefined`, and its result rule is `{ "undefined": "null" }` | `returned` with `null` |
+| Returns `undefined` with no such rule | `unknown`, `result-undefined` |
 | Returns anything else | `unknown`, `result-invalid` |
 | Throws an error whose `code` or message is one of the module's domain errors | `domain-error` with that code, such as `OUT_OF_STOCK` |
 | Reaches the network, files or processes | `refused`, `isolation-refused` |
@@ -119,6 +122,7 @@ It says no when:
 - the plan is not `pdd.migration-plan.v1` → `plan-invalid`
 - the batch is not in the plan → `unknown-batch`
 - a resource setting is incomplete or two share an adapter → `resource-invalid`
+- a result rule names no code route of the batch, or is not `{ "undefined": "null" }` → `result-rule-invalid`
 - a local database file is missing or a simulation has no seed → `resource-unavailable`
 - a resource is remote → `remote-binding-offline`
 - code reaches an outside resource with no adapter → `undeclared-effect`

@@ -7,15 +7,16 @@
 <line x1="295" y1="477" x2="553" y2="477" class="s1a"/>
 <line x1="295" y1="675" x2="553" y2="675" class="s1a"/>
 <line x1="295" y1="829" x2="553" y2="829" class="s1a"/>
-<rect x="89" y="132" width="168" height="115" rx="7" class="f1h"/>
-<path d="M89 156V139A7 7 0 0 1 96 132H250A7 7 0 0 1 257 139V156Z" class="f1j"/>
-<line x1="89" y1="156" x2="257" y2="156" class="s1b"/>
-<rect x="89" y="156" width="168" height="22" class="f1h"/>
-<rect x="89" y="178" width="168" height="22" class="f1i"/>
-<rect x="151" y="181" width="96" height="16" rx="4" class="fw sx"/>
-<rect x="89" y="200" width="168" height="22" class="f1h"/>
-<path d="M89 222H257V240A7 7 0 0 1 250 247H96A7 7 0 0 1 89 240Z" class="f1i"/>
-<rect x="89" y="132" width="168" height="115" rx="7" fill="none" class="s1b"/>
+<rect x="89" y="121" width="168" height="137" rx="7" class="f1h"/>
+<path d="M89 145V128A7 7 0 0 1 96 121H250A7 7 0 0 1 257 128V145Z" class="f1j"/>
+<line x1="89" y1="145" x2="257" y2="145" class="s1b"/>
+<rect x="89" y="145" width="168" height="22" class="f1h"/>
+<rect x="89" y="167" width="168" height="22" class="f1i"/>
+<rect x="151" y="170" width="96" height="16" rx="4" class="fw sx"/>
+<rect x="89" y="189" width="168" height="22" class="f1h"/>
+<rect x="89" y="211" width="168" height="22" class="f1i"/>
+<path d="M89 233H257V251A7 7 0 0 1 250 258H96A7 7 0 0 1 89 251Z" class="f1h"/>
+<rect x="89" y="121" width="168" height="137" rx="7" fill="none" class="s1b"/>
 <rect x="89" y="333" width="168" height="134" rx="7" class="f1h"/>
 <path d="M89 357V340A7 7 0 0 1 96 333H250A7 7 0 0 1 257 340V357Z" class="f1j"/>
 <line x1="89" y1="357" x2="257" y2="357" class="s1b"/>
@@ -143,7 +144,7 @@
 <g font-size="11" font-weight="700" class="f15"><text x="309" y="194">1</text><text x="309" y="404.5">2</text><text x="309" y="580.5">3</text><text x="309" y="756.5">4</text><text x="309" y="899.5">5</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="89" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="591" y="43">OUTPUTS</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="247" y="147.5">4 req</text><text x="247" y="348.5">3 req · 1 opt</text><text x="247" y="502.5">3 req · 3 opt</text><text x="247" y="700.5">3 req · 1 opt</text><text x="247" y="854.5">2 req · 1 opt</text><text x="821" y="81.5">10 req</text><text x="821" y="369">3 req</text><text x="821" y="556">2 req</text><text x="821" y="732">2 req</text><text x="821" y="875">2 req</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="247" y="136.5">5 req</text><text x="247" y="348.5">3 req · 1 opt</text><text x="247" y="502.5">3 req · 3 opt</text><text x="247" y="700.5">3 req · 1 opt</text><text x="247" y="854.5">2 req · 1 opt</text><text x="821" y="81.5">10 req</text><text x="821" y="369">3 req</text><text x="821" y="556">2 req</text><text x="821" y="732">2 req</text><text x="821" y="875">2 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="100" y="435.8">OPTIONAL (1)</text><text x="100" y="589.8">OPTIONAL (3)</text><text x="100" y="787.8">OPTIONAL (1)</text><text x="100" y="919.8">OPTIONAL (1)</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="1020">PROMPTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="1019.5">P</text><text x="156.3" y="1051.5">P</text><text x="156.3" y="1083.5">P</text></g>
@@ -155,8 +156,8 @@
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="311" y="43">cli/hybrid-host</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="331" y="194">resolveHybrid</text><text x="331" y="404.5">createCodeExecutor</text><text x="331" y="580.5">openScenario().call</text><text x="331" y="756.5">createHybridDispatcher</text><text x="331" y="899.5">artifactPrompts</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="100" y="171">root</text><text x="100" y="193">plan</text><text x="100" y="215">batch</text><text x="100" y="237">resources</text><text x="100" y="372">root</text><text x="100" y="394">hybrid</text><text x="100" y="416">resources</text><text x="100" y="526">path</text><text x="100" y="548">operation</text><text x="100" y="570">input</text><text x="100" y="724">hybrid</text><text x="100" y="746">scenario</text><text x="100" y="768">prompts</text><text x="100" y="878">moduleHost</text><text x="100" y="900">artifacts</text><text x="602" y="105">schema</text><text x="602" y="127">ok</text><text x="602" y="149">plan_id</text><text x="602" y="171">batch</text><text x="602" y="193">root_candidates</text><text x="602" y="215">operations</text><text x="602" y="237">routes</text><text x="602" y="259">resources</text><text x="602" y="281">build_inputs</text><text x="602" y="303">diagnostics</text><text x="602" y="392.5">isolation</text><text x="602" y="414.5">openScenario</text><text x="602" y="436.5">check</text><text x="602" y="579.5">outcome</text><text x="602" y="601.5">evidence</text><text x="602" y="755.5">run</text><text x="602" y="777.5">log</text><text x="602" y="898.5">has</text><text x="602" y="920.5">run</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="199" y="192.7">MigrationPlan</text><text x="738" y="104.7">&quot;pdd.hybrid-bindings.v1&quot;</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="100" y="160">root</text><text x="100" y="182">plan</text><text x="100" y="204">batch</text><text x="100" y="226">resources</text><text x="100" y="248">results</text><text x="100" y="372">root</text><text x="100" y="394">hybrid</text><text x="100" y="416">resources</text><text x="100" y="526">path</text><text x="100" y="548">operation</text><text x="100" y="570">input</text><text x="100" y="724">hybrid</text><text x="100" y="746">scenario</text><text x="100" y="768">prompts</text><text x="100" y="878">moduleHost</text><text x="100" y="900">artifacts</text><text x="602" y="105">schema</text><text x="602" y="127">ok</text><text x="602" y="149">plan_id</text><text x="602" y="171">batch</text><text x="602" y="193">root_candidates</text><text x="602" y="215">operations</text><text x="602" y="237">routes</text><text x="602" y="259">resources</text><text x="602" y="281">build_inputs</text><text x="602" y="303">diagnostics</text><text x="602" y="392.5">isolation</text><text x="602" y="414.5">openScenario</text><text x="602" y="436.5">check</text><text x="602" y="579.5">outcome</text><text x="602" y="601.5">evidence</text><text x="602" y="755.5">run</text><text x="602" y="777.5">log</text><text x="602" y="898.5">has</text><text x="602" y="920.5">run</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="199" y="181.7">MigrationPlan</text><text x="738" y="104.7">&quot;pdd.hybrid-bindings.v1&quot;</text></g>
 <g font-size="10.3" class="f1c"><text x="100" y="457">limits</text><text x="100" y="611">call_id</text><text x="100" y="633">depth</text><text x="100" y="655">signal</text><text x="100" y="809">limits</text><text x="100" y="941">limits</text></g>
 <g font-size="11.5" class="fh"><text x="170.3" y="1020">cli/migration-plan</text><text x="170.3" y="1052">cli/migration-batch</text><text x="170.3" y="1084">cli/client-jit-host</text></g>
 <g font-size="11.5" class="f5"><text x="170.3" y="1134">MigrationPlan</text></g>
