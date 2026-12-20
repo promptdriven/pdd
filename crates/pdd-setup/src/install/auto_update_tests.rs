@@ -14,6 +14,12 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes unit tests that hold `.pdd-update.lock`, write executable
+/// fixtures, or spawn `cc` / package managers so parallel `fork()` calls
+/// cannot transiently inherit write FDs (`ETXTBSY`) or `flock` FDs.
+static TEST_EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 fn write(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -68,6 +74,7 @@ fn all_terminal_and_environment_combinations() {
 
 #[test]
 fn lock_checks_use_the_same_owner_as_install_classification() {
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("pdd");
     executable(&bin, b"\x7fELF");
@@ -90,6 +97,7 @@ fn claim_serializes_manual_and_background_attempts_and_rejects_unsafe_state() {
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("pdd");
     executable(&bin, b"\x7fELF");
@@ -197,6 +205,7 @@ fn verified_swap_preserves_permissions_and_open_handles_and_cleans_every_failure
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let bin = root.join("bin/pdd");
@@ -319,6 +328,7 @@ fn npm_and_volta_install_only_matching_registry_native_packages_in_isolation() {
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let env = manager_env(&root);
@@ -389,6 +399,7 @@ fn python_managers_upgrade_copies_and_failed_installs_leave_live_environment_unc
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let env = manager_env(&root);

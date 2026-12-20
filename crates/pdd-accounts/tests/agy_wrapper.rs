@@ -6,13 +6,14 @@ use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue}
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -351,15 +352,134 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
     }
 }
 
-fn fake_script(dir: &Path, script: &str) -> PathBuf {
-    let path = dir.join("agy-fixture");
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+/// Serializes executable script writes against subprocess `fork()+exec` across
+/// the entire `agy_wrapper` test binary so Linux `execve` never observes a
+/// sibling thread's transiently inherited write FD (`ETXTBSY`).
+static SCRIPT_EXEC_LOCK: RwLock<()> = RwLock::new(());
+
+pub(crate) fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+    let _write_guard = SCRIPT_EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    {
+        let mut file = fs::File::create(&tmp).unwrap();
+        file.write_all(format!("#!/bin/sh\nset -eu\n{script}\n").as_bytes())
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    fs::rename(&tmp, &path).unwrap();
     path
 }
 
-fn run_wrapper(env: &BTreeMap<String, String>, fixture: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pdd-agy"));
+fn fake_script(dir: &Path, script: &str) -> PathBuf {
+    write_executable_script(dir, "agy-fixture", script)
+}
+
+pub(crate) fn with_exec_read_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _read_guard = SCRIPT_EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+pub(crate) fn run_accounts_cli_guarded(
+    input: &AccountsCliInput<'_>,
+) -> pdd_accounts::cli::AccountsCliResult {
+    with_exec_read_lock(|| run_accounts_cli(input))
+}
+
+pub(crate) struct GuardedCommand(Command);
+
+pub(crate) fn guarded_command(program: impl AsRef<OsStr>) -> GuardedCommand {
+    GuardedCommand(Command::new(program))
+}
+
+impl GuardedCommand {
+    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.0.arg(arg);
+        self
+    }
+
+    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.0.args(args);
+        self
+    }
+
+    pub(crate) fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
+        self.0.env(key, val);
+        self
+    }
+
+    pub(crate) fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        self.0.envs(vars);
+        self
+    }
+
+    pub(crate) fn env_clear(&mut self) -> &mut Self {
+        self.0.env_clear();
+        self
+    }
+
+    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.0.current_dir(dir);
+        self
+    }
+
+    pub(crate) fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.0.stdin(cfg);
+        self
+    }
+
+    pub(crate) fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.0.stdout(cfg);
+        self
+    }
+
+    pub(crate) fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.0.stderr(cfg);
+        self
+    }
+
+    pub(crate) unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    {
+        use std::os::unix::process::CommandExt;
+        self.0.pre_exec(f);
+        self
+    }
+
+    pub(crate) fn spawn(&mut self) -> std::io::Result<Child> {
+        with_exec_read_lock(|| self.0.spawn())
+    }
+
+    pub(crate) fn output(&mut self) -> std::io::Result<Output> {
+        let child = with_exec_read_lock(|| {
+            self.0
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })?;
+        child.wait_with_output()
+    }
+
+    pub(crate) fn status(&mut self) -> std::io::Result<ExitStatus> {
+        let mut child = with_exec_read_lock(|| self.0.spawn())?;
+        child.wait()
+    }
+}
+
+fn run_wrapper(env: &BTreeMap<String, String>, fixture: &Path) -> GuardedCommand {
+    let mut command = guarded_command(env!("CARGO_BIN_EXE_pdd-agy"));
     command
         .env_clear()
         .envs(env)
@@ -602,7 +722,7 @@ ln -s "$data/fixture/interpreter" "$AGY_TEST_LINK""#,
         fs::read_link(&executable).unwrap(),
         personal.join(".local/share/fixture/interpreter")
     );
-    let output = Command::new(executable).output().unwrap();
+    let output = guarded_command(executable).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"persistent");
 }
@@ -693,8 +813,6 @@ printf data > "$cli/new-data/fixture""#,
 
 #[test]
 fn large_conversation_directories_are_shared_without_copying() {
-    use std::os::unix::process::CommandExt;
-
     let tmp = tempdir().unwrap();
     let cloud = FakeCloud::start(None);
     let env = cloud.env(tmp.path());
@@ -1392,7 +1510,7 @@ fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
         .to_string(),
     )
     .unwrap();
-    let outcome = run_accounts_cli(&AccountsCliInput {
+    let outcome = run_accounts_cli_guarded(&AccountsCliInput {
         command_id: "accounts.accept",
         operands: &["inv_pool_b".into()],
         options: &BTreeMap::new(),
@@ -1534,7 +1652,7 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
             )
             .unwrap();
         }
-        let outcome = run_accounts_cli(&AccountsCliInput {
+        let outcome = run_accounts_cli_guarded(&AccountsCliInput {
             command_id: subcommand,
             operands: &[],
             options: &options,
@@ -1544,7 +1662,12 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
             stdout_is_tty: true,
             stdin_text: None,
         });
-        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(
+            outcome.exit_code(),
+            0,
+            "{subcommand} failed: message={:?}",
+            outcome.message()
+        );
         assert!(outcome.message().contains("fake@example.invalid"));
         assert!(!outcome.message().contains("fake-actual-refresh"));
         assert_eq!(abandoned.exists(), subcommand == "accounts.import");
@@ -1601,7 +1724,7 @@ echo '{{"auth_method":"consumer","token":{{"refresh_token":"fake-sweep-test"}}}}
         ),
     );
     env.insert("PDD_AGY_BIN".into(), fake.to_string_lossy().into_owned());
-    let outcome = run_accounts_cli(&AccountsCliInput {
+    let outcome = run_accounts_cli_guarded(&AccountsCliInput {
         command_id: "accounts.add",
         operands: &[],
         options: &BTreeMap::from([("--provider".into(), AccountsOptionValue::Text("agy".into()))]),
@@ -1612,7 +1735,14 @@ echo '{{"auth_method":"consumer","token":{{"refresh_token":"fake-sweep-test"}}}}
         stdin_text: None,
     });
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(
+        outcome.exit_code(),
+        0,
+        "accounts.add failed: message={:?}, removable_exists={}, blocked_exists={}",
+        outcome.message(),
+        removable.exists(),
+        blocked.exists(),
+    );
     assert!(!removable.exists());
     assert_eq!(cloud.captured.lock().unwrap().enrollments.len(), 1);
 }

@@ -34,6 +34,7 @@ use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 type Calls = RefCell<Vec<(String, Vec<String>, BTreeMap<String, String>)>>;
@@ -150,7 +151,13 @@ fn update_opts<'a>(
     }
 }
 
+/// Serializes `run_update` calls in this test binary so sibling threads calling
+/// `sh(...)` (`fork()+exec`) cannot transiently inherit `.pdd-update.lock`'s
+/// `flock` FD across consecutive `run_update` phases.
+static UPDATE_LOCK: Mutex<()> = Mutex::new(());
+
 fn run_update(opts: &CliUpdateOptions<'_>) -> (CliUpdateResult, String, String) {
+    let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     let mut err = Vec::new();
     let res = run_cli_update(opts, &mut out, &mut err);
@@ -436,13 +443,15 @@ fn legacy_volta_migration_never_uninstalls_without_a_readable_registry_version()
         .join("tools/image/packages/@promptdriven/pdd/lib/node_modules/@promptdriven/pdd");
     write_pkg_json(&scoped, "@promptdriven/pdd", "0.1.99", "bin/pdd.mjs");
     let state = root.join("state");
-    let env = env_of(&[
-        ("HOME", &s(&root)),
-        ("PDD_STATE_DIR", &s(&state)),
-        ("_VOLTA_TOOL_RECURSION", "1"),
-        ("VOLTA_UNSAFE_GLOBAL", "1"),
-        ("npm_config_prefix", "/stale/prefix"),
-    ]);
+    let env_for_state = |state_dir: &Path| {
+        env_of(&[
+            ("HOME", &s(&root)),
+            ("PDD_STATE_DIR", &s(state_dir)),
+            ("_VOLTA_TOOL_RECURSION", "1"),
+            ("VOLTA_UNSAFE_GLOBAL", "1"),
+            ("npm_config_prefix", "/stale/prefix"),
+        ])
+    };
 
     let calls: Calls = RefCell::new(Vec::new());
     let release = RefCell::new(String::new());
@@ -472,21 +481,26 @@ fn legacy_volta_migration_never_uninstalls_without_a_readable_registry_version()
         };
         sh(&script, cwd)
     };
-    let opts = update_opts(&env, &legacy, &root, &state, &fetch, &spawn, true);
 
     // npm does not serve the release yet (empty reply): keep the unscoped package.
     // An unreadable reply or a lookup error stops before the uninstall (exit 1).
-    for (reply, code) in [
+    for (idx, (reply, code)) in [
         ("exit 0", 0),
         ("printf '[]'", 1),
         ("echo 'npm error code ECONNRESET' >&2; exit 1", 1),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let iter_state = state.join(format!("iter-{idx}"));
+        let iter_env = env_for_state(&iter_state);
+        let opts = update_opts(&iter_env, &legacy, &root, &iter_state, &fetch, &spawn, true);
         *release.borrow_mut() = "0.2.1".into();
         *view.borrow_mut() = reply.into();
         let (res, _, err) = run_update(&opts);
         assert_eq!(res.exit_code, code, "{reply}: {err}");
         assert!(!res.cli_updated);
-        assert_eq!(res.to_version.as_deref(), Some("0.2.0"));
+        assert_eq!(res.to_version.as_deref(), Some("0.2.0"), "{reply}: {err}");
         let actions: Vec<String> = calls.take().into_iter().map(|c| c.1[0].clone()).collect();
         assert_eq!(actions, ["view"], "{reply}");
         if code == 1 {
@@ -496,10 +510,13 @@ fn legacy_volta_migration_never_uninstalls_without_a_readable_registry_version()
     assert!(legacy.join("package.json").is_file());
 
     // A failed uninstall stops with a Volta-safe manual command.
+    let fail_state = state.join("uninstall-fail");
+    let fail_env = env_for_state(&fail_state);
+    let fail_opts = update_opts(&fail_env, &legacy, &root, &fail_state, &fetch, &spawn, true);
     *release.borrow_mut() = "0.2.0".into();
     *view.borrow_mut() = "printf '\"0.2.0\"'".into();
     *uninstall.borrow_mut() = "echo 'npm error EACCES' >&2; exit 1".into();
-    let (res, _, err) = run_update(&opts);
+    let (res, _, err) = run_update(&fail_opts);
     assert_eq!(res.exit_code, 1);
     assert!(
         err.contains("npm uninstall -g pdd && npm install -g --ignore-scripts @promptdriven/pdd@0.2.0 && pdd setup"),
@@ -509,8 +526,11 @@ fn legacy_volta_migration_never_uninstalls_without_a_readable_registry_version()
     calls.take();
 
     // npm serves the release: view, uninstall, install, all through <voltaHome>/bin/npm.
+    let ok_state = state.join("uninstall-ok");
+    let ok_env = env_for_state(&ok_state);
+    let ok_opts = update_opts(&ok_env, &legacy, &root, &ok_state, &fetch, &spawn, true);
     *uninstall.borrow_mut() = "exit 0".into();
-    let (res, out, err) = run_update(&opts);
+    let (res, out, err) = run_update(&ok_opts);
     assert_eq!(res.exit_code, 0, "{err}");
     assert!(res.cli_updated);
     assert!(out.contains("Updated pdd 0.2.0 -> 0.2.0"), "{out}");
