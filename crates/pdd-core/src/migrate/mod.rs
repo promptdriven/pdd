@@ -80,7 +80,7 @@ pub struct ContractExport {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PlannedModule {
     pub id: String,
-    /// `selected` (migrate now), `code` (keep running as code) or `prompt` (already a prompt).
+    /// `selected` (migrate now), `code` (keep running as code) or `prompt` (an active prompt).
     pub role: &'static str,
     pub files: Vec<PinnedFile>,
     pub operations: Vec<String>,
@@ -399,15 +399,16 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         });
     }
 
-    // A header is only a hint. The module runs as a prompt when that prompt file exists, or
-    // when the caller says it is active.
-    let is_prompt = |id: &str, md: &ModuleData| {
+    // A header names an owner when its prompt file exists. An owned module is not planned
+    // again, but it runs as a prompt only when the caller says its prompt is active (validated).
+    let is_owned = |id: &str, md: &ModuleData| {
         req.active.contains(id)
             || md
                 .owner_prompt
                 .as_deref()
                 .is_some_and(|p| file_set.contains(p))
     };
+    let is_prompt = |id: &str| req.active.contains(id);
     for (id, md) in &data {
         if let Some(prompt) = md.owner_prompt.as_deref() {
             if !file_set.contains(prompt) && !req.active.contains(id) {
@@ -450,7 +451,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let comp_name = |c: usize| -> String { comp_members[&c][0].clone() };
 
     // A selection expands to its whole cycle, except members already in prompt space.
-    // A root that is already a prompt is skipped with its cycle. A cycle that is part prompt,
+    // A root already owned by a prompt is skipped with its cycle. A cycle that is part prompt,
     // part code has no clear boundary, so its code members are blocked.
     let mut selected: BTreeSet<String> = BTreeSet::new();
     let mut mixed: BTreeSet<String> = BTreeSet::new();
@@ -458,7 +459,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         let Some(&i) = index_of.get(root.as_str()) else {
             continue;
         };
-        if is_prompt(root, &data[root]) {
+        if is_owned(root, &data[root]) {
             diagnostics.push(diag(
                 "already-prompt",
                 "warning",
@@ -468,8 +469,8 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             continue;
         }
         let members = &comp_members[&comp[i]];
-        let owned: Vec<&String> = members.iter().filter(|m| is_prompt(m, &data[*m])).collect();
-        for member in members.iter().filter(|m| !is_prompt(m, &data[*m])) {
+        let owned: Vec<&String> = members.iter().filter(|m| is_owned(m, &data[*m])).collect();
+        for member in members.iter().filter(|m| !is_owned(m, &data[*m])) {
             selected.insert(member.clone());
             if !owned.is_empty() {
                 mixed.insert(member.clone());
@@ -481,7 +482,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                 "error",
                 root,
                 format!(
-                    "{root} is in an import cycle with {}, which is already a prompt. Add a contract boundary inside the cycle before migrating the rest.",
+                    "{root} is in an import cycle with {}, which is already owned by a prompt. Add a contract boundary inside the cycle before migrating the rest.",
                     owned.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" and ")
                 ),
             ));
@@ -519,13 +520,13 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let own_error = |id: &str| data[id].errors.iter().any(|e| e.severity == "error");
     let mut broken: BTreeMap<String, String> = data
         .keys()
-        .filter(|id| !selected.contains(*id) && !is_prompt(id, &data[*id]) && own_error(id))
+        .filter(|id| !selected.contains(*id) && !is_prompt(id) && own_error(id))
         .map(|id| (id.clone(), id.clone()))
         .collect();
     loop {
         let mut changed = false;
         for (id, md) in &data {
-            if broken.contains_key(id) || selected.contains(id) || is_prompt(id, md) {
+            if broken.contains_key(id) || selected.contains(id) || is_prompt(id) {
                 continue;
             }
             let cause = md
@@ -636,10 +637,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let batch_id = |c: usize| format!("batch:{}", comp_name(c));
     let module_digests = |id: &str| -> (String, String) {
         let md = &data[id];
-        (
-            contract_digest(&md.exports),
-            implementation_digest(&md.files),
-        )
+        (contract_digest(md), implementation_digest(&md.files))
     };
     // The files and effects of a code dependency, following required imports until a prompt.
     let code_closure = |start: &str| -> (Vec<PinnedFile>, Vec<&'static str>) {
@@ -652,7 +650,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                 continue;
             }
             let md = &data[id];
-            if id != start && is_prompt(id, md) {
+            if id != start && is_prompt(id) {
                 continue;
             }
             for f in &md.files {
@@ -766,7 +764,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             .into_iter()
             .map(|(module, names)| {
                 let (cd, id) = module_digests(&module);
-                let prompt = is_prompt(&module, &data[&module]);
+                let prompt = is_prompt(&module);
                 let (pins, effects) = if prompt {
                     (Vec::new(), Vec::new())
                 } else {
@@ -836,7 +834,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             let c = comp[index_of[id.as_str()]];
             let role = if selected.contains(id) {
                 "selected"
-            } else if is_prompt(id, md) {
+            } else if is_prompt(id) {
                 "prompt"
             } else {
                 "code"
@@ -858,21 +856,12 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                         returns: x.returns.clone(),
                     })
                     .collect(),
-                contract_digest: contract_digest(&md.exports),
+                contract_digest: contract_digest(md),
                 implementation_digest: implementation_digest(&md.files),
                 owner_prompt: md.owner_prompt.clone(),
                 scc: (comp_members[&c].len() > 1).then(|| format!("scc:{}", comp_name(c))),
                 domain_errors: md.domain_errors.iter().cloned().collect(),
-                effects: {
-                    let mut e: Vec<&'static str> = md
-                        .externals
-                        .iter()
-                        .filter_map(|p| js::effect_of(p))
-                        .collect();
-                    e.sort_unstable();
-                    e.dedup();
-                    e
-                },
+                effects: module_effects(md),
                 externals: md.externals.iter().cloned().collect(),
             }
         })
@@ -976,9 +965,11 @@ fn file_exports_name(
     })
 }
 
-fn contract_digest(exports: &[ExportEntry]) -> String {
+/// The full interface: exports with their signatures and returns, domain errors and effects.
+/// A body-only edit keeps it.
+fn contract_digest(md: &ModuleData) -> String {
     let mut src = String::new();
-    for x in exports {
+    for x in &md.exports {
         src.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
             x.name,
@@ -987,7 +978,24 @@ fn contract_digest(exports: &[ExportEntry]) -> String {
             x.returns.as_deref().unwrap_or("")
         ));
     }
+    for e in &md.domain_errors {
+        src.push_str(&format!("error\t{e}\n"));
+    }
+    for e in module_effects(md) {
+        src.push_str(&format!("effect\t{e}\n"));
+    }
     sha256_hex(src.as_bytes())
+}
+
+fn module_effects(md: &ModuleData) -> Vec<&'static str> {
+    let mut e: Vec<&'static str> = md
+        .externals
+        .iter()
+        .filter_map(|p| js::effect_of(p))
+        .collect();
+    e.sort_unstable();
+    e.dedup();
+    e
 }
 
 fn implementation_digest(files: &[PinnedFile]) -> String {

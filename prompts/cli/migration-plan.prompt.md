@@ -69,7 +69,7 @@ For example: `src/twice.js` imports `./util`, and both `src/util.js` and `src/ut
 
 ## Contracts
 
-Each module's `exports` lists every exported name with its kind (`function`, `class`, `value`, `type`, `reexport`), its parameter list, and its TypeScript return type when written. The `contract_digest` covers only these. The `implementation_digest` covers the bytes of every file.
+Each module's `exports` lists every exported name with its kind (`function`, `class`, `value`, `type`, `reexport`), its parameter list, and its TypeScript return type when written. The `contract_digest` is the full interface: these exports, the module's `domain_errors` and its `effects`. So renaming an error or importing `fs` changes it, and a body-only edit does not. The `implementation_digest` covers the bytes of every file.
 
 **An edit inside a function body changes the implementation digest but not the contract digest, so batches that call it keep the same `key`.** An edit to a parameter list, a return type or an export name changes both. A batch's `key` also covers the contract digest of each prerequisite module it calls. So when checkout and pricing are both selected, changing `quote(lines)` to `quote(lines, tax)` changes checkout's key, but a body-only edit to `quote` does not.
 
@@ -79,9 +79,11 @@ Each module's `exports` lists every exported name with its kind (`function`, `cl
 
 ## Cycles and batches
 
-**A selection grows only to the import cycle it sits in.** The planner finds strongly connected components over required edges. Every module in the selected module's cycle joins the same batch. Modules outside the cycle stay as code, or as prompts if they are listed in `active` or have a `// Prompt:` header whose prompt file exists. Their route is `code` or `prompt` in the batch's `contract_refs`. A header is only a hint: when it names a prompt file that does not exist, the module stays code, with a `missing-owner-prompt` warning.
+**A selection grows only to the import cycle it sits in.** The planner finds strongly connected components over required edges. Every module in the selected module's cycle joins the same batch. Modules outside the cycle stay as code, or as prompts if they are listed in `active`. Their route is `code` or `prompt` in the batch's `contract_refs`. When a header names a prompt file that does not exist, the module is not owned and stays code, with a `missing-owner-prompt` warning.
 
-**A selected module that is already a prompt is skipped, with its cycle.** It gives `already-prompt`, and none of its cycle peers are planned. When a selected module's cycle holds a member that is already a prompt, the cycle has no clear boundary: the code members are blocked with `mixed-cycle` until a contract boundary is added inside it.
+**A header names an owner; only activation makes a prompt route.** A module is owned when it is in `active` or its `// Prompt:` header names a prompt file that exists. It is a `prompt` route, with role `prompt`, only when it is in `active`: the caller lists the prompts whose current activation was validated. An owned module that is not active keeps running as code, with route `code`.
+
+**A selected module that is already owned is skipped, with its cycle.** It gives `already-prompt`, and none of its cycle peers are planned. When a selected module's cycle holds an owned member, the cycle has no clear boundary: the code members are blocked with `mixed-cycle` until a contract boundary is added inside it.
 
 **A `code` route pins every file it runs.** Its `pins` list each file reached by required imports, with `sha256`, stopping at a module that is already a prompt. Its `effects` list the outside resources reached anywhere in those files. A host checks the pins before it runs the code. For example: checkout's `src/inventory.js` route pins `src/db.js` and `src/inventory.js`. Replacing `src/db.js` changes those pins but not the batch `key`, and plans no batch for `src/db.js`.
 
@@ -113,4 +115,4 @@ The planner says no when:
 - a module lists a test, fixture or non-source file → `unsupported-module-file`
 - a file is not UTF-8 text → `unreadable-file`
 
-Warnings do not block: `already-prompt` for a selected module that is already a prompt, `missing-owner-prompt` for a header that names a missing prompt, and `dynamic-import` or an optional edge that cannot be followed.
+Warnings do not block: `already-prompt` for a selected module that is already owned by a prompt, `missing-owner-prompt` for a header that names a missing prompt, and `dynamic-import` or an optional edge that cannot be followed.

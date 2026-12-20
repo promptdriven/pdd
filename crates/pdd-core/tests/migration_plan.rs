@@ -38,11 +38,11 @@ fn shop() -> BTreeMap<String, String> {
 
 #[derive(Default)]
 struct Opts {
+    active: BTreeSet<String>,
     modules: BTreeMap<String, Vec<String>>,
     import_map: BTreeMap<String, String>,
     limits: PlanLimits,
     order: Option<Vec<String>>,
-    active: BTreeSet<String>,
 }
 
 fn plan_with(files: &BTreeMap<String, String>, selections: &[&str], opts: &Opts) -> MigrationPlan {
@@ -418,7 +418,7 @@ fn an_explicit_multi_file_module_moves_together() {
 }
 
 #[test]
-fn prompt_owned_dependencies_are_prompt_ports() {
+fn active_prompt_dependencies_are_prompt_ports() {
     let mut files = shop();
     files.insert(
         "src/pricing.js".into(),
@@ -428,7 +428,11 @@ fn prompt_owned_dependencies_are_prompt_ports() {
         ),
     );
     files.insert("prompts/pricing.prompt.md".into(), "# pricing\n".into());
-    let plan = plan(&files, &["src/checkout.js", "src/pricing.js"]);
+    let opts = Opts {
+        active: ["src/pricing.js".to_string()].into(),
+        ..Opts::default()
+    };
+    let plan = plan_with(&files, &["src/checkout.js", "src/pricing.js"], &opts);
     assert_eq!(
         codes(&plan),
         [("already-prompt", "warning", Some("src/pricing.js"))]
@@ -551,7 +555,16 @@ fn a_code_route_pins_every_file_it_runs() {
         ),
     );
     owned.insert("prompts/inventory.prompt.md".into(), "# inventory\n".into());
-    let prompt_route = inventory(&plan(&owned, &["src/checkout.js"]));
+    // Owned but not active: it still runs as code, so its files are pinned.
+    let still_code = inventory(&plan(&owned, &["src/checkout.js"]));
+    assert_eq!(still_code.route, "code");
+    let paths: Vec<&str> = still_code.pins.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/db.js", "src/inventory.js"]);
+    let opts = Opts {
+        active: ["src/inventory.js".to_string()].into(),
+        ..Opts::default()
+    };
+    let prompt_route = inventory(&plan_with(&owned, &["src/checkout.js"], &opts));
     assert_eq!(prompt_route.route, "prompt");
     assert!(prompt_route.pins.is_empty());
 }
@@ -888,4 +901,98 @@ fn plan_without_id(plan: &MigrationPlan) -> MigrationPlan {
     let mut p = plan.clone();
     p.plan_id = String::new();
     p
+}
+
+// #4136 (revised): the interface digest covers domain errors and effects, and a header only
+// names an owner. Only an active prompt is a prompt route.
+
+fn interface_of(plan: &MigrationPlan, module: &str) -> String {
+    plan.modules
+        .iter()
+        .find(|m| m.id == module)
+        .map(|m| m.contract_digest.clone())
+        .expect("module")
+}
+
+#[test]
+fn a_changed_domain_error_or_effect_changes_the_interface() {
+    let files = shop();
+    let base = self::plan(&files, &["src/checkout.js"]);
+
+    let mut renamed = files.clone();
+    renamed.insert(
+        "src/inventory.js".into(),
+        files["src/inventory.js"].replace("OUT_OF_STOCK", "SOLD_OUT"),
+    );
+    let after = self::plan(&renamed, &["src/checkout.js"]);
+    assert_ne!(
+        interface_of(&after, "src/inventory.js"),
+        interface_of(&base, "src/inventory.js")
+    );
+    assert_ne!(after.batches[0].key, base.batches[0].key);
+
+    let mut effect = files.clone();
+    effect.insert(
+        "src/pricing.js".into(),
+        format!("import fs from 'fs';\n{}", files["src/pricing.js"]),
+    );
+    let after = self::plan(&effect, &["src/checkout.js"]);
+    assert_ne!(
+        interface_of(&after, "src/pricing.js"),
+        interface_of(&base, "src/pricing.js")
+    );
+    assert_ne!(after.batches[0].key, base.batches[0].key);
+
+    // A body-only edit keeps the interface and the key.
+    let mut body = files.clone();
+    body.insert(
+        "src/pricing.js".into(),
+        files["src/pricing.js"]
+            .replace("sum + line.price * line.qty", "line.price * line.qty + sum"),
+    );
+    let after = self::plan(&body, &["src/checkout.js"]);
+    assert_eq!(
+        interface_of(&after, "src/pricing.js"),
+        interface_of(&base, "src/pricing.js")
+    );
+    assert_eq!(after.batches[0].key, base.batches[0].key);
+}
+
+#[test]
+fn a_header_names_an_owner_but_only_activation_routes_to_a_prompt() {
+    let mut files = shop();
+    files.insert(
+        "src/pricing.js".into(),
+        format!(
+            "// Prompt: prompts/pricing.prompt.md\n\n{}",
+            files["src/pricing.js"]
+        ),
+    );
+    files.insert("prompts/pricing.prompt.md".into(), "# pricing\n".into());
+    let route = |plan: &MigrationPlan| {
+        plan.batches[0]
+            .contract_refs
+            .iter()
+            .find(|r| r.module == "src/pricing.js")
+            .map(|r| r.route)
+            .expect("pricing")
+    };
+
+    // Owned but not active: still code, and still not planned again.
+    let owned = self::plan(&files, &["src/checkout.js", "src/pricing.js"]);
+    assert_eq!(
+        codes(&owned),
+        [("already-prompt", "warning", Some("src/pricing.js"))]
+    );
+    assert_eq!(route(&owned), "code");
+    assert_eq!(role(&owned, "src/pricing.js"), Some("code"));
+
+    // Active: a prompt route.
+    let opts = Opts {
+        active: ["src/pricing.js".to_string()].into(),
+        ..Opts::default()
+    };
+    let active = plan_with(&files, &["src/checkout.js"], &opts);
+    assert_eq!(route(&active), "prompt");
+    assert_eq!(role(&active, "src/pricing.js"), Some("prompt"));
 }

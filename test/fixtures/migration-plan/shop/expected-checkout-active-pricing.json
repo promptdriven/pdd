@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.migration-plan.v1",
-  "plan_id": "plan:1433170094d4331648df5eaeeb34fb07882b87304eb2ddea53499732fc3ef828",
+  "plan_id": "plan:bc5fcf620ad34cc2ad3b725b41b76f4adcbf25bb95cf2b11c06d4f7bf3ae7777",
   "language": "javascript",
   "limits": {
     "max_batch_files": 8,
@@ -54,7 +54,7 @@
           "signature": "sku, qty"
         }
       ],
-      "contract_digest": "60bcbca8f89eb490cc52888ba98381bfa630a294a540050f9634c5c4af2edbd4",
+      "contract_digest": "30cb114ecbc20f48b599a3700c2a3c72d3acd3a176587b7f0c8f2f457dd03558",
       "implementation_digest": "37b45e354e150df122c6f7e58e74e5d571457f5f1a08002d01e933db4f14a65b",
       "domain_errors": [
         "OUT_OF_STOCK"
@@ -125,7 +125,7 @@
           "names": [
             "reserve"
           ],
-          "contract_digest": "60bcbca8f89eb490cc52888ba98381bfa630a294a540050f9634c5c4af2edbd4",
+          "contract_digest": "30cb114ecbc20f48b599a3700c2a3c72d3acd3a176587b7f0c8f2f457dd03558",
           "implementation_digest": "37b45e354e150df122c6f7e58e74e5d571457f5f1a08002d01e933db4f14a65b",
           "pins": [
             {
@@ -152,7 +152,7 @@
       ],
       "files": 1,
       "bytes": 229,
-      "key": "6a00d3757acce47cd86701a926df96e964624ef1987baaf57fb9fff20cd96c53",
+      "key": "c2afe972f2b52bdd462526a5157d96a5ff32ec06d662f43f2b9c24ae21702f8a",
       "blocked": false
     }
   ],
