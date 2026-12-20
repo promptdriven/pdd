@@ -1,16 +1,14 @@
 // Prompt: prompts/cli/migration-batch.prompt.md
 
 // generatePromptBatch: turn one batch of a pdd.migration-plan.v1 plan into a staged candidate
-// prompt, Story and prompt-runtime.program-scenario.v1 test per module (#4137). Expected values
-// come only from reviewed examples, existing approved tests, or running the current code. The
-// provider writes prose and picks inputs; it never sees an expected value or a test file.
+// prompt, Story and prompt-runtime.program-scenario.v1 tests per module (#4137). Every test step
+// comes from a frozen pdd.case-inventory.v1 record (#4262). The provider writes prose from the
+// code and its interfaces; it never sees a case, an expected value or a test file.
 
-import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { pathToFileURL } from 'node:url';
 import { parseJson, stringifyJson } from './module-host.mjs';
 import { expandScenario } from './operations.mjs';
 
@@ -20,11 +18,11 @@ export const SCENARIO_SCHEMA = 'prompt-runtime.program-scenario.v1';
 export const GENERATOR_VERSION = 'migration-batch/1';
 export const STAGE_ROOT = '.pdd/migrate/staged';
 
+export const CASES_SCHEMA = 'pdd.case-inventory.v1';
+export const CASE_ORIGINS = Object.freeze(['existing-test', 'contract', 'request', 'reviewed', 'challenge']);
+
 export const DEFAULT_LIMITS = Object.freeze({
   max_attempts: 2,
-  max_cases: 6,
-  oracle_timeout_ms: 5000,
-  oracle_output_bytes: 256 * 1024,
 });
 
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
@@ -82,13 +80,15 @@ function paramNames(signature) {
 /** Steps of approved scenarios in the repo, keyed by `entry_path#operation`. */
 function approvedSteps(root) {
   const out = new Map();
+  const seen = new Set();
   const walk = dir => {
     let entries;
     try { entries = readdirSync(join(root, dir), { withFileTypes: true }); } catch { return; }
     for (const entry of entries.sort((a, b) => byString(a.name, b.name))) {
       const path = `${dir}/${entry.name}`;
       if (entry.isDirectory() && !entry.name.startsWith('.')) walk(path);
-      else if (entry.isFile() && path.endsWith('.json') && !path.includes('/client-jit/')) {
+      else if (entry.isFile() && path.endsWith('.json') && !path.includes('/client-jit/') && !seen.has(path)) {
+        seen.add(path);
         let scenario = null;
         try { scenario = expandScenario(parseJson(readFileSync(join(root, path), 'utf8')), path, new Map()); } catch { continue; }
         for (const step of scenario?.steps ?? []) {
@@ -119,57 +119,101 @@ export function completeOutcome(checks) {
 }
 
 function outcomeChecks(outcome, criterion) {
-  if (Object.hasOwn(outcome, 'expected_error')) {
-    return [{ criterion_id: criterion, target: 'error', path: '/code', op: 'equals', value: outcome.expected_error.code }];
+  if (outcome.status === 'domain-error') {
+    return [{ criterion_id: criterion, target: 'error', path: '/code', op: 'equals', value: outcome.error.code }];
   }
-  return [{ criterion_id: criterion, target: 'result', path: '', op: 'equals', value: outcome.expected }];
+  return [{ criterion_id: criterion, target: 'result', path: '', op: 'equals', value: outcome.result }];
 }
 
-const ORACLE = `
-const [url, name, args] = process.argv.slice(1);
-const send = value => process.stdout.write(JSON.stringify(value));
-try {
-  const mod = await import(url);
-  const fn = name === 'default' ? mod.default : (mod[name] ?? mod.default?.[name]);
-  if (typeof fn !== 'function') { send({ kind: 'missing', message: name + ' is not an exported function' }); process.exit(0); }
-  const result = await fn(...JSON.parse(args));
-  const text = JSON.stringify(result);
-  if (text === undefined) send({ kind: 'not-json', message: 'the result is not JSON' });
-  else if (JSON.stringify(JSON.parse(text)) !== text) send({ kind: 'not-json', message: 'the result is not JSON' });
-  else send({ kind: 'returned', value: JSON.parse(text) });
-} catch (error) {
-  send({ kind: 'threw', message: error && typeof error.message === 'string' ? error.message : String(error) });
+// The same outcome in the shape completeOutcome gives for approved checks.
+const asExpectation = outcome => outcome.status === 'domain-error'
+  ? { expected_error: { code: outcome.error.code } } : { expected: outcome.result };
+
+const validOutcome = outcome => plainObject(outcome) && (
+  (outcome.status === 'returned' && Object.keys(outcome).length === 2 && Object.hasOwn(outcome, 'result')) ||
+  (outcome.status === 'domain-error' && Object.keys(outcome).length === 2 && plainObject(outcome.error) &&
+    typeof outcome.error.code === 'string' && Object.keys(outcome.error).length === 1));
+
+const validEffects = effects => Array.isArray(effects) && effects.every(e => plainObject(e) &&
+  typeof e.resource === 'string' && ['read', 'write'].includes(e.access) && Number.isInteger(e.count) && e.count >= 0);
+
+/** The ID of a frozen case inventory: the sha256 of the record without `inventory_id`. */
+export function inventoryId(record) {
+  const { inventory_id: _ignored, ...rest } = record;
+  return `cases:${sha256(stringifyJson(rest))}`;
 }
-`;
 
 /**
- * Runs one exported function of the current code in a child Node process and returns its
- * outcome. A thrown message listed in `domainErrors` is an expected domain error; any other
- * failure is reported as missing evidence.
+ * Checks a pdd.case-inventory.v1 record against one batch of a plan. Returns the problems as
+ * diagnostics; an empty list means the cases can ground the batch's tests.
  */
-export function runImplementation({ root, file, name, args, domainErrors, limits }) {
-  const flags = [];
-  if (/\.[cm]?ts$/.test(file) && !process.features?.typescript) flags.push('--experimental-strip-types');
-  if (/\.tsx$/.test(file)) return { ok: false, reason: 'The current code is TSX, which this host cannot run.' };
-  const run = spawnSync(process.execPath, [...flags, '--no-warnings', '--input-type=module', '-e', ORACLE,
-    pathToFileURL(join(root, file)).href, name, JSON.stringify(args)], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout: limits.oracle_timeout_ms,
-    maxBuffer: limits.oracle_output_bytes,
-    env: { PATH: process.env.PATH ?? '', LANG: process.env.LANG ?? 'C', NODE_ENV: 'test' },
-  });
-  if (run.error || run.status !== 0) {
-    return { ok: false, reason: run.error?.code === 'ETIMEDOUT' ? 'The current code did not finish in time.'
-      : `The current code exited with code ${run.status ?? 'none'}.` };
+export function checkCaseInventory(record, { plan, batch }) {
+  const out = [];
+  const bad = (message, extra) => out.push(diag('cases-invalid', message, extra));
+  if (!plainObject(record) || record.schema !== CASES_SCHEMA || !Array.isArray(record.cases) || !Array.isArray(record.sources)) {
+    return [diag('cases-invalid', `The cases are not a ${CASES_SCHEMA} record.`)];
   }
-  let reply;
-  try { reply = JSON.parse(run.stdout); } catch { return { ok: false, reason: 'The current code wrote output the host could not read.' }; }
-  if (reply.kind === 'returned') return { ok: true, outcome: { expected: reply.value } };
-  if (reply.kind === 'threw' && domainErrors.includes(reply.message)) {
-    return { ok: true, outcome: { expected_error: { code: reply.message } } };
+  if (record.inventory_id !== inventoryId(record)) {
+    return [diag('cases-invalid', 'The case inventory was changed after it was frozen. Capture it again.')];
   }
-  return { ok: false, reason: reply.kind === 'threw' ? `The current code threw "${reply.message}", which is not a listed domain error.` : `${reply.message}.` };
+  if (record.plan_id !== plan.plan_id || record.batch !== batch.id || record.batch_key !== batch.key) {
+    return [diag('cases-stale', `The cases were frozen for another plan or batch, not ${batch.id} of ${plan.plan_id}. Capture them again.`)];
+  }
+  const modules = new Map(batch.modules.map(id => [id, plan.modules.find(m => m.id === id)]));
+  const ids = new Set();
+  const inputs = new Map();
+  let challenge = false;
+  for (const c of record.cases) {
+    const where = { case: c?.case_id };
+    if (!plainObject(c) || !KEBAB.test(c.case_id ?? '') || ids.has(c.case_id)) { bad('A case has a missing, duplicate or non-kebab-case case_id.', where); continue; }
+    ids.add(c.case_id);
+    const module = modules.get(c.module);
+    if (!module) { bad(`Case ${c.case_id} names ${c.module}, which is not in ${batch.id}.`, where); continue; }
+    if (!CASE_ORIGINS.includes(c.origin) || typeof c.ref !== 'string' || typeof c.summary !== 'string' || !c.summary.trim() ||
+      typeof c.held_out !== 'boolean' || !plainObject(c.initial_world) || !Array.isArray(c.resources)) {
+      bad(`Case ${c.case_id} needs an origin, ref, summary, held_out flag, initial_world and resources list.`, where);
+      continue;
+    }
+    if (!Number.isInteger(c.runs) || c.runs < 2) {
+      out.push(diag('unconfirmed-case', `Case ${c.case_id} ran ${c.runs ?? 0} time(s). It needs two identical runs from a clean state.`, where));
+    }
+    if (!Array.isArray(c.steps) || !c.steps.length) { bad(`Case ${c.case_id} has no steps.`, where); continue; }
+    const stepIds = new Set();
+    for (const step of c.steps) {
+      const exported = module.exports.find(x => x.name === step?.operation);
+      const names = paramNames(exported?.signature);
+      if (!plainObject(step) || !KEBAB.test(step.step_id ?? '') || stepIds.has(step.step_id) || !exported) {
+        bad(`A step of case ${c.case_id} has a bad step_id or names an operation ${c.module} does not export.`, where);
+        continue;
+      }
+      stepIds.add(step.step_id);
+      if (!plainObject(step.input) || hasReference(step.input) || (names && !Object.keys(step.input).every(k => names.includes(k)))) {
+        bad(`Step ${step.step_id} of case ${c.case_id} needs a literal input whose keys are the parameter names.`, where);
+      }
+      if (!validOutcome(step.outcome)) {
+        bad(`Step ${step.step_id} of case ${c.case_id} needs a whole outcome: a returned result or a domain error code. Partial checks cannot ground a migration.`, where);
+      }
+      if (step.effects !== undefined && !validEffects(step.effects)) bad(`Step ${step.step_id} of case ${c.case_id} has malformed effects.`, where);
+      if (c.resources.length && step.effects === undefined) {
+        out.push(diag('missing-effect-observation', `Case ${c.case_id} uses ${c.resources.map(r => r?.resource).join(', ')}, but step ${step.step_id} records no reads or writes.`, where));
+      }
+      const key = `${c.module}#${step.operation}`;
+      if (!inputs.has(key)) inputs.set(key, new Set());
+      inputs.get(key).add(stringifyJson([c.initial_world, c.resources, step.input]));
+    }
+    if (c.origin === 'challenge' && c.held_out) challenge = true;
+  }
+  for (const [id, module] of modules) {
+    for (const op of module.operations) {
+      const seen = inputs.get(op)?.size ?? 0;
+      if (!seen) out.push(diag('missing-case', `${op} has no frozen case.`, { module: id, operation: op.split('#').pop() }));
+      else if (seen < 2) {
+        out.push(diag('thin-coverage', `${op} is checked from only one starting state and input. Add a second case, such as a boundary or a failure.`, { module: id, operation: op.split('#').pop() }));
+      }
+    }
+  }
+  if (!challenge) out.push(diag('missing-challenge', `${batch.id} has no held-out challenge case, so a prompt written to pass the visible cases could not be caught.`));
+  return out;
 }
 
 function stageDirFor(root, batchId) {
@@ -212,12 +256,12 @@ function result(base, status, extra = {}) {
  * @param {string} options.root repository root
  * @param {object} options.plan a pdd.migration-plan.v1 record
  * @param {string} options.batch batch ID from the plan
+ * @param {object} options.cases a frozen pdd.case-inventory.v1 record for this batch (#4262)
  * @param {(call: {request: object, signal?: AbortSignal, attempt: number}) => Promise<object>} options.provider
- * @param {object[]} [options.examples] reviewed examples: `{ module, operation, input, expected? , expected_error?, checks?, label? }`
  * @param {AbortSignal} [options.signal]
  * @param {object} [options.limits]
  */
-export async function generatePromptBatch({ root, plan, batch: batchId, provider, examples = [], signal, limits: given = {} }) {
+export async function generatePromptBatch({ root, plan, batch: batchId, cases, provider, signal, limits: given = {} }) {
   const limits = { ...DEFAULT_LIMITS, ...given };
   const base = { plan_id: plan?.plan_id ?? null, batch: batchId, provider_calls: 0, staged: [], operations: [], diagnostics: [] };
   if (!plan || plan.schema_version !== PLAN_SCHEMA) {
@@ -228,15 +272,24 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
   if (batch.blocked) {
     return result(base, 'blocked', { diagnostics: [diag('batch-blocked', `${batchId} is blocked in the plan. Fix the plan diagnostics first.`)] });
   }
+
+  // Frozen cases come first. Without them nothing grounds the tests, so nothing is generated.
+  if (cases == null) {
+    return result(base, 'blocked', { diagnostics: [diag('cases-required', `${batchId} has no frozen case inventory. Capture the original code's behavior first.`)] });
+  }
+  const caseProblems = checkCaseInventory(cases, { plan, batch });
+  if (caseProblems.length) return result(base, 'blocked', { diagnostics: caseProblems });
+  base.inventory_id = cases.inventory_id;
+
   const modules = batch.modules.map(id => plan.modules.find(m => m.id === id));
   const depIds = batch.contract_refs.map(ref => ref.module);
   const stage = stageDirFor(root, batchId);
   base.stage_dir = stage.rel;
 
-  // The code must still match the plan.
-  const stale = pinCheck(root, plan, [...batch.modules, ...depIds]);
+  // The code must still match the plan and the snapshot the cases were captured from.
+  const stale = [...new Set([...pinCheck(root, plan, [...batch.modules, ...depIds]), ...sourceCheck(root, cases.sources)])].sort(byString);
   if (stale.length) {
-    return result(base, 'blocked', { diagnostics: stale.map(path => diag('source-changed', `${path} changed after the plan was made. Plan again.`, { path })) });
+    return result(base, 'blocked', { diagnostics: stale.map(path => diag('source-changed', `${path} changed after the plan or the cases were made. Plan and capture again.`, { path })) });
   }
 
   // Targets, and files that already exist in the repository.
@@ -244,24 +297,44 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
   const targets = modules.map(m => {
     const entry_path = targetPrompt(m.id);
     const slug = slugFor(entry_path);
-    return { module: m, entry_path, slug, story_path: `user_stories/${slug}.md`, test_path: `${testDir}/${slug}.json` };
+    const own = cases.cases.filter(c => c.module === m.id);
+    return { module: m, entry_path, slug, story_path: `user_stories/${slug}.md`, cases: own,
+      tests: own.map(c => ({ case: c, path: `${testDir}/${slug}.${c.case_id}.json` })) };
   });
   const diagnostics = [];
   const seenTargets = new Set();
   for (const t of targets) {
-    for (const path of [t.entry_path, t.story_path, t.test_path]) {
+    for (const path of [t.entry_path, t.story_path, ...t.tests.map(x => x.path)]) {
       if (seenTargets.has(path)) diagnostics.push(diag('target-collision', `Two modules in ${batchId} move to ${path}.`, { path }));
       seenTargets.add(path);
-      if (path !== t.test_path && existsSync(join(root, path))) {
+      if (existsSync(join(root, path))) {
         diagnostics.push(diag('target-exists', `${path} already exists. PDD does not overwrite approved or hand-written files.`, { module: t.module.id, path }));
       }
     }
   }
   if (diagnostics.length) return result(base, 'blocked', { diagnostics });
 
+  // An approved test that disagrees with a frozen case is never overruled silently.
+  const existing = approvedSteps(root);
+  for (const t of targets) {
+    for (const c of t.cases) {
+      for (const step of c.steps) {
+        const captured = asExpectation(step.outcome);
+        for (const { path, step: approved } of existing.get(`${t.entry_path}#${step.operation}`) ?? []) {
+          const outcome = completeOutcome(approved.checks);
+          if (outcome && isDeepStrictEqual(approved.input, step.input) && !isDeepStrictEqual(outcome, captured)) {
+            diagnostics.push(diag('expectation-conflict', `${t.module.id}#${step.operation} case ${c.case_id} disagrees with the approved test ${path}. Review them before generating.`,
+              { module: t.module.id, operation: step.operation, case: c.case_id,
+                evidence: [{ source: 'existing-test', ref: path, ...outcome }, { source: 'case', ref: c.case_id, ...captured }] }));
+          }
+        }
+      }
+    }
+  }
+  if (diagnostics.length) return result(base, 'blocked', { diagnostics });
+
   // One key for this exact request. A retry with the same key reuses the staged files.
-  const exampleDigest = sha256(stringifyJson(examples.filter(e => batch.modules.includes(e?.module))));
-  const request_key = sha256(stringifyJson([GENERATOR_VERSION, plan.plan_id, batch.key, exampleDigest, limits.max_cases]));
+  const request_key = sha256(stringifyJson([GENERATOR_VERSION, plan.plan_id, batch.key, cases.inventory_id]));
   const previous = readManifest(stage.abs);
   const edited = editedFiles(stage.abs, previous);
   if (edited.length) {
@@ -272,13 +345,12 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
     return result({ ...base, staged: previous.staged, operations: previous.operations, diagnostics: previous.diagnostics }, 'reused', { request_key });
   }
 
-  // What the provider sees: code, contracts and target paths. Never tests or expected values.
+  // What the provider sees: code, contracts and target paths. Never cases, tests or expected values.
   const request = {
     schema: 'pdd.migration-generate-request.v1',
     plan_id: plan.plan_id,
     batch: batchId,
     cycle: batch.cycle,
-    max_cases: limits.max_cases,
     modules: targets.map(t => ({
       module: t.module.id,
       entry_path: t.entry_path,
@@ -301,7 +373,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
     base.provider_calls += 1;
     try {
       const candidate = await provider({ request: structuredClone(request), signal, attempt });
-      const problem = replyProblem(candidate, targets, limits);
+      const problem = replyProblem(candidate, targets);
       if (!problem) { reply = candidate; break; }
       lastError = problem;
       if (problem.code === 'incomplete-cycle' || problem.code === 'incomplete-batch') break;
@@ -312,89 +384,36 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
   if (signal?.aborted) return result(base, 'cancelled', { diagnostics: [diag('cancelled', 'Generation was cancelled. Nothing was staged.')] });
   if (!reply) return result(base, 'blocked', { diagnostics: [lastError] });
 
-  // Expected values from evidence, never from the provider.
-  const existing = approvedSteps(root);
+  // Stories and tests come from the frozen cases, never from the provider.
   const operations = [];
   const files = [];
   for (const t of targets) {
     const answer = reply.modules.find(m => m.module === t.module.id);
-    const domainErrors = [...new Set([...(t.module.domain_errors ?? []),
-      ...batch.contract_refs.flatMap(ref => plan.modules.find(m => m.id === ref.module)?.domain_errors ?? [])])].sort(byString);
-    const criteria = [];
-    const steps = [];
-    const perOp = new Map();
-    for (const c of answer.cases) {
-      const exportRecord = t.module.exports.find(x => x.name === c.operation);
-      const evidence = [];
-      for (const ex of examples) {
-        if (ex?.module !== t.module.id || ex.operation !== c.operation || !isDeepStrictEqual(ex.input, c.input)) continue;
-        if (Array.isArray(ex.checks)) evidence.push({ source: 'example', ref: ex.label ?? 'example', checks: ex.checks, outcome: completeOutcome(ex.checks) });
-        else if (Object.hasOwn(ex, 'expected')) evidence.push({ source: 'example', ref: ex.label ?? 'example', outcome: { expected: ex.expected } });
-        else if (plainObject(ex.expected_error) && typeof ex.expected_error.code === 'string') {
-          evidence.push({ source: 'example', ref: ex.label ?? 'example', outcome: { expected_error: { code: ex.expected_error.code } } });
-        }
-      }
-      for (const { path, step } of existing.get(`${t.entry_path}#${c.operation}`) ?? []) {
-        if (isDeepStrictEqual(step.input, c.input)) {
-          evidence.push({ source: 'existing-test', ref: path, checks: step.checks, outcome: completeOutcome(step.checks) });
-        }
-      }
-      const names = paramNames(exportRecord?.signature);
-      if (names && plainObject(c.input) && Object.keys(c.input).every(k => names.includes(k))) {
-        const run = runImplementation({ root, file: t.module.files[0].path, name: c.operation,
-          args: names.map(n => c.input[n]), domainErrors, limits });
-        if (run.ok) evidence.push({ source: 'implementation', ref: `${t.module.files[0].path}#${c.operation}`, outcome: run.outcome });
-        else if (!evidence.length) {
-          diagnostics.push(diag('missing-evidence', `No expected value for ${t.module.id}#${c.operation} case ${c.name}: ${run.reason} Add a reviewed example.`,
-            { module: t.module.id, operation: c.operation, case: c.name }));
-        }
-      } else if (!evidence.length) {
-        diagnostics.push(diag('missing-evidence', `No expected value for ${t.module.id}#${c.operation} case ${c.name}: its input does not match the parameters, so the current code cannot run it. Add a reviewed example.`,
-          { module: t.module.id, operation: c.operation, case: c.name }));
-      }
-      if (!evidence.length) continue;
-      const complete = evidence.filter(e => e.outcome);
-      const distinct = complete.filter((e, i) => complete.findIndex(o => isDeepStrictEqual(o.outcome, e.outcome)) === i);
-      if (distinct.length > 1) {
-        diagnostics.push(diag('expectation-conflict', `${t.module.id}#${c.operation} case ${c.name} has conflicting expected values from ${complete.map(e => `${e.source} ${e.ref}`).join(' and ')}. Review them before generating.`,
-          { module: t.module.id, operation: c.operation, case: c.name, evidence: complete.map(e => ({ source: e.source, ref: e.ref, ...e.outcome })) }));
-        continue;
-      }
-      const chosen = complete[0] ?? evidence[0];
-      const checks = chosen.outcome ? outcomeChecks(chosen.outcome, c.name)
-        : chosen.checks.map(check => ({ ...check, criterion_id: c.name }));
-      criteria.push({ id: c.name, text: c.summary });
-      steps.push({ step_id: c.name, entry_path: t.entry_path, operation: c.operation, input: c.input, checks });
-      const op = perOp.get(c.operation) ?? { complete: 0, partial: 0, evidence: [] };
-      if (chosen.outcome) op.complete += 1; else op.partial += 1;
-      op.evidence.push({ case: c.name, source: chosen.source, ref: chosen.ref, complete: Boolean(chosen.outcome) });
-      perOp.set(c.operation, op);
+    const criteria = t.cases.map(c => ({ id: c.case_id, text: c.summary }));
+    for (const { case: c, path } of t.tests) {
+      const scenario = {
+        schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria: [{ id: c.case_id, text: c.summary }],
+        initial_world: c.initial_world, context: [],
+        steps: c.steps.map(step => ({ step_id: step.step_id, entry_path: t.entry_path, operation: step.operation, input: step.input,
+          checks: outcomeChecks(step.outcome, c.case_id), ...(step.effects ? { effects: step.effects } : {}) })),
+      };
+      files.push({ target: path, text: stringifyJson(scenario, 2) + '\n' });
     }
-    for (const [operation, op] of [...perOp].sort(([a], [b]) => byString(a, b))) {
-      if (!op.complete) {
-        diagnostics.push(diag('missing-complete-outcome', `${t.module.id}#${operation} has only partial checks, so Client JIT cannot validate it. Add a case whose whole result or error code is known.`,
-          { module: t.module.id, operation }));
-      }
-      operations.push({ module: t.module.id, operation, entry_path: t.entry_path, story_path: t.story_path, test_path: t.test_path,
-        step_ids: op.evidence.map(e => e.case), vectors: op.complete, validatable: op.complete > 0, evidence: op.evidence });
-    }
-    if (!steps.length) {
-      diagnostics.push(diag('no-cases', `${t.module.id} has no case with evidence, so nothing is staged for it.`, { module: t.module.id }));
-      continue;
+    for (const operation of t.module.operations.map(op => op.split('#').pop())) {
+      const used = t.cases.filter(c => c.steps.some(step => step.operation === operation));
+      operations.push({ module: t.module.id, operation, entry_path: t.entry_path, story_path: t.story_path,
+        test_paths: t.tests.filter(x => used.includes(x.case)).map(x => x.path),
+        cases: used.map(c => c.case_id), held_out: used.filter(c => c.held_out).map(c => c.case_id) });
     }
     const story = [`# ${answer.story.title}`, '', answer.story.role, '', '## Acceptance criteria', '',
       ...criteria.map((c, i) => `${i + 1}. **${c.id}** ${c.text}`), ''].join('\n');
-    const scenario = { schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria, initial_world: {}, context: [], steps };
     files.push({ target: t.entry_path, text: answer.prompt.endsWith('\n') ? answer.prompt : answer.prompt + '\n' });
     files.push({ target: t.story_path, text: story });
-    files.push({ target: t.test_path, text: stringifyJson(scenario, 2) + '\n' });
   }
-  const blocking = diagnostics.filter(d => ['expectation-conflict', 'no-cases'].includes(d.code));
-  if (blocking.length) return result(base, 'blocked', { diagnostics, operations });
 
   // Stage into a fresh folder, check the code again, then swap it in.
   if (signal?.aborted) return result(base, 'cancelled', { diagnostics: [diag('cancelled', 'Generation was cancelled. Nothing was staged.')] });
-  const changed = pinCheck(root, plan, [...batch.modules, ...depIds]);
+  const changed = [...new Set([...pinCheck(root, plan, [...batch.modules, ...depIds]), ...sourceCheck(root, cases.sources)])].sort(byString);
   if (changed.length) {
     return result(base, 'blocked', { diagnostics: changed.map(path => diag('source-changed', `${path} changed during generation. Nothing was staged.`, { path })) });
   }
@@ -407,6 +426,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
     plan_id: plan.plan_id,
     batch: batchId,
     batch_key: batch.key,
+    inventory_id: cases.inventory_id,
     request_key,
     cycle: batch.cycle,
     sources: modules.flatMap(m => m.files.map(f => ({ path: f.path, sha256: f.sha256 }))),
@@ -430,7 +450,15 @@ export async function generatePromptBatch({ root, plan, batch: batchId, provider
   return result({ ...base, staged, operations, diagnostics }, 'staged', { request_key });
 }
 
-function replyProblem(reply, targets, limits) {
+// Files the cases were captured from whose bytes no longer match.
+function sourceCheck(root, sources) {
+  return sources.filter(source => {
+    const text = readText(root, source?.path ?? '');
+    return text == null || sha256(Buffer.from(text)) !== source.sha256;
+  }).map(source => source.path);
+}
+
+function replyProblem(reply, targets) {
   if (!plainObject(reply) || !Array.isArray(reply.modules)) return diag('reply-invalid', 'The provider reply has no modules list.');
   const missing = targets.filter(t => !reply.modules.some(m => m?.module === t.module.id)).map(t => t.module.id);
   if (missing.length) {
@@ -445,19 +473,8 @@ function replyProblem(reply, targets, limits) {
     if (!plainObject(m.story) || typeof m.story.title !== 'string' || typeof m.story.role !== 'string') {
       return diag('reply-invalid', `The reply for ${t.module.id} has no Story title and role line.`);
     }
-    if (!Array.isArray(m.cases) || !m.cases.length || m.cases.length > limits.max_cases) {
-      return diag('reply-invalid', `The reply for ${t.module.id} needs 1 to ${limits.max_cases} cases.`);
-    }
-    const names = new Set();
-    for (const c of m.cases) {
-      if (!plainObject(c) || !KEBAB.test(c.name ?? '') || names.has(c.name)) return diag('reply-invalid', `A case for ${t.module.id} has a missing, duplicate or non-kebab-case name.`);
-      names.add(c.name);
-      if (!t.module.exports.some(x => x.name === c.operation)) return diag('reply-invalid', `Case ${c.name} names ${c.operation}, which ${t.module.id} does not export.`);
-      if (!plainObject(c.input) || hasReference(c.input)) return diag('reply-invalid', `Case ${c.name} needs a literal object input.`);
-      if (typeof c.summary !== 'string' || !c.summary.trim()) return diag('reply-invalid', `Case ${c.name} needs a summary.`);
-      if (['expected', 'expected_error', 'checks'].some(key => Object.hasOwn(c, key))) {
-        return diag('reply-invalid', `Case ${c.name} carries an expected value. Expected values come from evidence, not the provider.`);
-      }
+    if (['cases', 'expected', 'expected_error', 'checks'].some(key => Object.hasOwn(m, key))) {
+      return diag('reply-invalid', `The reply for ${t.module.id} carries cases or expected values. Tests come from the frozen cases, not the provider.`);
     }
   }
   return null;
