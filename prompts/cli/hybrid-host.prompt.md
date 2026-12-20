@@ -58,7 +58,7 @@ Mina's plan migrates `src/checkout.js`. Pricing is already an active prompt, and
 | The imported module is | Dependency key | Route |
 |---|---|---|
 | In the same batch (a cycle peer) | `<its target prompt>#<name>` | `prompt`, marked `candidate` |
-| A prompt (`// Prompt:` header or active) | `<its prompt>#<name>` | `prompt` |
+| A prompt (route `prompt` in the plan: active, or a `// Prompt:` header whose prompt file exists) | `<its prompt>#<name>` | `prompt` |
 | Code | `<module path>#<name>` | `code` |
 
 `called_interfaces` gives each dependency's parameter names, domain errors and contract digest. `declared_resources` and `bindings` give the resources its code routes reach.
