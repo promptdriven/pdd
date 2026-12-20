@@ -244,10 +244,12 @@ fn live_agy_lease_groups_report_live_seats_and_skip_invalidated_or_dead() {
 }
 
 const HOLD_LOCK_DIR_ENV: &str = "PDD_TEST_HOLD_LOCK_DIR";
+const HOLD_LOCK_READY: &str = "PDD_TEST_FLOCK_ACQUIRED";
 
 /// Self-reexec helper that acquires `pids/<pid>.lock` in an isolated child
 /// process so sibling test threads calling `fork()` cannot transiently inherit
-/// the `flock` open file description past `drop`.
+/// the `flock` open file description past `drop`. Runs as a no-op under normal
+/// `cargo test` when `PDD_TEST_HOLD_LOCK_DIR` is unset.
 #[test]
 fn hold_flock_child() {
     let Some(dir) = std::env::var_os(HOLD_LOCK_DIR_ENV) else {
@@ -257,7 +259,7 @@ fn hold_flock_child() {
     let lock = fs::File::create(lock_path).unwrap();
     lock.lock().unwrap();
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "LOCKED").unwrap();
+    writeln!(stdout, "{HOLD_LOCK_READY}").unwrap();
     stdout.flush().unwrap();
     let mut buf = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut buf);
@@ -287,7 +289,7 @@ impl LockHolder {
         let mut line = String::new();
         let mut locked = false;
         while reader.read_line(&mut line).unwrap() > 0 {
-            if line.trim() == "LOCKED" {
+            if line.trim() == HOLD_LOCK_READY {
                 locked = true;
                 break;
             }

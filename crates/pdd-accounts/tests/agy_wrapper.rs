@@ -357,7 +357,7 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
 /// sibling thread's transiently inherited write FD (`ETXTBSY`).
 static SCRIPT_EXEC_LOCK: RwLock<()> = RwLock::new(());
 
-pub(crate) fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
     let _write_guard = SCRIPT_EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(name);
     let tmp = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
@@ -376,104 +376,118 @@ fn fake_script(dir: &Path, script: &str) -> PathBuf {
     write_executable_script(dir, "agy-fixture", script)
 }
 
-pub(crate) fn with_exec_read_lock<R>(f: impl FnOnce() -> R) -> R {
+fn with_exec_read_lock<R>(f: impl FnOnce() -> R) -> R {
     let _read_guard = SCRIPT_EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
     f()
 }
 
-pub(crate) fn run_accounts_cli_guarded(
-    input: &AccountsCliInput<'_>,
-) -> pdd_accounts::cli::AccountsCliResult {
+fn run_accounts_cli_guarded(input: &AccountsCliInput<'_>) -> pdd_accounts::cli::AccountsCliResult {
     with_exec_read_lock(|| run_accounts_cli(input))
 }
 
-pub(crate) struct GuardedCommand(Command);
+struct GuardedCommand {
+    cmd: Command,
+    stdin_set: bool,
+    stdout_set: bool,
+    stderr_set: bool,
+}
 
-pub(crate) fn guarded_command(program: impl AsRef<OsStr>) -> GuardedCommand {
-    GuardedCommand(Command::new(program))
+fn guarded_command(program: impl AsRef<OsStr>) -> GuardedCommand {
+    GuardedCommand {
+        cmd: Command::new(program),
+        stdin_set: false,
+        stdout_set: false,
+        stderr_set: false,
+    }
 }
 
 impl GuardedCommand {
-    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
-        self.0.arg(arg);
+    fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.cmd.arg(arg);
         self
     }
 
-    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    fn args<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.0.args(args);
+        self.cmd.args(args);
         self
     }
 
-    pub(crate) fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
-        self.0.env(key, val);
+    fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
+        self.cmd.env(key, val);
         self
     }
 
-    pub(crate) fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
     where
         I: IntoIterator<Item = (K, V)>,
         K: AsRef<OsStr>,
         V: AsRef<OsStr>,
     {
-        self.0.envs(vars);
+        self.cmd.envs(vars);
         self
     }
 
-    pub(crate) fn env_clear(&mut self) -> &mut Self {
-        self.0.env_clear();
+    fn env_clear(&mut self) -> &mut Self {
+        self.cmd.env_clear();
         self
     }
 
-    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
-        self.0.current_dir(dir);
+    fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.cmd.current_dir(dir);
         self
     }
 
-    pub(crate) fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.0.stdin(cfg);
+    fn stdin(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.stdin_set = true;
+        self.cmd.stdin(cfg);
         self
     }
 
-    pub(crate) fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.0.stdout(cfg);
+    fn stdout(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.stdout_set = true;
+        self.cmd.stdout(cfg);
         self
     }
 
-    pub(crate) fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
-        self.0.stderr(cfg);
+    fn stderr(&mut self, cfg: impl Into<Stdio>) -> &mut Self {
+        self.stderr_set = true;
+        self.cmd.stderr(cfg);
         self
     }
 
-    pub(crate) unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
+    unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
     where
         F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
     {
         use std::os::unix::process::CommandExt;
-        self.0.pre_exec(f);
+        self.cmd.pre_exec(f);
         self
     }
 
-    pub(crate) fn spawn(&mut self) -> std::io::Result<Child> {
-        with_exec_read_lock(|| self.0.spawn())
+    fn spawn(&mut self) -> std::io::Result<Child> {
+        with_exec_read_lock(|| self.cmd.spawn())
     }
 
-    pub(crate) fn output(&mut self) -> std::io::Result<Output> {
-        let child = with_exec_read_lock(|| {
-            self.0
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-        })?;
+    fn output(&mut self) -> std::io::Result<Output> {
+        if !self.stdin_set {
+            self.cmd.stdin(Stdio::null());
+        }
+        if !self.stdout_set {
+            self.cmd.stdout(Stdio::piped());
+        }
+        if !self.stderr_set {
+            self.cmd.stderr(Stdio::piped());
+        }
+        let child = with_exec_read_lock(|| self.cmd.spawn())?;
         child.wait_with_output()
     }
 
-    pub(crate) fn status(&mut self) -> std::io::Result<ExitStatus> {
-        let mut child = with_exec_read_lock(|| self.0.spawn())?;
+    fn status(&mut self) -> std::io::Result<ExitStatus> {
+        let mut child = with_exec_read_lock(|| self.cmd.spawn())?;
         child.wait()
     }
 }
