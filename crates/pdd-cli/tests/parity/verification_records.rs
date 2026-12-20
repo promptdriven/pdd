@@ -315,3 +315,53 @@ fn verification_records_preserve_code_evidence_until_both_targets_pass() {
     let (_, out, _) = pdd(root, &sb, CLOSED, &["status", "--json"]);
     assert_eq!(parse_json(&out)["staleness"], json!([]));
 }
+
+/// #4139: the hosted interpreter's own measured values reach the comparison. A check the
+/// interpreter calls passed, but whose measured `stdout` lost its newline, is a
+/// disagreement, and a check it reports without a measurement is not judged.
+#[test]
+fn target_both_compares_what_the_interpreter_measured() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |_| {});
+    let (origin, _) = fake_runtime(|_| {
+        (
+            "passed".to_string(),
+            json!({"samples": [{"sample": 1, "steps": [{"step_id": "one", "verdict": "passed", "checks": [
+                {"step_id": "one", "criterion_id": "AC1", "target": "result", "path": "/stdout", "op": "equals", "expected": "hello\n", "actual": "hello", "passed": true},
+                {"step_id": "one", "criterion_id": "AC1", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true},
+                {"step_id": "one", "criterion_id": "AC1", "target": "result", "path": "/stderr", "op": "equals", "expected": "", "passed": true}
+            ]}]}]}),
+        )
+    });
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--target", "both", "demo", "--fresh", "--json"],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    let report = parse_json(&out);
+    assert_eq!(
+        report["summary"],
+        json!({"compared": 2, "agree": 1, "disagree": 1, "not_compared": 1}),
+        "{out}"
+    );
+    let checks = &report["stories"][0]["checks"];
+    assert_eq!(checks[0]["path"], "/stdout");
+    assert_eq!(checks[0]["group"], "disagree");
+    assert_eq!(checks[0]["code"]["actual"], "hello\n");
+    assert_eq!(checks[0]["interpreter"]["actual"], "hello");
+    let unjudged = &report["stories"][0]["not_compared"][0];
+    assert_eq!(unjudged["path"], "/stderr");
+    assert_eq!(unjudged["side"], "interpreter");
+    assert_eq!(unjudged["kind"], "unmeasured");
+    assert!(
+        !root.join(".pdd/records/prompts/app.json").exists()
+            || parse_json(&fs::read_to_string(root.join(".pdd/records/prompts/app.json")).unwrap())
+                ["prompt_verification"]["verification_scope"]
+                != "both",
+        "a disagreement must not save a both-target record"
+    );
+}

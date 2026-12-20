@@ -301,6 +301,8 @@ struct BridgeEnv {
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
     check_output: Option<CheckOutput>,
+    /// Set only for `--target both`: receives the runner's measured checks line.
+    measured_output: Option<CheckOutput>,
     report_plan: Option<ReportingPlan>,
 }
 
@@ -386,6 +388,7 @@ fn prepare_bridge(
         runner,
         child_env,
         check_output: None,
+        measured_output: None,
         report_plan: None,
     })
 }
@@ -801,7 +804,9 @@ fn spawn_runner(
 
     let stderr = child.stderr.take().expect("piped stderr");
     let capture_story_rows = bridge.report_plan.is_some();
-    let stderr_thread = thread::spawn(move || capture_story_results(stderr, capture_story_rows));
+    let capture_measured = bridge.measured_output.is_some();
+    let stderr_thread =
+        thread::spawn(move || capture_story_results(stderr, capture_story_rows, capture_measured));
     let stdout = child.stdout.take().expect("piped stdout");
     let capture_check_output = bridge.check_output.is_some();
     let stdout_thread = thread::spawn(move || {
@@ -828,7 +833,12 @@ fn spawn_runner(
         .and_then(|status| status.code())
         .unwrap_or(1);
     let stdout = stdout_thread.join().unwrap_or_default();
-    let receipt = stderr_thread.join().ok().flatten();
+    let (receipt, measured) = stderr_thread.join().unwrap_or((None, None));
+    if let (Some(slot), Some(raw)) = (bridge.measured_output.as_ref(), measured) {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(raw);
+        }
+    }
     let mut output = stdout;
     if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
         output = report_story_results(plan, &rows, code, json_stdout, output, &mut code);
@@ -853,21 +863,34 @@ fn spawn_runner(
 }
 
 const STORY_RESULTS_PREFIX: &str = "pdd: internal Story results ";
+/// The runner's measured interpreter checks, for `--target both`. Kept as raw text so
+/// the comparator can parse integers above 2^53 exactly.
+const MEASURED_CHECKS_PREFIX: &str = "pdd: internal measured checks ";
 
-fn capture_story_results<R: Read>(reader: R, capture: bool) -> Option<Vec<Value>> {
-    if !capture {
+fn capture_story_results<R: Read>(
+    reader: R,
+    capture: bool,
+    capture_measured: bool,
+) -> (Option<Vec<Value>>, Option<String>) {
+    if !capture && !capture_measured {
         forward_lines(reader, io::stderr());
-        return None;
+        return (None, None);
     }
     let mut results = None;
+    let mut measured = None;
     for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX) {
+        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX).filter(|_| capture) {
             results = serde_json::from_str(value).ok();
+        } else if let Some(value) = line
+            .strip_prefix(MEASURED_CHECKS_PREFIX)
+            .filter(|_| capture_measured)
+        {
+            measured = Some(value.to_string());
         } else {
             write_err(&format!("{}\n", redact_secrets(&line, &[])));
         }
     }
-    results
+    (results, measured)
 }
 
 fn report_story_results(
@@ -1079,20 +1102,40 @@ pub fn run_check_ext(
     code
 }
 
+/// What one interpreter run for `--target both` returns: its exit code, its `--json`
+/// summary, and the runner's measured checks (raw JSON text, integers kept as digits).
+pub(crate) struct ComparisonRun {
+    pub exit: i32,
+    pub summary: Option<String>,
+    pub measured: Option<String>,
+}
+
 pub(crate) fn run_check_for_comparison(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
-) -> (i32, Option<String>) {
+) -> ComparisonRun {
     let output = CheckOutput::default();
-    let code = run_check_command(cwd, words, ext, env, None, Some(output.clone()));
-    (
-        code,
-        Arc::into_inner(output)
+    let measured = CheckOutput::default();
+    let exit = run_check_command(
+        cwd,
+        words,
+        ext,
+        env,
+        None,
+        Some((output.clone(), measured.clone())),
+    );
+    let take = |slot: CheckOutput| {
+        Arc::into_inner(slot)
             .and_then(|slot| slot.into_inner().ok())
-            .flatten(),
-    )
+            .flatten()
+    };
+    ComparisonRun {
+        exit,
+        summary: take(output),
+        measured: take(measured),
+    }
 }
 
 fn run_check_command(
@@ -1101,7 +1144,7 @@ fn run_check_command(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
-    check_output: Option<CheckOutput>,
+    check_output: Option<(CheckOutput, CheckOutput)>,
 ) -> i32 {
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
@@ -1167,7 +1210,10 @@ fn run_check_command(
             return code;
         }
     };
-    bridge.check_output = check_output;
+    if let Some((summary, measured)) = check_output {
+        bridge.check_output = Some(summary);
+        bridge.measured_output = Some(measured);
+    }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -1327,6 +1373,7 @@ fn run_check_command(
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "report_measured_checks": bridge.measured_output.is_some(),
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),

@@ -76,7 +76,10 @@ struct InterpTest {
     state: String,
     jit_refusal: Option<String>,
     failed: HashMap<String, Vec<ExactValue>>,
-    passed_actuals: HashMap<String, Vec<ExactValue>>,
+    /// Passed checks in report order. `None` means the check passed without a measured actual.
+    passed_actuals: HashMap<String, Vec<Option<ExactValue>>>,
+    /// Every check the interpreter reported (passed or failed), with a count and one sample.
+    reported: BTreeMap<String, (usize, ExactValue)>,
     reason: Option<String>,
     checks_passed: Option<usize>,
     complete: bool,
@@ -110,25 +113,41 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
             failed.entry(key).or_default().push(chk.clone());
         }
 
-        let mut passed_actuals: HashMap<String, Vec<ExactValue>> = HashMap::new();
-        let mut record_measured = |step_id: &str, chk: &ExactValue| {
-            if let Some(actual) = chk.get("actual") {
-                let key = check_key(step_id, chk);
-                passed_actuals.entry(key).or_default().push(actual.clone());
+        let mut reported: BTreeMap<String, (usize, ExactValue)> = BTreeMap::new();
+        for chk in failed_list {
+            if let Some(sid) = chk.get("step_id").and_then(ExactValue::as_str) {
+                let entry = reported
+                    .entry(check_key(sid, chk))
+                    .or_insert_with(|| (0, chk.clone()));
+                entry.0 += 1;
             }
+        }
+        let mut passed_actuals: HashMap<String, Vec<Option<ExactValue>>> = HashMap::new();
+        let mut record_measured = |step_id: &str, chk: &ExactValue| {
+            let key = check_key(step_id, chk);
+            let entry = reported
+                .entry(key.clone())
+                .or_insert_with(|| (0, chk.clone()));
+            entry.0 += 1;
+            passed_actuals
+                .entry(key)
+                .or_default()
+                .push(chk.get("actual").cloned());
         };
-        if let Some(pc) = row.get("passed_checks").and_then(ExactValue::as_array) {
+        // The three shapes below are alternatives for the same checks. Read only the
+        // first one present, so one check is never counted twice.
+        let passed_list = row.get("passed_checks").and_then(ExactValue::as_array);
+        let all_list = row
+            .get("all_checks")
+            .or_else(|| row.get("checks"))
+            .and_then(ExactValue::as_array);
+        if let Some(pc) = passed_list {
             for chk in pc {
                 if let Some(sid) = chk.get("step_id").and_then(ExactValue::as_str) {
                     record_measured(sid, chk);
                 }
             }
-        }
-        if let Some(all_chks) = row
-            .get("all_checks")
-            .or_else(|| row.get("checks"))
-            .and_then(ExactValue::as_array)
-        {
+        } else if let Some(all_chks) = all_list {
             for chk in all_chks {
                 let passed = chk.get("passed").and_then(ExactValue::as_bool) == Some(true)
                     || chk.get("status").and_then(ExactValue::as_str) == Some("passed");
@@ -138,8 +157,7 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
                     }
                 }
             }
-        }
-        if let Some(steps) = row.get("steps").and_then(ExactValue::as_array) {
+        } else if let Some(steps) = row.get("steps").and_then(ExactValue::as_array) {
             for step in steps {
                 if let Some(sid) = step.get("step_id").and_then(ExactValue::as_str) {
                     if let Some(chks) = step.get("checks").and_then(ExactValue::as_array) {
@@ -222,6 +240,7 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
                 jit_refusal,
                 failed,
                 passed_actuals,
+                reported,
                 reason,
                 checks_passed,
                 complete: named > 0 && named == listed && counts_match,
@@ -404,52 +423,97 @@ fn interpreter_check_view(
             };
         }
     }
-    if let Some(list) = test.passed_actuals.get(&key) {
-        if let Some(actual) = list.get(idx) {
-            return SideView {
-                status: "passed".to_string(),
-                actual: Some(actual.clone()),
-                reason: None,
-            };
-        }
-    }
-    let op = check
-        .get("op")
-        .and_then(ExactValue::as_str)
-        .unwrap_or("equals");
-    if op == "equals" {
-        SideView {
-            status: "passed".to_string(),
-            actual: check.get("expected").cloned(),
-            reason: None,
-        }
-    } else {
-        SideView {
-            status: "passed".to_string(),
-            actual: None,
-            reason: None,
-        }
+    // A passed check must carry what it measured. Never borrow `expected` as the actual.
+    let actual = test
+        .passed_actuals
+        .get(&key)
+        .and_then(|list| list.get(idx))
+        .cloned()
+        .flatten();
+    let reason = actual.is_none().then(|| {
+        "The interpreter passed this check but did not report what it measured.".to_string()
+    });
+    SideView {
+        status: "passed".to_string(),
+        actual,
+        reason,
     }
 }
 
-fn group_of(code: &SideView, interp: &SideView) -> &'static str {
-    if code.status == "not run" || interp.status == "not run" {
-        return "not compared";
+/// The side that blocks a comparison, and why.
+struct Unjudged {
+    side: &'static str,
+    /// `not run`, or `unmeasured` when the side ran but reported no measured actual.
+    kind: &'static str,
+    reason: String,
+}
+
+fn missing_actual_reason(side: &str, view: &SideView) -> String {
+    if view.status == "failed" {
+        let detail = view
+            .reason
+            .as_deref()
+            .map(|r| format!(" ({})", r.trim_end_matches('.')))
+            .unwrap_or_default();
+        format!(
+            "The {side} failed this check without a measured result{detail}, so it cannot match the other side."
+        )
+    } else {
+        view.reason.clone().unwrap_or_else(|| {
+            format!("The {side} passed this check but did not report what it measured.")
+        })
+    }
+}
+
+/// Groups one check. Agreement needs the same status and the same measured actual on
+/// both sides: two passes are not equal unless their actuals are, and a check with no
+/// measured actual (including a run or harness failure) is never judged.
+fn group_of(code: &SideView, interp: &SideView) -> (&'static str, Option<Unjudged>) {
+    if code.status == "not run" {
+        let reason = code.reason.clone().unwrap_or_default();
+        return (
+            "not compared",
+            Some(Unjudged {
+                side: "code",
+                kind: "not run",
+                reason,
+            }),
+        );
+    }
+    if interp.status == "not run" {
+        let reason = interp.reason.clone().unwrap_or_default();
+        return (
+            "not compared",
+            Some(Unjudged {
+                side: "interpreter",
+                kind: "not run",
+                reason,
+            }),
+        );
     }
     if code.status != interp.status {
-        return "disagree";
+        return ("disagree", None);
     }
-    if code.status == "failed" {
-        let same_actual = match (&code.actual, &interp.actual) {
-            (Some(a), Some(b)) => exact_deep_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same_actual {
-            return "disagree";
-        }
+    match (&code.actual, &interp.actual) {
+        (None, _) => (
+            "not compared",
+            Some(Unjudged {
+                side: "code",
+                kind: "unmeasured",
+                reason: missing_actual_reason("code", code),
+            }),
+        ),
+        (_, None) => (
+            "not compared",
+            Some(Unjudged {
+                side: "interpreter",
+                kind: "unmeasured",
+                reason: missing_actual_reason("interpreter", interp),
+            }),
+        ),
+        (Some(a), Some(b)) if exact_deep_eq(a, b) => ("agree", None),
+        _ => ("disagree", None),
     }
-    "agree"
 }
 
 pub struct CompareTargetsResult {
@@ -468,6 +532,8 @@ pub fn compare_targets(
     let mut tests = parse_interpreter_tests(interpreter_report);
     mark_unnamed_failures(&mut tests, code_report);
     let mut used = HashSet::new();
+    // How many interpreter results each scenario's checks used, per check key.
+    let mut consumed: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut story_rows = Vec::new();
     let mut total_agree = 0usize;
     let mut total_disagree = 0usize;
@@ -525,6 +591,10 @@ pub fn compare_targets(
                     ),
                     ("side".to_string(), ExactValue::String("code".to_string())),
                     (
+                        "kind".to_string(),
+                        ExactValue::String("not run".to_string()),
+                    ),
+                    (
                         "reason".to_string(),
                         ExactValue::String(
                             step.get("reason")
@@ -537,7 +607,11 @@ pub fn compare_targets(
                 not_compared.push(ExactValue::Object(std::mem::take(&mut nc)));
                 continue;
             }
-            let mut seen = HashMap::new();
+            let mut no_scenario = HashMap::new();
+            let seen = match scenario {
+                Some(sc) => consumed.entry(sc.to_string()).or_default(),
+                None => &mut no_scenario,
+            };
             for chk in step_checks {
                 let target = chk
                     .get("target")
@@ -575,8 +649,8 @@ pub fn compare_targets(
                         reason: None,
                     }
                 };
-                let interp_view = interpreter_check_view(test, step_id, chk, &mut seen);
-                let group = group_of(&code_view, &interp_view);
+                let interp_view = interpreter_check_view(test, step_id, chk, seen);
+                let (group, unjudged) = group_of(&code_view, &interp_view);
                 match group {
                     "agree" => total_agree += 1,
                     "disagree" => {
@@ -620,8 +694,7 @@ pub fn compare_targets(
                 row_entries.push(("interpreter".to_string(), interp_view.to_exact()));
                 checks_out.push(ExactValue::Object(row_entries));
 
-                if group == "not compared" {
-                    let code_unrun = code_view.status == "not run";
+                if let Some(unjudged) = unjudged {
                     let mut nc = vec![
                         (
                             "scenario".to_string(),
@@ -644,18 +717,13 @@ pub fn compare_targets(
                     nc.push(("path".to_string(), ExactValue::String(path.to_string())));
                     nc.push((
                         "side".to_string(),
-                        ExactValue::String(
-                            if code_unrun { "code" } else { "interpreter" }.to_string(),
-                        ),
+                        ExactValue::String(unjudged.side.to_string()),
                     ));
                     nc.push((
-                        "reason".to_string(),
-                        ExactValue::String(if code_unrun {
-                            code_view.reason.unwrap_or_default()
-                        } else {
-                            interp_view.reason.unwrap_or_default()
-                        }),
+                        "kind".to_string(),
+                        ExactValue::String(unjudged.kind.to_string()),
                     ));
+                    nc.push(("reason".to_string(), ExactValue::String(unjudged.reason)));
                     not_compared.push(ExactValue::Object(nc));
                 }
             }
@@ -714,6 +782,76 @@ pub fn compare_targets(
         ]));
     }
 
+    let mut surplus = Vec::new();
+    for (scenario, test) in &tests {
+        if !used.contains(scenario)
+            || test.jit_refusal.is_some()
+            || !matches!(test.state.as_str(), "passed" | "failed")
+        {
+            continue;
+        }
+        let used_counts = consumed.get(scenario);
+        for (key, (count, sample)) in &test.reported {
+            let took = used_counts.and_then(|m| m.get(key)).copied().unwrap_or(0);
+            if *count <= took {
+                continue;
+            }
+            let more = count - took;
+            let field = |name: &str| sample.get(name).cloned().unwrap_or(ExactValue::Null);
+            surplus.push(ExactValue::Object(vec![
+                ("scenario".to_string(), ExactValue::String(scenario.clone())),
+                ("step_id".to_string(), field("step_id")),
+                ("criterion_id".to_string(), field("criterion_id")),
+                (
+                    "target".to_string(),
+                    sample
+                        .get("target")
+                        .cloned()
+                        .unwrap_or_else(|| ExactValue::String("result".to_string())),
+                ),
+                ("path".to_string(), field("path")),
+                (
+                    "side".to_string(),
+                    ExactValue::String("interpreter".to_string()),
+                ),
+                ("kind".to_string(), ExactValue::String("extra".to_string())),
+                (
+                    "reason".to_string(),
+                    ExactValue::String(format!(
+                        "The interpreter reported {more} result{} that the code has no matching check for.",
+                        if more == 1 { "" } else { "s" }
+                    )),
+                ),
+            ]));
+        }
+    }
+    if !surplus.is_empty() {
+        all_sides_passed = false;
+        total_not_compared += surplus.len();
+        story_rows.push(ExactValue::Object(vec![
+            ("story".to_string(), ExactValue::Null),
+            (
+                "status".to_string(),
+                ExactValue::String("not compared".to_string()),
+            ),
+            (
+                "code_status".to_string(),
+                ExactValue::String("not run".to_string()),
+            ),
+            (
+                "interpreter_status".to_string(),
+                ExactValue::String("reported".to_string()),
+            ),
+            ("differing_steps".to_string(), ExactValue::Array(Vec::new())),
+            (
+                "differing_criteria".to_string(),
+                ExactValue::Array(Vec::new()),
+            ),
+            ("checks".to_string(), ExactValue::Array(Vec::new())),
+            ("not_compared".to_string(), ExactValue::Array(surplus)),
+        ]));
+    }
+
     let extra: Vec<String> = tests
         .keys()
         .filter(|k| !used.contains(*k))
@@ -729,6 +867,10 @@ pub fn compare_targets(
                     ("scenario".to_string(), ExactValue::String(sc)),
                     ("step_id".to_string(), ExactValue::Null),
                     ("side".to_string(), ExactValue::String("code".to_string())),
+                    (
+                        "kind".to_string(),
+                        ExactValue::String("not run".to_string()),
+                    ),
                     (
                         "reason".to_string(),
                         ExactValue::String("Code did not select this scenario.".to_string()),
@@ -868,9 +1010,6 @@ fn render_text_report(report: &ExactValue) -> String {
                 if st != "passed" {
                     return show_exact(side.and_then(|s| s.get("actual")));
                 }
-                if op == "equals" {
-                    return "as expected".to_string();
-                }
                 if let Some(a) = side.and_then(|s| s.get("actual")) {
                     format!("passed ({})", show_exact(Some(a)))
                 } else {
@@ -930,9 +1069,12 @@ fn render_text_report(report: &ExactValue) -> String {
                 ));
             }
             lines.push(format!(
-                "  {}: not compared: {} not run: {}",
+                "  {}: not compared: {} {}: {}",
                 where_parts.join(" · "),
                 item.get("side").and_then(ExactValue::as_str).unwrap_or(""),
+                item.get("kind")
+                    .and_then(ExactValue::as_str)
+                    .unwrap_or("not run"),
                 item.get("reason")
                     .and_then(ExactValue::as_str)
                     .unwrap_or("")
@@ -957,6 +1099,48 @@ fn render_text_report(report: &ExactValue) -> String {
         ));
     }
     format!("{}\n", lines.join("\n"))
+}
+
+/// The `--json` summary rows do not carry what each check measured. The runner sends
+/// those checks separately; put them on each row as `all_checks` (replacing any other
+/// check list) so the comparator sees one measured list per scenario.
+fn with_measured_checks(report: ExactValue, measured: Option<&ExactValue>) -> ExactValue {
+    let Some(measured_rows) = measured.and_then(ExactValue::as_array) else {
+        return report;
+    };
+    let ExactValue::Object(mut entries) = report else {
+        return report;
+    };
+    for (key, value) in entries.iter_mut() {
+        if key != "rows" {
+            continue;
+        }
+        let ExactValue::Array(rows) = value else {
+            continue;
+        };
+        for row in rows.iter_mut() {
+            let Some(test) = row.get("test").and_then(ExactValue::as_str) else {
+                continue;
+            };
+            let Some(checks) = measured_rows
+                .iter()
+                .find(|m| m.get("test").and_then(ExactValue::as_str) == Some(test))
+                .and_then(|m| m.get("all_checks"))
+                .cloned()
+            else {
+                continue;
+            };
+            if let ExactValue::Object(fields) = row {
+                fields.retain(|(name, value)| match name.as_str() {
+                    "all_checks" | "passed_checks" | "steps" => false,
+                    "checks" => !matches!(value, ExactValue::Array(_)),
+                    _ => true,
+                });
+                fields.push(("all_checks".to_string(), checks));
+            }
+        }
+    }
+    ExactValue::Object(entries)
 }
 
 fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
@@ -1025,7 +1209,12 @@ pub fn run_target_both(
         suppress_stdout: true,
         ..CheckOptionsExt::default()
     };
-    let (interp_exit, summary) = run_check_for_comparison(cwd, words, &check_ext, env);
+    let run = run_check_for_comparison(cwd, words, &check_ext, env);
+    let (interp_exit, summary) = (run.exit, run.summary);
+    let measured = run
+        .measured
+        .as_deref()
+        .and_then(|raw| parse_exact_json(raw).ok());
 
     let interp_report: Option<ExactValue> = summary
         .as_deref()
@@ -1039,7 +1228,8 @@ pub fn run_target_both(
             let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
             let raw = fs::read_to_string(&summary_path).ok()?;
             parse_exact_json(&raw).ok()
-        });
+        })
+        .map(|report| with_measured_checks(report, measured.as_ref()));
 
     let rows_opt = interp_report
         .as_ref()
@@ -1172,5 +1362,200 @@ pub fn run_target_both(
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exact(text: &str) -> ExactValue {
+        parse_exact_json(text).expect("test JSON parses")
+    }
+
+    /// One Story with one scenario. `steps` is a JSON array of code steps.
+    fn code_report(steps: &str) -> ExactValue {
+        exact(&format!(
+            r#"{{"commit":"abc","stories":[{{"story":"Checkout","status":"passed","steps":{steps}}}]}}"#
+        ))
+    }
+
+    /// One interpreter row for the same scenario.
+    fn interp_report(state: &str, all_checks: &str, failed_checks: &str) -> ExactValue {
+        exact(&format!(
+            r#"{{"rows":[{{"test":"tests/checkout.json","state":"{state}","all_checks":{all_checks},"failed_checks":{failed_checks}}}]}}"#
+        ))
+    }
+
+    fn checks(result: &CompareTargetsResult) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for story in &result.stories {
+            for chk in story
+                .get("checks")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[])
+            {
+                out.push((
+                    chk.get("path")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    chk.get("group")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ));
+            }
+        }
+        out
+    }
+
+    fn not_compared(result: &CompareTargetsResult) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for story in &result.stories {
+            for item in story
+                .get("not_compared")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[])
+            {
+                out.push((
+                    item.get("side")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    item.get("kind")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    item.get("reason")
+                        .and_then(ExactValue::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ));
+            }
+        }
+        out
+    }
+
+    const ONE_STEP: &str = r#"[{"scenario":"tests/checkout.json","step_id":"one","status":"passed","checks":[
+        {"criterion_id":"AC1","path":"/total","status":"passed","expected":14,"actual":14}
+    ]}]"#;
+
+    #[test]
+    fn matching_measured_results_still_agree() {
+        let code = code_report(ONE_STEP);
+        let interp = interp_report(
+            "passed",
+            r#"[{"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","expected":14,"actual":14,"passed":true}]"#,
+            "[]",
+        );
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!((r.agree, r.disagree, r.not_compared), (1, 0, 0));
+        assert!(r.all_passed);
+    }
+
+    #[test]
+    fn two_passing_checks_with_different_actuals_disagree() {
+        // Both totals are positive, so `greater_than 0` passes on both sides, but they differ.
+        // The stdout check passes on both sides, but one lost its newline.
+        // Integers above 2^53 must stay exact.
+        let code = code_report(
+            r#"[{"scenario":"tests/checkout.json","step_id":"one","status":"passed","checks":[
+                {"criterion_id":"AC1","path":"/total","op":"greater_than","status":"passed","expected":0,"actual":14},
+                {"criterion_id":"AC1","path":"/stdout","status":"passed","expected":"ok\n","actual":"ok\n"},
+                {"criterion_id":"AC1","path":"/big","status":"passed","expected":9007199254740993,"actual":9007199254740993}
+            ]}]"#,
+        );
+        let interp = interp_report(
+            "passed",
+            r#"[
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","op":"greater_than","expected":0,"actual":15,"passed":true},
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout","expected":"ok\n","actual":"ok","passed":true},
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/big","expected":9007199254740993,"actual":9007199254740992,"passed":true}
+            ]"#,
+            "[]",
+        );
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!(
+            checks(&r),
+            vec![
+                ("/total".to_string(), "disagree".to_string()),
+                ("/stdout".to_string(), "disagree".to_string()),
+                ("/big".to_string(), "disagree".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_passed_check_without_a_measured_actual_is_not_judged() {
+        // Neither side may borrow `expected` as its actual. A missing step on the
+        // interpreter side leaves its checks without a measurement.
+        let code = code_report(
+            r#"[
+                {"scenario":"tests/checkout.json","step_id":"one","status":"passed","checks":[
+                    {"criterion_id":"AC1","path":"/total","status":"passed","expected":14,"actual":14}
+                ]},
+                {"scenario":"tests/checkout.json","step_id":"two","status":"passed","checks":[
+                    {"criterion_id":"AC2","path":"/note","status":"passed","expected":null,"actual":null}
+                ]}
+            ]"#,
+        );
+        let interp = interp_report(
+            "passed",
+            r#"[{"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","expected":14,"passed":true}]"#,
+            "[]",
+        );
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!((r.agree, r.disagree, r.not_compared), (0, 0, 2));
+        let nc = not_compared(&r);
+        assert!(
+            nc.iter()
+                .all(|(side, kind, _)| side == "interpreter" && kind == "unmeasured"),
+            "{nc:?}"
+        );
+        assert!(
+            nc[0].2.contains("did not report what it measured"),
+            "{nc:?}"
+        );
+    }
+
+    #[test]
+    fn two_harness_failures_without_actuals_are_not_agreement() {
+        let code = code_report(
+            r#"[{"scenario":"tests/checkout.json","step_id":"one","status":"failed","checks":[
+                {"criterion_id":"AC1","path":"/total","status":"failed","expected":14,"reason":"spawn failed"}
+            ]}]"#,
+        );
+        let fail = r#"[{"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","expected":14,"passed":false}]"#;
+        let interp = interp_report("failed", fail, fail);
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!((r.agree, r.disagree, r.not_compared), (0, 0, 1));
+        let nc = not_compared(&r);
+        assert_eq!((nc[0].0.as_str(), nc[0].1.as_str()), ("code", "unmeasured"));
+        assert!(nc[0].2.contains("without a measured result"), "{nc:?}");
+    }
+
+    #[test]
+    fn a_duplicated_or_extra_interpreter_result_is_not_ignored() {
+        let code = code_report(ONE_STEP);
+        let interp = interp_report(
+            "passed",
+            r#"[
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","expected":14,"actual":14,"passed":true},
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/total","expected":14,"actual":14,"passed":true},
+                {"step_id":"two","criterion_id":"AC1","target":"world","path":"/writes","expected":1,"actual":2,"passed":true}
+            ]"#,
+            "[]",
+        );
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!(r.agree, 1);
+        assert_eq!(r.not_compared, 2, "{:?}", not_compared(&r));
+        let nc = not_compared(&r);
+        assert!(
+            nc.iter().all(|(side, kind, reason)| side == "interpreter"
+                && kind == "extra"
+                && reason.contains("code has no matching check")),
+            "{nc:?}"
+        );
     }
 }
