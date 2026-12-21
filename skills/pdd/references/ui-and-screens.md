@@ -64,7 +64,23 @@ timer: 1000ms
 - Keep all views of one prompt under **64 KiB** total (runtime reads at most 4; with more, add a `phase` field matching filenames). `pdd lint` checks filename case, inert XML and `viewBox` offline.
 - **Fidelity:** Declare **Relational**, **Measured** or **Exact**. `pdd test --screen URL --drawing PATH [--look] [--full-page]` matches every visible non-`context-only` `id` and `<text>` literally, so comparison drawings must match seeded preview values.
 
-## 4. Run and test the screen
+## 4. Responsive layout (Phone, Tablet/iPad, Desktop)
+
+Every UI screen is **responsive by default** across phone, tablet/iPad, and desktop viewports:
+
+- **Full-bleed canvas always:** Paint the page background (`body`) edge-to-edge across the entire viewport on every device (Phone, Tablet/iPad, Desktop). Never render a fixed skinny `390px` colored strip floating inside a blank white desktop screen.
+- **Fluid responsive layout inside:**
+  - **Focused / single-column apps** (forms, chat, mobile-first tools): `width: 100%` on phones, cleanly centered with a comfortable `max-width` (`~480–600px`) on tablet and desktop.
+  - **Multi-pane / dashboards / boards:** responsive columns — 1 column on phone → 2 columns on tablet/iPad → sidebar + multi-column on desktop.
+- **`.ui.svg` mockups are design references, not frozen pixel boxes:** A `390×844` SVG shows the mobile design; `1024×768` shows tablet/iPad; `1280×800` shows desktop. When an app has a genuinely different layout on desktop vs. mobile (such as a sidebar vs. bottom navigation), draw separate views (`views/<state>__phone.ui.svg` and `views/<state>__desktop.ui.svg` or `views/<state>__tablet.ui.svg`).
+- **Try preview frame opt-in (`__phone` suffix):** In the live Try preview (`pdd <screen.prompt.md> --page`), layout suffixes ending in `__phone` (for example `views/ready__phone.ui.svg`) opt into a phone frame automatically, while other layout suffixes (such as `__desktop`, `__tablet`, `__board`, or `__dashboard`) render full-width responsive. Choose the `__<layout>` suffix deliberately so the live preview matches the intended viewport.
+
+## 5. Error banners and user-facing error copy
+
+- **Never style errors like success or info notices:** Error states and error banners must use clear red/danger styling (danger surface, border, and high-contrast text — never green or neutral success styling). Reserve green strictly for success/online states and amber for warnings/pending states.
+- **Never leak raw internal errors into user-facing UI:** Never render raw port, mock, fixture, stack-trace, or runtime exception strings (such as `No fixture.lookup case matched...`) directly on screen. Always map failures to short, plain, actionable human-friendly messages (for example, *"Couldn't load your inbox. Try again."*), and state each user-facing failure message clearly in the screen prompt.
+
+## 6. Run and test the screen
 
 - Run the screen live on the Prompt Interpreter with `pdd prompts/<app>.prompt.md --page` (sessions refresh on their own after prompt edits; on a headless machine add `--no-open` to print the URL instead of opening a browser, and do not re-run with `--no-wait` in a loop; `pdd mcp` also exposes interactive tools when asked).
 - A Story opens the screen with a `render` step and sends each click, key, form or timer tick as a `handle_event` step ([stories.md](stories.md)).
