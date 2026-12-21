@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod preview;
+pub use preview::preview_cli_update;
+
 fn skip_label(kind: &str) -> &'static str {
     match kind {
         "git-checkout" => "a Git checkout",

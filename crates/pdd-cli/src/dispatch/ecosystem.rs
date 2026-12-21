@@ -24,7 +24,7 @@ use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
 use pdd_setup::install::kind::python_update_command;
 use pdd_setup::install::tool::{run_install_tool_with_stdin, InstallToolOptions};
-use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
+use pdd_setup::install::update::{preview_cli_update, run_cli_update, CliUpdateOptions};
 use pdd_setup::project::{
     init_project_with_env, inspect_global_pdd_blocks, preview_repository_setup,
     InspectedBlockStatus, InstructionChange,
@@ -839,8 +839,9 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     };
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    if has_flag(&plan.options, "--check") {
-        check_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code
+    let json = has_flag(&plan.options, "--json");
+    if json || has_flag(&plan.options, "--check") || has_flag(&plan.options, "--dry-run") {
+        preview_cli_update(&up_opts, json, &mut stdout, &mut stderr)
     } else {
         let code = run_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code;
         if opts

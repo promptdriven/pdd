@@ -910,7 +910,7 @@ fn schedule_npm_check(env: &BTreeMap<String, String>, exe: &Path) {
     }
 }
 
-fn eligible_release(version: &str, installed: &str) -> bool {
+fn compatible_release(version: &str) -> bool {
     static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
@@ -919,21 +919,79 @@ fn eligible_release(version: &str, installed: &str) -> bool {
     });
     RELEASE.is_match(version)
         && compare_semver(version, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
-        && is_higher_semver(version, installed)
+}
+
+fn eligible_release(version: &str, installed: &str) -> bool {
+    compatible_release(version) && is_higher_semver(version, installed)
+}
+
+fn registry_versions(output: &str) -> Option<Vec<String>> {
+    use serde_json::Value;
+    match serde_json::from_str(output).ok()? {
+        Value::String(version) => Some(vec![version]),
+        Value::Array(versions) => Some(
+            versions
+                .into_iter()
+                .filter_map(|value| match value {
+                    Value::String(version) => Some(version),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 fn newest_release(output: &str, installed: &str) -> Option<String> {
-    use serde_json::Value;
-    match serde_json::from_str(output).ok()? {
-        Value::String(version) => eligible_release(&version, installed).then_some(version),
-        Value::Array(versions) => versions
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|v| eligible_release(v, installed))
-            .max_by(|a, b| compare_semver(a, b))
-            .map(str::to_owned),
-        _ => None,
+    registry_versions(output)?
+        .into_iter()
+        .filter(|v| eligible_release(v, installed))
+        .max_by(|a, b| compare_semver(a, b))
+}
+
+fn npm_versions_command(npm: &Path, env: &BTreeMap<String, String>, cwd: &Path) -> Command {
+    let mut probe = Command::new(npm);
+    probe
+        .args(["view", RUNTIME_CLIENT_PACKAGE_NAME, "versions", "--json"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env);
+    #[cfg(windows)]
+    probe.creation_flags(CREATE_NO_WINDOW);
+    probe
+}
+
+/// Look up the highest compatible stable version for an explicit preview.
+/// A disposable prefix matches managed staging and keeps npm diagnostics outside user state.
+pub fn preview_registry_release(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    scratch_dir: &Path,
+) -> Result<Option<String>, &'static str> {
+    let npm = find_npm(env).ok_or("npm is unavailable")?;
+    let mut probe = npm_versions_command(&npm, env, cwd);
+    probe
+        .arg("--prefix")
+        .arg(scratch_dir)
+        .arg("--cache")
+        .arg(scratch_dir.join("cache"))
+        .arg("--logs-dir")
+        .arg(scratch_dir.join("logs"))
+        .args([
+            "--prefer-online",
+            "--no-update-notifier",
+            "--logs-max=0",
+            "--no-timing",
+        ]);
+    let result = run_prepared_command(probe, None, 30_000);
+    if !result.ok() {
+        return Err("npm registry lookup failed");
     }
+    let versions = registry_versions(result.stdout()).ok_or("invalid npm registry response")?;
+    Ok(versions
+        .into_iter()
+        .filter(|v| !v.contains('+') && compatible_release(v))
+        .max_by(|a, b| compare_semver(a, b)))
 }
 
 /// Private CLI child. Probe outside the install lock so a slow registry cannot
@@ -949,14 +1007,7 @@ pub fn run_npm_check(env: &BTreeMap<String, String>, root: Option<&Path>, exe: O
     ) else {
         return;
     };
-    let mut probe = Command::new(npm);
-    probe
-        .args(["view", RUNTIME_CLIENT_PACKAGE_NAME, "versions", "--json"])
-        .current_dir(base)
-        .env_clear()
-        .envs(env);
-    #[cfg(windows)]
-    probe.creation_flags(CREATE_NO_WINDOW);
+    let probe = npm_versions_command(&npm, env, &base);
     let result = run_prepared_command(probe, None, 30_000);
     if !result.ok() {
         return;
