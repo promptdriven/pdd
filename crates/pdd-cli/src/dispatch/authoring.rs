@@ -16,7 +16,9 @@ use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
-use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
+use pdd_infra::git::{
+    git_exec, git_root, merge_base, resolve_default_base_ref, sparse_scope_note, split_null_tokens,
+};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -1671,8 +1673,14 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         write_stderr_safe(&format!("{warning}\n"));
     }
 
+    let sparse_scope = if targets.is_empty() {
+        "processed cards in the selected worktree"
+    } else {
+        "processed cards for the requested targets"
+    };
+    let sparse_note = sparse_scope_note(report.sparse_excluded_paths, sparse_scope);
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema_version": "pdd.draw.v1",
             "ok": report.ok,
             "check": report.check,
@@ -1686,8 +1694,15 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "cards": report.cards,
             "skipped": report.skipped,
         });
+        if let Some(note) = sparse_note {
+            payload["sparse_excluded_paths"] = report.sparse_excluded_paths.into();
+            payload["notes"] = serde_json::json!([note]);
+        }
         let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
         return if report.ok { 0 } else { 1 };
+    }
+    if let Some(note) = sparse_note {
+        let _ = write_stdout_epipe_safe(&format!("{note}\n"));
     }
 
     let card_id = |card: &pdd_draw::CardReport| -> String {

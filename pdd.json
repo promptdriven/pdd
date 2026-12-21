@@ -3,6 +3,22 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "sparse-checkout-cli",
+        "name": "Lint, draw, and status in a Git sparse checkout",
+        "when": [
+          "crates/pdd-infra/src/git.rs",
+          "crates/pdd-core/src/discovery/mod.rs",
+          "crates/pdd-core/src/status.rs",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "crates/pdd-prove/src/runner.rs",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/tests/sparse_checkout.rs"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test sparse_checkout"
+      },
+      {
         "id": "cli-auto-update",
         "name": "Background CLI updates and safe activation",
         "when": [

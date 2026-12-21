@@ -5,11 +5,14 @@ use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::discovery::contract_sections::MarkdownSections;
+use pdd_core::discovery::markdown_refs::{markdown_context_raw, resolve_context_path};
+use pdd_core::discovery::sparse_uses_targets;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
-use pdd_infra::path::decode_uri_component_lossy;
+use pdd_infra::git::SPARSE_PATH_GUIDANCE;
+use pdd_infra::path::{decode_uri_component_lossy, is_secret_path};
 use pdd_infra::redact::format_teaching_detail;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -251,6 +254,7 @@ where
         get_prompt_text,
         real_root,
         &[],
+        None,
     )
 }
 
@@ -295,11 +299,21 @@ pub fn collect_prompt_dependency_findings_with_options<F>(
     mut get_prompt_text: F,
     real_root: Option<&Path>,
     allowed_external_link_prefixes: &[String],
+    sparse_exclusions: Option<&BTreeSet<String>>,
 ) -> Vec<RawFinding>
 where
     F: FnMut(&str) -> Option<String>,
 {
     let file_set: HashSet<&str> = all_visible_files.iter().map(String::as_str).collect();
+    let sparse_paths = sparse_exclusions.filter(|paths| !paths.is_empty());
+    let context_index: Option<HashSet<String>> = sparse_paths.map(|paths| {
+        all_visible_files
+            .iter()
+            .chain(paths)
+            .filter(|path| !is_secret_path(path))
+            .cloned()
+            .collect()
+    });
     let mut lower_file_map: HashMap<String, String> = HashMap::new();
     let mut dir_set: HashSet<String> = HashSet::new();
     let mut lower_dir_map: HashMap<String, String> = HashMap::new();
@@ -342,6 +356,7 @@ where
             continue;
         };
         let links = extract_relative_markdown_links(&content, prompt_path);
+        let mut reported_sparse = BTreeSet::new();
         let mut dep_neighbors: BTreeSet<String> = BTreeSet::new();
 
         for link in links {
@@ -476,7 +491,16 @@ where
                     "prompt link"
                 };
                 let prefix = if is_dep { "Dependency" } else { "Relative" };
-                let (invariant, fix) = if let Some(actual) =
+                let (invariant, fix) = if link.is_canonical()
+                    && !is_secret_path(target_clean)
+                    && sparse_paths.is_some_and(|paths| paths.contains(target_clean))
+                {
+                    reported_sparse.insert(target_clean.to_owned());
+                    (
+                        format!("{prefix} link \"{}\" requires \"{target_clean}\", which is absent from the sparse checkout", link.raw_target()),
+                        SPARSE_PATH_GUIDANCE.trim_end_matches('.').to_string(),
+                    )
+                } else if let Some(actual) =
                     ci_match.as_deref().filter(|actual| *actual != target_clean)
                 {
                     (
@@ -569,6 +593,34 @@ where
                 edge_line
                     .entry((prompt_path.clone(), target_clean.to_string()))
                     .or_insert(link.line());
+            }
+        }
+        if let (Some(index), Some(exclusions)) = (&context_index, sparse_paths) {
+            let explicit_uses = sparse_uses_targets(&content, prompt_path, index);
+            for target in markdown_context_raw(&content)
+                .iter()
+                .filter_map(|raw| resolve_context_path(raw, prompt_path, index))
+                .chain(explicit_uses)
+                .filter(|target| exclusions.contains(target))
+            {
+                if reported_sparse.insert(target.clone()) {
+                    findings.push(RawFinding::new(
+                        prompt_path,
+                        1,
+                        2,
+                        "broken-dependency-link",
+                        "prompt dependency",
+                        "error",
+                        format_teaching_detail(
+                            &format!(
+                                "Required path \"{target}\" is absent from the sparse checkout"
+                            ),
+                            SPARSE_PATH_GUIDANCE.trim_end_matches('.'),
+                            "pdd lint",
+                        ),
+                        None,
+                    ));
+                }
             }
         }
         adj.insert(prompt_path.clone(), dep_neighbors.into_iter().collect());
