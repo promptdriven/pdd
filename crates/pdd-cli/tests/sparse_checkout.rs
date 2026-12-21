@@ -234,6 +234,9 @@ fn excluded_required_paths_are_reported_with_checkout_guidance() {
         path,
         &format!("{prompt}\n## Dependencies\n\n- [Rules](../contracts/rules.md)\n"),
     );
+    let story = "user_stories/catalog.md";
+    let story_text = fs::read_to_string(root.join(story)).unwrap();
+    write(root, story, &format!("{story_text}\nUses: `{path}`\n"));
     pdd(root, &["draw"], 0);
     commit(root);
     lint_counts(root, 1);
@@ -242,6 +245,7 @@ fn excluded_required_paths_are_reported_with_checkout_guidance() {
         root,
         &["/.gitignore", "/prompts/", "/test/", "/user_stories/"],
     );
+    assert!(!root.join("contracts/rules.md").exists());
     let lint = json(root, &["lint", "--json"], 1);
     assert_dependency(&lint["problems"], path, "contracts/rules.md");
     let draw = json(root, &["draw", "--check", "--json"], 1);
@@ -251,21 +255,18 @@ fn excluded_required_paths_are_reported_with_checkout_guidance() {
         root,
         &["/.gitignore", "/contracts/", "/test/", "/user_stories/"],
     );
+    assert!(!root.join(path).exists());
     let lint = json(root, &["lint", "--json"], 1);
     assert_dependency(&lint["problems"], "test/catalog.json", path);
     let status = json(root, &["status", "--files", "--json"], 0);
     assert_dependency(&status["discovery_warnings"], "test/catalog.json", path);
-    let story = "user_stories/catalog.md";
-    let story_text = fs::read_to_string(root.join(story)).unwrap();
-    write(root, story, &format!("{story_text}\nUses: `{path}`\n"));
-    let status = json(root, &["status", "--files", "--json"], 0);
     assert_dependency(&status["discovery_warnings"], story, path);
-    write(root, story, &story_text);
 
     sparse(
         root,
         &["/.gitignore", "/contracts/", "/prompts/", "/user_stories/"],
     );
+    assert!(!root.join("test/catalog.json").exists());
     let lint = json(root, &["lint", "--json"], 1);
     assert_dependency(
         &lint["problems"],
@@ -274,6 +275,7 @@ fn excluded_required_paths_are_reported_with_checkout_guidance() {
     );
 
     sparse(root, &["/.gitignore", "/contracts/", "/prompts/", "/test/"]);
+    assert!(!root.join(story).exists());
     let lint = json(root, &["lint", "--json"], 1);
     assert_dependency(
         &lint["problems"],
