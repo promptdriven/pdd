@@ -1,0 +1,258 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [], "dispatched": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": {
+      "action": "port.write",
+      "world_pointer": "/dispatched",
+      "result_template": { "exit_code": 0, "stdout": "started\n", "stderr": "" }
+    },
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "origin.resolve": "port.write(/unused)",
+    "credentials.readToken": "port.write(/unused)",
+    "metadata.get": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "reject-run-with-target",
+      "op": "runPdd",
+      "input": { "argv": ["run", "prompts/inbox.prompt.md"] },
+      "checks": {
+        "run-is-unknown-command": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-help-run",
+      "op": "runPdd",
+      "input": { "argv": ["help", "run"] },
+      "checks": {
+        "run-is-unknown-command": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown help command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "bare-pdd-with-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": [],
+        "project_entry": { "present": true, "valid": true, "entry": "prompts/inbox.prompt.md" }
+      },
+      "checks": {
+        "bare-pdd-uses-entry": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["calls", "dispatch.startRun", "=", 1],
+          ["world", "/dispatched/0/target", "=", "prompts/inbox.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "dot-page-uses-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": [".", "--page"],
+        "project_entry": { "present": true, "valid": true, "entry": "prompts/inbox.prompt.md" }
+      },
+      "checks": {
+        "bare-pdd-uses-entry": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["calls", "dispatch.startRun", "=", 1],
+          ["world", "/dispatched/1/target", "=", "prompts/inbox.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "explicit-help-ignores-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": ["--help"],
+        "project_entry": { "present": true, "valid": true, "entry": "prompts/inbox.prompt.md" }
+      },
+      "checks": {
+        "bare-pdd-uses-entry": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "bare-pdd-without-entry",
+      "op": "runPdd",
+      "input": { "argv": [] },
+      "checks": {
+        "bare-pdd-without-entry-prints-help": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["result", "/stdout", "not_contains", "pdd run"],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "explicit-target-overrides-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": ["prompts/settings.prompt.md"],
+        "project_entry": { "present": true, "valid": true, "entry": "prompts/inbox.prompt.md" }
+      },
+      "checks": {
+        "explicit-target-overrides-entry": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["calls", "dispatch.startRun", "=", 1],
+          ["world", "/dispatched/2/target", "=", "prompts/settings.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-valid-entry",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{\"entry\": \"./prompts/inbox.prompt.md\"}",
+        "existing_paths": ["prompts/inbox.prompt.md"]
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", true],
+          ["result", "/valid", "=", true],
+          ["result", "/entry", "=", "prompts/inbox.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-absent-entry",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{\"verify\": {\"test\": \"cargo test\"}}"
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", false],
+          ["result", "/valid", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "resolve-traversal-entry",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{\"entry\": \"../secrets.prompt.md\"}"
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", true],
+          ["result", "/valid", "=", false],
+          ["result", "/error", "contains", "pdd.json"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-non-prompt-entry",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{\"entry\": \"src/app.ts\"}",
+        "existing_paths": ["src/app.ts"]
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", true],
+          ["result", "/valid", "=", false],
+          ["result", "/error", "contains", ".prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-missing-file-entry",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{\"entry\": \"prompts/missing.prompt.md\"}",
+        "existing_paths": ["prompts/inbox.prompt.md"]
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", true],
+          ["result", "/valid", "=", false],
+          ["result", "/error", "contains", "prompts/missing.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-malformed-json",
+      "op": "resolveProjectEntry",
+      "input": {
+        "pdd_json_text": "{not valid json"
+      },
+      "checks": {
+        "validate-pdd-json-entry": [
+          ["result", "/present", "=", true],
+          ["result", "/valid", "=", false],
+          ["result", "/error", "contains", "pdd.json"]
+        ]
+      }
+    },
+    {
+      "id": "bare-pdd-invalid-entry-refused",
+      "op": "runPdd",
+      "input": {
+        "argv": [],
+        "project_entry": {
+          "present": true,
+          "valid": false,
+          "error": "Invalid pdd.json \"entry\": target file \"prompts/missing.prompt.md\" was not found."
+        }
+      },
+      "checks": {
+        "invalid-entry-blocks-bare-run": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "pdd.json"],
+          ["result", "/stderr", "contains", "\"entry\""],
+          ["result", "/exit_code", "=", 2],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "explicit-help-ignores-invalid-entry",
+      "op": "runPdd",
+      "input": {
+        "argv": ["--help"],
+        "project_entry": {
+          "present": true,
+          "valid": false,
+          "error": "Invalid pdd.json \"entry\": target file \"prompts/missing.prompt.md\" was not found."
+        }
+      },
+      "checks": {
+        "invalid-entry-blocks-bare-run": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["calls", "dispatch.startRun", "=", 0]
+        ]
+      }
+    }
+  ]
+}

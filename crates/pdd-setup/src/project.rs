@@ -10,7 +10,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+mod block_check;
 mod global_file;
+pub use block_check::{
+    find_deprecated_refs, global_instruction_candidates, inspect_global_pdd_blocks,
+    inspect_pdd_block_bytes, inspect_pdd_blocks, BlockScope, BlockState, InspectedBlockStatus,
+    InspectedInstructionFile,
+};
 #[cfg(windows)]
 pub(crate) use global_file::global_instruction_owned_by_user;
 
@@ -642,4 +648,85 @@ pub fn apply_global_prompt_space_default(
         }
     }
     outcome
+}
+
+/// Auto-refresh stale `<!-- pdd:start -->`...`<!-- pdd:end -->` spans inside already-existing
+/// user-global instruction files only. Never creates new files, never edits text outside the
+/// markers, and never touches repository files.
+pub fn refresh_existing_global_pdd_blocks(
+    home: &Path,
+    env: &BTreeMap<String, String>,
+) -> GlobalPromptSpaceOutcome {
+    let mut outcome = GlobalPromptSpaceOutcome {
+        updated_files: Vec::new(),
+        unchanged_files: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut seen_canon = HashSet::new();
+
+    for path in global_instruction_candidates(home, env) {
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !seen_canon.insert(canon) {
+            continue;
+        }
+        match global_file::refresh_existing(&path) {
+            Ok(global_file::RefreshOutcome::Updated) => outcome.updated_files.push(path),
+            Ok(global_file::RefreshOutcome::Unchanged) => outcome.unchanged_files.push(path),
+            Ok(global_file::RefreshOutcome::Skipped) => {}
+            Err((reason, fix)) => outcome
+                .errors
+                .push(GlobalInstructionError { path, reason, fix }),
+        }
+    }
+    outcome
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncSkillsAndBlocksOutcome {
+    pub updated: Vec<PathBuf>,
+    pub updated_instructions: Vec<PathBuf>,
+    pub errors: Vec<(PathBuf, String)>,
+    pub newer_skills: Vec<crate::skills::NewerSkillEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Sync owned user skills (once per CLI version unless forced) and, on that sync pass
+/// when no strictly newer skills are installed, refresh stale existing global PDD
+/// instruction blocks fail-open.
+pub fn sync_owned_user_skills_and_global_blocks(
+    opts: &crate::skills::SyncSkillsOptions<'_>,
+) -> SyncSkillsAndBlocksOutcome {
+    let skills = crate::skills::sync_owned_user_skills(opts);
+    let mut warnings = skills.warnings;
+    let updated_instructions = if skills.ran_version_sync && skills.newer_skills.is_empty() {
+        let mut env_copy = opts.env.clone();
+        if let Some(cc) = opts.claude_config_dir {
+            env_copy.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                cc.to_string_lossy().into_owned(),
+            );
+        }
+        if let Some(ch) = opts.codex_home {
+            env_copy.insert("CODEX_HOME".to_string(), ch.to_string_lossy().into_owned());
+        }
+        let home_str = opts.home.to_string_lossy().into_owned();
+        let home_opt = (!home_str.is_empty()).then_some(home_str.as_str());
+        let outcome = refresh_existing_global_pdd_blocks(opts.home, &env_copy);
+        for err in outcome.errors {
+            let shown = pdd_infra::path::display_path(&err.path.to_string_lossy(), home_opt);
+            warnings.push(format!("Warning: {shown}: {} ({})", err.reason, err.fix));
+        }
+        outcome.updated_files
+    } else {
+        Vec::new()
+    };
+    SyncSkillsAndBlocksOutcome {
+        updated: skills.updated,
+        updated_instructions,
+        errors: skills.errors,
+        newer_skills: skills.newer_skills,
+        warnings,
+    }
 }

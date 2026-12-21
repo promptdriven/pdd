@@ -7,7 +7,7 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
-#[path = "parity/mock_lint.rs"]
+#[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::parse_argv;
@@ -1029,6 +1029,16 @@ fn pd_try_server(features: &'static [&'static str]) -> PdServer {
                 .to_string(),
             );
         }
+        if r.method == "GET" && r.path.contains("/world") {
+            return (
+                200,
+                json!({
+                    "version": "00000000000000000000000000000001:1",
+                    "world": {}
+                })
+                .to_string(),
+            );
+        }
         if r.method == "DELETE" && r.path.starts_with("/v1/try/") {
             return (404, json!({}).to_string());
         }
@@ -1889,3 +1899,6 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
     assert!(out.contains("PDD interpreter: unknown"), "{out}");
     assert_eq!(srv.reqs().len(), 1);
 }
+
+mod direct_entry;
+mod telemetry;

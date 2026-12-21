@@ -14,7 +14,9 @@ pub use help_data::{
 
 pub const NAME_TEST: &str = "test";
 pub const NAME_LINT: &str = "lint";
-pub const NAME_RUN: &str = "run";
+pub const NAME_DRAW: &str = "draw";
+pub const NAME_PROVE: &str = "prove";
+pub const NAME_UPDATE: &str = "update";
 
 pub const BUNDLED_WORKFLOW_NAMES: &[&str] = &["feature", "bug", "small-change", "product"];
 
@@ -413,15 +415,12 @@ pub(crate) fn render_help_with_docs_and_options(
                 return template.to_string();
             }
         }
-        let rows: Vec<&HelpForm> = if prefix.len() == 1 && (prefix[0] == "." || prefix[0] == "run")
-        {
+        let rows: Vec<&HelpForm> = if prefix.len() == 1 && prefix[0] == "." {
             let mut v: Vec<&HelpForm> = Vec::new();
-            for id in ["run", "try"] {
-                if let Some(r) = routes.iter().find(|r| r.id == id) {
-                    v.extend(r.forms.iter());
-                    if show_all {
-                        v.extend(r.hidden_forms.iter());
-                    }
+            if let Some(r) = routes.iter().find(|r| r.id == "try") {
+                v.extend(r.forms.iter());
+                if show_all {
+                    v.extend(r.hidden_forms.iter());
                 }
             }
             v

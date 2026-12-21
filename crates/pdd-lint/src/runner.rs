@@ -3,19 +3,27 @@
 use crate::autofix::{apply_safe_lint_fixes, LintFixApplied};
 use crate::exit_status::lint_exit_status;
 use crate::rules::config::load_project_lint_config;
-use crate::rules::diff_spotlight::{run_diff_spotlight_with_options, DiffSpotlightResult};
+use crate::rules::diff_spotlight::{
+    run_diff_spotlight_with_options, DiffSpotlightResult, GIT_EMPTY_TREE_SHA,
+};
+use crate::rules::negative_probes::{
+    check_negative_probe_retention_indexed, StoryCriteriaIndex, DROPPED_NEGATIVE_PROBES_CODE,
+};
 use crate::rules::scenario_compile_lint::collect_planned_scenario_findings;
 use crate::rules::scope::{is_fixture_dir, resolve_lint_scope, LintScope, LintScopeRequest};
 use crate::rules::{
     lint_repo_project_with_svg, LintFinding, ProjectLintCounts, ProjectLintRequest,
     ProjectLintResult, PromptMetrics,
 };
-use pdd_core::discovery::discover_project_for_lint;
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, MIGRATION_WARNING};
+use pdd_core::discovery::{discover_project_for_lint, match_tests_for_lint, DiscoveredProject};
+use pdd_core::graph::facts::is_lintable_story_path;
 use pdd_core::workspace::{load_workspace_policy, WorkspaceError};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::git::{git_files, git_root, walk_workspace_files};
+use pdd_infra::git::{
+    git_exec, git_files, git_root, git_show, split_null_tokens, walk_workspace_files,
+};
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
@@ -603,6 +611,41 @@ fn run_lint(
                 diff_warnings.push(formatted);
             }
         }
+        for warn in dr.warnings() {
+            if project.ignores_path(warn.path()) || disabled.contains(warn.code()) {
+                continue;
+            }
+            let sev = severities
+                .get(warn.code())
+                .map(String::as_str)
+                .unwrap_or("warn");
+            if sev == "off" {
+                continue;
+            }
+            let formatted = if sev == "error" {
+                if let Some(rest) = warn.formatted().strip_prefix("Warning:") {
+                    format!("Error:{rest}")
+                } else {
+                    warn.formatted().to_string()
+                }
+            } else {
+                warn.formatted().to_string()
+            };
+            diff_findings.push(LintFinding::new(
+                warn.path(),
+                warn.line(),
+                warn.code(),
+                "diff gate",
+                sev,
+                &formatted,
+                &formatted,
+            ));
+            if sev == "error" {
+                diff_problems.push(formatted);
+            } else {
+                diff_warnings.push(formatted);
+            }
+        }
     }
 
     let mut problems = project.errors().to_vec();
@@ -958,7 +1001,162 @@ fn runtime_findings(
             ));
         }
     }
+    if let Some(base_sha) = scope
+        .diff_base_sha()
+        .filter(|sha| !sha.is_empty() && *sha != GIT_EMPTY_TREE_SHA)
+    {
+        findings.extend(collect_diff_negative_probe_findings(
+            root, base_sha, scope, &found, project,
+        ));
+    }
     Ok(findings)
+}
+
+fn collect_diff_negative_probe_findings(
+    root: &Path,
+    base_sha: &str,
+    scope: &LintScope,
+    found: &DiscoveredProject,
+    project: &ProjectLintResult,
+) -> Vec<LintFinding> {
+    let Some(severity) = finding_severity(project, DROPPED_NEGATIVE_PROBES_CODE, "error") else {
+        return Vec::new();
+    };
+    let tree_res = git_exec(
+        root,
+        &["ls-tree", "-r", "--name-only", "-z", base_sha, "--"],
+    );
+    if !tree_res.ok() {
+        return Vec::new();
+    }
+    let base_files: Vec<String> = split_null_tokens(&tree_res.stdout_utf8())
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect();
+    let base_stories: Vec<String> = base_files
+        .iter()
+        .filter(|p| is_lintable_story_path(p) && !is_fixture_dir(p))
+        .cloned()
+        .collect();
+    let base_story_set: HashSet<&str> = base_stories.iter().map(String::as_str).collect();
+    let base_matched = match_tests_for_lint(&base_stories, &base_files);
+
+    let mut base_by_story: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for test in base_matched.tests() {
+        if let Some(sp) = test.story_path() {
+            base_by_story
+                .entry(sp.to_string())
+                .or_default()
+                .push(test.path().to_string());
+        }
+    }
+
+    let mut head_by_story: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for test in found.tests() {
+        if let Some(sp) = test.story_path() {
+            head_by_story
+                .entry(sp.to_string())
+                .or_default()
+                .push(test.path().to_string());
+        }
+    }
+
+    let head_stories: HashSet<&str> = found.stories().iter().map(|s| s.path()).collect();
+    let mut candidate_stories: BTreeSet<String> = BTreeSet::new();
+    for &story_path in &head_stories {
+        if !base_story_set.contains(story_path) || project.ignores_path(story_path) {
+            continue;
+        }
+        let base_scens = base_by_story.get(story_path);
+        if base_scens.is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let in_scope = scope.is_full_repo()
+            || scope.stories().contains(story_path)
+            || scope.direct_files().contains(story_path)
+            || head_by_story.get(story_path).is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|p| scope.scenarios().contains(p) || scope.direct_files().contains(p))
+            })
+            || base_scens.is_some_and(|paths| {
+                paths.iter().any(|p| {
+                    scope.scenarios().contains(p)
+                        || scope.direct_files().contains(p)
+                        || scope.deleted_or_renamed_old_paths().contains(p)
+                })
+            });
+        if in_scope {
+            candidate_stories.insert(story_path.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    for story_path in candidate_stories {
+        let Ok(base_story_text) = git_show(root, &format!("{base_sha}:{story_path}")) else {
+            continue;
+        };
+        let Some(head_story_text) = read_safe_utf8(root, &story_path, DEFAULT_MAX_FILE_BYTES)
+        else {
+            continue;
+        };
+        let base_index = StoryCriteriaIndex::from_story(&story_path, &base_story_text);
+        let head_index = StoryCriteriaIndex::from_story(&story_path, &head_story_text);
+        let surviving = head_index.surviving_from(&base_index);
+        if surviving.is_empty() {
+            continue;
+        }
+
+        let mut base_docs = Vec::new();
+        for scen_path in base_by_story.get(&story_path).into_iter().flatten() {
+            if let Ok(raw) = git_show(root, &format!("{base_sha}:{scen_path}")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    base_docs.push(val);
+                }
+            }
+        }
+        if base_docs.is_empty() {
+            continue;
+        }
+
+        let mut head_docs = Vec::new();
+        for scen_path in head_by_story.get(&story_path).into_iter().flatten() {
+            if let Some(raw) = read_safe_utf8(root, scen_path, DEFAULT_MAX_FILE_BYTES) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    head_docs.push(val);
+                }
+            }
+        }
+
+        for finding in check_negative_probe_retention_indexed(
+            &story_path,
+            &base_docs,
+            &head_docs,
+            &surviving,
+            Some(&base_index),
+            Some(&head_index),
+        ) {
+            if severity == "error" {
+                out.push(finding);
+            } else {
+                let formatted = if let Some(rest) = finding.formatted().strip_prefix("Error:") {
+                    format!("Warning:{rest}")
+                } else {
+                    finding.formatted().to_string()
+                };
+                out.push(LintFinding::new(
+                    finding.path(),
+                    finding.line(),
+                    finding.code(),
+                    finding.category(),
+                    severity,
+                    finding.message(),
+                    formatted,
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn runtime_severity<'a>(project: &'a ProjectLintResult, code: &str) -> Option<&'a str> {

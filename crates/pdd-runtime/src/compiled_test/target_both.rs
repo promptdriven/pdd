@@ -266,8 +266,10 @@ fn mark_unnamed_failures(tests: &mut BTreeMap<String, InterpTest>, code_report: 
                         ran_check_count += 1;
                     }
                 }
-                let step_ran = step.get("status").and_then(ExactValue::as_str) != Some("not run")
-                    || ran_check_count > 0;
+                let step_ran = !matches!(
+                    step.get("status").and_then(ExactValue::as_str),
+                    Some("not run" | "skipped_prompt_only")
+                ) || ran_check_count > 0;
                 code_steps.entry(scenario.to_string()).or_default().insert(
                     step_id.to_string(),
                     StepInfo {

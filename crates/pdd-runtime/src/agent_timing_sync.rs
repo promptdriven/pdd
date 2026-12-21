@@ -14,8 +14,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::agent_timing::{now_ms, scan_agent_turns, AgentTurn, ScanInput, MAX_TURNS};
-
-pub const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
+pub use crate::telemetry::{accounts_endpoint, DEFAULT_ACCOUNTS_URL};
 /// The runner creates this file when it really submitted a hosted check.
 pub const HOSTED_CHECK_MARKER_ENV: &str = "PDD_HOSTED_CHECK_MARKER";
 /// After the test ends, waiting for the log scan plus the upload never takes longer than this.
@@ -49,32 +48,6 @@ pub fn telemetry_disabled(env: &BTreeMap<String, String>) -> bool {
             )
         })
         .unwrap_or(false)
-}
-
-/// The upload address: `https://` only, or plain `http://` to a loopback host
-/// (`127.0.0.1`, `localhost`, `[::1]`), with no user name, password, query or fragment.
-/// `None` means the setting is not safe, and nothing is sent (the GitHub token never goes
-/// over plain HTTP to another host).
-pub fn accounts_endpoint(env: &BTreeMap<String, String>) -> Option<String> {
-    let raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_BYOK_API_URL"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ACCOUNTS_URL)
-        .trim_end_matches('/');
-    let parsed = Url::parse(raw).ok()?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    let ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
-    (ok && !host.is_empty()).then(|| raw.to_string())
 }
 
 /// The nearest folder at or above `start` that holds `.git`.
@@ -232,7 +205,7 @@ pub fn prepare(
     read_token: &dyn Fn() -> Option<String>,
     home: &Path,
 ) -> Result<Prepared, SyncOutcome> {
-    if telemetry_disabled(env) {
+    if !crate::telemetry::is_telemetry_enabled(env, home) {
         return Err(SyncOutcome::Skipped("telemetry_off"));
     }
     let endpoint = accounts_endpoint(env).ok_or(SyncOutcome::Skipped("unsafe_endpoint"))?;
@@ -344,16 +317,22 @@ pub fn upload(p: Prepared, deadline: Instant) -> SyncOutcome {
         return SyncOutcome::Failed;
     };
     let body = json!({ "turns": turns.iter().map(AgentTurn::to_json).collect::<Vec<_>>() });
-    let ok = client
+    let response = client
         .post(format!("{}/v2/runtime/agent-turns", p.endpoint))
         .bearer_auth(&p.token)
         .json(&body)
         .timeout(timeout)
-        .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    if !ok {
+        .send();
+    let Ok(resp) = response else {
         return SyncOutcome::Failed;
+    };
+    if !resp.status().is_success() {
+        return SyncOutcome::Failed;
+    }
+    if let Ok(parsed) = resp.json::<Value>() {
+        if parsed.get("opted_out").and_then(Value::as_bool) == Some(true) {
+            return SyncOutcome::Skipped("opted_out");
+        }
     }
     let mut keys = sent;
     keys.extend(turns.iter().map(AgentTurn::key));
@@ -391,7 +370,7 @@ pub fn start(
     home: &Path,
     read_token: fn(&BTreeMap<String, String>) -> Option<String>,
 ) -> Option<Pending> {
-    if telemetry_disabled(env) || accounts_endpoint(env).is_none() {
+    if !crate::telemetry::is_telemetry_enabled(env, home) || accounts_endpoint(env).is_none() {
         return None;
     }
     let marker = std::env::temp_dir().join(format!(
@@ -774,5 +753,75 @@ mod tests {
             Instant::now() + Duration::from_secs(5)
         ));
         assert_eq!(load_sent(&path), vec!["k".to_string()]);
+    }
+
+    #[test]
+    fn local_telemetry_file_off_skips_before_reading_token_or_logs_and_env_overrides() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join(".git")).unwrap();
+        fs::write(
+            repo.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/promptdriven/pdd.git\n",
+        )
+        .unwrap();
+        crate::telemetry::write_local_telemetry(home.path(), false).unwrap();
+
+        let token_called = AtomicBool::new(false);
+        let env = env_of(&[]);
+        assert!(start(repo.path(), &env, home.path(), |_| Some("tok".into())).is_none());
+        let prep = prepare(
+            repo.path(),
+            &env,
+            &|| {
+                token_called.store(true, Ordering::SeqCst);
+                Some("tok".into())
+            },
+            home.path(),
+        );
+        assert!(matches!(prep, Err(SyncOutcome::Skipped("telemetry_off"))));
+        assert!(
+            !token_called.load(Ordering::SeqCst),
+            "opted-out local file must skip before reading token or logs"
+        );
+
+        // PDD_TELEMETRY=1 overrides the persisted file for this invocation.
+        let env_on = env_of(&[("PDD_TELEMETRY", "1")]);
+        let prep_on = prepare(
+            repo.path(),
+            &env_on,
+            &|| {
+                token_called.store(true, Ordering::SeqCst);
+                None
+            },
+            home.path(),
+        );
+        assert!(matches!(prep_on, Err(SyncOutcome::Skipped("no_token"))));
+        assert!(token_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn upload_respects_server_opted_out_quietly_without_state_write() {
+        use std::sync::atomic::Ordering;
+        let opted_out_body =
+            r#"{"ok":true,"accepted":0,"inserted":0,"updated":0,"total":0,"opted_out":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            opted_out_body.len(),
+            opted_out_body
+        );
+        let (server, hits) = counting_server(reply);
+        let home = tempfile::tempdir().unwrap();
+        let outcome = upload(
+            test_prepared(home.path(), &server),
+            Instant::now() + EXIT_WAIT,
+        );
+        assert_eq!(outcome, SyncOutcome::Skipped("opted_out"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "zero retry spam");
+        assert!(
+            !state_path(home.path()).exists(),
+            "opted-out response must not write agent-timing-state.json"
+        );
     }
 }

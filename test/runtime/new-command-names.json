@@ -23,8 +23,9 @@
       "op": "runPdd",
       "input": { "argv": ["--help"] },
       "checks": {
-        "1": [
-          ["result", "/stdout", "contains", "pdd run <PROMPT.md|STORY|.>"],
+        "root-and-update-help": [
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
+          ["result", "/stdout", "not_contains", "pdd run"],
           ["result", "/stdout", "contains", "pdd test"],
           ["result", "/stdout", "contains", "pdd lint"],
           ["result", "/stdout", "contains", "pdd draw"],
@@ -41,7 +42,7 @@
       "op": "runPdd",
       "input": { "argv": ["update", "--help"] },
       "checks": {
-        "1": [
+        "root-and-update-help": [
           ["result", "/stdout", "contains", "pdd update"],
           ["result", "/stdout", "contains", "cargo install --locked --git https://github.com/promptdriven/pdd"],
           ["result", "/stderr", "=", ""],
@@ -54,7 +55,7 @@
       "op": "runPdd",
       "input": { "argv": ["upgrade", "--help"] },
       "checks": {
-        "1": [
+        "root-and-update-help": [
           ["result", "/stdout", "contains", "pdd update"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
@@ -66,7 +67,7 @@
       "op": "runPdd",
       "input": { "argv": ["test", "--help"] },
       "checks": {
-        "2": [
+        "test-help-modes": [
           ["result", "/stdout", "contains", "pdd test [STORY...]"],
           ["result", "/stdout", "contains", "pdd test --target code"],
           ["result", "/stdout", "contains", "pdd test --files"],
@@ -84,7 +85,7 @@
       "op": "runPdd",
       "input": { "argv": ["lint", "--help"] },
       "checks": {
-        "3": [
+        "lint-help-modes": [
           ["result", "/stdout", "contains", "pdd lint [TARGET...]"],
           ["result", "/stdout", "contains", "pdd lint --ai"],
           ["result", "/stdout", "contains", "pdd lint --graph"],
@@ -98,7 +99,7 @@
       "op": "runPdd",
       "input": { "argv": ["draw", "--help"] },
       "checks": {
-        "4": [
+        "draw-and-prove-help": [
           ["result", "/stdout", "contains", "Usage: pdd draw"],
           ["result", "/stdout", "contains", "--check"],
           ["result", "/stderr", "=", ""],
@@ -111,7 +112,7 @@
       "op": "runPdd",
       "input": { "argv": ["prove", "--help"] },
       "checks": {
-        "4": [
+        "draw-and-prove-help": [
           ["result", "/stdout", "contains", "Usage: pdd prove"],
           ["result", "/stdout", "contains", "--base REF"],
           ["result", "/stderr", "=", ""],
@@ -124,7 +125,7 @@
       "op": "runPdd",
       "input": { "argv": ["test", "--bogus"] },
       "checks": {
-        "5": [
+        "test-unknown-option": [
           ["result", "/stderr", "contains", "--bogus"],
           ["result", "/stderr", "not_contains", "Unknown command"],
           ["result", "/stdout", "=", ""],
@@ -133,15 +134,15 @@
       }
     },
     {
-      "id": "run-help",
+      "id": "unknown-run-help-refused",
       "op": "runPdd",
       "input": { "argv": ["run", "--help"] },
       "checks": {
-        "6": [
-          ["result", "/stdout", "contains", "pdd run [options] <PROMPT.md|STORY|.> [args...]"],
-          ["result", "/stdout", "contains", "Prompt Interpreter"],
-          ["result", "/stderr", "=", ""],
-          ["result", "/exit_code", "=", 0]
+        "direct-help-and-refusals": [
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "=", "Unknown command \"run\". Run pdd --help to see the commands.\n"],
+          ["result", "/stderr", "not_contains", "was removed"],
+          ["result", "/exit_code", "=", 2]
         ]
       }
     },
@@ -150,8 +151,8 @@
       "op": "runPdd",
       "input": { "argv": [".", "--help"] },
       "checks": {
-        "6": [
-          ["result", "/stdout", "contains", "pdd run [options] <PROMPT.md|STORY|.> [args...]"],
+        "direct-help-and-refusals": [
+          ["result", "/stdout", "contains", "pdd [options] <PROMPT.md|STORY|.> [args...]"],
           ["result", "/stdout", "contains", "Prompt Interpreter"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
@@ -163,7 +164,7 @@
       "op": "runPdd",
       "input": { "argv": ["statis"] },
       "checks": {
-        "6": [
+        "direct-help-and-refusals": [
           ["result", "/stdout", "=", ""],
           ["result", "/stderr", "=", "Unknown command \"statis\". Run pdd --help to see the commands.\n"],
           ["result", "/exit_code", "=", 2]

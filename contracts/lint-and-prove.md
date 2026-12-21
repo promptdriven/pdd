@@ -88,10 +88,10 @@ Writer: prompts/cli/scenario-compile.prompt.md. Authored grouped Short JSON unde
 | entry_path | text | no | Default [PromptSpine](#promptspine) entry for steps omitting `entry_path`. |
 | initial_world | object | yes | Starting world object, optional `$seed` file, and `set` pointer overrides. |
 | simulation | object | no | Port bindings (`fixture.lookup`, `key-value.put`, `collection.merge`, `blob.write`, `port.write`); world writes must target keys in `contracts/world.md` or `initial_world`. |
-| steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error }` steps (warn above 15). |
+| steps | array | yes | Ordered `{ id, entry_path, op, input, checks, expected_error, target? }` steps (warn above 15). Optional inline step-level `"target": "prompt" \| "both"` (default `"both"`) marks a single step Prompt-Space-only in mixed-module edits (check objects retain their assertion-surface `"target"` field); stripped on the hosted wire and skipped cleanly by `--target code`. |
 | criteria | array | wire only | Criterion ID and text pairs from the paired Story for the checks in this document. |
 
-An authored step groups its check tuples or check objects by the exact bold name from its Story. Setup steps may omit checks. Each scenario has its own starting world. Sibling files supply exact coverage together.
+An authored Story keeps one single source-of-truth scenario file (`tests/<name>.json` or `test/runtime/<name>.json`) edited directly in place — never separate `.delta.json` companion files. Each step groups its check tuples or check objects by the exact bold name from its Story. Setup steps may omit checks. When genuinely separate scenarios exist as sibling files, each has its own starting world and supplies exact coverage together.
 
 ### VerifyPath
 Writer: prompts/cli/prove.prompt.md. One verification recipe under `verify.checks` (alias `verify.paths`) in `pdd.json`.
@@ -140,11 +140,11 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, or `ai-lint`. |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
-| rerun | text | no | Suggested command (`pdd lint`, `pdd prove`). |
+| rerun | text | no | Suggested command (`pdd lint`, `pdd lint --diff`, `pdd prove`). |
 
 ### PromptCardSvg
 Produced by `pdd draw [PATH...] [--check] [--theme auto|light|dark] [--out-dir PATH]` from a [PromptSpine](#promptspine); deterministic static SVG output (`920` px compact width, expanding up to `1120` px when structured object tables are present) or check result, never saved as runtime state.

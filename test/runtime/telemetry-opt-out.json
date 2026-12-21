@@ -1,0 +1,179 @@
+{
+  "entry_path": "prompts/cli/telemetry.prompt.md",
+  "initial_world": {
+    "files": {},
+    "cloud_calls": 0
+  },
+  "simulation": {
+    "fs.read": "blob.read(/files)",
+    "fs.write": "blob.write(/files)",
+    "cloud.request": {
+      "action": "fixture.lookup",
+      "world_pointer": "/cloud_calls",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "url": "https://accounts.promptdriven.ai/v2/runtime/telemetry-preferences",
+            "token": "gho_test_token"
+          },
+          "call_index": 1,
+          "result": {
+            "status": 200,
+            "body": { "agent_timing_opt_out": false, "updated_at": null }
+          }
+        },
+        {
+          "args": {
+            "method": "PUT",
+            "url": "https://accounts.promptdriven.ai/v2/runtime/telemetry-preferences",
+            "token": "gho_test_token",
+            "body": { "agent_timing_opt_out": true }
+          },
+          "call_index": 2,
+          "result": {
+            "status": 200,
+            "body": { "agent_timing_opt_out": true, "updated_at": "2026-12-19T19:00:00Z" }
+          }
+        },
+        {
+          "args": {
+            "method": "PUT",
+            "url": "https://accounts.promptdriven.ai/v2/runtime/telemetry-preferences",
+            "token": "gho_test_token",
+            "body": { "agent_timing_opt_out": false }
+          },
+          "call_index": 3,
+          "result": {
+            "status": 200,
+            "body": { "agent_timing_opt_out": false, "updated_at": "2026-12-19T19:05:00Z" }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "status-default-on",
+      "op": "run_telemetry_command",
+      "input": {
+        "action": "status",
+        "json": false,
+        "env": {},
+        "home": "maya",
+        "token": "gho_test_token"
+      },
+      "checks": {
+        "default-on-status": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Coding-agent timing sync: on"],
+          ["result", "/stdout", "contains", "Only active time numbers are shared — never code, prompt text, or file names."],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "off-signed-in-syncs-cloud",
+      "op": "run_telemetry_command",
+      "input": {
+        "action": "off",
+        "json": true,
+        "env": {},
+        "home": "maya",
+        "token": "gho_test_token"
+      },
+      "checks": {
+        "off-persists-and-syncs-cloud": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/action", "=", "off"],
+          ["result", "/stdout#json:/enabled", "=", false],
+          ["result", "/stdout#json:/local_enabled", "=", false],
+          ["result", "/stdout#json:/cloud/status", "=", "synced"],
+          ["result", "/stdout#json:/cloud/agent_timing_opt_out", "=", true],
+          ["calls", "fs.write", "=", 1],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "off-signed-out-saves-locally",
+      "op": "run_telemetry_command",
+      "input": {
+        "action": "off",
+        "json": false,
+        "env": {},
+        "home": "maya"
+      },
+      "checks": {
+        "off-works-offline-without-token": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Coding-agent timing sync: off"],
+          ["result", "/stdout", "contains", "PDD Cloud: signed out"],
+          ["calls", "fs.write", "=", 1],
+          ["calls", "cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "on-signed-in-syncs-cloud",
+      "op": "run_telemetry_command",
+      "input": {
+        "action": "on",
+        "json": true,
+        "env": {},
+        "home": "maya",
+        "token": "gho_test_token"
+      },
+      "checks": {
+        "on-reenables-and-syncs-cloud": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/ok", "=", true],
+          ["result", "/stdout#json:/action", "=", "on"],
+          ["result", "/stdout#json:/enabled", "=", true],
+          ["result", "/stdout#json:/local_enabled", "=", true],
+          ["result", "/stdout#json:/cloud/status", "=", "synced"],
+          ["result", "/stdout#json:/cloud/agent_timing_opt_out", "=", false],
+          ["calls", "fs.write", "=", 1],
+          ["calls", "cloud.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "env-zero-overrides-file-true",
+      "op": "resolve_telemetry_setting",
+      "input": {
+        "env": { "PDD_TELEMETRY": "0" },
+        "file_text": "{\"enabled\": true}"
+      },
+      "checks": {
+        "env-precedence-overrides-file": [
+          ["result", "/enabled", "=", false],
+          ["result", "/source", "=", "env"],
+          ["result", "/file_enabled", "=", true],
+          ["result", "/env_override", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "env-one-overrides-file-false",
+      "op": "resolve_telemetry_setting",
+      "input": {
+        "env": { "PDD_TELEMETRY": "1" },
+        "file_text": "{\"enabled\": false}"
+      },
+      "checks": {
+        "env-precedence-overrides-file": [
+          ["result", "/enabled", "=", true],
+          ["result", "/source", "=", "env"],
+          ["result", "/file_enabled", "=", false],
+          ["result", "/env_override", "=", true]
+        ]
+      }
+    }
+  ]
+}
