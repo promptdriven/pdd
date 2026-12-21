@@ -70,7 +70,7 @@
         "name": "pdd-accounts wrapper and formal integration tests",
         "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
         "needs": ["cargo"],
-        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness"
+        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness --test codex_limits_and_lifecycle"
       },
       {
         "id": "client-jit-host",
