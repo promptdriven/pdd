@@ -14,6 +14,12 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes unit tests that hold `.pdd-update.lock`, write executable
+/// fixtures, or spawn `cc` / package managers so parallel `fork()` calls
+/// cannot transiently inherit write FDs (`ETXTBSY`) or `flock` FDs.
+static TEST_EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 fn write(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -68,6 +74,7 @@ fn all_terminal_and_environment_combinations() {
 
 #[test]
 fn lock_checks_use_the_same_owner_as_install_classification() {
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("pdd");
     executable(&bin, b"\x7fELF");
@@ -90,6 +97,7 @@ fn claim_serializes_manual_and_background_attempts_and_rejects_unsafe_state() {
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("pdd");
     executable(&bin, b"\x7fELF");
@@ -192,11 +200,36 @@ fn binary(root: &Path, version: &str) -> Vec<u8> {
     fs::read(path).unwrap()
 }
 
+fn version_matches_retrying_etxtbsy(path: &Path, expected: &str) -> bool {
+    for attempt in 0..10 {
+        if version_matches(path, expected) {
+            return true;
+        }
+        let retry = match std::process::Command::new(path).arg("--version").output() {
+            Ok(out) => {
+                // Transient ETXTBSY already cleared between version_matches and this check;
+                // retry only if the executable actually reports the expected version.
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == expected
+            }
+            Err(err) => {
+                err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error())
+            }
+        };
+        if !retry || attempt == 9 {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
 #[test]
 fn verified_swap_preserves_permissions_and_open_handles_and_cleans_every_failure() {
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let bin = root.join("bin/pdd");
@@ -209,16 +242,40 @@ fn verified_swap_preserves_permissions_and_open_handles_and_cleans_every_failure
         assert_eq!(fs::read_dir(bin.parent().unwrap()).unwrap().count(), 1);
     };
     for wrong in ["", &"f".repeat(64), &digest[1..]] {
-        assert!(replace_verified(&bin, &new, wrong, "0.2.3", "0.2.4", version_matches).is_err());
+        assert!(replace_verified(
+            &bin,
+            &new,
+            wrong,
+            "0.2.3",
+            "0.2.4",
+            version_matches_retrying_etxtbsy
+        )
+        .is_err());
         unchanged();
     }
     for invalid in [b"#!/bin/sh".as_slice(), b"\x7fELF", &new[..64]] {
         let sha = hex::encode(Sha256::digest(invalid));
-        assert!(replace_verified(&bin, invalid, &sha, "0.2.3", "0.2.4", version_matches).is_err());
+        assert!(replace_verified(
+            &bin,
+            invalid,
+            &sha,
+            "0.2.3",
+            "0.2.4",
+            version_matches_retrying_etxtbsy
+        )
+        .is_err());
         unchanged();
     }
     for (current, next) in [("0.2.2", "0.2.4"), ("0.2.3", "0.2.5")] {
-        assert!(replace_verified(&bin, &new, &digest, current, next, version_matches).is_err());
+        assert!(replace_verified(
+            &bin,
+            &new,
+            &digest,
+            current,
+            next,
+            version_matches_retrying_etxtbsy
+        )
+        .is_err());
         unchanged();
     }
     assert!(
@@ -233,7 +290,15 @@ fn verified_swap_preserves_permissions_and_open_handles_and_cleans_every_failure
     unchanged();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o751)).unwrap();
     let mut open = fs::File::open(&bin).unwrap();
-    replace_verified(&bin, &new, &digest, "0.2.3", "0.2.4", version_matches).unwrap();
+    replace_verified(
+        &bin,
+        &new,
+        &digest,
+        "0.2.3",
+        "0.2.4",
+        version_matches_retrying_etxtbsy,
+    )
+    .unwrap();
     let mut previous = vec![];
     open.read_to_end(&mut previous).unwrap();
     assert_eq!(previous, old);
@@ -247,6 +312,7 @@ fn verified_swap_preserves_permissions_and_open_handles_and_cleans_every_failure
 
 #[test]
 fn rejects_local_ephemeral_plain_pip_foreign_unwritable_and_ambiguous_installs() {
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     for rel in [
         "project/node_modules/@promptdriven/pdd",
@@ -319,6 +385,7 @@ fn npm_and_volta_install_only_matching_registry_native_packages_in_isolation() {
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let env = manager_env(&root);
@@ -389,6 +456,7 @@ fn python_managers_upgrade_copies_and_failed_installs_leave_live_environment_unc
     if current_uid() == 0 {
         return;
     }
+    let _guard = TEST_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let env = manager_env(&root);

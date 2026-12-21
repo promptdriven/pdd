@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,13 +75,15 @@ fn agy_native_parity_subcommands_standalone_separator_settings_pool_and_fail_ope
     sub_env.insert("PDD_AGY_BIN".into(), fixture.display().to_string());
     let mut sub_out = Vec::new();
     let mut sub_err = Vec::new();
-    let sub_code = run_pdd_agy_subcommand(
-        &["--".into(), "--version".into()],
-        tmp.path(),
-        &sub_env,
-        &mut sub_out,
-        &mut sub_err,
-    );
+    let sub_code = super::with_exec_read_lock(|| {
+        run_pdd_agy_subcommand(
+            &["--".into(), "--version".into()],
+            tmp.path(),
+            &sub_env,
+            &mut sub_out,
+            &mut sub_err,
+        )
+    });
     assert_eq!(sub_code, 0, "stderr={}", String::from_utf8_lossy(&sub_err));
     assert_eq!(fs::read_to_string(&marker).unwrap(), "--\n--version\n");
     fs::remove_file(&marker).unwrap();
@@ -550,7 +552,7 @@ fn agy_mid_session_reacquire_restarts_heartbeat_for_new_lease() {
             std::env::current_exe().unwrap().display()
         ),
     );
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd-agy"));
+    let mut cmd = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"));
     cmd.current_dir(dir.path())
         .env_clear()
         .env("HOME", &home)
