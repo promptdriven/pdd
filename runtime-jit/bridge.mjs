@@ -355,9 +355,15 @@ export async function localCheck(host, { root, stories = [] } = {}) {
       for (const testPath of tests) {
         if (stories.length && !stories.some(name => story_path.includes(name) || testPath.includes(name))) continue;
         let scenario = null;
-        try { scenario = expandScenario(parseJson(files.get(testPath).toString('utf8')), testPath, files); } catch { /* invalid */ }
+        let scenarioError = null;
+        try { scenario = expandScenario(parseJson(files.get(testPath).toString('utf8')), testPath, files); }
+        catch (error) { scenarioError = error; }
         if (!scenario?.steps?.length || !scenario.criteria.length) {
-          results.push({ test_path: testPath, story_path, state: 'not_run', reason: 'unsupported-scenario', steps: [] });
+          results.push({
+            test_path: testPath, story_path, state: 'not_run', reason: 'unsupported-scenario',
+            ...(scenarioError ? { error: { code: scenarioError.code ?? 'unsupported-scenario', message: scenarioError.message } } : {}),
+            steps: [],
+          });
           continue;
         }
         const steps = scenario.steps.map(step => describe(step.entry_path, step.operation));
@@ -782,7 +788,8 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
     const code = counts.failed ? EXIT.failed : rows.length && counts.passed === rows.length ? EXIT.ok : EXIT.notProved;
     return emit(code, {
       ok: code === EXIT.ok, mode, workspace, rows, summary: { ...counts, local_steps: localSteps, ai_calls_saved: localSteps },
-    }, rows.map(row => row.test_path + ': ' + row.state + (row.reason ? ' (' + row.reason + ')' : '')).join('\n') +
+    }, rows.map(row => row.test_path + ': ' + row.state
+      + (row.reason ? ' (' + row.reason + (row.error?.message ? ': ' + row.error.message : '') + ')' : '')).join('\n') +
       '\n' + localSteps + ' step' + (localSteps === 1 ? '' : 's') + ' ran locally with Client JIT.');
   } finally {
     host.close();

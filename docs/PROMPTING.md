@@ -254,6 +254,8 @@ A UI screen follows the same fixed top and plain body with two screen-specific r
 
 Give every action a button whose `value` matches its action name, and read button actions from `event.value` (falling back to `event.target` when `value` is null). Keys may repeat actions (name them by browser key name such as `ArrowUp`, `Enter`, `Escape`, or `p`). State what a tap never does when that is the point of the screen (`"Opening a card never sends a reply"`). When a screen spawns or orders varying items, state the exact deterministic rule or accept a seed.
 
+Screens are **responsive by default** across phone, tablet/iPad, and desktop: paint the page canvas (`body`) full-bleed across the viewport, keep the inner layout fluid (centered `~480–600px` max-width for focused single-column tools, or responsive multi-column layouts for dashboards and boards), and treat `.ui.svg` mockups as design references rather than frozen pixel boxes (draw separate `__phone`, `__tablet`, or `__desktop` views when desktop and mobile genuinely diverge; in Try preview, `__phone` opts into a phone frame automatically while other layouts render full-width responsive). Style error states and banners in clear red/danger styling (never green or neutral success styling — reserve green for success/online and amber for warnings/pending) and map internal port, mock, fixture, or runtime failures to short, plain, actionable user-facing copy. See [UI and screens](../skills/pdd/references/ui-and-screens.md) for the full layout and error-UX rules.
+
 ### Worked UI screen example
 
 ````markdown
@@ -439,7 +441,7 @@ Your coding agent follows the canonical references bundled inside `/pdd`:
 
 - [Prompting guide for agents](../skills/pdd/references/prompting.md) — Module ownership, `// Prompt:` headers, 100% Truth, `kind: native-only`, and approvals.
 - [Story guide](../skills/pdd/references/stories.md) — Stories, compact JSON scenarios, check targets, simulation bindings, and operators.
-- [UI and screens](../skills/pdd/references/ui-and-screens.md) — Screens in prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and live runs.
+- [UI and screens](../skills/pdd/references/ui-and-screens.md) — Screens in prose, `.ui.svg` mockups, responsive multi-device layout, error UX, `Fidelity:`, timers, keys, and live runs.
 - [The `/pdd` skill](../skills/pdd/SKILL.md) — Step-by-step workflow your agent follows.
 
 In your terminal, `pdd help prompting` prints a short reminder and the paths to the installed guides.

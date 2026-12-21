@@ -3,7 +3,7 @@
 //! unknown options before or after a prompt file, `--serve [PORT]` accepts `0` while refusing
 //! leading zeros, and ordinary program arguments after a prompt file still pass through.
 
-#[path = "parity/mock_lint.rs"]
+#[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::parse_argv;
@@ -1210,3 +1210,8 @@ export async function runCheck(input, ports) {{
         );
     }
 }
+
+/// Regression tests for #4277: expose `--single-request` on `pdd test`, fail closed before
+/// dispatch when the loaded `@promptdriven/runtime-client` lacks `runCheck.supportsSingleRequest === true`,
+/// and keep `--no-restart-replacement` unchanged.
+mod single_request_4277;

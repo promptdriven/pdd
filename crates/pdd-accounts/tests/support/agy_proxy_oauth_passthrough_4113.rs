@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -283,10 +282,7 @@ fn handle_direct_upstream(socket: TcpStream, requests: &Mutex<Vec<RecordedReques
 }
 
 fn write_fake_agy(dir: &Path, name: &str, script: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+    super::write_executable_script(dir, name, script)
 }
 
 fn base_env(dir: &Path, cloud: &FakeCloudGateway) -> BTreeMap<String, String> {
@@ -327,7 +323,7 @@ fn oauth2_and_www_passthrough_preserves_third_party_traffic_and_isolates_gateway
         r#"exec "$AGY_TEST_EXE" --exact agy_proxy_oauth_passthrough_4113::oauth2_and_www_passthrough_child --nocapture"#,
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let output = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
@@ -572,7 +568,7 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
     );
 
     // Case 1: Mix of preserved user bypasses + stripped managed hosts & wildcards.
-    let out1 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out1 = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
@@ -600,7 +596,7 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
     );
 
     // Case 2: Wildcard-only NO_PROXY falls back to loopback defaults while valid no_proxy is preserved.
-    let out2 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out2 = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
@@ -620,7 +616,7 @@ fn preserves_user_no_proxy_entries_while_stripping_managed_host_bypasses_and_wil
     );
 
     // Case 3: Neither NO_PROXY nor no_proxy set -> loopback defaults injected into both.
-    let out3 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out3 = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
@@ -651,7 +647,7 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
     );
 
     // 1. Non-loopback PDD_AGY_DIRECT_UPSTREAM_URL -> fails before acquiring a lease.
-    let output = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let output = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
@@ -665,7 +661,7 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
     // 2. Loopback PDD_AGY_DIRECT_UPSTREAM_URL against default (production) Cloud Accounts URL -> rejected.
     let mut prod_default_env = env.clone();
     prod_default_env.remove("PDD_ACCOUNTS_URL");
-    let out_default = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out_default = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&prod_default_env)
         .env("PDD_AGY_BIN", &fixture)
@@ -676,7 +672,7 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
     assert!(!marker.exists());
 
     // 3. Loopback PDD_AGY_DIRECT_UPSTREAM_URL against explicit production Cloud Accounts URL -> rejected.
-    let out_prod = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out_prod = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_ACCOUNTS_URL", "https://accounts.promptdriven.ai")
@@ -692,7 +688,7 @@ fn rejects_non_loopback_direct_upstream_override_before_acquiring_lease() {
     cloud.state.lock().unwrap().gateway_url_override = Some(format!(
         "https://accounts.promptdriven.ai/v1/agy-gateway/{LEASE_ID}"
     ));
-    let out_prod_route = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let out_prod_route = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .envs(&env)
         .env("PDD_AGY_BIN", &fixture)
