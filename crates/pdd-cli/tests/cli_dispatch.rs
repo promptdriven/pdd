@@ -545,7 +545,7 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     );
     assert!(
         String::from_utf8_lossy(&pr_out.stderr)
-            .contains("Unexpected argument \"pr\" for pdd autopilot"),
+            .contains("Unknown subcommand \"pr\" for pdd autopilot"),
         "stderr={}",
         String::from_utf8_lossy(&pr_out.stderr)
     );
@@ -1142,7 +1142,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
     assert_eq!(
         String::from_utf8_lossy(&pr_out.stderr).trim(),
-        "Unexpected argument \"pr\" for pdd autopilot. Run pdd autopilot --help."
+        "Unknown subcommand \"pr\" for pdd autopilot. Valid subcommands: check-policy, verify-receipt, ship-check, preflight. Run pdd autopilot --help."
     );
     for sub in [
         "start",
@@ -1185,7 +1185,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(with_herdr.status.code(), Some(0));
     let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
     assert_eq!(with_herdr_json["herdr_detected"], true);
-    assert_eq!(with_herdr_json["active_runner"], "herdr");
+    assert_eq!(with_herdr_json["active_runner"], "subagents");
 
     let empty_bin = tempdir().unwrap();
     let without_herdr = Command::new(pdd_bin)
@@ -1225,7 +1225,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
         assert_eq!(with_local_herdr.status.code(), Some(0));
         let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
         assert_eq!(local_json["herdr_detected"], true);
-        assert_eq!(local_json["active_runner"], "herdr");
+        assert_eq!(local_json["active_runner"], "subagents");
     }
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.

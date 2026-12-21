@@ -26,7 +26,7 @@ The blind auditor loads this file from `base_sha`, never from the PR under revie
 - Follow the native adapter on a real host. An emulator stub or Robolectric bypass cannot supply evidence for an OS boundary.
 - Trace telemetry fields back to runtime measurements or events. A hardcoded value cannot demonstrate that the feature ran.
 
-## Prompt-Space-only PRs (`code_space: on_demand`)
+## Stage 1 Prompt Space PRs
 
 A person reviews prompts before code exists. Report open product/UX choices as questions, not P1s. Block on contradictions between `product/{map,plan,architecture}.md`, prompts, and Stories, missing acceptance criteria, broken lint/links, code files in the diff, `Closes #<N>` / `Fixes #<N>` instead of `Refs #<N>`, or skipping `pdd test` / live Prompt Interpreter run (`pdd <PROMPT.md|STORY>` with `--page` for UI, `--cli` for CLI, `--serve` for HTTP) when `pdd` and GitHub sign-in are available.
 
@@ -37,7 +37,7 @@ A person reviews prompts before code exists. Report open product/UX choices as q
 
 ## Output
 
-Report at most 7 P0/P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings.
+Report at most 7 P0/P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Record the verdict in the `blind_review` object of `pdd.autopilot.receipt.v1` pinned to `<head_sha>` with distinct `reviewer_family` and `reviewer_session`, verified by `pdd autopilot verify-receipt`.
 
 ```text
 VERDICT: SHIP | REQUEST_CHANGES
