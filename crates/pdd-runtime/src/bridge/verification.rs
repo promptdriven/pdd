@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
     // Historical --request lookups use run_request_mode and never enter this check path.
     let opts = &ext.base;
-    !(opts.lint_only
+    !(opts.scenario_only
+        || opts.lint_only
         || opts.local_only
         || opts.remote
         || opts.files
@@ -26,6 +27,8 @@ pub(crate) fn passed_tests(summary: &str) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     if summary["exit_code"].as_u64() != Some(0)
+        || summary["scenario_only"].as_bool() == Some(true)
+        || summary["partial_story"].as_bool() == Some(true)
         || summary["diagnostic_subset"].as_bool() == Some(true)
     {
         return BTreeSet::new();
