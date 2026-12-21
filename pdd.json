@@ -105,6 +105,19 @@
         "run": "npm run test:tooling"
       },
       {
+        "id": "ui-lint",
+        "name": "UI navigation, fresh-open and product boundary lint",
+        "when": [
+          "crates/pdd-lint/src/rules/**",
+          "crates/pdd-core/src/discovery/**",
+          "crates/pdd-cli/tests/js_port_lint_cli/ui_*.rs",
+          "prompts/cli/ui-screen-connectivity.prompt.md",
+          "prompts/cli/repo-hygiene-lint.prompt.md"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
+      },
+      {
         "id": "prompt-cards-and-lint",
         "name": "Prompt SVG cards and offline PDD lint",
         "when": [

@@ -157,21 +157,23 @@
 <rect x="765" y="866.75" width="96" height="16" rx="4" class="fw sx"/>
 <rect x="653" y="839.75" width="218" height="49" rx="7" fill="none" class="s1b"/>
 <rect x="20" y="970.5" width="535" height="196" rx="10" class="f1g s1b"/>
-<rect x="142.3" y="982.5" width="396.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="995.5" r="8" class="fd"/>
-<rect x="142.3" y="1014.5" width="396.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="1027.5" r="8" class="fd"/>
-<rect x="142.3" y="1046.5" width="396.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="1059.5" r="8" class="fd"/>
-<line x1="20" y1="1084.5" x2="555" y2="1084.5" class="s1a"/>
-<rect x="142.3" y="1096.5" width="194.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="1109.5" r="8" class="f1"/>
-<rect x="344.65" y="1096.5" width="194.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="358.65" cy="1109.5" r="8" class="f1"/>
-<rect x="142.3" y="1128.5" width="194.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="1141.5" r="8" class="f1"/>
-<rect x="344.65" y="1128.5" width="194.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="358.65" cy="1141.5" r="8" class="f1"/>
+<rect x="36" y="998.5" width="247.5" height="26" rx="13" class="fe sf"/>
+<circle cx="50" cy="1011.5" r="8" class="fd"/>
+<rect x="291.5" y="998.5" width="247.5" height="26" rx="13" class="fe sf"/>
+<circle cx="305.5" cy="1011.5" r="8" class="fd"/>
+<rect x="36" y="1030.5" width="247.5" height="26" rx="13" class="fe sf"/>
+<circle cx="50" cy="1043.5" r="8" class="fd"/>
+<rect x="291.5" y="1030.5" width="247.5" height="26" rx="13" class="fe sf"/>
+<circle cx="305.5" cy="1043.5" r="8" class="fd"/>
+<line x1="20" y1="1068.5" x2="555" y2="1068.5" class="s1a"/>
+<rect x="36" y="1096.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="1109.5" r="8" class="f1"/>
+<rect x="291.5" y="1096.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="305.5" cy="1109.5" r="8" class="f1"/>
+<rect x="36" y="1128.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="1141.5" r="8" class="f1"/>
+<rect x="291.5" y="1128.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="305.5" cy="1141.5" r="8" class="f1"/>
 <rect x="571" y="970.5" width="329" height="196" rx="10" class="f1g s1b"/>
 <rect x="587" y="1015.5" width="297" height="26" rx="13" class="f8 s9"/>
 <circle cx="601" cy="1028.5" r="8" class="f7"/>
@@ -207,10 +209,10 @@
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="653" y="43">OUTPUTS</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="257" y="94">2 req · 1 opt</text><text x="257" y="249.5">3 req · 1 opt</text><text x="257" y="425.5">5 req · 3 opt</text><text x="257" y="678.5">4 req</text><text x="257" y="813.5">2 req</text><text x="861" y="81.5">5 req</text><text x="861" y="238.5">4 req · 1 opt</text><text x="861" y="414.5">7 req · 2 opt</text><text x="861" y="680.75">1 req</text><text x="861" y="855.25">1 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="60" y="159.3">OPTIONAL (1)</text><text x="60" y="336.8">OPTIONAL (1)</text><text x="60" y="556.8">OPTIONAL (3)</text><text x="664" y="347.8">OPTIONAL (1)</text><text x="664" y="589.8">OPTIONAL (2)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="999.5">PROMPTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="999">P</text><text x="156.3" y="1031">P</text><text x="156.3" y="1063">P</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="1113.5">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="1113">C</text><text x="358.65" y="1113">C</text><text x="156.3" y="1145">C</text><text x="358.65" y="1145">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="989.5">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="50" y="1015">P</text><text x="305.5" y="1015">P</text><text x="50" y="1047">P</text><text x="305.5" y="1047">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="1087.5">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="50" y="1113">C</text><text x="305.5" y="1113">C</text><text x="50" y="1145">C</text><text x="305.5" y="1145">C</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="587" y="1006.5">EXTERNAL PORTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="601" y="1032">E</text><text x="601" y="1064">E</text><text x="601" y="1096">E</text><text x="601" y="1128">E</text></g>
 </g>
@@ -227,8 +229,8 @@
 <g font-size="10" class="f18"><text x="68" y="857">↳ <tspan class="f13">path</tspan></text><text x="68" y="877.5">↳ <tspan class="f13">before</tspan></text><text x="68" y="898">↳ <tspan class="f13">after</tspan></text><text x="672" y="724.25">↳ <tspan class="f13">code</tspan></text><text x="672" y="744.75">↳ <tspan class="f13">path</tspan></text><text x="672" y="765.25">↳ <tspan class="f13">description</tspan></text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="844.5" y="459.7">int</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="813" y="525.7">LintFinding[]</text><text x="813" y="878.45">LintFinding[]</text></g>
-<g font-size="11.5" class="fh"><text x="170.3" y="999.5">cli/story-test-plan</text><text x="170.3" y="1031.5">cli/file-owner</text><text x="170.3" y="1063.5">cli/runtime-upload-scope</text></g>
-<g font-size="11.5" class="f5"><text x="170.3" y="1113.5">LintFinding</text><text x="372.65" y="1113.5">PromptSpine</text><text x="170.3" y="1145.5">ScenarioSpec</text><text x="372.65" y="1145.5">ArchGraphSnapshot</text></g>
+<g font-size="11.5" class="fh"><text x="64" y="1015.5">cli/story-test-plan</text><text x="319.5" y="1015.5">cli/file-owner</text><text x="64" y="1047.5">cli/ui-screen-connectivity</text><text x="319.5" y="1047.5">cli/runtime-upload-scope</text></g>
+<g font-size="11.5" class="f5"><text x="64" y="1113.5">LintFinding</text><text x="319.5" y="1113.5">PromptSpine</text><text x="64" y="1145.5">ScenarioSpec</text><text x="319.5" y="1145.5">ArchGraphSnapshot</text></g>
 <g font-size="11.5" class="fb"><text x="615" y="1032.5">fs.read</text><text x="615" y="1064.5">lint_files.walk</text><text x="615" y="1096.5">fs.write</text><text x="615" y="1128.5">git.exec</text></g>
 </g>
 </svg>

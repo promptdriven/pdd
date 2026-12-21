@@ -5,6 +5,7 @@ use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::discovery::contract_sections::MarkdownSections;
+use pdd_core::discovery::markdown_refs::is_navigation_screen;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
@@ -693,6 +694,13 @@ where
     let targets: HashSet<_> = target_prompts.iter().collect();
     for mut group in components.groups {
         group.sort();
+        let screens: HashSet<_> = group
+            .iter()
+            .filter(|path| get_prompt_text(path).is_some_and(|text| is_navigation_screen(&text)))
+            .collect();
+        if screens.len() == group.len() {
+            continue;
+        }
         let Some(from) = group.iter().find(|member| targets.contains(member)) else {
             continue;
         };
@@ -702,6 +710,23 @@ where
         else {
             continue;
         };
+        let (repair_from, repair_to) = if screens.contains(from) && screens.contains(to) {
+            // A mixed cycle needs a repair on an edge involving a non-screen prompt.
+            group
+                .iter()
+                .find_map(|source| {
+                    adj[source]
+                        .iter()
+                        .find(|target| {
+                            group.binary_search(target).is_ok()
+                                && !(screens.contains(source) && screens.contains(target))
+                        })
+                        .map(|target| (source, target))
+                })
+                .unwrap_or((from, to))
+        } else {
+            (from, to)
+        };
         findings.push(RawFinding::with_fix(
             from,
             edge_line[&(from.clone(), to.clone())],
@@ -710,7 +735,7 @@ where
             "prompt dependency",
             "warn",
             format!("Prompt dependency cycle among {} prompts ({}).", group.len(), group.join(", ")),
-            format!("Break the cycle starting at \"{from} -> {to}\" by extracting a shared contract or injecting a <port>.<op> interface"),
+            format!("Break the cycle starting at \"{repair_from} -> {repair_to}\" by extracting a shared contract or injecting a <port>.<op> interface"),
         ));
     }
 

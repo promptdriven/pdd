@@ -1407,6 +1407,8 @@ mod lint_graph;
 mod negative_probe_retention;
 mod runtime_upload_scope;
 mod ui_design_link;
+mod ui_fresh_open_and_boundary_wiring;
+mod ui_screen_connectivity;
 mod unresolved_md_fragments;
 mod warning_limits;
 
