@@ -39,7 +39,7 @@ fn is_builtin_protected(path: &str) -> bool {
 
     let risk = RISK_PATH.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)(?:^|[/_.-])(?:auth|authn|authz|authentication|authorization|oauth|security|crypto|cryptography|billing|money|payments?|stripe|migrations?|terraform|workflows?|polic(?:y|ies))(?:$|[/_.-])|\.tf(?:vars)?(?:\.json)?$|(?:^|/)(?:AGENTS\.md|CLAUDE\.md|CODEOWNERS|Jenkinsfile|\.gitlab-ci\.ya?ml|\.circleci/|\.buildkite/)",
+            r"(?i)(?:^|[/_.-])(?:auth|authn|authz|authentication|authorization|oauth|security|crypto|cryptography|billing|money|payments?|stripe|migrations?|terraform|polic(?:y|ies))(?:$|[/_.-])|\.tf(?:vars)?(?:\.json)?$|(?:^|/)(?:AGENTS\.md|CLAUDE\.md|CODEOWNERS|Jenkinsfile|\.gitlab-ci\.ya?ml|\.circleci/|\.buildkite/)",
         )
         .expect("built-in protected path expression")
     });
@@ -1970,7 +1970,7 @@ protected_paths: ["reports/usage,archive.csv", 'reports/audit,archive.csv', repo
             triage_md: None,
             product_plan_md: None,
             diff_product_plan_md: None,
-            changed_files: &["src/app.rs".to_string()],
+            changed_files: &["src/app.rs".to_string(), "docs/workflows.md".to_string()],
         });
         let no_ci = ship_check(&auto_policy, &receipt, false);
         assert!(!no_ci.ok);

@@ -155,12 +155,15 @@ fn available_bytes(directory: &Path) -> Option<u64> {
     if !output.status.success() {
         return None;
     }
-    // POSIX df uses 1024-byte blocks with -k and one line per filesystem with -P.
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .nth(1)?
-        .split_ascii_whitespace()
-        .nth(3)?
+    // Match the block counts and capacity before the mount point. Both names can contain spaces.
+    let columns =
+        regex::Regex::new(r"^.+?[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+([0-9]+)[ \t]+[0-9]+%[ \t]+/")
+            .expect("POSIX df columns expression");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    columns
+        .captures(stdout.lines().nth(1)?)?
+        .get(1)?
+        .as_str()
         .parse::<u64>()
         .ok()?
         .checked_mul(1024)

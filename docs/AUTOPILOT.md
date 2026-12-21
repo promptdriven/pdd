@@ -21,14 +21,14 @@ Autopilot turns open GitHub issues into verified, reviewed pull requests inside 
 
 Run `pdd autopilot` in your terminal anytime for an offline guide and safety-gate summary, or `pdd metrics --window 24h` for your live PR scorecard. `/autopilot` needs only `git`, `gh`, and your coding agent (plus **Node.js >= 22.16.0** when PDD repositories run hosted `pdd test` / `pdd run` / `pdd mcp` or Client JIT).
 
-## Runners: Headless Subagents + Optional Isolated Herdr Cockpit
+## Autopilot runners
 
-Autopilot runs cleanly headless by default with zero heavy daemons or bundled multiplexers:
+Autopilot defaults to native subagents and automatically selects Herdr Mission-Control when installed.
 
 | Runner | When it runs | Best for |
 |---|---|---|
-| **Native subagents / `exec`** *(default)* | Zero extra setup — works Day-0 inside Antigravity, Claude Code, Codex, and Gemini using structured JSON exit records | Fast, reliable unattended runs with zero TUI polling |
-| **Isolated Herdr cockpit** *(`--cockpit` or `runner: herdr`)* | Optional via `pdd install herdr`; runs strictly inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
+| **Native subagents / `exec`** | Native subagents run when Herdr is absent or opted out with `--no-herdr` or `runner: subagents`. Select `runner: exec` for headless execution. Workers write JSON exit records | Fast, reliable unattended runs with zero TUI polling |
+| **Herdr Mission-Control** | Selected when installed and no headless runner is requested. Also requested by `--cockpit` or `runner: herdr`. Runs inside `--session pdd-autopilot-<repo>` with `--no-focus` | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
 
 Install the optional Herdr cockpit in one command:
 

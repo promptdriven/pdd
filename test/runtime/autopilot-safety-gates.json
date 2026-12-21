@@ -11,7 +11,8 @@
         "triage_md": "# Triage\n\nClassify into ready, needs-person, duplicate, or out-of-scope.\n",
         "product_plan_md": "# Plan\n\n## Product Decisions\n1. Fold flags into existing commands.\n",
         "changed_files": [
-          "src/app.rs"
+          "src/app.rs",
+          "docs/workflows.md"
         ]
       },
       "checks": {

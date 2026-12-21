@@ -63,7 +63,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
             "default_runner": "subagents",
             "mission_control_runner": "herdr",
             "herdr_detected": herdr_detected,
-            "active_runner": "subagents",
+            "active_runner": if herdr_detected { "herdr" } else { "subagents" },
             "commands": {
                 "setup": "pdd setup",
                 "install_herdr": "pdd install herdr",
@@ -81,7 +81,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
     }
 
     let herdr_status = if herdr_detected {
-        "detected (optional isolated cockpit: --session pdd-autopilot-<repo>)"
+        "detected (selected automatically: --session pdd-autopilot-<repo>)"
     } else {
         "not installed (pdd install herdr)"
     };
@@ -93,7 +93,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
          \x20 • Codex:                             $autopilot\n\
          \n\
          Runners:\n\
-         \x20 • Default: native subagents (headless structured flow, zero setup)\n\
+         \x20 • Native subagents: default when Herdr is unavailable\n\
          \x20 • Herdr cockpit: {herdr_status}\n\
          \n\
          Offline safety gates:\n\

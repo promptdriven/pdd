@@ -4,10 +4,10 @@ Run continuous rolling single-issue Owners in isolated worktrees off `origin/<ba
 
 ## 1. Profile & runner selection (`setup`)
 
-Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`): `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `exec` | `herdr`), `reviewer_cli` (different model family), and `state_root`. Missing profile defaults safely to `mode: observe`, `runner: subagents`.
+Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`): `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `exec` | `herdr`), `reviewer_cli` (different model family), and `state_root`. A missing profile defaults to `mode: observe` and automatic runner selection. Use `pdd autopilot --json` to detect Herdr when PDD is available. Check `PATH` and `~/.local/bin` when PDD is unavailable. Use the full path for a Herdr binary outside `PATH`.
 
-- **Default (`subagents` / `exec`):** Structured headless workers with zero extra installs. Each Owner writes a JSON exit record at `$RUN/builder-issue-<N>.json` when done. It contains the runner identity, branch, pushed SHA, phase, and builder proof.
-- **Optional isolated Herdr cockpit (`--cockpit` or `runner: herdr`):** Install once with `pdd install herdr`. Strictly isolate every Autopilot run inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal:
+- **Headless workers:** Use native subagents when Herdr is unavailable or when `--no-herdr` or `runner: subagents` is set. Use headless execution for an explicit `runner: exec`. Each Owner writes a JSON exit record at `$RUN/builder-issue-<N>.json` when done. It contains the runner identity, branch, pushed SHA, phase, and builder proof.
+- **Herdr Mission-Control:** Select Herdr automatically when installed unless a headless runner is selected above. Use `--cockpit` or `runner: herdr` to request it explicitly. Install with `pdd install herdr`. Strictly isolate every Autopilot run inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal:
   - Create worktree/pane: `herdr --session pdd-autopilot-<repo> worktree create --cwd <repo> --branch pdd/issue-<N>-<slug> --base origin/<base> --path ../wt-<repo>-issue-<N> --no-focus`
   - Dispatch task: `herdr --session pdd-autopilot-<repo> agent prompt <agent-id> "<prompt>"`
   - Inspect / wait: `herdr --session pdd-autopilot-<repo> agent list`, `herdr --session pdd-autopilot-<repo> agent get <agent-id>`, or `herdr --session pdd-autopilot-<repo> agent wait <agent-id> --until done --until blocked --timeout <ms>` (never poll `herdr workspace list` for `agent_status`).

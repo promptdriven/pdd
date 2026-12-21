@@ -926,7 +926,7 @@ if [ -n "$CHECK_REMOVED" ] && [ -e "$CHECK_REMOVED" ]; then
   exit 99
 fi
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on
-local-disk 976562500 1 %s 100%% /
+local disk 976562500 1 %s 100%% /mount with spaces
 ' "$AVAILABLE_BLOCKS"
 "#,
         )

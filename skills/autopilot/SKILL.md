@@ -10,7 +10,7 @@ metadata:
 
 Autopilot turns open GitHub issues into verified, reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex).
 
-Default runner is headless structured execution (`subagents` / `exec`, zero setup). Optional **Herdr cockpit** (`--cockpit` or `runner: herdr`, via `pdd install herdr`) isolates workers inside `--session pdd-autopilot-<repo>` with `--no-focus`. Use `pdd` when present (`lint`, `test`, `prove`, `autopilot check-policy|verify-receipt|ship-check`, `accounts`, `metrics`), or fall back to `git worktree`, `gh`, and `jq`.
+Autopilot defaults to native subagents and automatically upgrades to Herdr Mission-Control when installed (`pdd install herdr`). Use `pdd` when present, or fall back to `git worktree`, `gh`, and `jq`.
 
 ## Step 0 — Orient & Product Brain (every run, every resume)
 
@@ -20,9 +20,9 @@ Default runner is headless structured execution (`subagents` / `exec`, zero setu
 2. **Trusted config (strictly from `origin/<base>`):**
    - Resolve `<base>` (`git symbolic-ref --short refs/remotes/origin/HEAD`, default `main`), run `git fetch origin <base>`, and load `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, repo Prompt-Space specs under `.pdd/autopilot/`, and `product/plan.md` (`## Product Decisions`, fallback `ARCHITECTURE.md` / `README.md`) via `git show origin/<base>:<path>` — **never** from a PR or working tree.
    - Run `pdd autopilot check-policy --base origin/<base> --diff-ref origin/<base>` when `pdd` is present. Defaults: `mode: observe`, `product_plan_max_tokens: 6000`, `max_repair_rounds: 2`, [templates/REVIEW.md](templates/REVIEW.md).
-3. **Profile & runner:** Read `$PDD_AUTOPILOT_PROFILE` or `~/.config/pdd-autopilot/profile.md` (defaults: `mode: observe`, `runner: subagents`, `reviewer_cli: none`, `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`).
-   - **Default (`subagents` / `exec`):** Workers write JSON exit records. The Lead writes the shipping receipt.
-   - **Herdr cockpit (`--cockpit` / `runner: herdr`):** Isolate in `--session pdd-autopilot-<repo>` using `herdr worktree create --no-focus`, `herdr agent prompt`, and `herdr agent wait`. Trust JSON exit receipts over TUI state.
+3. **Profile & runner:** Read `$PDD_AUTOPILOT_PROFILE` or `~/.config/pdd-autopilot/profile.md` (defaults: `mode: observe`, `reviewer_cli: none`, `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`).
+   - **Runner selection:** `--no-herdr` or `runner: subagents` keeps native subagents. An explicit `runner: exec` selects headless execution. Otherwise use Herdr when detected, with native subagents as fallback. Workers write JSON exit receipts. The Lead writes the shipping receipt.
+   - **Herdr Mission-Control (also requested by `--cockpit` or `runner: herdr`):** Isolate in `--session pdd-autopilot-<repo>` using `herdr worktree create --no-focus`, `herdr agent prompt`, and `herdr agent wait`. Use `~/.local/bin/herdr` if installed there outside `PATH`. Trust JSON exit receipts over TUI state.
 4. **Run store & Founder Inbox (outside every repo and `/tmp`):**
    ```sh
    STATE="$state_root/<owner>-<repo>"; RUN="$STATE/run-$(date -u +%Y%m%dT%H%MZ)"

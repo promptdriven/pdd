@@ -1185,7 +1185,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(with_herdr.status.code(), Some(0));
     let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
     assert_eq!(with_herdr_json["herdr_detected"], true);
-    assert_eq!(with_herdr_json["active_runner"], "subagents");
+    assert_eq!(with_herdr_json["active_runner"], "herdr");
 
     let empty_bin = tempdir().unwrap();
     let without_herdr = Command::new(pdd_bin)
@@ -1225,7 +1225,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
         assert_eq!(with_local_herdr.status.code(), Some(0));
         let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
         assert_eq!(local_json["herdr_detected"], true);
-        assert_eq!(local_json["active_runner"], "subagents");
+        assert_eq!(local_json["active_runner"], "herdr");
     }
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.

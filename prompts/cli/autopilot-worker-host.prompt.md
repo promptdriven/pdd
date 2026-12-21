@@ -49,5 +49,5 @@ When the preflight passes, an optional child command after `--` inherits the tru
 ## Check on a real machine
 
 1. Reclaim a retired checkout with ignored build output. Verify its Git branch survives and dirty and unpushed siblings remain.
-2. Run the read-only preflight from a real checkout and compare reported bytes with the destination filesystem.
+2. Run the read-only preflight from a real checkout and compare reported bytes with the destination filesystem. On Unix, verify that spaces in the filesystem name or mount point do not change how the available 1K-blocks field is read from `df -Pk`.
 3. Start a command with arbitrary trusted environment values. Verify the child receives literals and the working tree cannot override them.

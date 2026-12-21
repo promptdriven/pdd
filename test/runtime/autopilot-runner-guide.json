@@ -1,0 +1,42 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": {"herdrChecks": 0},
+  "simulation": {
+    "agents.detectHerdr": {
+      "action": "fixture.lookup",
+      "world_pointer": "/herdrChecks",
+      "cases": [
+        {"args": {}, "call_index": 1, "result": true},
+        {"args": {}, "call_index": 2, "result": false}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "herdr-installed",
+      "op": "runPdd",
+      "input": {"argv": ["autopilot", "--json"]},
+      "checks": {
+        "herdr-selected": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/herdr_detected", "=", true],
+          ["result", "/stdout#json:/active_runner", "=", "herdr"]
+        ]
+      }
+    },
+    {
+      "id": "herdr-unavailable",
+      "op": "runPdd",
+      "input": {"argv": ["autopilot", "--json"]},
+      "checks": {
+        "subagents-selected": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/herdr_detected", "=", false],
+          ["result", "/stdout#json:/active_runner", "=", "subagents"]
+        ]
+      }
+    }
+  ]
+}
