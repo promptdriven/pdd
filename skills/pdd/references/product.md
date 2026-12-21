@@ -9,6 +9,9 @@ Use this reference in `product` mode when planning or coordinating a multi-part 
   - **Multiple decoupled parts:** define boundaries and planned runs in `product/plan.md`, write topic contracts in `contracts/`, and keep `product/architecture.md` alongside the map and plan.
   - **Broad cross-part rollouts:** define vertical slices where Slice 1 is one thin end-to-end journey through the parts.
 - Parts share **contracts**, not internal code. Feature tests fake sibling parts strictly through those contracts. Contract changes go through a plan PR.
+- **Full PRD coverage (no toy subsets):** When authoring from a PRD, map every numbered requirement, capability area, user loop, actor workflow, and screen in the PRD to owning `.prompt.md` files and Stories in `product/map.md` (`CORE` for launch scope; `LATER` only for explicitly deferred PRD sections) before declaring Prompt Space complete — never compress a full PRD into a small sample subset.
+- **Cohesive module granularity (`~3–10 KB` per prompt):** Split multi-part products into single-responsibility `.prompt.md` modules along clear domain, state, or screen boundaries rather than collapsing many capabilities into a handful of oversized `15–20+ KB` monoliths.
+- **Slice-1-first proving on large PRDs (`> 10` Stories):** Prove Slice 1 (the core end-to-end journey plus its owning slice) green on `pdd test` and commit cleanly before authoring Slices 2..N, rather than writing dozens of Stories and scenarios blind in one batch. Never exit or declare Prompt Space done while background `pdd test` runs are unresolved (except after a two-strike service outage).
 
 ## 2. `product/map.md`
 
@@ -43,7 +46,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
 - **Completion target (`Through:`):** Default is one implementation PR (`Through: code`). Set `Through: prompt-pr` in `product/plan.md` when staging prompt-only PRs ahead of implementation PRs.
-- **Whole-product integration:** Specify shared persistence/migration ownership, real auth/CSRF/clock perimeters, real client-to-server wiring and startup commands in `product/plan.md` and `kind: native-only` specs (following [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native-only)), plus at least one unmocked cross-part journey recipe in `pdd.json` `verify.paths`.
+- **Whole-product integration:** Specify shared persistence/migration ownership, real auth/CSRF/clock perimeters, real client-to-server wiring and startup commands in `product/plan.md` and `kind: native-only` specs (following [prompting.md §3](prompting.md#3-dependency-declarations-and-kind-native-only)), plus at least one unmocked cross-part journey recipe in `pdd.json` `verify.checks` (`{"verify": {"test": "...", "checks": [{"id": "...", "name": "...", "when": ["..."], "run": "...", "needs": []}]}}`; see [verification.md](verification.md) §1).
 
 ## 4. Topic contracts
 

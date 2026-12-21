@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -32,6 +33,8 @@ import {
   refreshManagedRuntimeClient,
   resolveRefreshSpec,
   resolveRuntimeClientLocation,
+  runtimeSupportsSingleRequest,
+  singleRequestUnsupportedMessage,
   stripExcludedPromptSvgsFromCapture,
   wrapLineFilteredStream,
 } from '../runtime-jit/runtime-runner.mjs';
@@ -40,7 +43,7 @@ import { runShim } from '../runtime-jit/try-doors.mjs';
 import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
 function makeTmp(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'pdd-runtime-runner-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-runtime-runner-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -1881,4 +1884,813 @@ test('parseProductWorldWriters parses contracts/world.md tables and ignores fenc
   const repoWriters = parseProductWorldWriters({ worldText: repoWorld });
   assert.ok(repoWriters.length >= 10, `expected >= 10 world writers, got ${repoWriters.length}`);
   assert.ok(repoWriters.some(w => w.key === 'runtime_bindings' && w.writer === 'prompts/cli/runtime-seam.prompt.md'));
+});
+
+test('runtime-runner checks runCheck.supportsSingleRequest === true fail-closed before dispatch', async t => {
+  const capable = async () => 0;
+  Object.defineProperty(capable, 'supportsSingleRequest', { value: true });
+  const explicitFalse = async () => 0;
+  Object.defineProperty(explicitFalse, 'supportsSingleRequest', { value: false });
+  const truthyString = async () => 0;
+  Object.defineProperty(truthyString, 'supportsSingleRequest', { value: 'true' });
+
+  assert.equal(runtimeSupportsSingleRequest({ runCheck: capable }), true);
+  assert.equal(runtimeSupportsSingleRequest({ runCheck: async () => 0 }), false);
+  assert.equal(runtimeSupportsSingleRequest({ runCheck: explicitFalse }), false);
+  assert.equal(runtimeSupportsSingleRequest({ runCheck: truthyString }), false);
+  assert.equal(runtimeSupportsSingleRequest({}), false);
+  assert.match(singleRequestUnsupportedMessage('2.4.1'), /2\.4\.1.*--single-request.*supportsSingleRequest.*pdd update/);
+
+  const work = makeTmp(t);
+  const legacyDir = join(work, 'legacy-client');
+  const legacyMarker = join(work, 'legacy-called.txt');
+  writeFakeClient(legacyDir, '2.4.1');
+  writeFileSync(
+    join(legacyDir, 'src', 'runtime', 'index.mjs'),
+    `import { writeFileSync } from 'node:fs';
+export async function runCheck() {
+  writeFileSync(${JSON.stringify(legacyMarker)}, 'dispatched');
+  return 0;
+}
+`,
+  );
+
+  const legacyRes = await runRunnerSubprocess('check', {
+    clientDir: legacyDir,
+    payload: { cwd: work, words: ['tests/a.json'], options: { '--single-request': true } },
+  });
+  assert.equal(legacyRes.code, 5, legacyRes.stderr);
+  assert.equal(legacyRes.stdout, '');
+  assert.match(legacyRes.stderr, /--single-request/);
+  assert.match(legacyRes.stderr, /supportsSingleRequest === true/);
+  assert.equal(existsSync(legacyMarker), false, 'legacy client must never be dispatched');
+
+  const capableDir = join(work, 'capable-client');
+  const capturePath = join(work, 'capable-capture.json');
+  writeFakeClient(capableDir, '2.6.0');
+  writeFileSync(
+    join(capableDir, 'src', 'runtime', 'index.mjs'),
+    `import { writeFileSync } from 'node:fs';
+export async function runCheck(input) {
+  writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(input.options));
+  return 0;
+}
+Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
+`,
+  );
+
+  const capableRes = await runRunnerSubprocess('check', {
+    clientDir: capableDir,
+    payload: { cwd: work, words: ['tests/a.json'], options: { '--single-request': true, '--cache-clear': true } },
+  });
+  assert.equal(capableRes.code, 0, capableRes.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(capturePath, 'utf8')), {
+    '--single-request': true,
+    '--cache-clear': true,
+  });
+});
+
+test('runtime-runner + injected fake client offline single-request protocol suite (#4277)', async t => {
+  const work = makeTmp(t);
+  const clientDir = join(work, 'injected-client');
+  writeFakeClient(clientDir, '2.6.0');
+  writeFileSync(
+    join(clientDir, 'src', 'runtime', 'index.mjs'),
+    `import crypto from 'node:crypto';
+export async function runCheck(input, ports) {
+  const opts = input.options ?? {};
+  const singleRequest = opts['--single-request'] === true;
+  const words = Array.isArray(input.words) ? input.words : [];
+  if (singleRequest && words.length > 1) {
+    ports.stderr.write('--single-request requires one scenario. Select one test path, for example pdd test tests/example.json --single-request.\\n');
+    return 2;
+  }
+  const stepCount = 2;
+  for (const flag of ['--max-calls', '--max-total-calls']) {
+    if (typeof opts[flag] === 'number' && opts[flag] < stepCount) {
+      const msg = \`Check requires at least \${stepCount} AI calls for its selected steps, but has \${flag} \${opts[flag]}. No Check was sent.\`;
+      const row = { test: words[0] ?? 'tests/calc.json', state: 'not run', unsent: true, calls: 0, reason: { code: 'minimum-call-budget', message: msg } };
+      if (opts['--json']) ports.stdout.write(JSON.stringify({ exit_code: 5, rows: [row], warnings: [] }) + '\\n');
+      return 5;
+    }
+  }
+  const origin = (ports.env?.PDD_RUNTIME_URL ?? 'http://127.0.0.1:9').replace(/\\/$/, '');
+  const fetchFn = ports.fetch ?? globalThis.fetch;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const requestId = crypto.randomUUID();
+    const res = await fetchFn(\`\${origin}/v1/check\`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        requestId,
+        test: words[0] ?? 'tests/calc.json',
+        single_request: singleRequest,
+        no_restart_replacement: opts['--no-restart-replacement'] === true,
+        cache_clear: opts['--cache-clear'] === true,
+        max_calls: opts['--max-calls'] ?? null,
+        max_total_calls: opts['--max-total-calls'] ?? null,
+      }),
+    });
+    const doc = await res.json();
+    const isCapacity = doc.state === 'refused' && Array.isArray(doc.result?.refusals) && doc.result.refusals.some(r => r.code === 'server-full');
+    const isZeroWork = isCapacity && doc.dispatch === 'not_started' && doc.job_created === false
+      && doc.accounting_complete === true && doc.usage?.accounting_complete === true
+      && doc.usage?.calls === 0 && doc.usage?.provider_calls === 0;
+    if (isCapacity) {
+      if (isZeroWork) {
+        if (singleRequest) {
+          ports.stdout.write(JSON.stringify({ exit_code: 4, rows: [{ test: words[0], state: 'refused', calls: 0, accounting_complete: true, request_id: requestId }], warnings: [] }) + '\\n');
+          return 4;
+        }
+        continue;
+      }
+      ports.stdout.write(JSON.stringify({ exit_code: 3, rows: [{ test: words[0], state: 'partial', calls: 'unknown', accounting_complete: false, why: 'The Check capacity response does not prove complete zero-work accounting. Usage is unknown.', request_id: requestId }], warnings: [] }) + '\\n');
+      return 3;
+    }
+    ports.stdout.write(JSON.stringify({ exit_code: 0, rows: [{ test: words[0], state: 'passed', calls: doc.usage?.calls ?? 0, accounting_complete: true, request_id: requestId }], warnings: [] }) + '\\n');
+    return 0;
+  }
+  return 4;
+}
+Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
+`,
+  );
+
+  let mode = 'pass';
+  const posts = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', d => chunks.push(d));
+    req.on('end', () => {
+      const reqJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      posts.push(reqJson);
+      const attempt = posts.length;
+      const rid = reqJson.requestId;
+      let body;
+      if (mode === 'zero-work' && attempt === 1) body = zeroWorkCapacityRefusalReply(rid);
+      else if (mode === 'conflicting' && attempt === 1) body = conflictingUsageCapacityRefusalReply(rid);
+      else body = { id: rid, requestId: rid, command: 'check', state: 'passed', usage: { calls: 3, accounting_complete: true } };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    });
+  });
+  await new Promise(resolvePromise => server.listen(0, '127.0.0.1', resolvePromise));
+  t.after(() => new Promise(resolvePromise => server.close(resolvePromise)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const runFake = (words, options) => runRunnerSubprocess('check', {
+    clientDir,
+    env: { PDD_RUNTIME_URL: origin, PDD_RUNTIME_CLIENT_NO_BG_REFRESH: '1', PDD_RUNTIME_CLIENT_NO_INSTALL: '1' },
+    payload: { cwd: work, words, options },
+  });
+
+  // 1. Complete zero-work capacity refusal -> 1 POST, exit 4, calls=0.
+  mode = 'zero-work';
+  posts.length = 0;
+  const r1 = await runFake(['tests/calc.json'], { '--single-request': true, '--cache-clear': true, '--json': true });
+  assert.equal(r1.code, 4, r1.stderr);
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(r1.stdout).rows[0].calls, 0);
+  assert.equal(JSON.parse(r1.stdout).rows[0].state, 'refused');
+
+  // 2. Missing/conflicting usage -> 1 POST, exit 3, calls='unknown'.
+  mode = 'conflicting';
+  posts.length = 0;
+  const r2 = await runFake(['tests/calc.json'], { '--single-request': true, '--cache-clear': true, '--json': true });
+  assert.equal(r2.code, 3, r2.stderr);
+  assert.equal(posts.length, 1);
+  const r2Json = JSON.parse(r2.stdout);
+  assert.equal(r2Json.rows[0].calls, 'unknown');
+  assert.equal(r2Json.rows[0].accounting_complete, false);
+  assert.equal(r2Json.rows[0].state, 'partial');
+
+  // 3. Single success -> 1 POST, exit 0, calls=3, caps forwarded.
+  mode = 'pass';
+  posts.length = 0;
+  const r3 = await runFake(['tests/calc.json'], { '--single-request': true, '--cache-clear': true, '--max-calls': 7, '--max-total-calls': 9, '--json': true });
+  assert.equal(r3.code, 0, r3.stderr);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].max_calls, 7);
+  assert.equal(posts[0].max_total_calls, 9);
+  assert.equal(JSON.parse(r3.stdout).rows[0].calls, 3);
+
+  // 4. Request and batch caps enforced below step floor -> exit 5, 0 POSTs, unsent not run with minimum-call-budget.
+  for (const flag of ['--max-calls', '--max-total-calls']) {
+    posts.length = 0;
+    const rc = await runFake(['tests/calc.json'], { '--single-request': true, '--cache-clear': true, [flag]: 1, '--json': true });
+    assert.equal(rc.code, 5, rc.stderr);
+    assert.equal(posts.length, 0);
+    const capJson = JSON.parse(rc.stdout);
+    assert.equal(capJson.rows[0].state, 'not run');
+    assert.equal(capJson.rows[0].unsent, true);
+    assert.equal(capJson.rows[0].reason?.code, 'minimum-call-budget');
+    assert.match(capJson.rows[0].reason?.message ?? '', new RegExp(`${flag}\\s+1`));
+  }
+
+  // 5. Multi-scenario rejected under --single-request -> exit 2, 0 POSTs.
+  posts.length = 0;
+  const rm = await runFake(['tests/calc.json', 'tests/beta.json'], { '--single-request': true, '--cache-clear': true });
+  assert.equal(rm.code, 2, rm.stderr);
+  assert.match(rm.stderr, /--single-request requires one scenario/);
+  assert.equal(posts.length, 0);
+
+  // 6 & 7. Ordinary mode AND --no-restart-replacement both perform 2-POST recovery with 2 distinct request IDs.
+  for (const [label, extra] of [['ordinary', {}], ['no-restart-replacement', { '--no-restart-replacement': true }]]) {
+    mode = 'zero-work';
+    posts.length = 0;
+    const rr = await runFake(['tests/calc.json'], { '--cache-clear': true, '--json': true, ...extra });
+    assert.equal(rr.code, 0, `${label}: ${rr.stderr}`);
+    assert.equal(posts.length, 2, `${label} must perform 2-POST recovery`);
+    assert.notEqual(posts[0].requestId, posts[1].requestId);
+    assert.equal(JSON.parse(rr.stdout).rows[0].calls, 3);
+  }
+});
+
+async function resolveSingleRequestClientDir() {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const explicitDir = process.env.PDD_RUNTIME_CLIENT_PATH?.trim()
+    || process.env.PDD_RUNTIME_CLIENT_DIR?.trim()
+    || '';
+  const localDir = join(repoRoot, 'node_modules', '@promptdriven', 'runtime-client');
+  const localVersion = readPackageVersion(localDir);
+  const managedDir = process.env.HOME
+    ? join(process.env.HOME, '.pdd', 'runtime-client', 'current', 'node_modules', '@promptdriven', 'runtime-client')
+    : '';
+  const candidates = explicitDir
+    ? [explicitDir]
+    : [localDir, ...(managedDir ? [managedDir] : [])];
+  for (const dir of candidates) {
+    const entry = join(dir, 'src', 'runtime', 'index.mjs');
+    if (!existsSync(entry)) continue;
+    try {
+      const mod = await import(pathToFileURL(entry).href);
+      if (runtimeSupportsSingleRequest(mod)) {
+        return {
+          found: true,
+          dir,
+          version: readPackageVersion(dir),
+          localVersion,
+          explicitDir,
+        };
+      }
+    } catch {
+      // Inspect next candidate only when no explicit override was set.
+    }
+  }
+  const detectedVersion = (explicitDir ? readPackageVersion(explicitDir) : null)
+    ?? localVersion
+    ?? (managedDir ? readPackageVersion(managedDir) : null);
+  return {
+    found: false,
+    dir: null,
+    version: detectedVersion,
+    localVersion,
+    explicitDir,
+  };
+}
+
+function parseMultipartRequestAndFiles(bodyBuf) {
+  const firstEol = bodyBuf.indexOf('\r\n');
+  if (firstEol < 0) {
+    try {
+      return { request: JSON.parse(bodyBuf.toString('utf8')), tarFiles: [] };
+    } catch {
+      return { request: null, tarFiles: [] };
+    }
+  }
+  const boundary = bodyBuf.subarray(0, firstEol).toString('utf8');
+  let request = null;
+  let tarBuf = null;
+  const parts = [];
+  let cursor = 0;
+  const marker = Buffer.from(boundary, 'utf8');
+  while (cursor < bodyBuf.length) {
+    const idx = bodyBuf.indexOf(marker, cursor);
+    if (idx < 0) break;
+    const after = idx + marker.length;
+    if (bodyBuf[after] === 0x2d && bodyBuf[after + 1] === 0x2d) break;
+    const start = after + 2;
+    const next = bodyBuf.indexOf(marker, start);
+    if (next < 0) break;
+    parts.push(bodyBuf.subarray(start, next - 2));
+    cursor = next;
+  }
+  for (const part of parts) {
+    const hdrEnd = part.indexOf('\r\n\r\n');
+    if (hdrEnd < 0) continue;
+    const header = part.subarray(0, hdrEnd).toString('utf8');
+    const content = part.subarray(hdrEnd + 4);
+    if (header.includes('name="request"')) {
+      request = JSON.parse(content.toString('utf8'));
+    } else if (header.includes('name="source"')) {
+      tarBuf = content;
+    }
+  }
+  const tarFiles = [];
+  if (tarBuf) {
+    let off = 0;
+    while (off + 512 <= tarBuf.length) {
+      const hdr = tarBuf.subarray(off, off + 512);
+      if (hdr.every(b => b === 0)) break;
+      const nameRaw = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+      const prefixRaw = hdr.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+      const fullPath = prefixRaw ? `${prefixRaw}/${nameRaw}` : nameRaw;
+      const sizeStr = hdr.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
+      const size = Number.parseInt(sizeStr, 8) || 0;
+      const typeflag = hdr[156];
+      off += 512;
+      if (off + size > tarBuf.length) break;
+      if ((typeflag === 0x30 || typeflag === 0) && fullPath && !fullPath.endsWith('/')) {
+        tarFiles.push({ path: fullPath, bytes: tarBuf.subarray(off, off + size) });
+      }
+      off += Math.ceil(size / 512) * 512;
+    }
+  }
+  return { request, tarFiles };
+}
+
+function buildPassingLintReply(rid, tarFiles) {
+  const engineSha = 'eae2202a68d00ab762fcbbf1eba0d8607a132a15';
+  const filesJson = tarFiles.map(f => ({ path: f.path, sha256: createHash('sha256').update(f.bytes).digest('hex') }));
+  const prompts = [];
+  const caps = [];
+  const tests = [];
+  for (const f of tarFiles) {
+    if (f.path.endsWith('.prompt.md')) {
+      prompts.push({ path: f.path, state: 'approved', admission_state: 'approved', interface: { calls: [] } });
+    } else if (f.path.endsWith('.json')) {
+      let doc = null;
+      try { doc = JSON.parse(f.bytes.toString('utf8')); } catch { doc = null; }
+      if (doc?.schema_version === 'prompt-runtime.program-scenario.v1') {
+        const operations = (doc.steps ?? []).map((step, i) => ({
+          selection: {
+            step_id: step.step_id || `s${i + 1}`,
+            node_id: step.operation || 'run',
+            prompt_path: step.entry_path || 'prompts/app.prompt.md',
+            operation: step.operation || 'run',
+          },
+          feature: 'ordinary',
+          binding_kind: 'none',
+          resource_mode: 'simulated',
+          evaluator_mode: 'default',
+          execution_mode: 'ordinary',
+          verdict: 'supported',
+          reason_code: 'supported',
+        }));
+        const report = {
+          schema_version: 'prompt-runtime.program-capabilities.v1',
+          capability_version: `program-capabilities.v1@${engineSha}`,
+          engine_build: engineSha,
+          complete: true,
+          verdict: 'supported',
+          source: {
+            scenario_sha256: createHash('sha256').update(f.bytes).digest('hex'),
+            closure_sha256: 'c'.repeat(64),
+            files: filesJson,
+          },
+          operations,
+          edges: [],
+          diagnostics: [],
+          provider_calls: 0,
+          resource_calls: 0,
+        };
+        caps.push({ path: f.path, report });
+        tests.push({ path: f.path, verdict: 'passed', capabilities: report });
+      }
+    }
+  }
+  return {
+    id: rid,
+    requestId: rid,
+    command: 'lint',
+    state: 'passed',
+    engine_sha: engineSha,
+    result: {
+      exitCode: 0,
+      ok: true,
+      refusals: [],
+      problems: [],
+      problems_complete: true,
+      capabilities_complete: true,
+      capabilities: caps,
+      report: {
+        verdict: 'passed',
+        lint: { complete: true, tests },
+        program: { prompts, refused_prompts: [] },
+      },
+    },
+    usage: { calls: 0, accounting_complete: true },
+  };
+}
+
+function passingCheckReply(rid, tarFiles, calls = 3) {
+  const scenario = tarFiles
+    .filter(f => f.path.endsWith('.json'))
+    .map(f => { try { return JSON.parse(f.bytes.toString('utf8')); } catch { return null; } })
+    .find(doc => doc?.schema_version === 'prompt-runtime.program-scenario.v1');
+  const checks = [];
+  const steps = [];
+  for (const step of scenario?.steps ?? []) {
+    const stepChecks = (step.checks ?? []).map(c => ({
+      step_id: step.step_id,
+      criterion_id: c.criterion_id,
+      target: c.target,
+      path: c.path,
+      op: c.op,
+      expected: c.value,
+      actual: c.value,
+      passed: true,
+    }));
+    checks.push(...stepChecks);
+    steps.push({ step_id: step.step_id, verdict: 'passed', checks: stepChecks });
+  }
+  return {
+    id: rid,
+    requestId: rid,
+    command: 'check',
+    state: 'passed',
+    result: {
+      passed: true,
+      checks,
+      failed_checks: [],
+      report: { samples: [{ sample: 1, steps }] },
+    },
+    usage: { calls, accounting_complete: true },
+  };
+}
+
+function zeroWorkCapacityRefusalReply(rid) {
+  const refusal = {
+    code: 'server-full',
+    message: 'The interpreter is at capacity.',
+    details: { retryable: true, retry_after: 1 },
+  };
+  return {
+    id: rid,
+    requestId: rid,
+    command: 'check',
+    state: 'refused',
+    dispatch: 'not_started',
+    job_created: false,
+    accounting_complete: true,
+    result: {
+      passed: false,
+      refusals: [refusal],
+      report: { provider_calls: 0, refusal },
+    },
+    usage: {
+      calls: 0,
+      known_calls: 0,
+      unknown_calls: 0,
+      provider_calls: 0,
+      accounting_complete: true,
+    },
+  };
+}
+
+function conflictingUsageCapacityRefusalReply(rid) {
+  const refusal = {
+    code: 'server-full',
+    message: 'The interpreter is at capacity.',
+    details: { retryable: true, retry_after: 1 },
+  };
+  return {
+    id: rid,
+    requestId: rid,
+    command: 'check',
+    state: 'refused',
+    dispatch: 'not_started',
+    job_created: false,
+    accounting_complete: false,
+    result: {
+      passed: false,
+      refusals: [refusal],
+      report: { refusal },
+    },
+    usage: {
+      calls: 0,
+      unknown_calls: 1,
+      accounting_complete: false,
+    },
+  };
+}
+
+test('packaged launcher + Rust pdd + bridge + real single-request client offline acceptance suite (#4277)', { skip: process.platform === 'win32' }, async t => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const resolved = await resolveSingleRequestClientDir();
+  const explicitRequirement = Boolean(resolved.explicitDir)
+    || process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT === '1';
+  const requireSingleRequestClient = explicitRequirement
+    || (resolved.localVersion !== null && compareSemver(resolved.localVersion, '2.6.0') >= 0);
+
+  const nativeBin = process.env.PDD_NATIVE_BIN
+    || [join(repoRoot, 'target', 'debug', 'pdd'), join(repoRoot, 'target', 'release', 'pdd')].find(p => existsSync(p));
+  if (!nativeBin) {
+    assert.ok(
+      !explicitRequirement,
+      `Expected built native pdd binary when single-request client verification is required (PDD_NATIVE_BIN=${process.env.PDD_NATIVE_BIN ?? 'unset'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
+    );
+    t.skip('No built native pdd binary found (build with `cargo build --locked -p pdd-cli --bin pdd`)');
+    return;
+  }
+  if (!resolved.found) {
+    assert.ok(
+      !requireSingleRequestClient,
+      `Expected @promptdriven/runtime-client exporting runCheck.supportsSingleRequest === true (explicitDir=${resolved.explicitDir || 'none'}, localVersion=${resolved.localVersion ?? 'missing'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
+    );
+    t.skip(`runtime-client ${resolved.version ?? 'uninstalled'} < 2.6.0 (package-lock.json pins 2.4.1; 2.6.0+ ships runCheck.supportsSingleRequest)`);
+    return;
+  }
+  const realClientDir = resolved.dir;
+
+  const launcher = join(repoRoot, 'bin', 'pdd.mjs');
+  const runner = join(repoRoot, 'runtime-jit', 'runtime-runner.mjs');
+  const work = makeTmp(t);
+  const repo = join(work, 'repo');
+  const home = join(work, 'home');
+  const stateDir = join(work, 'state');
+  const fakeBin = join(work, 'bin');
+  mkdirSync(join(repo, 'prompts'), { recursive: true });
+  mkdirSync(join(repo, 'user_stories'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(fakeBin, { recursive: true });
+  const fakeGh = join(fakeBin, 'gh');
+  writeFileSync(
+    fakeGh,
+    '#!/bin/sh\nif [ "$1" = auth ] && [ "$2" = token ]; then echo ghp_fake_token_123456; exit 0; fi\nif [ "$1" = api ]; then echo \'{"login":"octo","id":4242}\'; exit 0; fi\nexit 0\n',
+  );
+  chmodSync(fakeGh, 0o755);
+  const isolatedPath = `${fakeBin}:${process.env.PATH ?? ''}`;
+
+  writeFileSync(
+    join(repo, 'prompts', 'calc.prompt.md'),
+    '# Calculator\n\nAdds and multiplies numbers.\n\n## Rules\n\n### `add`\nReturn `a + b`.\n\n### `mul`\nReturn `a * b`.\n',
+  );
+  writeFileSync(
+    join(repo, 'user_stories', 'calc.md'),
+    '# Calculator\n\n## Acceptance criteria\n\n1. **add-ok** Adding 2 and 3 returns 5.\n2. **mul-ok** Multiplying 2 and 3 returns 6.\n',
+  );
+  writeFileSync(
+    join(repo, 'tests', 'calc.json'),
+    JSON.stringify({
+      entry_path: 'prompts/calc.prompt.md',
+      steps: [
+        { id: 's1', op: 'add', input: { a: 2, b: 3 }, checks: { 'add-ok': [['result', '/value', '=', 5]] } },
+        { id: 's2', op: 'mul', input: { a: 2, b: 3 }, checks: { 'mul-ok': [['result', '/value', '=', 6]] } },
+      ],
+    }, null, 2),
+  );
+  writeFileSync(
+    join(repo, 'user_stories', 'beta.md'),
+    '# Beta\n\n## Acceptance criteria\n\n1. **beta-ok** Adding 1 and 1 returns 2.\n',
+  );
+  writeFileSync(
+    join(repo, 'tests', 'beta.json'),
+    JSON.stringify({
+      entry_path: 'prompts/calc.prompt.md',
+      steps: [
+        { id: 'b1', op: 'add', input: { a: 1, b: 1 }, checks: { 'beta-ok': [['result', '/value', '=', 2]] } },
+      ],
+    }, null, 2),
+  );
+  const git = args => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  };
+  git(['init', '-q']);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test User']);
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'init']);
+
+  let checkHandler = () => ({ status: 200, headers: {}, body: {} });
+  const checkPosts = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const bodyBuf = Buffer.concat(chunks);
+      if (req.method === 'GET' && req.url === '/v1/capacity') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, features: [] }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/lint') {
+        const { request, tarFiles } = parseMultipartRequestAndFiles(bodyBuf);
+        const rid = request?.requestId ?? '11111111-1111-4111-8111-111111111111';
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(buildPassingLintReply(rid, tarFiles)));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/check') {
+        const { request, tarFiles } = parseMultipartRequestAndFiles(bodyBuf);
+        const rid = request?.requestId ?? '22222222-2222-4222-8222-222222222222';
+        const attempt = checkPosts.length + 1;
+        checkPosts.push({ attempt, rid, request });
+        const reply = checkHandler({ attempt, rid, request, tarFiles });
+        res.writeHead(reply.status ?? 200, { 'content-type': 'application/json', ...(reply.headers ?? {}) });
+        res.end(JSON.stringify(reply.body));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not-found' }));
+    });
+  });
+  await new Promise(resolvePromise => server.listen(0, '127.0.0.1', resolvePromise));
+  t.after(() => new Promise(resolvePromise => server.close(resolvePromise)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+
+  const runPackaged = (args, runStateDir) => new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [launcher, ...args], {
+      cwd: repo,
+      env: {
+        PATH: isolatedPath,
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, 'config'),
+        PDD_STATE_DIR: runStateDir,
+        PDD_NATIVE_BIN: nativeBin,
+        PDD_RUNTIME_RUNNER_PATH: runner,
+        PDD_RUNTIME_CLIENT_PATH: realClientDir,
+        PDD_RUNTIME_URL: origin,
+        PDD_NO_UPDATE_CHECK: '1',
+        PDD_TELEMETRY: '0',
+        PDD_NO_OPEN: '1',
+        PDD_RUNTIME_CLIENT_NO_BG_REFRESH: '1',
+        PDD_RUNTIME_CLIENT_NO_INSTALL: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out = [];
+    const err = [];
+    child.stdout.on('data', d => out.push(d));
+    child.stderr.on('data', d => err.push(d));
+    child.on('error', rejectPromise);
+    child.on('close', code => resolvePromise({
+      code: code ?? -1,
+      stdout: Buffer.concat(out).toString('utf8'),
+      stderr: Buffer.concat(err).toString('utf8'),
+    }));
+  });
+
+  // 1. Complete zero-work capacity refusal stops at 1 POST (exit 4, calls=0).
+  checkPosts.length = 0;
+  checkHandler = ({ attempt, rid, tarFiles }) => (
+    attempt === 1
+      ? { status: 200, headers: { 'retry-after': '1' }, body: zeroWorkCapacityRefusalReply(rid) }
+      : { status: 200, body: passingCheckReply(rid, tarFiles, 3) }
+  );
+  const refusalRes = await runPackaged(
+    ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--json'],
+    join(stateDir, 'case-zero-work'),
+  );
+  assert.equal(refusalRes.code, 4, `stdout=${refusalRes.stdout}\nstderr=${refusalRes.stderr}`);
+  assert.equal(checkPosts.length, 1, 'strict --single-request must stop after 1 POST on complete zero-work refusal');
+  const refusalJson = JSON.parse(refusalRes.stdout);
+  assert.equal(refusalJson.rows[0].calls, 0, refusalRes.stdout);
+  assert.equal(refusalJson.rows[0].state, 'refused', refusalRes.stdout);
+
+  // 2. Missing/conflicting usage stops at 1 POST (exit 3, calls='unknown').
+  checkPosts.length = 0;
+  checkHandler = ({ attempt, rid, tarFiles }) => (
+    attempt === 1
+      ? { status: 200, headers: { 'retry-after': '1' }, body: conflictingUsageCapacityRefusalReply(rid) }
+      : { status: 200, body: passingCheckReply(rid, tarFiles, 3) }
+  );
+  const uncertainRes = await runPackaged(
+    ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--json'],
+    join(stateDir, 'case-conflicting-usage'),
+  );
+  assert.equal(uncertainRes.code, 3, `stdout=${uncertainRes.stdout}\nstderr=${uncertainRes.stderr}`);
+  assert.equal(checkPosts.length, 1, 'strict --single-request must stop after 1 POST on conflicting usage');
+  const uncertainJson = JSON.parse(uncertainRes.stdout);
+  assert.equal(uncertainJson.rows[0].calls, 'unknown', uncertainRes.stdout);
+  assert.equal(uncertainJson.rows[0].accounting_complete, false, uncertainRes.stdout);
+  assert.equal(uncertainJson.rows[0].state, 'partial', uncertainRes.stdout);
+  assert.match(uncertainJson.rows[0].why ?? '', /Usage is unknown/);
+
+  // 3. Single success succeeds (exit 0, calls=3) and forwards --max-calls / --max-total-calls.
+  checkPosts.length = 0;
+  checkHandler = ({ rid, tarFiles }) => ({ status: 200, body: passingCheckReply(rid, tarFiles, 3) });
+  const successRes = await runPackaged(
+    ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--max-calls', '7', '--max-total-calls', '9', '--json'],
+    join(stateDir, 'case-success'),
+  );
+  assert.equal(successRes.code, 0, `stdout=${successRes.stdout}\nstderr=${successRes.stderr}`);
+  assert.equal(checkPosts.length, 1);
+  assert.equal(checkPosts[0].request.max_calls, 7);
+  const successJson = JSON.parse(successRes.stdout);
+  assert.equal(successJson.rows[0].calls, 3, successRes.stdout);
+  assert.equal(successJson.rows[0].state, 'passed', successRes.stdout);
+
+  // 4. Both request (--max-calls) and batch (--max-total-calls) caps remain enforced under --single-request.
+  //    (2-step tests/calc.json requires at least 2 calls, so cap=1 holds locally with 0 POSTs.)
+  for (const [label, flag] of [
+    ['max-calls', '--max-calls'],
+    ['max-total-calls', '--max-total-calls'],
+  ]) {
+    checkPosts.length = 0;
+    const capRes = await runPackaged(
+      ['test', 'tests/calc.json', '--single-request', '--cache-clear', flag, '1', '--json'],
+      join(stateDir, `case-cap-${label}`),
+    );
+    assert.equal(capRes.code, 5, `${label}=1 must hold with exit 5: stdout=${capRes.stdout}\nstderr=${capRes.stderr}`);
+    assert.equal(checkPosts.length, 0, `${label}=1 below step floor must submit 0 POSTs`);
+    const capJson = JSON.parse(capRes.stdout);
+    assert.equal(capJson.rows[0].state, 'not run', capRes.stdout);
+    assert.equal(capJson.rows[0].unsent, true, capRes.stdout);
+    assert.equal(capJson.rows[0].reason?.code, 'minimum-call-budget', capRes.stdout);
+    assert.match(capJson.rows[0].reason?.message ?? '', new RegExp(`${flag}\\s+1`), capRes.stdout);
+  }
+
+  // 5. Multi-scenario selections are rejected under --single-request (exit 2, 0 POSTs).
+  checkPosts.length = 0;
+  const multiRes = await runPackaged(
+    ['test', 'tests/calc.json', 'tests/beta.json', '--single-request', '--cache-clear'],
+    join(stateDir, 'case-multi'),
+  );
+  assert.equal(multiRes.code, 2, `stdout=${multiRes.stdout}\nstderr=${multiRes.stderr}`);
+  assert.match(multiRes.stderr, /--single-request requires one scenario/);
+  assert.equal(checkPosts.length, 0, 'multi-scenario selection must submit 0 POSTs');
+
+  // 6 & 7. Ordinary mode AND --no-restart-replacement preserve proven-zero-work two-ID recovery (2 POSTs -> exit 0).
+  const runRecoveryControl = async (label, extraArgs) => {
+    const seenIds = [];
+    const ctrlServer = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        if (req.method === 'GET' && req.url === '/v1/capacity') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, features: [] }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/v1/lint') {
+          const { request, tarFiles } = parseMultipartRequestAndFiles(buf);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(buildPassingLintReply(request?.requestId ?? '11111111-1111-4111-8111-111111111111', tarFiles)));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/v1/check') {
+          const { request, tarFiles } = parseMultipartRequestAndFiles(buf);
+          const rid = request?.requestId ?? `33333333-3333-4333-8333-33333333333${seenIds.length + 1}`;
+          seenIds.push(rid);
+          const body = seenIds.length === 1
+            ? zeroWorkCapacityRefusalReply(rid)
+            : passingCheckReply(rid, tarFiles, 3);
+          res.writeHead(200, { 'content-type': 'application/json', ...(seenIds.length === 1 ? { 'retry-after': '1' } : {}) });
+          res.end(JSON.stringify(body));
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise(resolvePromise => ctrlServer.listen(0, '127.0.0.1', resolvePromise));
+    try {
+      const ctrlOrigin = `http://127.0.0.1:${ctrlServer.address().port}`;
+      const res = await new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(process.execPath, [launcher, 'test', 'tests/calc.json', '--cache-clear', '--json', ...extraArgs], {
+          cwd: repo,
+          env: {
+            PATH: isolatedPath,
+            HOME: home,
+            XDG_CONFIG_HOME: join(home, 'config'),
+            PDD_STATE_DIR: join(stateDir, `case-${label}`),
+            PDD_NATIVE_BIN: nativeBin,
+            PDD_RUNTIME_RUNNER_PATH: runner,
+            PDD_RUNTIME_CLIENT_PATH: realClientDir,
+            PDD_RUNTIME_URL: ctrlOrigin,
+            PDD_NO_UPDATE_CHECK: '1',
+            PDD_TELEMETRY: '0',
+            PDD_NO_OPEN: '1',
+            PDD_RUNTIME_CLIENT_NO_BG_REFRESH: '1',
+            PDD_RUNTIME_CLIENT_NO_INSTALL: '1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const out = [];
+        const err = [];
+        child.stdout.on('data', d => out.push(d));
+        child.stderr.on('data', d => err.push(d));
+        child.on('error', rejectPromise);
+        child.on('close', code => resolvePromise({
+          code: code ?? -1,
+          stdout: Buffer.concat(out).toString('utf8'),
+          stderr: Buffer.concat(err).toString('utf8'),
+        }));
+      });
+      assert.equal(res.code, 0, `${label} recovery must pass: stdout=${res.stdout}\nstderr=${res.stderr}`);
+      assert.equal(seenIds.length, 2, `${label} must perform 2-POST proven-zero-work recovery (got ${seenIds.length})`);
+      assert.notEqual(seenIds[0], seenIds[1], `${label} must use two distinct request IDs`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.rows[0].calls, 3, res.stdout);
+    } finally {
+      await new Promise(resolvePromise => ctrlServer.close(resolvePromise));
+    }
+  };
+  await Promise.all([
+    runRecoveryControl('ordinary-recovery', []),
+    runRecoveryControl('no-restart-replacement-recovery', ['--no-restart-replacement']),
+  ]);
 });

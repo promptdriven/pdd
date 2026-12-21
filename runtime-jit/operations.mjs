@@ -8,6 +8,7 @@ import { isExcludedPromptSvgPath } from './runtime-runner.mjs';
 import {
   allowsUploadPath,
   checkRegularNoSymlink,
+  isProtectedUploadPath,
   loadPhysicalWorkspaceAllowedPaths,
   loadRuntimeUploadPolicy,
 } from './runtime-scope.mjs';
@@ -15,11 +16,366 @@ import {
 export const VECTOR_DIRS = Object.freeze(['test/client-jit', 'tests/client-jit']);
 const SCENARIO_DIRS = ['test/runtime', 'tests/runtime', 'tests'];
 const CASE_PATH = /(?:^|\/)(?:test|tests|user_stories)\//;
+const SCENARIO_PATH = /(?:^|\/)(?:tests?\/runtime|tests)\//;
+const NON_SCENARIO_DIR = /(?:^|\/)(?:fixtures|__fixtures__|mocks|__mocks__|snapshots|__snapshots__|data|testdata|golden|cassettes)\//i;
+const VECTOR_PATH = /(?:^|\/)tests?\/client-jit\//;
+const isScenarioPath = path => path.endsWith('.json') && SCENARIO_PATH.test(path)
+  && !VECTOR_PATH.test(path) && !NON_SCENARIO_DIR.test(path);
 const FILE_BYTES = 1024 * 1024;
 const CONTRACT_CAP_BYTES = 64 * 1024;
 const CAPTURE_BYTES = 32 * 1024 * 1024;
+const UNSUPPORTED_WORLD_DIRECTIVES = new Set([
+  '$seed', '$contract', '$simulation', '$ref', '$use', '$from', '$json', '$step', '$step_result',
+]);
+const ALLOWED_STEP_KEYS = new Set([
+  'step_id', 'entry_path', 'operation', 'input', 'checks', 'expected_error', 'simulation_overrides', 'model',
+  'target', 'id', 'op', 'error', 'from', 'patch', 'set',
+]);
 const plainObject = value => value !== null && typeof value === 'object' &&
   [null, Object.prototype].includes(Object.getPrototypeOf(value));
+const put = (obj, key, value) => Object.defineProperty(obj, key, {
+  value, enumerable: true, configurable: true, writable: true,
+});
+
+function findUnsupportedWorldDirective(value) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findUnsupportedWorldDirective(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (!plainObject(value)) return null;
+  for (const [key, item] of Object.entries(value)) {
+    if (UNSUPPORTED_WORLD_DIRECTIVES.has(key)) return key;
+    const found = findUnsupportedWorldDirective(item);
+    if (found) return found;
+  }
+  return null;
+}
+
+
+function cloneJson(value) {
+  if (Array.isArray(value)) return value.map(cloneJson);
+  if (plainObject(value)) {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) put(out, key, cloneJson(item));
+    return out;
+  }
+  return value;
+}
+
+function seedError(code, consumer, target, detail, chain = []) {
+  const message = `${consumer}: ${target}: ${detail}${chain.length ? ` (${chain.join(' -> ')})` : ''}`;
+  return Object.assign(new Error(message.slice(0, 4000)), { code });
+}
+
+function decodeJsonPointer(pointer, onInvalid) {
+  if (pointer === '') return [];
+  if (typeof pointer !== 'string' || !pointer.startsWith('/') || /~(?:[^01]|$)/.test(pointer)) onInvalid();
+  return pointer.slice(1).split('/').map(token => token.replaceAll('~1', '/').replaceAll('~0', '~'));
+}
+
+function hasMember(value, key) {
+  return (plainObject(value) || Array.isArray(value)) && Object.hasOwn(value, key)
+    && (!Array.isArray(value) || /^(?:0|[1-9][0-9]*)$/.test(key));
+}
+
+function validateSeedRefPath(requested, consumer = 'scenario', chain = []) {
+  if (typeof requested !== 'string') {
+    throw seedError('seed-invalid', consumer, String(requested), 'reference must be a string', chain);
+  }
+  const hash = requested.indexOf('#');
+  const targetPath = hash < 0 ? requested : requested.slice(0, hash);
+  if (!targetPath || /^[~/]|^[a-z][a-z0-9+.-]*:/i.test(targetPath) || /[\\\x00-\x1f\x7f]/.test(targetPath)
+      || targetPath.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')
+      || isProtectedUploadPath(targetPath)) {
+    throw seedError('contract-unsafe', consumer, requested, 'use a safe repository-root path', chain);
+  }
+  if (hash >= 0 || !targetPath.endsWith('.json')) {
+    throw seedError('seed-invalid', consumer, requested, 'seed must name a JSON file without a fragment', chain);
+  }
+  return targetPath;
+}
+
+function readFileText(files, targetPath) {
+  if (!(files instanceof Map) || !files.has(targetPath)) return null;
+  const raw = files.get(targetPath);
+  if (typeof raw === 'string') return raw;
+  if (raw instanceof Uint8Array) return Buffer.from(raw).toString('utf8');
+  return null;
+}
+
+function resolveWorldSeed(value, consumer, files, chain = []) {
+  if (!plainObject(value)) {
+    throw seedError('seed-invalid', consumer, '/initial_world', 'initial_world must be a JSON object', chain);
+  }
+  if (!Object.hasOwn(value, '$seed')) {
+    const unsupported = findUnsupportedWorldDirective(value);
+    if (unsupported) {
+      throw seedError('seed-unsupported', consumer, unsupported,
+        `unsupported initial_world directive ${unsupported}`, chain);
+    }
+    return cloneJson(value);
+  }
+  if (typeof value.$seed !== 'string'
+      || Object.keys(value).some(key => !['$seed', 'set'].includes(key))
+      || (Object.hasOwn(value, 'set') && !plainObject(value.set))) {
+    throw seedError('seed-invalid', consumer, String(value.$seed), 'invalid shared world or overrides', chain);
+  }
+  const requested = value.$seed;
+  const seedPath = validateSeedRefPath(requested, consumer, chain);
+  const text = readFileText(files, seedPath);
+  if (text === null) {
+    throw seedError('contract-missing', consumer, requested, `missing file ${seedPath}`, chain);
+  }
+  let selected;
+  try { selected = parseJson(text); }
+  catch { throw seedError('contract-invalid', consumer, requested, 'file contains invalid JSON', chain); }
+  if (!plainObject(selected)) {
+    throw seedError('seed-invalid', consumer, requested, 'selected value must be an object', chain);
+  }
+  const canonical = `${seedPath}#`;
+  if (chain.includes(canonical)) {
+    throw seedError('contract-cycle', consumer, requested, 'reference cycle', [...chain, canonical]);
+  }
+  let world = resolveWorldSeed(selected, consumer, files, [...chain, canonical]);
+  world = cloneJson(world);
+  for (const raw of Object.keys(value.set ?? {})) {
+    const replacement = value.set[raw];
+    const invalid = () => {
+      throw seedError('seed-invalid', consumer, requested, `invalid override pointer ${raw}`, chain);
+    };
+    const tokens = decodeJsonPointer(raw, invalid);
+    if (!tokens.length) {
+      if (!plainObject(replacement)) invalid();
+      world = cloneJson(replacement);
+      continue;
+    }
+    let parent = world;
+    for (const key of tokens.slice(0, -1)) {
+      if (!hasMember(parent, key)) invalid();
+      parent = parent[key];
+    }
+    const key = tokens.at(-1);
+    if (!plainObject(parent) && !Array.isArray(parent)) invalid();
+    if (Array.isArray(parent) && !hasMember(parent, key)) invalid();
+    put(parent, key, cloneJson(replacement));
+  }
+  const unsupported = findUnsupportedWorldDirective(world);
+  if (unsupported) {
+    throw seedError('seed-unsupported', consumer, unsupported,
+      `unsupported initial_world directive ${unsupported}`, chain);
+  }
+  return world;
+}
+
+function scenarioError(code, section, message) {
+  return Object.assign(new Error(`${section}: ${message}`), { code, section });
+}
+
+function mergePatch(target, patch) {
+  if (!plainObject(patch)) return cloneJson(patch);
+  const result = plainObject(target) ? cloneJson(target) : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) {
+      delete result[key];
+    } else if (Object.hasOwn(result, key)) {
+      put(result, key, mergePatch(result[key], value));
+    } else {
+      put(result, key, mergePatch({}, value));
+    }
+  }
+  return result;
+}
+
+function decodeCompactPointer(pointer, section) {
+  if (pointer === '') return [];
+  if (typeof pointer !== 'string' || !pointer.startsWith('/')) {
+    throw scenarioError('invalid-seed', section, `Invalid JSON Pointer "${pointer}"; pointers must be "" or start with "/".`);
+  }
+  if (/~(?:[^01]|$)/.test(pointer)) {
+    throw scenarioError('invalid-seed', section, `Invalid JSON Pointer escape in "${pointer}".`);
+  }
+  return pointer.slice(1).split('/').map(token => token.replaceAll('~1', '/').replaceAll('~0', '~'));
+}
+
+function applyPointerSet(base, setVal, section) {
+  if (!plainObject(setVal)) {
+    throw scenarioError('invalid-seed', section, '"set" overrides must be a JSON object mapping JSON Pointers to values.');
+  }
+  let current = cloneJson(base);
+  for (const [rawPointer, replacement] of Object.entries(setVal)) {
+    const tokens = decodeCompactPointer(rawPointer, section);
+    if (!tokens.length) {
+      current = cloneJson(replacement);
+      continue;
+    }
+    let holder = current;
+    for (const token of tokens.slice(0, -1)) {
+      if (Array.isArray(holder)) {
+        if (!/^\d+$/.test(token)) {
+          throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" index "${token}" is out of bounds.`);
+        }
+        const idx = Number(token);
+        if (!Number.isSafeInteger(idx) || idx >= holder.length) {
+          throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" index "${token}" is out of bounds.`);
+        }
+        holder = holder[idx];
+      } else if (plainObject(holder)) {
+        if (!Object.hasOwn(holder, token) || (!plainObject(holder[token]) && !Array.isArray(holder[token]))) {
+          put(holder, token, {});
+        }
+        holder = holder[token];
+      } else {
+        throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" cannot traverse scalar at "${token}".`);
+      }
+    }
+    const last = tokens.at(-1);
+    if (Array.isArray(holder)) {
+      if (last === '-') {
+        holder.push(cloneJson(replacement));
+      } else if (/^\d+$/.test(last)) {
+        const idx = Number(last);
+        if (!Number.isSafeInteger(idx) || idx > holder.length) {
+          throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" array index "${last}" is out of bounds.`);
+        }
+        if (idx === holder.length) holder.push(cloneJson(replacement));
+        else holder[idx] = cloneJson(replacement);
+      } else {
+        throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" array index "${last}" is out of bounds.`);
+      }
+    } else if (plainObject(holder)) {
+      put(holder, last, cloneJson(replacement));
+    } else {
+      throw scenarioError('invalid-seed', section, `JSON Pointer "${rawPointer}" target parent is not an object or array.`);
+    }
+  }
+  return current;
+}
+
+function normalizeErrorSpec(value) {
+  if (plainObject(value) && Object.keys(value).length === 1 && typeof value.code === 'string' && value.code.trim()) {
+    return value.code;
+  }
+  return value;
+}
+
+function hasStepResultRef(value) {
+  if (Array.isArray(value)) return value.some(hasStepResultRef);
+  if (!plainObject(value)) return false;
+  return Object.hasOwn(value, '$step_result') || Object.values(value).some(hasStepResultRef);
+}
+
+function createMacroResolver(rawSeeds) {
+  const resolvedSeeds = new Map();
+  const stepInputs = new Map();
+
+  function resolveSeed(name, chain, section) {
+    const cleanName = name.startsWith('$seed.') ? name.slice(6) : name;
+    if (!Object.hasOwn(rawSeeds, cleanName)) {
+      const declared = Object.keys(rawSeeds);
+      throw scenarioError(
+        'invalid-seed',
+        section,
+        `Unknown seed "${name}". Declared seeds: ${declared.length ? declared.join(', ') : '(none)'}.`,
+      );
+    }
+    if (resolvedSeeds.has(cleanName)) return cloneJson(resolvedSeeds.get(cleanName));
+    if (chain.includes(cleanName)) {
+      throw scenarioError('seed-cycle', section, `Seed reference cycle: ${[...chain, cleanName].join(' -> ')}.`);
+    }
+    const expanded = expandValue(rawSeeds[cleanName], `seeds.${cleanName}`, [...chain, cleanName]);
+    resolvedSeeds.set(cleanName, cloneJson(expanded));
+    return cloneJson(expanded);
+  }
+
+  function resolveBaseRef(raw, chain, section) {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw scenarioError('invalid-seed', section, 'Reference target must be a nonblank seed or step name.');
+    }
+    if (raw.startsWith('step:')) {
+      const stepId = raw.slice(5);
+      if (!stepInputs.has(stepId)) {
+        throw scenarioError('invalid-seed', section, `Unknown earlier step "${stepId}" in "${raw}".`);
+      }
+      return cloneJson(stepInputs.get(stepId));
+    }
+    if (raw.startsWith('$seed.') || Object.hasOwn(rawSeeds, raw)) {
+      return resolveSeed(raw, chain, section);
+    }
+    if (stepInputs.has(raw)) return cloneJson(stepInputs.get(raw));
+    throw scenarioError('invalid-seed', section, `Unknown seed or earlier step "${raw}".`);
+  }
+
+  function expandValue(value, section, chain = []) {
+    if (Array.isArray(value)) {
+      return value.map((item, idx) => expandValue(item, `${section}[${idx}]`, chain));
+    }
+    if (!plainObject(value)) return value;
+    const keys = Object.keys(value);
+    if (Object.hasOwn(value, '$json')) {
+      if (keys.length !== 1) throw scenarioError('invalid-seed', section, '"$json" macro cannot have sibling keys.');
+      return stringifyJson(expandValue(value.$json, `${section}.$json`, chain));
+    }
+    if (Object.hasOwn(value, '$step')) {
+      if (keys.length !== 1) throw scenarioError('invalid-step-ref', section, '"$step" macro cannot have sibling keys.');
+      const spec = value.$step;
+      if (typeof spec === 'string' && spec.trim()) {
+        const hash = spec.indexOf('#');
+        const stepId = hash < 0 ? spec : spec.slice(0, hash);
+        const ptr = hash < 0 ? '' : spec.slice(hash + 1);
+        if (!stepId || (ptr && !ptr.startsWith('/'))) {
+          throw scenarioError('invalid-step-ref', section, `Invalid "$step" reference "${spec}". Use "<step_id>" or "<step_id>#/pointer".`);
+        }
+        return { $step_result: { step_id: stepId, path: ptr } };
+      }
+      if (Array.isArray(spec) && spec.length === 2 && typeof spec[0] === 'string' && spec[0] && typeof spec[1] === 'string') {
+        if (spec[1] && !spec[1].startsWith('/')) {
+          throw scenarioError('invalid-step-ref', section, `Invalid "$step" pointer "${spec[1]}".`);
+        }
+        return { $step_result: { step_id: spec[0], path: spec[1] } };
+      }
+      throw scenarioError('invalid-step-ref', section, '"$step" must be "<step_id>", "<step_id>#/pointer", or ["<step_id>", "/pointer"].');
+    }
+    const macroKey = Object.hasOwn(value, '$use') ? '$use'
+      : Object.hasOwn(value, '$from') ? '$from'
+        : typeof value.$seed === 'string' && Object.hasOwn(rawSeeds, value.$seed) ? '$seed'
+          : typeof value.$ref === 'string' && (Object.hasOwn(rawSeeds, value.$ref) || value.$ref.startsWith('$seed.') || value.$ref.startsWith('step:')) ? '$ref'
+            : null;
+    if (macroKey) {
+      const extraKeys = keys.filter(key => key !== macroKey && key !== 'patch' && key !== 'set');
+      if (extraKeys.length) {
+        throw scenarioError(
+          'invalid-seed',
+          section,
+          `"${macroKey}" allows only optional "patch" and "set" sibling keys (found ${extraKeys.map(key => `"${key}"`).join(', ')}).`,
+        );
+      }
+      let current = resolveBaseRef(value[macroKey], chain, section);
+      if (Object.hasOwn(value, 'patch')) {
+        current = mergePatch(current, expandValue(value.patch, `${section}.patch`, chain));
+      }
+      if (Object.hasOwn(value, 'set')) {
+        current = applyPointerSet(current, expandValue(value.set, `${section}.set`, chain), `${section}.set`);
+      }
+      return current;
+    }
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      put(out, key, expandValue(item, `${section}.${key}`, chain));
+    }
+    return out;
+  }
+
+  return {
+    resolveBaseRef,
+    expandValue,
+    recordStepInput(stepId, input) {
+      stepInputs.set(stepId, cloneJson(input));
+    },
+  };
+}
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -50,6 +406,7 @@ function walk(root, dir, out, accept, depth = 0, onSymlink = null) {
 
 function readSource(root, path, maxBytes = FILE_BYTES) {
   try {
+    if (!checkRegularNoSymlink(root, path).exists) return null;
     const stat = lstatSync(join(root, path));
     if (!stat.isFile() || stat.size > maxBytes) return null;
     return readFileSync(join(root, path));
@@ -124,6 +481,52 @@ export function captureRepository(root) {
       }
     }
   }
+  // Follow scenario-only shared starting world ($seed) dependencies recursively so base-only edits
+  // change the capture digest and expandScenario resolves them identically to the Runtime Client.
+  const pendingSeeds = [];
+  const queuedSeeds = new Set();
+  const enqueueSeed = (rawSeed, fromPath) => {
+    if (typeof rawSeed !== 'string') return;
+    let seedPath;
+    try { seedPath = validateSeedRefPath(rawSeed, fromPath); } catch { return; }
+    if (queuedSeeds.has(seedPath)) return;
+    queuedSeeds.add(seedPath);
+    pendingSeeds.push({ seedPath, rawSeed, fromPath });
+  };
+  for (const [path, bytes] of sources) {
+    if (!isScenarioPath(path)) continue;
+    let doc;
+    try { doc = parseJson(bytes.toString('utf8')); } catch { continue; }
+    if (!plainObject(doc) || !Array.isArray(doc.steps)) continue;
+    if (plainObject(doc.initial_world) && Object.hasOwn(doc.initial_world, '$seed')
+        && !(plainObject(doc.seeds) && typeof doc.initial_world.$seed === 'string' && Object.hasOwn(doc.seeds, doc.initial_world.$seed))) {
+      enqueueSeed(doc.initial_world.$seed, path);
+    }
+  }
+  while (pendingSeeds.length) {
+    const { seedPath, rawSeed, fromPath } = pendingSeeds.pop();
+    if (policy.configured) {
+      if (!allowPath(seedPath)) continue;
+    } else {
+      let regular;
+      try {
+        regular = checkRegularNoSymlink(root, seedPath);
+      } catch (error) {
+        if (error?.code === 'runtime-upload-symlink') {
+          throw seedError('contract-unsafe', fromPath, rawSeed, 'symbolic link');
+        }
+        throw seedError('contract-unsafe', fromPath, rawSeed, 'cannot safely read seed file');
+      }
+      if (!regular.exists) continue;
+    }
+    if (!sources.has(seedPath)) add(seedPath, FILE_BYTES);
+    if (!sources.has(seedPath)) continue;
+    let seedDoc;
+    try { seedDoc = parseJson(sources.get(seedPath).toString('utf8')); } catch { continue; }
+    if (plainObject(seedDoc) && Object.hasOwn(seedDoc, '$seed')) {
+      enqueueSeed(seedDoc.$seed, seedPath);
+    }
+  }
   const list = [...sources].map(([path, bytes]) => ({ path, bytes }));
   return { sha256: captureDigest(list), sources: list, stories: scenarioStories(list) };
 }
@@ -131,7 +534,7 @@ export function captureRepository(root) {
 function scenarioStories(sources) {
   const stories = new Map();
   for (const { path, bytes } of sources) {
-    if (!path.endsWith('.json') || VECTOR_DIRS.some(dir => path.startsWith(dir + '/'))) continue;
+    if (!isScenarioPath(path)) continue;
     let scenario;
     try { scenario = parseJson(bytes.toString('utf8')); } catch { continue; }
     if (!plainObject(scenario) || !Array.isArray(scenario.steps)) continue;
@@ -238,40 +641,157 @@ function vectorSets(sources) {
 }
 
 // Story scenarios the person approved: the expanded form, or the compact form with numbered criteria.
-const OPERATORS = { '=': 'equals', '!=': 'not_equals', '>=': 'at_least', '<=': 'at_most', '<': 'lt', '>': 'gt' };
+const OPERATORS = { '=': 'equals', '==': 'equals', '!=': 'not_equals', '>=': 'at_least', '<=': 'at_most', '<': 'lt', '>': 'gt' };
 
 function storyCriteria(text) {
-  const section = /^## Acceptance criteria[ \t]*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(text ?? '');
-  return section ? [...section[1].matchAll(/^\d+\.\s+(.+)$/gm)].map((match, index) => ({ id: 'AC' + (index + 1), text: match[1].trim() })) : [];
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
+  const section = /^#{2,3}[ \t]+Acceptance(?:[ \t]+Criteria)?[ \t]*$([\s\S]*?)(?=^#{1,3}[ \t]+|(?![\s\S]))/im.exec(normalized);
+  return section ? [...section[1].matchAll(/^\d+[.)]\s+(.+)$/gm)].map((match, index) => ({ id: 'AC' + (index + 1), text: match[1].trim() })) : [];
 }
 
 export function expandScenario(json, path, files) {
-  if (!json || !Array.isArray(json.steps)) return null;
-  if (json.schema_version === 'prompt-runtime.program-scenario.v1' && Array.isArray(json.criteria)) return json;
-  const slug = posix.basename(path, '.json').split('.')[0];
+  if (!plainObject(json) || !Array.isArray(json.steps)) return null;
+  if (Object.hasOwn(json, 'seeds') && !plainObject(json.seeds)) {
+    throw scenarioError('invalid-seed', 'seeds', 'Top-level "seeds" must be a JSON object mapping seed names to values.');
+  }
+  const rawSeeds = json.seeds ?? {};
+  const macros = createMacroResolver(rawSeeds);
+  const consumer = typeof path === 'string' && path ? path : 'scenario';
+  const expandedInitialWorld = Object.hasOwn(json, 'initial_world')
+    ? macros.expandValue(json.initial_world, 'initial_world', [])
+    : {};
+  const initial_world = resolveWorldSeed(expandedInitialWorld, consumer, files);
+  const slug = posix.basename(consumer, '.json').split('.')[0];
   const story_path = typeof json.story_path === 'string' ? json.story_path : 'user_stories/' + slug + '.md';
-  const criteria = Array.isArray(json.criteria) ? json.criteria : storyCriteria(files.get(story_path)?.toString('utf8'));
-  const steps = json.steps.map((step, index) => {
-    let checks = step.checks ?? [];
-    if (!Array.isArray(checks)) {
-      checks = Object.entries(checks).flatMap(([number, list]) => (Array.isArray(list) ? list : []).map(check => {
-        const criterion_id = /^\d+$/.test(number) ? 'AC' + number : number;
-        if (!Array.isArray(check)) return { criterion_id, ...check };
-        if (check[0] === 'error' && check.length === 3) {
-          return { criterion_id, target: 'error', path: '/code', op: OPERATORS[check[1]] ?? check[1], value: check[2] };
-        }
-        return { criterion_id, target: check[0], path: check[1], op: OPERATORS[check[2]] ?? check[2], value: check[3] };
-      }));
-    }
-    return {
-      step_id: step.step_id ?? step.id ?? 'step-' + (index + 1), entry_path: step.entry_path ?? json.entry_path, operation: step.operation ?? step.op,
-      input: step.input ?? {}, checks,
-    };
-  });
-  return {
-    schema_version: 'prompt-runtime.program-scenario.v1', story_path, criteria,
-    initial_world: json.initial_world ?? {}, context: [], steps,
+  const criteria = Array.isArray(json.criteria) ? json.criteria : storyCriteria(readFileText(files, story_path));
+  const criterionByName = new Map();
+  for (const item of criteria) {
+    const named = /^\*\*([a-z0-9]+(?:-[a-z0-9]+)*)\*\*\s+/.exec(item?.text ?? '');
+    if (named && typeof item?.id === 'string') criterionByName.set(named[1], item.id);
+  }
+  const resolveCriterionId = key => {
+    const raw = String(key);
+    if (/^\d+$/.test(raw)) return 'AC' + raw;
+    if (criterionByName.has(raw)) return criterionByName.get(raw);
+    return raw;
   };
+  const defaultEntryPath = typeof json.entry_path === 'string' && json.entry_path.trim() ? json.entry_path
+    : Array.isArray(json.entry_paths) && json.entry_paths.length === 1 && typeof json.entry_paths[0] === 'string'
+      ? json.entry_paths[0] : undefined;
+
+  const expandCheckValue = (value, section) => {
+    const expanded = macros.expandValue(value, section, []);
+    if (hasStepResultRef(expanded)) {
+      throw scenarioError('invalid-step-ref', section, '"$step" resolves only in step "input", not in "checks".');
+    }
+    return expanded;
+  };
+  const expandTupleCheck = (criterion_id, tuple, section) => {
+    const expanded = expandCheckValue(tuple, section);
+    if (expanded[0] === 'error' && expanded.length === 3) {
+      return { criterion_id, target: 'error', path: '/code', op: OPERATORS[expanded[1]] ?? expanded[1], value: expanded[2] };
+    }
+    return { criterion_id, target: expanded[0], path: expanded[1], op: OPERATORS[expanded[2]] ?? expanded[2], value: expanded[3] };
+  };
+
+  const steps = json.steps.map((step, index) => {
+    const section = `steps[${index}]`;
+    if (!plainObject(step)) throw scenarioError('invalid-step', section, 'A step must be a JSON object.');
+    const unknownKeys = Object.keys(step).filter(key => !ALLOWED_STEP_KEYS.has(key));
+    if (unknownKeys.length) {
+      throw scenarioError('invalid-step', section, `Step has unknown keys: ${unknownKeys.map(key => `"${key}"`).join(', ')}.`);
+    }
+    if (Object.hasOwn(step, 'step_id') && Object.hasOwn(step, 'id') && step.step_id !== step.id) {
+      throw scenarioError('invalid-step', section, 'Step specifies conflicting "step_id" and "id".');
+    }
+    if (Object.hasOwn(step, 'operation') && Object.hasOwn(step, 'op') && step.operation !== step.op) {
+      throw scenarioError('invalid-step', section, 'Step specifies conflicting "operation" and "op".');
+    }
+    const normExpectedErr = Object.hasOwn(step, 'expected_error') ? normalizeErrorSpec(step.expected_error) : undefined;
+    const normErr = Object.hasOwn(step, 'error') ? normalizeErrorSpec(step.error) : undefined;
+    if (Object.hasOwn(step, 'expected_error') && Object.hasOwn(step, 'error')
+        && stringifyJson(normExpectedErr) !== stringifyJson(normErr)) {
+      throw scenarioError('invalid-step', section, 'Step specifies conflicting "expected_error" and "error".');
+    }
+    if (Object.hasOwn(step, 'from') && Object.hasOwn(step, 'input')) {
+      throw scenarioError('invalid-step', section, 'Step cannot specify both "from" and "input"; put "patch" alongside "from".');
+    }
+
+    const step_id = step.step_id ?? step.id ?? 'step-' + (index + 1);
+    const entry_path = step.entry_path ?? defaultEntryPath;
+    const operation = step.operation ?? step.op;
+
+    let stepInput;
+    if (Object.hasOwn(step, 'from')) {
+      stepInput = macros.resolveBaseRef(step.from, [], `${section}.from`);
+    } else if (Object.hasOwn(step, 'input')) {
+      stepInput = macros.expandValue(step.input, `${section}.input`, []);
+    } else {
+      stepInput = {};
+    }
+    if (Object.hasOwn(step, 'patch')) {
+      const expandedPatch = macros.expandValue(step.patch, `${section}.patch`, []);
+      stepInput = mergePatch(stepInput, expandedPatch);
+    }
+    if (Object.hasOwn(step, 'set')) {
+      const expandedSet = macros.expandValue(step.set, `${section}.set`, []);
+      stepInput = applyPointerSet(stepInput, expandedSet, `${section}.set`);
+    }
+    macros.recordStepInput(step_id, stepInput);
+
+    let checks = step.checks ?? [];
+    if (Array.isArray(checks)) {
+      checks = checks.map((check, cIdx) => {
+        const checkSection = `${section}.checks[${cIdx}]`;
+        if (Array.isArray(check)) {
+          return expandTupleCheck(resolveCriterionId(check[0]), check.slice(1), checkSection);
+        }
+        const expanded = expandCheckValue(check, checkSection);
+        if (plainObject(expanded) && typeof expanded.op === 'string' && Object.hasOwn(OPERATORS, expanded.op)) {
+          return { ...expanded, op: OPERATORS[expanded.op] };
+        }
+        return expanded;
+      });
+    } else if (plainObject(checks)) {
+      checks = Object.entries(checks).flatMap(([number, list]) => {
+        const criterion_id = resolveCriterionId(number);
+        if (!Array.isArray(list)) return [];
+        const items = typeof list[0] === 'string' ? [list] : list;
+        return items.map((check, cIdx) => {
+          const checkSection = `${section}.checks[${JSON.stringify(number)}][${cIdx}]`;
+          if (Array.isArray(check)) return expandTupleCheck(criterion_id, check, checkSection);
+          const expanded = expandCheckValue(check, checkSection);
+          if (plainObject(expanded)) {
+            const op = typeof expanded.op === 'string' ? (OPERATORS[expanded.op] ?? expanded.op) : expanded.op;
+            return { criterion_id, ...expanded, ...(op !== undefined ? { op } : {}) };
+          }
+          return { criterion_id, ...expanded };
+        });
+      });
+    }
+
+    const outStep = { step_id, entry_path, operation, input: stepInput, checks };
+    const resolvedError = normExpectedErr ?? normErr;
+    if (resolvedError !== undefined) outStep.expected_error = resolvedError;
+    if (Object.hasOwn(step, 'simulation_overrides')) {
+      outStep.simulation_overrides = macros.expandValue(step.simulation_overrides, `${section}.simulation_overrides`, []);
+    }
+    if (Object.hasOwn(step, 'model')) outStep.model = step.model;
+    return outStep;
+  });
+
+  const result = {
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    story_path,
+    criteria,
+    initial_world,
+    context: Array.isArray(json.context) ? json.context : [],
+    steps,
+  };
+  for (const key of ['entry_paths', 'simulation', '$simulation', 'check_exemptions', 'context_byte_budget', 'criteria_scope', 'prompt_mappings', 'app_maps']) {
+    if (Object.hasOwn(json, key)) result[key] = json[key];
+  }
+  return result;
 }
 
 const isWhole = path => path === '' || path === '/';
@@ -281,46 +801,89 @@ const hasReference = value => Array.isArray(value) ? value.some(hasReference)
 // Story steps keyed by [entry_path, operation], each with its scenario's initial world and whether it is first.
 function scenarioSteps(files) {
   const steps = new Map();
-  const paths = [...files.keys()].filter(path => path.endsWith('.json') &&
-    SCENARIO_DIRS.some(dir => path.startsWith(dir + '/')) && !VECTOR_DIRS.some(dir => path.startsWith(dir + '/'))).sort();
+  const declined = new Map();
+  const recordDeclined = (key, entry) => {
+    if (!declined.has(key)) declined.set(key, []);
+    declined.get(key).push(entry);
+  };
+  const paths = [...files.keys()].filter(isScenarioPath).sort();
   for (const path of paths) {
+    let raw;
+    try { raw = parseJson(files.get(path).toString('utf8')); } catch { continue; }
     let scenario = null;
-    try { scenario = expandScenario(parseJson(files.get(path).toString('utf8')), path, files); } catch { continue; }
+    try { scenario = expandScenario(raw, path, files); }
+    catch (error) {
+      if (plainObject(raw) && Array.isArray(raw.steps)) {
+        const fallbackEntry = typeof raw.entry_path === 'string' ? raw.entry_path
+          : Array.isArray(raw.entry_paths) && raw.entry_paths.length === 1 && typeof raw.entry_paths[0] === 'string'
+            ? raw.entry_paths[0] : undefined;
+        raw.steps.forEach((step, index) => {
+          if (!plainObject(step)) return;
+          const entryPath = typeof step.entry_path === 'string' ? step.entry_path : fallbackEntry;
+          const operation = typeof step.operation === 'string' ? step.operation : step.op;
+          if (typeof entryPath !== 'string' || typeof operation !== 'string') return;
+          recordDeclined(JSON.stringify([entryPath, operation]), {
+            path,
+            step_id: step.step_id ?? step.id ?? 'step-' + (index + 1),
+            code: error.code ?? 'unsupported-scenario',
+            reason: error.message,
+          });
+        });
+      }
+      continue;
+    }
     if (!scenario) continue;
     const initial = plainObject(scenario.initial_world) ? scenario.initial_world : {};
     scenario.steps.forEach((step, index) => {
       if (!plainObject(step) || typeof step.entry_path !== 'string' || typeof step.operation !== 'string') return;
       const key = JSON.stringify([step.entry_path, step.operation]);
       if (!steps.has(key)) steps.set(key, []);
-      steps.get(key).push({ step, first: index === 0, initial });
+      steps.get(key).push({ path, step, first: index === 0, initial });
     });
   }
-  return steps;
+  return { steps, declined };
 }
 
-// One vector from one Story step, only when its checks fix the whole outcome. Otherwise null.
-function stepVector({ step, first, initial }, { readFields, writes }) {
+// One vector from one Story step, only when its checks fix the whole outcome. Otherwise null + optional reason.
+function deriveStepVector({ path, step, first, initial }, { readFields, writes }) {
   const reads = readFields.length > 0;
-  if (!plainObject(step.input) || hasReference(step.input) || !Array.isArray(step.checks) || !step.checks.length) return null;
-  if ((reads || writes) && !first) return null;
+  if (!plainObject(step.input)) {
+    return {
+      vector: null,
+      decline: { path, step_id: step.step_id, code: 'non-object-input', reason: 'Step input is not a JSON object.' },
+    };
+  }
+  if (hasReference(step.input)) {
+    return {
+      vector: null,
+      decline: {
+        path,
+        step_id: step.step_id,
+        code: 'unresolved-input-reference',
+        reason: 'Step input contains an unresolved "$" reference that cannot be preserved as a static validation vector.',
+      },
+    };
+  }
+  if (!Array.isArray(step.checks) || !step.checks.length) return { vector: null, decline: null };
+  if ((reads || writes) && (!first || hasReference(initial))) return { vector: null, decline: null };
   const vector = { input: step.input };
   for (const check of step.checks) {
-    if (!plainObject(check) || check.op !== 'equals') return null;
+    if (!plainObject(check) || check.op !== 'equals') return { vector: null, decline: null };
     if (check.target === 'result' && isWhole(check.path)) vector.expected = check.value;
     else if (check.target === 'error' && check.path === '/code' && typeof check.value === 'string') {
       vector.expected_error = { ...(plainObject(vector.expected_error) ? vector.expected_error : {}), code: check.value };
     } else if (check.target === 'error' && isWhole(check.path) && plainObject(check.value)) {
       vector.expected_error = { ...check.value, ...(plainObject(vector.expected_error) ? vector.expected_error : {}) };
     } else if (check.target === 'world' && isWhole(check.path) && plainObject(check.value)) vector.expected_world = check.value;
-    else return null;
+    else return { vector: null, decline: null };
   }
-  if (Object.hasOwn(vector, 'expected') === Object.hasOwn(vector, 'expected_error')) return null;
-  if (writes && !Object.hasOwn(vector, 'expected_world')) return null;
+  if (Object.hasOwn(vector, 'expected') === Object.hasOwn(vector, 'expected_error')) return { vector: null, decline: null };
+  if (writes && !Object.hasOwn(vector, 'expected_world')) return { vector: null, decline: null };
   if (reads || writes) {
     vector.world = initial;
     vector.world_fields = [...new Set([...Object.keys(initial), ...readFields])];
   }
-  return vector;
+  return { vector, decline: null };
 }
 
 // The world fields that Story checks and vectors show: initial fields, fields set, and fields removed.
@@ -358,13 +921,14 @@ function worldFields(items, set) {
 export function discoverOperations({ sources }) {
   const files = new Map(sources.map(({ path, bytes }) => [path, Buffer.from(bytes)]));
   const vectors = vectorSets(files);
-  const stories = scenarioSteps(files);
-  const keys = new Set([...stories.keys(), ...vectors.keys()]);
+  const { steps: stories, declined } = scenarioSteps(files);
+  const keys = new Set([...stories.keys(), ...declined.keys(), ...vectors.keys()]);
   const rows = [];
   for (const key of keys) {
     const [path, operation] = JSON.parse(key);
     if (!path.startsWith('prompts/') || !path.endsWith('.prompt.md') || !files.has(path) || !operation.trim()) continue;
     const items = stories.get(key) ?? [];
+    const declinedVectors = [...(declined.get(key) ?? [])];
     const set = vectors.get(key);
     const { readFields, writeFields, deleteFields } = worldFields(items, set);
     const writes = writeFields.length > 0 || deleteFields.length > 0;
@@ -373,10 +937,16 @@ export function discoverOperations({ sources }) {
     // No explicit vectors: derive them from the Story steps whose checks fix the whole outcome.
     if (!approved.length) {
       const seen = new Set();
-      approved = items.map(item => stepVector(item, { readFields, writes })).filter(vector => {
+      approved = [];
+      for (const item of items) {
+        const { vector, decline } = deriveStepVector(item, { readFields, writes });
+        if (decline) {
+          declinedVectors.push(decline);
+          continue;
+        }
         const id = vector && stringifyJson(vector);
-        return id && !seen.has(id) && seen.add(id);
-      });
+        if (id && !seen.has(id) && seen.add(id)) approved.push(vector);
+      }
       vector_source = approved.length ? 'stories' : null;
     }
     const inputs = [...items.map(item => item.step.input), ...approved.map(vector => vector.input)];
@@ -395,6 +965,7 @@ export function discoverOperations({ sources }) {
       },
       vectors: approved,
       vector_source,
+      ...(declinedVectors.length ? { declined_vectors: declinedVectors } : {}),
       profile: set?.profile ?? ['value', ...(readFields.length ? ['world-read'] : []), ...(writes ? ['world-write'] : [])],
     });
   }
