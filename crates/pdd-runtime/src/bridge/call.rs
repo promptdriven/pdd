@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/runtime-seam.prompt.md
 
-//! Headless `pdd run --call` planner, plain-prose UI `--serve` classifier, and
+//! Headless `pdd <STORY|PROMPT.md> --call` planner, plain-prose UI `--serve` classifier, and
 //! runtime bridge entry point for single-operation headless calls.
 
 use super::metadata::resolve_repo_metadata;

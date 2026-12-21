@@ -499,7 +499,7 @@ export async function runHeadlessCall({
       stderr,
       exitCode: plan.exit_code,
       code: plan.error_code,
-      message: `Invalid pdd run --call arguments (${plan.error_code}).`,
+      message: `Invalid pdd --call arguments (${plan.error_code}).`,
       secrets,
       origin: activeOrigin,
     });

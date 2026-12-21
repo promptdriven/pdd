@@ -66,7 +66,7 @@ Writer: prompts/cli/agent-config.prompt.md. Local CLI settings and named agents 
 | default_agent | text | no | Named agent ID or `codex`, `claude`, `gemini`, `agy`. |
 | agents | array | yes | Named agent entries `{ id, kind, command, env }` (`agents.json <= 64 KiB`, no control chars). |
 | release_notice_enabled | bool | yes | True on TTY non-JSON runs (excluding `setup`, `init`, `status`, `lint`, `prove`, `update`, `autopilot`); false when `PDD_NO_UPDATE_CHECK=1`. |
-| node_min_version | text | yes | `Node.js >= 22.16.0` required by the npm launcher (`bin/`), all hosted Prompt Interpreter commands (`pdd run`, `pdd test`, `pdd mcp`, `pdd jobs`, `pdd lint --remote`), and Client JIT commands (`pdd jit`, `pdd test --jit`). |
+| node_min_version | text | yes | `Node.js >= 22.16.0` required by the npm launcher (`bin/`), all hosted Prompt Interpreter commands (`pdd <PROMPT.md\|STORY\|.>`, `pdd test`, `pdd mcp`, `pdd jobs`, `pdd lint --remote`), and Client JIT commands (`pdd jit`, `pdd test --jit`). |
 
 ### CliCommandSpec
 Writer: prompts/cli/command-catalog.prompt.md. One public route in the CLI catalog driving parsing, help, `docs/cli.md`, and completion.
@@ -96,16 +96,16 @@ Writer: prompts/cli/path-diagnostic.prompt.md. Read-only snapshot of active `pdd
 | path_split | bool | yes | True when `login_shell_path` resolves to a different binary than `real_path`. |
 
 ### RuntimeBinding
-Writer: prompts/cli/runtime-seam.prompt.md. Repository binding for hosted Prompt Interpreter `pdd run`/`pdd test` sessions and Client JIT runs.
+Writer: prompts/cli/runtime-seam.prompt.md. Repository binding for hosted Prompt Interpreter direct execution (`pdd <PROMPT.md|STORY|.>` or bare `pdd` via `pdd.json` `"entry"`), `pdd test` sessions, and Client JIT runs.
 
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | workspace_id | text | yes | Deterministic `repo-<16hex>` ID hashed from canonical repo root. |
 | runtime_url | text | yes | Validated Prompt Interpreter origin from [CliConfig](#cliconfig). |
 | target_mode | text | yes | `interpreter`, `code`, `both`, `blind-build`, `jit`, or `jit-offline`. |
-| session_id | text | no | Active `pdd run` session ID; expires after 24 hours. |
-| entry_path | text | no | Repo-relative `.prompt.md`, Story path, or `.`. |
-| max_calls | integer | yes | Call cap in `1..1000` (default `400` for `pdd run`; `12/step`, `18..1000`, for `pdd test`). |
+| session_id | text | no | Active interactive Prompt Interpreter session ID; expires after 24 hours. |
+| entry_path | text | no | Repo-relative `.prompt.md`, `user_stories/*.md` Story path, or `.`; resolved from root `pdd.json` `"entry"` on bare `pdd` or `pdd .` when configured. |
+| max_calls | integer | yes | Call cap in `1..1000` (default `400` for direct execution; `12/step`, `18..1000`, for `pdd test`). |
 | jit_bridge_path | text | no | Packaged `runtime-jit/bridge.mjs` or `PDD_JIT_BRIDGE_PATH`; never loads target-repo `runtime-jit/`. |
 | state_path | text | yes | Cache or SQLite inventory path under [CliConfig](#cliconfig) `state_dir`. |
 
@@ -124,6 +124,7 @@ Sent by the terminal caller or npm launcher (`bin/pdd.mjs`) to the parser and di
 | json | bool | yes | True when `--json` requests one JSON object on stdout. |
 | is_tty | bool | yes | True when stdin and stdout are interactive terminals. |
 | config | object | no | Effective [CliConfig](#cliconfig) projection for this run. |
+| project_entry | object | no | Optional resolved root `pdd.json` `"entry"` projection `{ present: bool, valid: bool, entry?: text, error?: text }`; omitted means no declared entry. |
 
 ### CliOutput
 Returned by every CLI subcommand handler to the process exit boundary for [CliInvocation](#cliinvocation); never saved.
@@ -144,7 +145,7 @@ Sent from the command catalog for `pdd --help`, `pdd help prompting`, `pdd help 
 | heading | text | yes | Plain-English topic title. |
 | usage_line | text | yes | Primary invocation syntax. |
 | forms | array | yes | Ordered command forms from [CliCommandSpec](#clicommandspec). |
-| notes | array | yes | Plain-English guidance naming `Run`, `Prompt Interpreter`, `/pdd`, and `/autopilot`. |
+| notes | array | yes | Plain-English guidance naming `Prompt Interpreter`, `pdd <PROMPT.md\|STORY\|.>`, `/pdd`, and `/autopilot`. |
 
 ### InterpreterVersionInfo
 Returned by `pdd -VV [--verbose] [--json]` after one bounded `GET /v1/version` to [RuntimeBinding](#runtimebinding) with `gh` token; never saved.

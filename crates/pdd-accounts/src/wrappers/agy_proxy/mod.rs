@@ -1,5 +1,10 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
+mod stream;
+
+use self::stream::{
+    apply_gateway_gzip_request_headers, classify_gateway_response, LowCreditStreamScanner,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -18,7 +23,6 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::{self, Write};
@@ -56,7 +60,6 @@ const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub(super) const PLACEHOLDER: &str = "pdd-agy-placeholder";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_SCAN_LINE_BYTES: usize = 64 * 1024;
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
 pub(super) type LeaseInvalidator = Arc<dyn Fn() + Send + Sync>;
@@ -618,6 +621,7 @@ impl Router {
         headers.remove(HOST);
         headers.remove(AUTHORIZATION);
         headers.remove("cookie");
+        apply_gateway_gzip_request_headers(&mut headers);
         let request = self
             .upstream
             .request(parts.method, url)
@@ -633,16 +637,15 @@ impl Router {
             return respond(StatusCode::BAD_GATEWAY);
         };
         let status = upstream.status();
-        let lease_invalid_header = response_has_lease_invalid_header(upstream.headers());
-        let should_invalidate = should_invalidate_lease_for_response(status, lease_invalid_header);
+        let response_decision = classify_gateway_response(status, upstream.headers());
         let already_invalidated = Arc::new(AtomicBool::new(false));
-        if should_invalidate {
+        if response_decision.invalidate_lease {
             if let Some(invalidate) = self.invalidate_lease.clone() {
                 already_invalidated.store(true, Ordering::SeqCst);
                 // Commit the local invalidation before the child can act on the response.
                 let _ = tokio::task::spawn_blocking(move || invalidate()).await;
             }
-            if lease_invalid_header {
+            if response_decision.reacquire_lease {
                 self.try_reacquire_lease(&current).await;
             }
         }
@@ -651,7 +654,7 @@ impl Router {
             headers.remove(name);
         }
         let stream_invalidator = self.invalidate_lease.clone();
-        let mut scanner = LowCreditStreamScanner::default();
+        let mut scanner = LowCreditStreamScanner::for_mode(response_decision.stream_scan_mode);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 if let Some(invalidate) = stream_invalidator.as_ref() {
@@ -761,21 +764,6 @@ fn authority_matches_host(target: &Authority, host: &str) -> bool {
         .trim_end_matches('.')
         .eq_ignore_ascii_case(host)
         && target.port_u16().unwrap_or(443) == 443
-}
-
-fn response_has_lease_invalid_header(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-pdd-lease-invalid")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == "1")
-}
-
-fn should_invalidate_lease_for_response(status: StatusCode, lease_invalid_header: bool) -> bool {
-    match status {
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED => true,
-        StatusCode::FORBIDDEN => lease_invalid_header,
-        _ => false,
-    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -934,128 +922,6 @@ fn no_proxy_entry_matches_managed_host(entry: &str) -> bool {
     })
 }
 
-const STRUCTURED_LOW_CREDIT_MARKERS: [&str; 5] = [
-    "your ai credits balance is too low to continue",
-    "ai credits balance is too low",
-    "resource_exhausted",
-    "insufficient_quota",
-    "quota_exhausted",
-];
-
-fn text_matches_low_credit_marker(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    STRUCTURED_LOW_CREDIT_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
-fn error_field_reports_low_credit(err: &Value) -> bool {
-    match err {
-        Value::String(s) => text_matches_low_credit_marker(s),
-        Value::Object(obj) => {
-            for key in ["status", "code", "message", "reason", "error", "type"] {
-                if let Some(val) = obj.get(key) {
-                    match val {
-                        Value::String(s) if text_matches_low_credit_marker(s) => return true,
-                        Value::Object(_) if error_field_reports_low_credit(val) => return true,
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(details) = obj.get("details").and_then(Value::as_array) {
-                for detail in details {
-                    if error_field_reports_low_credit(detail) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Returns true ONLY when `val` is a structured JSON error payload (never assistant
-/// chat prose under `candidates`/`content`/`parts`/`text`) whose `error` member
-/// signals low credits or quota exhaustion.
-fn json_value_reports_low_credit_error(val: &Value) -> bool {
-    match val {
-        Value::Array(items) => items.iter().any(json_value_reports_low_credit_error),
-        Value::Object(obj) => {
-            if let Some(err) = obj.get("error") {
-                if error_field_reports_low_credit(err) {
-                    return true;
-                }
-            }
-            if let Some(resp) = obj.get("response").and_then(Value::as_object) {
-                if let Some(err) = resp.get("error") {
-                    if error_field_reports_low_credit(err) {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn json_line_reports_low_credit(line: &str) -> bool {
-    let trimmed = line.trim();
-    let payload = trimmed
-        .strip_prefix("data:")
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    if !(payload.starts_with('{') || payload.starts_with('[')) {
-        return false;
-    }
-    serde_json::from_str::<Value>(payload)
-        .ok()
-        .is_some_and(|val| json_value_reports_low_credit_error(&val))
-}
-
-#[derive(Default)]
-struct LowCreditStreamScanner {
-    line_buf: Vec<u8>,
-    overflowed: bool,
-}
-
-impl LowCreditStreamScanner {
-    fn push_chunk(&mut self, chunk: &[u8]) -> bool {
-        for &byte in chunk {
-            if byte == b'\n' {
-                let matched = !self.overflowed
-                    && std::str::from_utf8(&self.line_buf)
-                        .ok()
-                        .is_some_and(json_line_reports_low_credit);
-                self.line_buf.clear();
-                self.overflowed = false;
-                if matched {
-                    return true;
-                }
-            } else if !self.overflowed {
-                if self.line_buf.len() < MAX_SCAN_LINE_BYTES {
-                    self.line_buf.push(byte);
-                } else {
-                    self.overflowed = true;
-                    self.line_buf.clear();
-                }
-            }
-        }
-        // Also inspect complete non-newline-terminated JSON error bodies (e.g. unary JSON errors).
-        if !self.overflowed
-            && !self.line_buf.is_empty()
-            && std::str::from_utf8(&self.line_buf)
-                .ok()
-                .is_some_and(json_line_reports_low_credit)
-        {
-            self.line_buf.clear();
-            return true;
-        }
-        false
-    }
-}
-
 fn filtered_headers(source: &HeaderMap) -> HeaderMap {
     let mut headers = source.clone();
     for value in source.get_all(CONNECTION) {
@@ -1112,22 +978,27 @@ mod tests {
 
     #[test]
     fn lease_invalidation_only_triggers_on_403_when_header_is_present() {
-        assert!(should_invalidate_lease_for_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            false
-        ));
-        assert!(should_invalidate_lease_for_response(
-            StatusCode::UNAUTHORIZED,
-            false
-        ));
-        assert!(!should_invalidate_lease_for_response(
-            StatusCode::FORBIDDEN,
-            false
-        ));
-        assert!(should_invalidate_lease_for_response(
-            StatusCode::FORBIDDEN,
-            true
-        ));
+        assert!(
+            stream::classify_gateway_response_headers(
+                StatusCode::TOO_MANY_REQUESTS,
+                false,
+                false,
+                None
+            )
+            .invalidate_lease
+        );
+        assert!(
+            stream::classify_gateway_response_headers(StatusCode::UNAUTHORIZED, false, false, None)
+                .invalidate_lease
+        );
+        assert!(
+            !stream::classify_gateway_response_headers(StatusCode::FORBIDDEN, false, false, None)
+                .invalidate_lease
+        );
+        assert!(
+            stream::classify_gateway_response_headers(StatusCode::FORBIDDEN, true, false, None)
+                .invalidate_lease
+        );
     }
 
     #[test]

@@ -1,5 +1,8 @@
 // Prompt: prompts/cli/scenario-hygiene.prompt.md
 
+pub use crate::rules::negative_probes::{
+    check_negative_probe_retention, DROPPED_NEGATIVE_PROBES_CODE,
+};
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
@@ -531,6 +534,26 @@ pub(crate) fn collect_planned_scenario_findings(
         push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_simulation_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_compiled_html_selector_findings(&doc, path, &mut findings);
+        if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+            if steps.len() > 15 {
+                findings.push(
+                    RawFinding::with_fix(
+                        path,
+                        1,
+                        12,
+                        "scenario-oversized",
+                        "scenario",
+                        "warn",
+                        format!(
+                            "Scenario {path} has {} steps (advisory limit: 15).",
+                            steps.len()
+                        ),
+                        "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
+        }
     }
     findings
 }

@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/runtime-seam.prompt.md
 
 //! Derive and safely write a strict `pdd.arch-graph.v1` snapshot (`.pdd/arch-graph.json`) for
-//! hosted `pdd test` (`check`) and `pdd run` (`try`) sessions so `@promptdriven/runtime-client`
+//! hosted `pdd test` (`check`) and `pdd <PROMPT.md|STORY|.>` (`try`) sessions so `@promptdriven/runtime-client`
 //! can attach `arch_graph` for the Debugger Architecture View.
 
 use super::{CheckOptions, TryOptions};

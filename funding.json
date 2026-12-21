@@ -1,0 +1,50 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.0.0.json",
+  "version": "v1.0.0",
+  "entity": {
+    "type": "organisation",
+    "role": "maintainer",
+    "name": "Prompt Driven, Inc.",
+    "email": "glt@promptdriven.ai",
+    "description": "Prompt Driven, Inc. is a U.S. Delaware C corporation that stewards the MIT-licensed Prompt Driven Development CLI.",
+    "webpageUrl": {
+      "url": "https://github.com/promptdriven/pdd"
+    }
+  },
+  "projects": [
+    {
+      "guid": "promptdriven-pdd",
+      "name": "Prompt Driven Development (PDD) CLI",
+      "description": "PDD is a Rust-based CLI for specification-first software development. It uses executable behavioral specifications and story tests to check generated code against intended behavior. Releases are distributed through GitHub, PyPI (pdd-cli), and npm (@promptdriven/pdd).",
+      "webpageUrl": {
+        "url": "https://github.com/promptdriven/pdd"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/promptdriven/pdd"
+      },
+      "licenses": ["spdx:MIT"],
+      "tags": ["developer-tools", "cli", "rust", "testing", "security"]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "corporate-wire",
+        "type": "bank",
+        "description": "Contact the entity to arrange payment to Prompt Driven, Inc. through a private, verified channel."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "pdd-maintenance-12-months",
+        "status": "active",
+        "name": "PDD public CLI routine maintenance and compatibility",
+        "description": "One grant supports twelve months of routine public CLI maintenance (excluding separate security-hardening or supply-chain engineering grants): USD 12,500 for routine dependency upgrades and cross-platform packaging upkeep, USD 7,500 for regression test upkeep across OS/Python/Node versions, and USD 5,000 for user issue triage, documentation upkeep, and release notes.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": ["corporate-wire"]
+      }
+    ]
+  }
+}

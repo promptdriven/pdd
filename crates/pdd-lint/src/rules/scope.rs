@@ -397,6 +397,7 @@ pub struct LintScopeRequest<'a> {
 pub struct LintScope {
     full_repo: bool,
     mode: String,
+    diff_base_sha: Option<String>,
     effective_files: Vec<String>,
     allowed_files: Vec<String>,
     scoped_files: Vec<String>,
@@ -420,6 +421,10 @@ impl LintScope {
 
     pub fn mode(&self) -> &str {
         &self.mode
+    }
+
+    pub fn diff_base_sha(&self) -> Option<&str> {
+        self.diff_base_sha.as_deref()
     }
 
     pub fn effective_files(&self) -> &[String] {
@@ -578,6 +583,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         return LintScope {
             full_repo: true,
             mode: "full".to_string(),
+            diff_base_sha: req.diff_base_sha.map(String::from),
             effective_files: allowed_files.clone(),
             allowed_files,
             scoped_files,
@@ -614,6 +620,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             return LintScope {
                 full_repo: false,
                 mode: "targets".to_string(),
+                diff_base_sha: req.diff_base_sha.map(String::from),
                 effective_files: allowed_files.clone(),
                 allowed_files,
                 scoped_files,
@@ -1053,6 +1060,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         } else {
             "diff".to_string()
         },
+        diff_base_sha: req.diff_base_sha.map(String::from),
         effective_files: allowed_files.clone(),
         allowed_files,
         scoped_files,

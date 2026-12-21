@@ -1,0 +1,241 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-stream.prompt.md",
+  "steps": [
+    {
+      "id": "gateway-omitted-accept-encoding",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": true
+      },
+      "checks": {
+        "gateway-advertises-gzip-opt-in": [
+          ["result", "/accept_encoding", "=", "gzip"],
+          ["result", "/advertise_gzip_response", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "gateway-append-gzip-to-deflate-br",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": true,
+        "accept_encoding": "deflate, br"
+      },
+      "checks": {
+        "gateway-advertises-gzip-opt-in": [
+          ["result", "/accept_encoding", "=", "deflate, br, gzip"],
+          ["result", "/advertise_gzip_response", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "gateway-preserve-existing-gzip",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": true,
+        "accept_encoding": "gzip, deflate"
+      },
+      "checks": {
+        "gateway-advertises-gzip-opt-in": [
+          ["result", "/accept_encoding", "=", "gzip, deflate"],
+          ["result", "/advertise_gzip_response", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "gateway-respect-explicit-identity",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": true,
+        "accept_encoding": "identity"
+      },
+      "checks": {
+        "explicit-identity-and-passthrough-respected": [
+          ["result", "/accept_encoding", "=", "identity"],
+          ["result", "/advertise_gzip_response", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "gateway-respect-gzip-q0",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": true,
+        "accept_encoding": "gzip;q=0, br"
+      },
+      "checks": {
+        "explicit-identity-and-passthrough-respected": [
+          ["result", "/accept_encoding", "=", "gzip;q=0, br"],
+          ["result", "/advertise_gzip_response", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "direct-passthrough-untouched",
+      "op": "prepare_gateway_gzip_headers",
+      "input": {
+        "is_gateway_route": false,
+        "accept_encoding": "deflate"
+      },
+      "checks": {
+        "explicit-identity-and-passthrough-respected": [
+          ["result", "/accept_encoding", "=", "deflate"],
+          ["result", "/advertise_gzip_response", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "classify-terminal-lease-invalid-no-retry",
+      "op": "classify_gateway_response_headers",
+      "input": {
+        "status": 403,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "content_encoding": "gzip"
+      },
+      "checks": {
+        "no-retry-blocks-terminal-reacquire-storm": [
+          ["result", "/invalidate_lease", "=", true],
+          ["result", "/reacquire_lease", "=", false]
+        ],
+        "content-encoding-selects-scan-mode": [
+          ["result", "/stream_scan_mode", "=", "gzip"]
+        ]
+      }
+    },
+    {
+      "id": "classify-rotatable-lease-invalid",
+      "op": "classify_gateway_response_headers",
+      "input": {
+        "status": 403,
+        "lease_invalid_header": true,
+        "no_retry_header": false,
+        "content_encoding": "x-gzip"
+      },
+      "checks": {
+        "no-retry-blocks-terminal-reacquire-storm": [
+          ["result", "/invalidate_lease", "=", true],
+          ["result", "/reacquire_lease", "=", true]
+        ],
+        "content-encoding-selects-scan-mode": [
+          ["result", "/stream_scan_mode", "=", "gzip"]
+        ]
+      }
+    },
+    {
+      "id": "classify-policy-denial-no-retry",
+      "op": "classify_gateway_response_headers",
+      "input": {
+        "status": 403,
+        "lease_invalid_header": false,
+        "no_retry_header": true
+      },
+      "checks": {
+        "no-retry-blocks-terminal-reacquire-storm": [
+          ["result", "/invalidate_lease", "=", false],
+          ["result", "/reacquire_lease", "=", false]
+        ],
+        "content-encoding-selects-scan-mode": [
+          ["result", "/stream_scan_mode", "=", "plain"]
+        ]
+      }
+    },
+    {
+      "id": "classify-chained-encoding-passthrough-only",
+      "op": "classify_gateway_response_headers",
+      "input": {
+        "status": 200,
+        "lease_invalid_header": false,
+        "no_retry_header": false,
+        "content_encoding": "gzip, br"
+      },
+      "checks": {
+        "content-encoding-selects-scan-mode": [
+          ["result", "/invalidate_lease", "=", false],
+          ["result", "/reacquire_lease", "=", false],
+          ["result", "/stream_scan_mode", "=", "passthrough-only"]
+        ]
+      }
+    },
+    {
+      "id": "scan-gzip-low-credit-match",
+      "op": "evaluate_stream_scan_event",
+      "input": {
+        "scan_mode": "gzip",
+        "decoded_bytes_so_far": 1024,
+        "incoming_decoded_bytes": 128,
+        "max_decoded_bytes": 4194304,
+        "decode_error": false,
+        "structured_low_credit_match": true
+      },
+      "checks": {
+        "gzip-stream-detects-low-credit-without-buffering": [
+          ["result", "/invalidate_lease", "=", true],
+          ["result", "/disable_scanner", "=", true],
+          ["result", "/pass_through_raw_bytes", "=", true],
+          ["result", "/stop_reason", "=", "low-credit-detected"]
+        ]
+      }
+    },
+    {
+      "id": "scan-gzip-normal-chunk-continues",
+      "op": "evaluate_stream_scan_event",
+      "input": {
+        "scan_mode": "gzip",
+        "decoded_bytes_so_far": 1024,
+        "incoming_decoded_bytes": 512,
+        "max_decoded_bytes": 4194304,
+        "decode_error": false,
+        "structured_low_credit_match": false
+      },
+      "checks": {
+        "gzip-stream-detects-low-credit-without-buffering": [
+          ["result", "/invalidate_lease", "=", false],
+          ["result", "/disable_scanner", "=", false],
+          ["result", "/pass_through_raw_bytes", "=", true],
+          ["result", "/stop_reason", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "scan-gzip-bomb-cap-exceeded",
+      "op": "evaluate_stream_scan_event",
+      "input": {
+        "scan_mode": "gzip",
+        "decoded_bytes_so_far": 4190000,
+        "incoming_decoded_bytes": 65536,
+        "max_decoded_bytes": 4194304,
+        "decode_error": false,
+        "structured_low_credit_match": false
+      },
+      "checks": {
+        "gzip-bomb-and-corrupt-stream-fail-safe": [
+          ["result", "/invalidate_lease", "=", false],
+          ["result", "/disable_scanner", "=", true],
+          ["result", "/pass_through_raw_bytes", "=", true],
+          ["result", "/stop_reason", "=", "decode-cap-exceeded"]
+        ]
+      }
+    },
+    {
+      "id": "scan-gzip-corrupt-stream",
+      "op": "evaluate_stream_scan_event",
+      "input": {
+        "scan_mode": "gzip",
+        "decoded_bytes_so_far": 0,
+        "incoming_decoded_bytes": 0,
+        "max_decoded_bytes": 4194304,
+        "decode_error": true,
+        "structured_low_credit_match": false
+      },
+      "checks": {
+        "gzip-bomb-and-corrupt-stream-fail-safe": [
+          ["result", "/invalidate_lease", "=", false],
+          ["result", "/disable_scanner", "=", true],
+          ["result", "/pass_through_raw_bytes", "=", true],
+          ["result", "/stop_reason", "=", "decode-error"]
+        ]
+      }
+    }
+  ]
+}
