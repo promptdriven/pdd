@@ -17,8 +17,8 @@ use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::project_ignore::{IgnoreUpgrade, CUSTOM_PROJECT_IGNORE_WARNING};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_runtime::manager::{
-    refresh_managed_runtime_client, resolve_runtime_client, RefreshOutcome, ResolveOptions,
-    RUNTIME_CLIENT_NO_INSTALL_ENV,
+    refresh_managed_runtime_client, resolve_runtime_client, update_managed_runtime_client,
+    RefreshOutcome, ResolveOptions, RUNTIME_CLIENT_NO_INSTALL_ENV,
 };
 use pdd_runtime::{run_jobs, run_mcp};
 use pdd_setup::doctor::{run_doctor, DoctorOptions};
@@ -840,17 +840,22 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let json = has_flag(&plan.options, "--json");
-    if json || has_flag(&plan.options, "--check") || has_flag(&plan.options, "--dry-run") {
+    if json || has_flag(&plan.options, "--dry-run") {
         preview_cli_update(&up_opts, json, &mut stdout, &mut stderr)
     } else {
         let code = run_cli_update(&up_opts, &mut stdout, &mut stderr).exit_code;
         if opts
             .env
-            .get("PDD_RUNTIME_CLIENT_NO_INSTALL")
+            .get(RUNTIME_CLIENT_NO_INSTALL_ENV)
             .map(String::as_str)
             != Some("1")
         {
-            match refresh_managed_runtime_client(opts.env, opts.package_root, effective_bin, None) {
+            match update_managed_runtime_client(
+                opts.env,
+                opts.cwd,
+                opts.package_root,
+                effective_bin,
+            ) {
                 RefreshOutcome::Updated { version, .. } => {
                     let _ = writeln!(
                         stdout,

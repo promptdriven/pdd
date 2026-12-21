@@ -2,12 +2,13 @@
 
 use super::{check_cli_update, CliUpdateOptions};
 use pdd_runtime::manager::{
-    is_higher_semver, preview_registry_release, resolve_runtime_client, ResolveOptions,
+    is_higher_semver, resolve_runtime_client, resolve_update_release, ResolveOptions,
     RuntimeClientSource, RUNTIME_CLIENT_NO_INSTALL_ENV, RUNTIME_CLIENT_PACKAGE_NAME,
     RUNTIME_CLIENT_PATH_ENV,
 };
 use serde::Serialize;
 use std::io::{self, Write};
+use std::path::Path;
 
 #[derive(Debug, Serialize)]
 struct RuntimeClientPreview {
@@ -30,7 +31,8 @@ fn preview_runtime_client_update(
         .env
         .get(RUNTIME_CLIENT_PATH_ENV)
         .map(|path| path.trim())
-        .filter(|path| !path.is_empty());
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
     let active_source = match (override_path, active.as_ref().map(|client| client.source)) {
         (Some(_), _) | (_, Some(RuntimeClientSource::Env)) => "override",
         (_, Some(RuntimeClientSource::Managed)) => "managed",
@@ -47,7 +49,10 @@ fn preview_runtime_client_update(
             "override",
             None,
             None,
-            format!("{identity} is pinned by {RUNTIME_CLIENT_PATH_ENV} ({path:?}). Managed updates are skipped."),
+            format!(
+                "{identity} is pinned by {RUNTIME_CLIENT_PATH_ENV} ({}). The override stays in effect after `pdd update`.",
+                path.display()
+            ),
         )
     } else if opts
         .env
@@ -126,10 +131,7 @@ pub fn preview_cli_update(
             current_exe: opts.current_bin,
             allow_first_run_install: false,
         },
-        || {
-            let scratch = tempfile::tempdir().map_err(|_| "could not isolate the npm probe")?;
-            preview_registry_release(opts.env, opts.cwd, scratch.path())
-        },
+        || resolve_update_release(opts.env, opts.cwd),
     );
     if json {
         let _ = writeln!(

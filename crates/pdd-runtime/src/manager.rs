@@ -171,6 +171,19 @@ pub fn is_within_semver_ceiling(version: &str) -> bool {
     parse_semver(version).is_some_and(|v| v.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE)
 }
 
+fn valid_hint_version(version: &str) -> bool {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+            r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)",
+            r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?",
+            r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        ))
+        .unwrap()
+    });
+    VERSION.is_match(version)
+}
+
 pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Option<&str>) -> String {
     if let Some(explicit) = spec_override.map(str::trim).filter(|s| !s.is_empty()) {
         return explicit.to_string();
@@ -182,7 +195,8 @@ pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Optio
         .filter(|s| !s.is_empty())
     {
         if let Some(parsed) = parse_semver(hint) {
-            if parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE
+            if valid_hint_version(&parsed.raw)
+                && parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE
                 && compare_semver(&parsed.raw, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
             {
                 return format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{}", parsed.raw);
@@ -190,6 +204,14 @@ pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Optio
         }
     }
     RUNTIME_CLIENT_LATEST_SPEC.to_string()
+}
+
+fn exact_refresh_version(spec: &str) -> Option<&str> {
+    let version = spec
+        .strip_prefix(RUNTIME_CLIENT_PACKAGE_NAME)?
+        .strip_prefix('@')?;
+    parse_semver(version)?;
+    Some(version)
 }
 
 pub fn is_higher_semver(candidate: &str, active: &str) -> bool {
@@ -605,6 +627,27 @@ pub fn refresh_managed_runtime_client(
     install_client(env, package_root, current_exe, spec_override, None)
 }
 
+/// Refresh an explicit update using the same exact release selected by its preview.
+pub fn update_managed_runtime_client(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> RefreshOutcome {
+    match resolve_update_release(env, cwd)
+        .and_then(|release| release.ok_or("no compatible release found"))
+    {
+        Ok(version) => {
+            let spec = format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{version}");
+            refresh_managed_runtime_client(env, package_root, current_exe, Some(&spec))
+        }
+        Err(reason) => RefreshOutcome::Failed {
+            reason: reason.to_owned(),
+            active: current_active(env, package_root, current_exe),
+        },
+    }
+}
+
 fn install_client(
     env: &BTreeMap<String, String>,
     package_root: Option<&Path>,
@@ -767,7 +810,7 @@ fn install_client(
         };
     }
 
-    if background_target.is_some_and(|target| version != target) {
+    if exact_refresh_version(&spec).is_some_and(|target| version != target) {
         let _ = fs::remove_dir_all(&staging);
         return RefreshOutcome::Failed {
             reason: "Downloaded client differs from the requested release.".into(),
@@ -949,10 +992,16 @@ fn newest_release(output: &str, installed: &str) -> Option<String> {
         .max_by(|a, b| compare_semver(a, b))
 }
 
-fn npm_versions_command(npm: &Path, env: &BTreeMap<String, String>, cwd: &Path) -> Command {
+fn npm_view_command(
+    npm: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    spec: &str,
+    field: &str,
+) -> Command {
     let mut probe = Command::new(npm);
     probe
-        .args(["view", RUNTIME_CLIENT_PACKAGE_NAME, "versions", "--json"])
+        .args(["view", spec, field, "--json"])
         .current_dir(cwd)
         .env_clear()
         .envs(env);
@@ -961,15 +1010,25 @@ fn npm_versions_command(npm: &Path, env: &BTreeMap<String, String>, cwd: &Path) 
     probe
 }
 
-/// Look up the highest compatible stable version for an explicit preview.
+/// Resolve the release for an explicit update, using the version hint when set.
 /// A disposable prefix matches managed staging and keeps npm diagnostics outside user state.
-pub fn preview_registry_release(
+pub fn resolve_update_release(
     env: &BTreeMap<String, String>,
     cwd: &Path,
-    scratch_dir: &Path,
 ) -> Result<Option<String>, &'static str> {
     let npm = find_npm(env).ok_or("npm is unavailable")?;
-    let mut probe = npm_versions_command(&npm, env, cwd);
+    let scratch = tempfile::tempdir().map_err(|_| "could not isolate the npm probe")?;
+    let scratch_dir = scratch.path();
+    let spec = resolve_refresh_spec(env, None);
+    let requested = exact_refresh_version(&spec);
+    // A range query reports E404 when no version matches. Keep an empty
+    // compatible list distinguishable from a failed registry lookup.
+    let (view_spec, field) = if requested.is_some() {
+        (spec.as_str(), "version")
+    } else {
+        (RUNTIME_CLIENT_PACKAGE_NAME, "versions")
+    };
+    let mut probe = npm_view_command(&npm, env, cwd, view_spec, field);
     probe
         .arg("--prefix")
         .arg(scratch_dir)
@@ -988,6 +1047,13 @@ pub fn preview_registry_release(
         return Err("npm registry lookup failed");
     }
     let versions = registry_versions(result.stdout()).ok_or("invalid npm registry response")?;
+    if let Some(requested) = requested {
+        return versions
+            .into_iter()
+            .find(|version| version == requested)
+            .map(Some)
+            .ok_or("npm registry did not return the requested version");
+    }
     Ok(versions
         .into_iter()
         .filter(|v| !v.contains('+') && compatible_release(v))
@@ -1007,7 +1073,7 @@ pub fn run_npm_check(env: &BTreeMap<String, String>, root: Option<&Path>, exe: O
     ) else {
         return;
     };
-    let probe = npm_versions_command(&npm, env, &base);
+    let probe = npm_view_command(&npm, env, &base, RUNTIME_CLIENT_PACKAGE_NAME, "versions");
     let result = run_prepared_command(probe, None, 30_000);
     if !result.ok() {
         return;

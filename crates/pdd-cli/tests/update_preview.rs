@@ -29,7 +29,10 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_pdd"), root.path().join("pdd")).unwrap();
+        let binary = root.path().join("pdd");
+        if fs::hard_link(env!("CARGO_BIN_EXE_pdd"), &binary).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_pdd"), &binary).unwrap();
+        }
         fs::write(root.path().join("package.json"), r#"{"version":"0.2.6"}"#).unwrap();
         executable(
             &root.path().join("gh"),
@@ -56,7 +59,8 @@ printf '%s\n' "$REGISTRY_VERSIONS"
 
     fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let root = self.path();
-        Command::new(root.join("pdd"))
+        let mut command = Command::new(root.join("pdd"));
+        command
             .args(args)
             .current_dir(root)
             .env_clear()
@@ -67,9 +71,18 @@ printf '%s\n' "$REGISTRY_VERSIONS"
                 "REGISTRY_VERSIONS",
                 r#"["2.5.0","2.6.0","2.7.0-beta.1","3.0.0"]"#,
             )
-            .envs(extra_env.iter().copied())
-            .output()
-            .unwrap()
+            .envs(extra_env.iter().copied());
+        // A sibling test can briefly inherit the writable handle from a fallback copy.
+        let mut retries = 0;
+        loop {
+            match command.output() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 4 => {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                result => return result.unwrap(),
+            }
+        }
     }
 }
 
@@ -149,6 +162,72 @@ fn current_cli_reports_a_newer_managed_client_despite_the_daily_cooldown() {
 }
 
 #[test]
+fn preview_and_apply_select_the_same_release_with_or_without_a_hint() {
+    for (hint, expected) in [("", "2.8.0"), ("2.6.0", "2.6.0"), ("2.06.0", "2.8.0")] {
+        let fixture = Fixture::new();
+        let current = fixture.path().join(".pdd/runtime-client/current");
+        write_client(&current, "2.5.0");
+        executable(
+            &fixture.path().join("npm"),
+            r#"#!/bin/sh
+case "$1 $2 $3" in
+  'view @promptdriven/runtime-client versions')
+    printf '%s\n' '["2.5.0","2.6.0","2.8.0"]'
+    ;;
+  'view @promptdriven/runtime-client@2.6.0 version')
+    printf '%s\n' '"2.6.0"'
+    ;;
+  'install --no-audit --no-fund')
+    case "$7" in
+      '@promptdriven/runtime-client@>=2.2.0 <3.0.0') version=2.6.0 ;; # npm favors the compatible latest tag
+      '@promptdriven/runtime-client@2.6.0') version=2.6.0 ;;
+      '@promptdriven/runtime-client@2.8.0') version=2.8.0 ;;
+      *) exit 91 ;;
+    esac
+    version="${STAGED_VERSION:-$version}"
+    dest="$6/node_modules/@promptdriven/runtime-client"
+    /bin/mkdir -p "$dest/src/runtime" || exit 92
+    : > "$dest/src/index.mjs"
+    : > "$dest/src/runtime/index.mjs"
+    printf '{"name":"@promptdriven/runtime-client","version":"%s"}\n' "$version" > "$dest/package.json"
+    ;;
+  *) exit 93 ;;
+esac
+"#,
+        );
+        let env = [("PDD_RUNTIME_CLIENT_HINT_VERSION", hint)];
+        let preview = fixture.run(&["update", "--dry-run", "--json"], &env);
+        assert!(preview.status.success(), "{preview:?}");
+        let payload: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        let runtime = &payload["runtime_client"];
+        assert_eq!(runtime["status"], "update_available");
+        assert_eq!(runtime["latest_compatible"], expected, "hint {hint:?}");
+
+        let applied = fixture.run(&["update"], &env);
+        assert!(applied.status.success(), "{applied:?}");
+        assert!(
+            String::from_utf8_lossy(&applied.stdout).contains(&format!(
+                "Runtime client: @promptdriven/runtime-client@{expected} (managed)"
+            )),
+            "preview selected {expected}, but apply returned {applied:?}"
+        );
+        let installed = current.join("node_modules/@promptdriven/runtime-client/package.json");
+        let installed_manifest = fs::read(&installed).unwrap();
+        let manifest: Value = serde_json::from_slice(&installed_manifest).unwrap();
+        assert_eq!(manifest["version"], runtime["latest_compatible"]);
+
+        let mismatched = fixture.run(&["update"], &[env[0], ("STAGED_VERSION", "2.7.0")]);
+        assert!(mismatched.status.success(), "{mismatched:?}");
+        assert!(
+            String::from_utf8_lossy(&mismatched.stderr)
+                .contains("Downloaded client differs from the requested release."),
+            "{mismatched:?}"
+        );
+        assert_eq!(fs::read(&installed).unwrap(), installed_manifest);
+    }
+}
+
+#[test]
 fn previews_current_missing_and_unavailable_clients_in_both_formats() {
     let fixture = Fixture::new();
     let client = fixture.path().join(".pdd/runtime-client/current");
@@ -169,6 +248,13 @@ fn previews_current_missing_and_unavailable_clients_in_both_formats() {
             "up_to_date",
             Some("2.6.0"),
             "@promptdriven/runtime-client@2.6.0 (managed) is up to date",
+        ),
+        (
+            Some("2.9.0"),
+            vec![("REGISTRY_VERSIONS", r#"["3.0.0"]"#)],
+            "up_to_date",
+            None,
+            "@promptdriven/runtime-client@2.9.0 (managed) is up to date",
         ),
         (
             Some("2.9.0"),
@@ -195,7 +281,7 @@ fn previews_current_missing_and_unavailable_clients_in_both_formats() {
         if let Some(version) = installed {
             write_client(&client, version);
         }
-        let out = fixture.run(&["update", "--check"], &env);
+        let out = fixture.run(&["update", "--dry-run"], &env);
         assert!(
             out.status.success(),
             "{}",
@@ -258,14 +344,14 @@ fn override_and_install_opt_out_stop_the_registry_probe() {
             "override",
             Some("2.4.0"),
             "override",
-            "PDD_RUNTIME_CLIENT_PATH",
+            "PDD_RUNTIME_CLIENT_PATH (override). The override stays in effect after `pdd update`.",
         ),
         (
-            vec![("PDD_RUNTIME_CLIENT_PATH", "missing-override")],
+            vec![("PDD_RUNTIME_CLIENT_PATH", r"C:\dev\missing-override")],
             "override",
             None,
             "override",
-            "missing-override",
+            r"PDD_RUNTIME_CLIENT_PATH (C:\dev\missing-override)",
         ),
     ] {
         let out = fixture.run(&["update", "--json"], &env);

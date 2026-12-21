@@ -56,7 +56,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 
 `pdd update` uses npm for npm and Volta installations. For user-owned Python tool installations, it runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` and then runs `pdd setup --update` from that installation. If the package manager is unavailable or the upgrade fails, PDD prints the command to run manually. For plain pip installations, run `pip install -U pdd-cli`.
 
-`pdd update --dry-run` previews the CLI release or Python upgrade command and checks separately for a compatible managed `@promptdriven/runtime-client` release. `pdd update --json` runs the same read-only preview with separate `cli` and `runtime_client` fields.
+`pdd update --dry-run` previews the CLI release or Python upgrade command and checks separately for a compatible managed `@promptdriven/runtime-client` release. The preview reports the same managed release that `pdd update` selects. `pdd update --json` runs the same read-only preview with separate `cli` and `runtime_client` fields.
 
 While a newer npm release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. To run the latest `main`, build it with Rust: `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`.
 

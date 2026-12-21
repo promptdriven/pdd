@@ -867,7 +867,7 @@ fn write_skill_sync_report(
     }
 }
 
-/// Read-only release check (`pdd update --check`) that works cleanly for both native Rust
+/// Read-only CLI release check (`pdd update --dry-run`) for both native Rust
 /// binaries and global npm/Volta installs without ever modifying the installation or suggesting
 /// `npm install -g` for a native binary.
 pub fn check_cli_update<WOut: Write, WErr: Write>(

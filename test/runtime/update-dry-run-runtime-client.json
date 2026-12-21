@@ -46,6 +46,26 @@
       }
     },
     {
+      "id": "hint-selects-exact-update",
+      "op": "preview_runtime_client_update",
+      "input": {
+        "active_version": "2.5.0",
+        "active_source": "managed",
+        "registry_versions": ["2.5.0", "2.6.0", "2.7.0-beta.1", "2.8.0", "3.0.0"],
+        "registry_available": true,
+        "hint_version": "2.6.0"
+      },
+      "checks": {
+        "managed-update-available": [
+          ["result", "/status", "=", "update_available"],
+          ["result", "/latest_compatible", "=", "2.6.0"],
+          ["result", "/apply_command", "=", "pdd update"],
+          ["result", "/writes_marker", "=", false],
+          ["result", "/writes_files", "=", false]
+        ]
+      }
+    },
+    {
       "id": "already-up-to-date",
       "op": "preview_runtime_client_update",
       "input": {
@@ -85,7 +105,9 @@
           ["result", "/apply_command", "=", null],
           ["result", "/writes_marker", "=", false],
           ["result", "/writes_files", "=", false],
-          ["result", "/line", "contains", "PDD_RUNTIME_CLIENT_PATH"]
+          ["result", "/line", "contains", "PDD_RUNTIME_CLIENT_PATH"],
+          ["result", "/line", "contains", "/opt/dev/runtime-client"],
+          ["result", "/line", "contains", "The override stays in effect"]
         ]
       }
     },
