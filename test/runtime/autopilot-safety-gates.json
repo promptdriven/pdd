@@ -317,19 +317,28 @@
           "db/migrations/001.sql",
           "infra/network.tf",
           "infra/aws/prod/network.yml",
-          ".github/workflows/release.yml"
+          ".github/workflows/release.yml",
+          "workflow.md",
+          ".GitHub/Workflows/ci.yml",
+          "docs/workflows.md"
         ]
       },
       "checks": {
         "ship-auto-requires-all-gates": [
           ["result", "/ok", "=", false],
-          ["result", "/violations", "count", 6],
+          ["result", "/violations", "count", 8],
           ["result", "/violations/0/code", "=", "protected_path_modified"],
           ["result", "/violations/1/code", "=", "protected_path_modified"],
           ["result", "/violations/2/code", "=", "protected_path_modified"],
           ["result", "/violations/3/code", "=", "protected_path_modified"],
           ["result", "/violations/4/code", "=", "protected_path_modified"],
           ["result", "/violations/5/code", "=", "protected_path_modified"]
+        ],
+        "policy-clean-and-drift": [
+          ["result", "/violations/6/code", "=", "protected_path_modified"],
+          ["result", "/violations/6/path", "=", "workflow.md"],
+          ["result", "/violations/7/code", "=", "protected_path_modified"],
+          ["result", "/violations/7/path", "=", ".GitHub/Workflows/ci.yml"]
         ]
       }
     },
@@ -350,7 +359,7 @@
           ["result", "/ok", "=", false],
           ["result", "/decision", "=", "blocked"],
           ["result", "/code", "=", "gate_failed"],
-          ["result", "/violations", "count", 6]
+          ["result", "/violations", "count", 8]
         ]
       }
     }

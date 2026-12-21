@@ -66,7 +66,7 @@ Run `pdd init` to set up repository instructions explicitly, including in script
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
-`pdd install herdr [--yes] [--dry-run] [--json]` installs the optional Herdr cockpit by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
+`pdd install herdr [--yes] [--dry-run] [--json]` installs Herdr Mission-Control by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
@@ -155,12 +155,12 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, using native subagents by default or an optional isolated Herdr cockpit (`pdd install herdr`). Read the [Autopilot guide](AUTOPILOT.md) first.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`. Use `--no-herdr` or `runner: subagents` to select native subagents. Read the [Autopilot guide](AUTOPILOT.md) first.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, pdd setup, optional Herdr cockpit (pdd install herdr), and pdd metrics pointers. |
+| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, setup, and metrics pointers. Autopilot auto-upgrades to Herdr Mission-Control when herdr is installed on PATH. |
 | `pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]` | Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and product_plan_max_tokens budget, and block protected paths across the diff, including deletions and both sides of renames. |
 | `pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]` | Verify a pdd.autopilot.receipt.v1 JSON proof receipt against --head-sha (default git rev-parse HEAD): repro-before, real-surface live-after commands, and a cross-family independent blind SHIP verdict with 0 P0 and 0 P1 findings. |
 | `pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--json]` | Run check-policy, verify-receipt, CI status, and base-branch mode together: refuses auto-merge with observe_mode_inbox_only and prints a [SHIP] Founder Inbox card in mode: observe, and exits 0 in mode: auto only when policy, exact-SHA receipt, and --ci-green all pass. |

@@ -11,6 +11,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 fn git_value(root: &Path, args: &[&str]) -> Option<String> {
     let out = git_exec(root, args);
@@ -146,6 +148,8 @@ fn reclaim_retired(root: &Path, cwd: &Path, supplied: &[Retirement]) -> Vec<Stri
 
 #[cfg(unix)]
 fn available_bytes(directory: &Path) -> Option<u64> {
+    static DF_COLUMNS: OnceLock<regex::Regex> = OnceLock::new();
+
     let output = Command::new("df")
         .args(["-Pk"])
         .arg(directory)
@@ -156,9 +160,10 @@ fn available_bytes(directory: &Path) -> Option<u64> {
         return None;
     }
     // Match the block counts and capacity before the mount point. Both names can contain spaces.
-    let columns =
+    let columns = DF_COLUMNS.get_or_init(|| {
         regex::Regex::new(r"^.+?[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+([0-9]+)[ \t]+[0-9]+%[ \t]+/")
-            .expect("POSIX df columns expression");
+            .expect("POSIX df columns expression")
+    });
     let stdout = String::from_utf8_lossy(&output.stdout);
     columns
         .captures(stdout.lines().nth(1)?)?

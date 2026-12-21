@@ -30,13 +30,13 @@ Autopilot defaults to native subagents and automatically selects Herdr Mission-C
 | **Native subagents / `exec`** | Native subagents run when Herdr is absent or opted out with `--no-herdr` or `runner: subagents`. Select `runner: exec` for headless execution. Workers write JSON exit records | Fast, reliable unattended runs with zero TUI polling |
 | **Herdr Mission-Control** | Selected when installed and no headless runner is requested. Also requested by `--cockpit` or `runner: herdr`. Runs inside `--session pdd-autopilot-<repo>` with `--no-focus` | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
 
-Install the optional Herdr cockpit in one command:
+Install Herdr Mission-Control with `pdd install herdr`. Autopilot selects it automatically when `herdr` is on `PATH`.
 
 ```sh
 pdd install herdr
 ```
 
-In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit record on disk rather than TUI idle heuristics.
+With Herdr Mission-Control, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit record on disk rather than TUI idle heuristics.
 
 ## Product Brain, Token-Budgeted Product Plan & 5-Minute Founder Inbox
 
@@ -111,7 +111,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | `mode` | `observe` (human merges) or `auto` | `observe` |
 | `env` | Literal environment values inherited by worker commands | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
-| `max_concurrent` | `auto` (continuous rolling flow bounded by host RAM/CPU/disk headroom, with no artificial batch cap) or an explicit integer `1–16` | `auto` |
+| `max_concurrent` | `auto` (continuous rolling launches paced by host load, with a separate emergency free-space check before each worker) or an explicit integer `1–16` | `auto` |
 | `base` | Target branch for pull requests | `main` |
 | `label` | Priority GitHub label | `pdd:autopilot` |
 | `max_repair_rounds` | Repair rounds between reviews (2 = at most 3 review rounds) | `2` |

@@ -93,8 +93,9 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
          \x20 • Codex:                             $autopilot\n\
          \n\
          Runners:\n\
+         Autopilot auto-upgrades to Herdr Mission-Control when herdr is installed on PATH.\n\
          \x20 • Native subagents: default when Herdr is unavailable\n\
-         \x20 • Herdr cockpit: {herdr_status}\n\
+         \x20 • Herdr Mission-Control: {herdr_status}\n\
          \n\
          Offline safety gates:\n\
          \x20 • Base policy & protected paths:  pdd autopilot check-policy\n\
@@ -105,7 +106,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
          \n\
          Setup & live scorecard:\n\
          \x20 • Install or refresh skills:  pdd setup\n\
-         \x20 • Optional Herdr cockpit:     pdd install herdr\n\
+         \x20 • Install Herdr Mission-Control: pdd install herdr\n\
          \x20 • Live PR metrics scorecard:  pdd metrics --window 24h\n"
     );
     let _ = write_stdout_epipe_safe(&guide);

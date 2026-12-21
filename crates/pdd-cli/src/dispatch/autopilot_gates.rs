@@ -617,8 +617,15 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         };
         match compile_glob_matcher(&normalized) {
             Some(m) => {
+                let case_insensitive = MANDATORY_PROTECTED_PATHS
+                    .iter()
+                    .any(|pat| pat.eq_ignore_ascii_case(m.raw()))
+                    .then(|| {
+                        compile_glob_matcher(&m.raw().to_ascii_lowercase())
+                            .expect("mandatory protected path glob")
+                    });
                 effective_protected.push(normalized);
-                matchers.push(m);
+                matchers.push((m, case_insensitive));
             }
             None => violations.push(GateViolation::new(
                 "invalid_protected_paths",
@@ -629,9 +636,14 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
     }
 
     for file in input.changed_files {
-        let matcher = matchers.iter().find(|matcher| matcher.matches(file));
+        let lowercase_file = file.to_ascii_lowercase();
+        let matcher = matchers.iter().find(|(matcher, case_insensitive)| {
+            case_insensitive
+                .as_ref()
+                .map_or_else(|| matcher.matches(file), |m| m.matches(&lowercase_file))
+        });
         if matcher.is_some() || is_builtin_protected(file) {
-            let rule = matcher.map_or("a mandatory risk category", |matcher| matcher.raw());
+            let rule = matcher.map_or("a mandatory risk category", |(matcher, _)| matcher.raw());
             violations.push(GateViolation::new(
                 "protected_path_modified",
                 format!("Changed file \"{file}\" matches protected rule \"{rule}\"."),
@@ -1783,6 +1795,44 @@ protected_paths: ["reports/usage,archive.csv", 'reports/audit,archive.csv', repo
         assert!(duplicate
             .protected_paths
             .contains(&"project-sensitive/**".to_string()));
+    }
+
+    #[test]
+    fn mandatory_protected_paths_match_case_insensitively() {
+        let changed_files = [
+            "workflow.md",
+            ".GitHub/Workflows/ci.yml",
+            "docs/workflows.md",
+            "reports/Internal.csv",
+        ]
+        .map(String::from);
+        for workflow_md in [
+            None,
+            Some("---\nprotected_paths: [reports/internal.csv, .github/workflows/**]\n---\n"),
+        ] {
+            let result = check_policy(&PolicyInput {
+                base_ref: "origin/main",
+                diff_ref: "HEAD",
+                workflow_md,
+                triage_md: None,
+                product_plan_md: None,
+                diff_product_plan_md: None,
+                changed_files: &changed_files,
+            });
+            assert!(!result.ok);
+            let violations: Vec<_> = result
+                .violations
+                .iter()
+                .map(|violation| (violation.code.as_str(), violation.path.as_deref()))
+                .collect();
+            assert_eq!(
+                violations,
+                [
+                    ("protected_path_modified", Some("workflow.md")),
+                    ("protected_path_modified", Some(".GitHub/Workflows/ci.yml")),
+                ]
+            );
+        }
     }
 
     #[test]

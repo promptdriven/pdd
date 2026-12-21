@@ -208,7 +208,7 @@ Zero network, zero AI, native compiled Rust:
 | `pdd lint --remote` | Runs hosted cross-prompt lint diagnostics on the Prompt Interpreter. |
 | `pdd mcp` | Serves the repository's Prompt Interpreter run tools over stdio MCP. |
 | `pdd accounts` | Manages PDD Cloud account pools (`pdd codex`, `pdd claude`, and `pdd agy` launch wrapped sessions). |
-| `pdd install herdr` | Installs the optional isolated Herdr cockpit for Autopilot. |
+| `pdd install herdr` | Installs Herdr Mission-Control for Autopilot. |
 | `pdd metrics` | Measures GitHub issue pool, PR throughput, merge conversion, and regressions. |
 
 See the [CLI reference](cli.md) for every command and flag.
@@ -229,7 +229,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Autopilot
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses headless native subagents by default and supports an optional isolated Herdr cockpit (`--session pdd-autopilot-<repo> --no-focus`) when `herdr` is installed (`pdd install herdr`). It opens one verified, reviewed pull request per issue in an isolated Git worktree, enforces three offline safety gates (`pdd autopilot check-policy`, `verify-receipt`, `ship-check`), and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`. Use `--no-herdr` or `runner: subagents` to select native subagents. It opens one verified, reviewed pull request per issue in an isolated Git worktree, enforces three offline safety gates (`pdd autopilot check-policy`, `verify-receipt`, `ship-check`), and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
 
 <a id="update-and-uninstall"></a>
 
