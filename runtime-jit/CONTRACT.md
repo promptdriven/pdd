@@ -148,7 +148,7 @@ A result that is not `ready` has `"reason"` (one sentence) and `"error": {"code"
  "summary": {"passed": 1, "failed": 0, "not_run": 0, "other": 0, "local_steps": 1, "ai_calls_saved": 1}}
 ```
 
-Offline `test` runs each scenario on a local client root. A step with a validated artifact runs `local-jit`. A step without one records `hosted-interpreter` with `fallback_reason` and the row is `not_run`, because offline mode makes no hosted call. A row that cannot run has `reason`: `no-local-artifact` or `unsupported-scenario`. Scenarios may use the expanded `prompt-runtime.program-scenario.v1` form or the compact form with `entry_path`, `id`, `op` and numbered `checks`.
+Offline `test` runs each scenario on a local client root. A step with a validated artifact runs `local-jit`. A step without one records `hosted-interpreter` with `fallback_reason` and the row is `not_run`, because offline mode makes no hosted call. A row that cannot run has `reason`: `no-local-artifact` or `unsupported-scenario` (with `error: { code, message }` when expansion explicitly rejects an unsupported or invalid scenario reference). Scenarios may use the expanded `prompt-runtime.program-scenario.v1` form or the compact form with `entry_path`, `id`, `op`, numbered `checks`, and shared `initial_world.$seed` starting worlds with JSON Pointer `set` overrides.
 
 ## Hosted Check with Client JIT
 

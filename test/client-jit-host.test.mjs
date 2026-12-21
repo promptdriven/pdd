@@ -4,7 +4,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { openArtifactCache } from '../runtime-jit/cache.mjs';
 import {
@@ -13,7 +13,7 @@ import {
 import {
   createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
 } from '../runtime-jit/module-host.mjs';
-import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
+import { captureRepository, discoverOperations, expandScenario } from '../runtime-jit/operations.mjs';
 import { proveOptionA, runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
 import { makeRepo, PROMPT, RULE, scenario, SCENARIO, STORY, VECTORS, write } from './helpers/client-jit-repo.mjs';
 
@@ -811,4 +811,354 @@ test('loadRuntimeClient resolves the bundled package, honors PDD_PACKAGE_ROOT la
     { root: noEntry, stories: [], env: {}, stateDir: noEntry, origin: 'http://127.0.0.1:1', token: 't', stderr: { write() {} } },
   );
   assert.equal(unavailable.error?.code, 'hosted-check-unavailable');
+});
+
+// ---------------------------------------------------------------------------
+// Shared starting worlds ($seed + set) capture & expansion parity (#4273)
+// ---------------------------------------------------------------------------
+
+test('captureRepository and expandScenario resolve scenario-only $seed worlds, detect base-only digest changes, and preserve shared bases', t => {
+  const root = scratch(t);
+  // Intentionally NO Markdown link to contracts/world.json anywhere in the repo.
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns world `a` plus world `b`.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\nAs a clerk, I want to add world fields.\n\n## Acceptance criteria\n\n1. Returns world a plus world b.\n');
+
+  const prepare = (baseWorld, scenarioDoc) => {
+    if (baseWorld !== null) write(root, 'contracts/world.json', baseWorld);
+    write(root, 'tests/sum.json', scenarioDoc);
+    const capture = captureRepository(root);
+    const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+    const parsed = parseJson(files.get('tests/sum.json').toString('utf8'));
+    const snapshotBefore = stringifyJson(parsed);
+    const expanded = expandScenario(parsed, 'tests/sum.json', files);
+    assert.equal(stringifyJson(parsed), snapshotBefore, 'expandScenario must not mutate caller JSON');
+    const ops = discoverOperations({ sources: capture.sources });
+    return { capture, files, expanded, ops };
+  };
+
+  const sharedScenario = {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: { $seed: 'contracts/world.json', set: { '/b': 20 } },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }],
+  };
+
+  // 1. Shared base with scenario-only $seed + override on /b; inherited /a survives and base is preserved.
+  const p1 = prepare({ a: 1, b: 2 }, sharedScenario);
+  assert(p1.capture.sources.some(file => file.path === 'contracts/world.json'), 'scenario-only $seed must be captured');
+  assert.deepEqual(p1.expanded.initial_world, { a: 1, b: 20 });
+  assert.deepEqual(parseJson(readFileSync(join(root, 'contracts/world.json'), 'utf8')), { a: 1, b: 2 });
+  assert.deepEqual(p1.ops[0].vectors, [{ input: {}, expected: 21, world: { a: 1, b: 20 }, world_fields: ['a', 'b'] }]);
+  assert(!p1.ops[0].files.some(file => file.path === 'contracts/world.json'), 'scenario $seed never enters prompt generator closure');
+
+  // 2. Base-only edit to the inherited field changes the capture digest and expanded world.
+  const p2 = prepare({ a: 99, b: 2 }, sharedScenario);
+  assert.notEqual(p2.capture.sha256, p1.capture.sha256, 'base-only change to inherited field must change capture digest');
+  assert.deepEqual(p2.expanded.initial_world, { a: 99, b: 20 });
+  assert.deepEqual(p2.ops[0].vectors[0].world, { a: 99, b: 20 });
+
+  // 3. Override-only change also changes the capture digest and expanded world.
+  const p3 = prepare({ a: 1, b: 2 }, {
+    ...sharedScenario,
+    initial_world: { $seed: 'contracts/world.json', set: { '/b': 30 } },
+  });
+  assert.notEqual(p3.capture.sha256, p1.capture.sha256, 'override-only change must change capture digest');
+  assert.deepEqual(p3.expanded.initial_world, { a: 1, b: 30 });
+
+  // 4 & 5. Inline controls agree and respond to inherited-field edits.
+  const p4 = prepare(null, {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: { a: 1, b: 20 },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }],
+  });
+  const p5 = prepare(null, {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: { a: 99, b: 20 },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }],
+  });
+  assert.deepEqual(p4.expanded.initial_world, { a: 1, b: 20 });
+  assert.deepEqual(p5.expanded.initial_world, { a: 99, b: 20 });
+  assert.notEqual(p5.capture.sha256, p4.capture.sha256);
+
+  // 6. Chained $seed, v1 schema_version, RFC 6901 escapes, array replacement, and exact BigInt integers.
+  write(root, 'contracts/grand.json', '{"base": 9007199254740993, "arr": [10, 20], "a/b": {"c~d": 1}}\n');
+  write(root, 'contracts/child.json', { $seed: 'contracts/grand.json', set: { '/arr/1': 25 } });
+  const v1Doc = {
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    story_path: 'user_stories/sum.md',
+    criteria: [{ id: 'AC1', text: 'Returns world a plus world b.' }],
+    initial_world: { $seed: 'contracts/child.json', set: { '/a~1b/c~0d': 7 } },
+    steps: [{ step_id: 's1', entry_path: 'prompts/sum.prompt.md', operation: 'sum', input: {}, checks: [{ criterion_id: 'AC1', target: 'result', path: '', op: 'equals', value: 1 }] }],
+  };
+  const chained = prepare(null, v1Doc);
+  assert(chained.capture.sources.some(file => file.path === 'contracts/grand.json'));
+  assert(chained.capture.sources.some(file => file.path === 'contracts/child.json'));
+  assert.deepEqual(chained.expanded.initial_world, { base: 9007199254740993n, arr: [10, 25], 'a/b': { 'c~d': 7 } });
+  const grandBefore = chained.capture.sha256;
+  write(root, 'contracts/grand.json', '{"base": 9007199254740995, "arr": [10, 20], "a/b": {"c~d": 1}}\n');
+  assert.notEqual(captureRepository(root).sha256, grandBefore, 'transitive base-only change must change capture digest');
+});
+
+test('expandScenario matches Runtime Client expandSource across all five shared-world and inline preparations', { skip: needsRuntime }, async t => {
+  const { expandSource } = await import(pathToFileURL(join(runtime.dir, 'src', 'runtime', 'contract-refs.mjs')).href);
+  const root = scratch(t);
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns world `a` plus world `b`.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\nAs a clerk, I want to add world fields.\n\n## Acceptance criteria\n\n1. Returns world a plus world b.\n');
+
+  const rcFiles = {
+    stat({ path }) {
+      try {
+        const st = statSync(join(root, path));
+        return { exists: true, is_symlink: false, size: st.size };
+      } catch {
+        return { exists: false, is_symlink: false, size: 0 };
+      }
+    },
+    read({ path }) {
+      return { content: readFileSync(join(root, path), 'utf8') };
+    },
+  };
+
+  const cases = [
+    ['shared-base', { a: 1, b: 2 }, { entry_path: 'prompts/sum.prompt.md', initial_world: { $seed: 'contracts/world.json', set: { '/b': 20 } }, steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }] }],
+    ['shared-inherited-changed', { a: 99, b: 2 }, { entry_path: 'prompts/sum.prompt.md', initial_world: { $seed: 'contracts/world.json', set: { '/b': 20 } }, steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }] }],
+    ['shared-override-changed', { a: 1, b: 2 }, { entry_path: 'prompts/sum.prompt.md', initial_world: { $seed: 'contracts/world.json', set: { '/b': 30 } }, steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 31]] } }] }],
+    ['inline-control', null, { entry_path: 'prompts/sum.prompt.md', initial_world: { a: 1, b: 20 }, steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }] }],
+    ['inline-inherited-changed', null, { entry_path: 'prompts/sum.prompt.md', initial_world: { a: 99, b: 20 }, steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 21]] } }] }],
+  ];
+
+  const digests = {};
+  for (const [label, baseWorld, doc] of cases) {
+    if (baseWorld !== null) write(root, 'contracts/world.json', baseWorld);
+    write(root, 'tests/sum.json', doc);
+    const capture = captureRepository(root);
+    digests[label] = capture.sha256;
+    const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+    const rawText = files.get('tests/sum.json').toString('utf8');
+    const cliWorld = expandScenario(parseJson(rawText), 'tests/sum.json', files).initial_world;
+    const rcWorld = parseJson(expandSource({ path: 'tests/sum.json', text: rawText, format: 'scenario' }, rcFiles).text).initial_world;
+    assert.deepEqual(cliWorld, rcWorld, `CLI and Runtime Client must agree for ${label}`);
+  }
+  assert.notEqual(digests['shared-inherited-changed'], digests['shared-base']);
+  assert.notEqual(digests['shared-override-changed'], digests['shared-base']);
+  assert.notEqual(digests['inline-inherited-changed'], digests['inline-control']);
+});
+
+test('shared starting worlds fail explicitly on missing, unsafe, cyclic, symlinked, or unsupported references', t => {
+  const root = scratch(t);
+  const outside = scratch(t);
+  write(outside, 'secret.json', { leaked: 1 });
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns world `a`.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\n## Acceptance criteria\n\n1. Returns world a.\n');
+
+  const expectError = (initialWorld, expectedCode) => {
+    write(root, 'tests/sum.json', {
+      entry_path: 'prompts/sum.prompt.md',
+      initial_world: initialWorld,
+      steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+    });
+    const capture = captureRepository(root);
+    const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+    assert.throws(
+      () => expandScenario(parseJson(files.get('tests/sum.json').toString('utf8')), 'tests/sum.json', files),
+      error => error.code === expectedCode,
+      `expected ${expectedCode} for ${JSON.stringify(initialWorld)}`,
+    );
+    const [row] = discoverOperations({ sources: capture.sources });
+    assert.deepEqual(row.vectors, [], `must not derive vectors on ${expectedCode}`);
+    assert.equal(row.declined_vectors?.[0]?.code, expectedCode);
+  };
+
+  // Missing file, traversal, fragment, non-JSON, invalid wrapper, unsupported directive.
+  expectError({ $seed: 'contracts/missing.json' }, 'contract-missing');
+  expectError({ $seed: '../outside.json' }, 'contract-unsafe');
+  expectError({ $seed: '/etc/passwd.json' }, 'contract-unsafe');
+  expectError({ $seed: 'contracts/world.json#/a' }, 'seed-invalid');
+  expectError({ $seed: 'contracts/world.md' }, 'seed-invalid');
+  expectError({ $seed: 'contracts/world.json', extra: 1 }, 'seed-invalid');
+  expectError({ $ref: 'contracts/world.json' }, 'seed-unsupported');
+
+  // Non-object initial_world is refused with seed-invalid.
+  for (const badWorld of [null, [], 42, 'world']) {
+    expectError(badWorld, 'seed-invalid');
+  }
+
+  // Nested unsupported directives in inline worlds, base files, or set values are refused with seed-unsupported.
+  write(root, 'contracts/base.json', { a: 1, arr: [10] });
+  write(root, 'contracts/nested-seed.json', { nested: { $seed: 'contracts/base.json' } });
+  expectError({ nested: { $seed: 'contracts/base.json' } }, 'seed-unsupported');
+  expectError({ nested: { $ref: 'contracts/base.json' } }, 'seed-unsupported');
+  expectError({ items: [{ $contract: 'contracts/schema.md#A' }] }, 'seed-unsupported');
+  expectError({ $simulation: 'contracts/sim.json' }, 'seed-unsupported');
+  expectError({ $seed: 'contracts/base.json', set: { '/a': { $ref: 'contracts/base.json' } } }, 'seed-unsupported');
+  expectError({ $seed: 'contracts/nested-seed.json' }, 'seed-unsupported');
+
+  // Protected paths are rejected as contract-unsafe even if present on disk or in files.
+  write(root, 'tests/auth.json', { token: 'secret' });
+  write(root, 'secrets/world.json', { token: 'secret' });
+  write(root, 'pdd-workspace.json', { allowed_paths: ['prompts/'] });
+  for (const protectedPath of ['tests/auth.json', 'secrets/world.json', '.pdd/world.json', 'pdd-workspace.json', 'credentials.json']) {
+    expectError({ $seed: protectedPath }, 'contract-unsafe');
+    const preloaded = new Map([[protectedPath, Buffer.from('{"a":1}\n')]]);
+    assert.throws(
+      () => expandScenario({
+        entry_path: 'prompts/sum.prompt.md',
+        initial_world: { $seed: protectedPath },
+        steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+      }, 'tests/sum.json', preloaded),
+      error => error.code === 'contract-unsafe',
+      `preloaded protected path ${protectedPath} must fail with contract-unsafe`,
+    );
+  }
+  rmSync(join(root, 'pdd-workspace.json'), { force: true });
+
+  // Cycle in chained $seed terminates capture cleanly and fails expansion with contract-cycle.
+  write(root, 'contracts/cycle-a.json', { $seed: 'contracts/cycle-b.json' });
+  write(root, 'contracts/cycle-b.json', { $seed: 'contracts/cycle-a.json' });
+  expectError({ $seed: 'contracts/cycle-a.json' }, 'contract-cycle');
+
+  // Invalid set pointer (missing parent container, out-of-bounds array index, non-object root replacement)
+  // and prototype-pollution guards.
+  expectError({ $seed: 'contracts/base.json', set: { '/missing/x': 2 } }, 'seed-invalid');
+  expectError({ $seed: 'contracts/base.json', set: { '/arr/5': 2 } }, 'seed-invalid');
+  expectError({ $seed: 'contracts/base.json', set: { '': 123 } }, 'seed-invalid');
+  expectError({ $seed: 'contracts/base.json', set: { '/__proto__/polluted': true } }, 'seed-invalid');
+  expectError({ $seed: 'contracts/base.json', set: { '/constructor/prototype/polluted': true } }, 'seed-invalid');
+  assert.equal(({}).polluted, undefined);
+
+  // Setting /__proto__ directly defines an own property without mutating Object.prototype.
+  write(root, 'tests/sum.json', {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: { $seed: 'contracts/base.json', set: { '/__proto__': { safe: 1 } } },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+  });
+  const protoCapture = captureRepository(root);
+  const protoFiles = new Map(protoCapture.sources.map(({ path, bytes }) => [path, bytes]));
+  const protoWorld = expandScenario(parseJson(protoFiles.get('tests/sum.json').toString('utf8')), 'tests/sum.json', protoFiles).initial_world;
+  assert.equal(({}).safe, undefined);
+  assert.equal(Object.getPrototypeOf(protoWorld), Object.prototype);
+  assert.equal(Object.hasOwn(protoWorld, '__proto__'), true);
+  assert.deepEqual(protoWorld['__proto__'], { safe: 1 });
+
+  // A shared starting world JSON containing a "steps" array is never misclassified as a Story scenario.
+  write(root, 'contracts/world-with-steps.json', { a: 1, steps: [{ id: 'workflow-1', label: 'draft' }] });
+  write(root, 'tests/sum.json', {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: { $seed: 'contracts/world-with-steps.json', set: { '/a': 5 } },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 5]] } }],
+  });
+  const stepsWorldCapture = captureRepository(root);
+  assert.deepEqual(stepsWorldCapture.stories, [{ story_path: 'user_stories/sum.md', tests: ['tests/sum.json'] }]);
+  const stepsWorldFiles = new Map(stepsWorldCapture.sources.map(({ path, bytes }) => [path, bytes]));
+  assert.deepEqual(
+    expandScenario(parseJson(stepsWorldFiles.get('tests/sum.json').toString('utf8')), 'tests/sum.json', stepsWorldFiles).initial_world,
+    { a: 5, steps: [{ id: 'workflow-1', label: 'draft' }] },
+  );
+
+  // Symlinked $seed leaf and symlinked ancestor directory report contract-unsafe under !policy.configured.
+  mkdirSync(join(root, 'contracts'), { recursive: true });
+  symlinkSync(join(outside, 'secret.json'), join(root, 'contracts/link.json'));
+  symlinkSync(outside, join(root, 'linked-dir'));
+  for (const symlinkSeed of ['contracts/link.json', 'linked-dir/secret.json']) {
+    write(root, 'tests/sum.json', {
+      entry_path: 'prompts/sum.prompt.md',
+      initial_world: { $seed: symlinkSeed },
+      steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+    });
+    assert.throws(
+      () => captureRepository(root),
+      error => error.code === 'contract-unsafe',
+      `symlink $seed ${symlinkSeed} must fail with contract-unsafe`,
+    );
+  }
+
+  // Upload scope in pdd.json blocks unallowlisted $seed files and fails closed on allowlisted symlinks.
+  const scoped = scratch(t);
+  write(scoped, 'pdd.json', {
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: ['runtime/prompts/**', 'runtime/user_stories/**', 'runtime/tests/**', 'runtime/contracts/**'],
+    },
+  });
+  write(scoped, 'contracts/private-world.json', { a: 1 });
+  write(scoped, 'runtime/prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns world `a`.\n');
+  write(scoped, 'runtime/user_stories/sum.md', '# Sum\n\n## Acceptance criteria\n\n1. Returns world a.\n');
+  write(scoped, 'runtime/tests/sum.json', {
+    entry_path: 'runtime/prompts/sum.prompt.md',
+    initial_world: { $seed: 'contracts/private-world.json' },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+  });
+  const scopedCapture = captureRepository(scoped);
+  assert(!scopedCapture.sources.some(file => file.path === 'contracts/private-world.json'));
+  const scopedFiles = new Map(scopedCapture.sources.map(({ path, bytes }) => [path, bytes]));
+  assert.throws(
+    () => expandScenario(parseJson(scopedFiles.get('runtime/tests/sum.json').toString('utf8')), 'runtime/tests/sum.json', scopedFiles),
+    error => error.code === 'contract-missing',
+  );
+
+  // Allowlisted symlink $seed fails closed with runtime-upload-symlink under pdd.json policy.
+  mkdirSync(join(scoped, 'runtime/contracts'), { recursive: true });
+  symlinkSync(join(outside, 'secret.json'), join(scoped, 'runtime/contracts/link.json'));
+  write(scoped, 'runtime/tests/sum.json', {
+    entry_path: 'runtime/prompts/sum.prompt.md',
+    initial_world: { $seed: 'runtime/contracts/link.json' },
+    steps: [{ id: 's1', op: 'sum', input: {}, checks: { 1: [['result', '', '=', 1]] } }],
+  });
+  assert.throws(
+    () => captureRepository(scoped),
+    error => error.code === 'runtime-upload-symlink',
+  );
+});
+
+test('bridge offline compile and test resolve shared starting worlds and report explicit error when missing', { skip: needsRuntime }, async t => {
+  const root = scratch(t);
+  write(root, 'prompts/add_world.prompt.md', [
+    '# Add world',
+    '',
+    '```sim-ast add_world',
+    'def add_world(inp):',
+    '    return world_get("a") + world_get("b")',
+    '```',
+  ].join('\n') + '\n');
+  write(root, 'user_stories/add_world.md', '# Add world\n\n## Acceptance criteria\n\n1. Returns world a plus world b.\n');
+  write(root, 'contracts/world.json', { a: 1, b: 2 });
+  write(root, 'tests/add_world.json', {
+    entry_path: 'prompts/add_world.prompt.md',
+    initial_world: { $seed: 'contracts/world.json', set: { '/b': 20 } },
+    steps: [{ id: 's1', op: 'add_world', input: {}, checks: { 1: [['result', '', '=', 21]] } }],
+  });
+  const env = { ...process.env, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: root };
+  const compiled = await bridgeIn(root, env, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.results[0].status], [0, 'ready']);
+  const tested = await bridgeIn(root, env, 'test', '--offline');
+  assert.deepEqual([tested.code, tested.json.rows[0].state, tested.json.rows[0].steps[0].execution_kind], [0, 'passed', 'local-jit']);
+
+  // Changing ONLY the inherited field in the shared base makes the check fail (proving the artifact sees 99 + 20 != 21).
+  write(root, 'contracts/world.json', { a: 99, b: 2 });
+  const afterBaseEdit = await bridgeIn(root, env, 'test', '--offline');
+  assert.equal(afterBaseEdit.code, 3, 'revalidation against updated shared base must fail closed');
+  assert.equal(afterBaseEdit.json.rows[0].reason, 'no-local-artifact');
+
+  // A missing $seed reference reports an explicit error in both JSON and human output.
+  write(root, 'tests/add_world.json', {
+    entry_path: 'prompts/add_world.prompt.md',
+    initial_world: { $seed: 'contracts/missing-world.json', set: { '/b': 20 } },
+    steps: [{ id: 's1', op: 'add_world', input: {}, checks: { 1: [['result', '', '=', 21]] } }],
+  });
+  const result = await bridgeIn(root, env, 'test', '--offline');
+  assert.equal(result.code, 3);
+  assert.equal(result.json.rows[0].state, 'not_run');
+  assert.equal(result.json.rows[0].reason, 'unsupported-scenario');
+  assert.equal(result.json.rows[0].error?.code, 'contract-missing');
+
+  let humanOut = '';
+  let humanCode = 0;
+  try {
+    const res = await run(process.execPath, [BRIDGE, 'test', '--offline'], { cwd: root, env });
+    humanOut = res.stdout;
+  } catch (error) {
+    humanCode = error.code;
+    humanOut = error.stdout ?? '';
+  }
+  assert.equal(humanCode, 3);
+  assert.match(humanOut, /unsupported-scenario:.*missing file contracts\/missing-world\.json/);
 });
