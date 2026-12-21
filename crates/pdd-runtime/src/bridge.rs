@@ -98,6 +98,7 @@ pub struct CheckOptions {
     pub maintenance_timeout_secs: Option<u64>,
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
+    pub single_request: bool,
     pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
 }
@@ -492,6 +493,9 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     }
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
+    }
+    if o.single_request {
+        map.insert("--single-request".to_string(), Value::Bool(true));
     }
     if !o.steps.is_empty() {
         map.insert(
@@ -1110,6 +1114,34 @@ fn run_check_command(
     if ext.base.last_failed && (ext.base.fresh || ext.base.cache_clear) {
         write_err(LF_CACHE_RESET_UNSUPPORTED);
         return 2;
+    }
+    if ext.base.single_request {
+        let o = &ext.base;
+        let conflict = if o.lint_only || o.remote {
+            Some("--lint")
+        } else if o.local_only {
+            Some("--local")
+        } else if o.files {
+            Some("--files")
+        } else if o.read.is_some() {
+            Some("--read")
+        } else if o.retry.is_some() {
+            Some("--retry")
+        } else if o.reconcile.is_some() {
+            Some("--reconcile")
+        } else if o.reconcile_stale {
+            Some("--reconcile-stale")
+        } else if o.explain_bindings {
+            Some("--explain-bindings")
+        } else {
+            None
+        };
+        if let Some(flag) = conflict {
+            write_err(&format!(
+                "--single-request requires a new Check and cannot be combined with {flag}.\n"
+            ));
+            return 2;
+        }
     }
     if !ext.base.steps.is_empty() {
         if ext.base.steps.iter().any(|s| s.trim().is_empty()) {
@@ -1813,6 +1845,119 @@ mod flag_forwarding_tests {
         assert_eq!(map.get("--max-calls"), Some(&json!(5)));
         assert_eq!(map.get("--max-total-calls"), Some(&json!(12)));
         assert!(!verification::is_verification(&ext));
+    }
+
+    #[test]
+    fn check_single_request_forwards_independently_of_no_restart_replacement() {
+        let (default_map, _) = build_check_options_json(&CheckOptionsExt::default());
+        assert!(!default_map.contains_key("--single-request"));
+        assert!(!default_map.contains_key("--no-restart-replacement"));
+
+        let single_only = CheckOptionsExt {
+            base: CheckOptions {
+                single_request: true,
+                cache_clear: true,
+                max_calls: Some(5),
+                max_total_calls: Some(12),
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&single_only);
+        assert_eq!(map.get("--single-request"), Some(&Value::Bool(true)));
+        assert_eq!(map.get("--cache-clear"), Some(&Value::Bool(true)));
+        assert_eq!(map.get("--max-calls"), Some(&json!(5)));
+        assert_eq!(map.get("--max-total-calls"), Some(&json!(12)));
+        assert!(!map.contains_key("--no-restart-replacement"));
+
+        let restart_only = CheckOptionsExt {
+            base: CheckOptions {
+                no_restart_replacement: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&restart_only);
+        assert_eq!(
+            map.get("--no-restart-replacement"),
+            Some(&Value::Bool(true))
+        );
+        assert!(!map.contains_key("--single-request"));
+
+        let both = CheckOptionsExt {
+            base: CheckOptions {
+                single_request: true,
+                no_restart_replacement: true,
+                ..CheckOptions::default()
+            },
+            ..CheckOptionsExt::default()
+        };
+        let (map, _) = build_check_options_json(&both);
+        assert_eq!(map.get("--single-request"), Some(&Value::Bool(true)));
+        assert_eq!(
+            map.get("--no-restart-replacement"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn single_request_with_incompatible_check_modes_fails_closed_before_node() {
+        let cwd = tempfile::tempdir().unwrap();
+        let env = BTreeMap::new();
+        let incompatible = [
+            CheckOptions {
+                single_request: true,
+                lint_only: true,
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                local_only: true,
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                remote: true,
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                files: true,
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                read: Some(None),
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                retry: Some("20261220-100000-ab12".to_string()),
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                reconcile: Some("20261220-100000-ab12".to_string()),
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                reconcile_stale: true,
+                ..CheckOptions::default()
+            },
+            CheckOptions {
+                single_request: true,
+                explain_bindings: true,
+                ..CheckOptions::default()
+            },
+        ];
+        for base in incompatible {
+            let ext = CheckOptionsExt {
+                base,
+                ..CheckOptionsExt::default()
+            };
+            assert_eq!(run_check_ext(cwd.path(), &[], &ext, &env), 2);
+        }
     }
 
     #[test]
