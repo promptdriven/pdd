@@ -1776,6 +1776,15 @@ export function buildHostPorts({
 // Command execution
 // ---------------------------------------------------------------------------
 
+export function runtimeSupportsSingleRequest(mod) {
+  return typeof mod?.runCheck === 'function' && mod.runCheck.supportsSingleRequest === true;
+}
+
+export function singleRequestUnsupportedMessage(version) {
+  const ver = typeof version === 'string' && version.trim() ? ` (${version.trim()})` : '';
+  return `The loaded ${RUNTIME_CLIENT_PACKAGE_NAME}${ver} does not support --single-request (missing runCheck.supportsSingleRequest === true). Run \`pdd update\` or update ${RUNTIME_CLIENT_PACKAGE_NAME}.`;
+}
+
 async function loadRuntimeEntry(env = process.env) {
   const located = resolveRuntimeClientLocation(env);
   if (!located) {
@@ -2083,6 +2092,11 @@ async function main() {
   });
 
   if (command === 'check') {
+    const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
+    if (Object.hasOwn(options, '--single-request') && !runtimeSupportsSingleRequest(mod)) {
+      process.stderr.write(`${singleRequestUnsupportedMessage(located?.version)}\n`);
+      return 5;
+    }
     let passedTests = [];
     if (typeof payload.verification_receipt === 'string') {
       // The outcome port receives the same rows used for JSON and human output, including
@@ -2097,7 +2111,6 @@ async function main() {
         return exitCode;
       };
     }
-    const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
     const localVerbose = Boolean(options['--verbose'] || options['--details']);
     // `@promptdriven/runtime-client` already emits complete candidate lists for
     // `--explain-bindings` (and complete JSON for `--json`), and rejects `--details`
