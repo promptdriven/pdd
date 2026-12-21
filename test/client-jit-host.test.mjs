@@ -1162,3 +1162,281 @@ test('bridge offline compile and test resolve shared starting worlds and report 
   assert.equal(humanCode, 3);
   assert.match(humanOut, /unsupported-scenario:.*missing file contracts\/missing-world\.json/);
 });
+
+// ---------------------------------------------------------------------------
+// Compact named step inputs (from / patch / set) parity & vector derivation (#4274)
+// ---------------------------------------------------------------------------
+
+test('expandScenario and discoverOperations preserve named step inputs with from -> patch -> set precedence across all five variants', t => {
+  const root = scratch(t);
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns `a + b`.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\nAs a clerk, I want to add two numbers.\n\n## Acceptance criteria\n\n1. **sum-result** Returns a plus b.\n');
+
+  const variants = [
+    ['from-only', {
+      entry_path: 'prompts/sum.prompt.md',
+      seeds: { base: { a: 10, b: 20 } },
+      initial_world: {},
+      steps: [{ id: 's1', op: 'sum', from: 'base', checks: { 'sum-result': [['result', '', '=', 30]] } }],
+    }, { a: 10, b: 20 }, 30],
+    ['from-patch', {
+      entry_path: 'prompts/sum.prompt.md',
+      seeds: { base: { a: 10, b: 20 } },
+      initial_world: {},
+      steps: [{ id: 's1', op: 'sum', from: 'base', patch: { b: 25 }, checks: { 'sum-result': [['result', '', '=', 35]] } }],
+    }, { a: 10, b: 25 }, 35],
+    ['from-patch-set', {
+      entry_path: 'prompts/sum.prompt.md',
+      seeds: { base: { a: 10, b: 20 } },
+      initial_world: {},
+      steps: [{ id: 's1', op: 'sum', from: 'base', patch: { b: 25 }, set: { '/b': 40 }, checks: { 'sum-result': [['result', '', '=', 50]] } }],
+    }, { a: 10, b: 40 }, 50],
+    ['direct-control-1', {
+      entry_path: 'prompts/sum.prompt.md',
+      initial_world: {},
+      steps: [{ id: 's1', op: 'sum', input: { a: 10, b: 20 }, checks: { 'sum-result': [['result', '', '=', 30]] } }],
+    }, { a: 10, b: 20 }, 30],
+    ['direct-control-2', {
+      entry_path: 'prompts/sum.prompt.md',
+      initial_world: {},
+      steps: [{ id: 's1', op: 'sum', input: { a: 10, b: 40 }, checks: { 'sum-result': [['result', '', '=', 50]] } }],
+    }, { a: 10, b: 40 }, 50],
+  ];
+
+  for (const [label, doc, expectedInput, expectedResult] of variants) {
+    write(root, 'tests/sum.json', doc);
+    const capture = captureRepository(root);
+    const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+    const parsed = parseJson(files.get('tests/sum.json').toString('utf8'));
+    const before = stringifyJson(parsed);
+    const expanded = expandScenario(parsed, 'tests/sum.json', files);
+    assert.equal(stringifyJson(parsed), before, `expandScenario must not mutate ${label}`);
+    assert.deepEqual(expanded.steps[0].input, expectedInput, `${label} prepared step input`);
+    assert.equal(expanded.steps[0].checks[0].criterion_id, 'AC1', `${label} named criterion binding`);
+    const [row] = discoverOperations({ sources: capture.sources });
+    assert.equal(row.vector_source, 'stories', label);
+    assert.deepEqual(row.vectors, [{ input: expectedInput, expected: expectedResult }], `${label} derived validation vector`);
+  }
+});
+
+test('named step inputs match compact compiler semantics for merge-patch null deletion, pointer escapes, seed chaining, BigInt, and v1 docs', t => {
+  const root = scratch(t);
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nHandles structured inputs.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\n## Acceptance criteria\n\n1. Handles structured inputs.\n');
+
+  write(root, 'tests/sum.json', stringifyJson({
+    schema_version: 'prompt-runtime.program-scenario.v1',
+    story_path: 'user_stories/sum.md',
+    criteria: [{ id: 'AC1', text: 'Handles structured inputs.' }],
+    seeds: {
+      root: { big: 9007199254740993n, keep: 1, dropMe: 2, arr: [10, 20], 'a/b': { 'c~d': 3 } },
+      derived: { $use: 'root', patch: { dropMe: null, nested: { kept: 1, gone: null } }, set: { '/arr/1': 25 } },
+    },
+    initial_world: {},
+    steps: [
+      {
+        id: 's1',
+        entry_path: 'prompts/sum.prompt.md',
+        op: 'sum',
+        from: '$seed.derived',
+        patch: { keep: 7, nullable: null },
+        set: { '/nullable': null, '/arr/-': 30, '/a~1b/c~0d': 9, '/deep/newKey': 'ok' },
+        checks: { 1: [['result', '', '=', 1]] },
+      },
+      {
+        id: 's2',
+        entry_path: 'prompts/sum.prompt.md',
+        op: 'sum',
+        from: 'step:s1',
+        set: { '/keep': 8 },
+        checks: { 1: [['result', '', '=', 2]] },
+      },
+      {
+        id: 's3',
+        entry_path: 'prompts/sum.prompt.md',
+        op: 'sum',
+        from: 'root',
+        checks: { 1: [['result', '', '=', 3]] },
+      },
+    ],
+  }, 2) + '\n');
+
+  const capture = captureRepository(root);
+  const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+  const expanded = expandScenario(parseJson(files.get('tests/sum.json').toString('utf8')), 'tests/sum.json', files);
+
+  const expectedS1 = {
+    big: 9007199254740993n,
+    keep: 7,
+    arr: [10, 25, 30],
+    'a/b': { 'c~d': 9 },
+    nested: { kept: 1 },
+    nullable: null,
+    deep: { newKey: 'ok' },
+  };
+  const expectedS2 = { ...expectedS1, keep: 8 };
+  const expectedS3 = { big: 9007199254740993n, keep: 1, dropMe: 2, arr: [10, 20], 'a/b': { 'c~d': 3 } };
+
+  assert.deepEqual(expanded.steps.map(step => step.input), [expectedS1, expectedS2, expectedS3]);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.deepEqual(row.vectors, [
+    { input: expectedS1, expected: 1 },
+    { input: expectedS2, expected: 2 },
+    { input: expectedS3, expected: 3 },
+  ]);
+});
+
+test('unsupported or unresolvable step input forms are refused and decline vector derivation with explicit reasons', t => {
+  const root = scratch(t);
+  write(root, 'prompts/sum.prompt.md', '# Sum\n\n### `sum`\n\nReturns `a + b`.\n');
+  write(root, 'user_stories/sum.md', '# Sum\n\n## Acceptance criteria\n\n1. Returns a plus b.\n');
+
+  const expectExpandRefusal = (doc, expectedCode) => {
+    write(root, 'tests/sum.json', doc);
+    const capture = captureRepository(root);
+    const files = new Map(capture.sources.map(({ path, bytes }) => [path, bytes]));
+    assert.throws(
+      () => expandScenario(parseJson(files.get('tests/sum.json').toString('utf8')), 'tests/sum.json', files),
+      error => error.code === expectedCode,
+      `expected ${expectedCode}`,
+    );
+    const [row] = discoverOperations({ sources: capture.sources });
+    assert.deepEqual(row.vectors, [], `must decline vector derivation on ${expectedCode}`);
+    assert.equal(row.vector_source, null);
+    assert.equal(row.declined_vectors?.[0]?.code, expectedCode);
+    assert.ok(row.declined_vectors?.[0]?.reason);
+  };
+
+  // Unknown seed in from.
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { base: { a: 1, b: 2 } },
+    steps: [{ id: 's1', op: 'sum', from: 'missing', checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'invalid-seed');
+
+  // Conflicting from + input.
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { base: { a: 1, b: 2 } },
+    steps: [{ id: 's1', op: 'sum', from: 'base', input: { a: 1 }, checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'invalid-step');
+
+  // Unknown step input modifier key (must not silently fall back to {}).
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { base: { a: 1, b: 2 } },
+    steps: [{ id: 's1', op: 'sum', input_from: 'base', checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'invalid-step');
+
+  // Cyclic seeds.
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { a: { $use: 'b' }, b: { $use: 'a' } },
+    steps: [{ id: 's1', op: 'sum', from: 'a', checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'seed-cycle');
+
+  // Invalid set pointer (missing leading slash, bad escape, out-of-bounds array index).
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { base: { a: 1, arr: [1] } },
+    steps: [{ id: 's1', op: 'sum', from: 'base', set: { b: 2 }, checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'invalid-seed');
+  expectExpandRefusal({
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { base: { a: 1, arr: [1] } },
+    steps: [{ id: 's1', op: 'sum', from: 'base', set: { '/arr/9': 2 }, checks: { 1: [['result', '', '=', 3]] } }],
+  }, 'invalid-seed');
+
+  // Step input with unresolved $ reference declines vector derivation with explicit reason.
+  write(root, 'tests/sum.json', {
+    entry_path: 'prompts/sum.prompt.md',
+    initial_world: {},
+    steps: [{ id: 's1', op: 'sum', input: { a: { $step: 'prev#/a' }, b: 2 }, checks: { 1: [['result', '', '=', 3]] } }],
+  });
+  let [row] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual(row.vectors, []);
+  assert.equal(row.declined_vectors?.[0]?.code, 'unresolved-input-reference');
+
+  // Non-object resolved step input declines vector derivation with explicit reason.
+  write(root, 'tests/sum.json', {
+    entry_path: 'prompts/sum.prompt.md',
+    seeds: { scalar: 42 },
+    initial_world: {},
+    steps: [{ id: 's1', op: 'sum', from: 'scalar', checks: { 1: [['result', '', '=', 42]] } }],
+  });
+  [row] = discoverOperations({ sources: captureRepository(root).sources });
+  assert.deepEqual(row.vectors, []);
+  assert.equal(row.declined_vectors?.[0]?.code, 'non-object-input');
+});
+
+test('bridge offline compile and test validate and run named step input scenarios without empty-input drift', { skip: needsRuntime }, async t => {
+  const root = scratch(t);
+  write(root, 'prompts/add_pair.prompt.md', [
+    '# Add pair',
+    '',
+    '```sim-ast add_pair',
+    'def add_pair(inp):',
+    '    return inp["a"] + inp["b"]',
+    '```',
+  ].join('\n') + '\n');
+  write(root, 'user_stories/add_pair.md', '# Add pair\n\nAs a clerk, I want to add two numbers.\n\n## Acceptance criteria\n\n1. **sum-result** Returns a plus b.\n');
+  write(root, 'tests/add_pair.json', {
+    entry_path: 'prompts/add_pair.prompt.md',
+    seeds: { base: { a: 10, b: 20 } },
+    initial_world: {},
+    steps: [{
+      id: 's1',
+      op: 'add_pair',
+      from: 'base',
+      patch: { b: 25 },
+      set: { '/b': 40 },
+      checks: { 'sum-result': [['result', '', '=', 50]] },
+    }],
+  });
+  const env = { ...process.env, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: root };
+  const compiled = await bridgeIn(root, env, 'compile');
+  assert.deepEqual([compiled.code, compiled.json.results[0].status], [0, 'ready']);
+  const tested = await bridgeIn(root, env, 'test', '--offline');
+  assert.deepEqual([tested.code, tested.json.rows[0].state, tested.json.rows[0].steps[0].execution_kind], [0, 'passed', 'local-jit']);
+
+  // A broken artifact that only works for empty input {} is rejected against the resolved { a: 10, b: 40 } vector.
+  const wrongRoot = scratch(t);
+  write(wrongRoot, 'prompts/add_pair.prompt.md', [
+    '# Add pair',
+    '',
+    '```sim-ast add_pair',
+    'def add_pair(inp):',
+    '    return 50 if inp == {} else 0',
+    '```',
+  ].join('\n') + '\n');
+  write(wrongRoot, 'user_stories/add_pair.md', '# Add pair\n\n## Acceptance criteria\n\n1. **sum-result** Returns a plus b.\n');
+  write(wrongRoot, 'tests/add_pair.json', {
+    entry_path: 'prompts/add_pair.prompt.md',
+    seeds: { base: { a: 10, b: 20 } },
+    initial_world: {},
+    steps: [{
+      id: 's1',
+      op: 'add_pair',
+      from: 'base',
+      patch: { b: 25 },
+      set: { '/b': 40 },
+      checks: { 'sum-result': [['result', '', '=', 50]] },
+    }],
+  });
+  const wrongEnv = { ...process.env, PDD_STATE_DIR: scratch(t), PDD_JIT_WORKSPACE: wrongRoot };
+  const rejected = await bridgeIn(wrongRoot, wrongEnv, 'compile');
+  assert.deepEqual([rejected.code, rejected.json.results[0].status, rejected.json.results[0].error?.code], [1, 'rejected', 'vector-mismatch']);
+
+  // An unknown seed fails offline test explicitly instead of running with {}.
+  write(root, 'tests/add_pair.json', {
+    entry_path: 'prompts/add_pair.prompt.md',
+    seeds: { base: { a: 10, b: 20 } },
+    initial_world: {},
+    steps: [{ id: 's1', op: 'add_pair', from: 'missing', checks: { 'sum-result': [['result', '', '=', 50]] } }],
+  });
+  const bad = await bridgeIn(root, env, 'test', '--offline');
+  assert.equal(bad.code, 3);
+  assert.equal(bad.json.rows[0].state, 'not_run');
+  assert.equal(bad.json.rows[0].reason, 'unsupported-scenario');
+  assert.equal(bad.json.rows[0].error?.code, 'invalid-seed');
+});
