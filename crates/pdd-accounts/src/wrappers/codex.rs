@@ -6,6 +6,13 @@
 //! routing via `-c` flags, and cleans up `auth.json` + lease on last exit without touching
 //! personal `~/.codex/auth.json`.
 
+#[path = "codex_proxy.rs"]
+pub mod codex_proxy;
+
+use self::codex_proxy::{
+    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
+    CodexCatalogProxy, CodexCatalogProxyConfig,
+};
 use super::codex_exec::{
     format_codex_lease_error, is_codex_exec_subcommand, run_codex_exec_with_failover,
     CodexExecRunContext,
@@ -33,8 +40,8 @@ use super::session::{
 use super::session::{launch_pin_label, pinned_cooling_label_from_active};
 use crate::cloud::state::{is_cloud_accounts_active, local_codex_home};
 use crate::config::codex_gateway::{
-    build_codex_gateway_cli_args, resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args,
-    CodexGatewayCliArgsInput,
+    build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
+    resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::{
     build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
@@ -480,7 +487,29 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     let (code, spawn_failed) = if let Some(sig) = sig_guard.received_signal_name() {
         (signal_to_exit_code(sig), false)
     } else {
-        let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin);
+        let owner_solo_mode = session.is_owner() == Some(true) && !session.auto_rotate();
+        let catalog_proxy = if is_codex_catalog_cache_enabled(env) {
+            CodexCatalogProxy::start(
+                CodexCatalogProxyConfig {
+                    upstream_backend_api_url: session.backend_api_url().to_string(),
+                    lease_id: session.lease_id().map(str::to_string),
+                    account_id: session.account_id().map(str::to_string),
+                    plan_type: session.plan_type().map(str::to_string),
+                    owner_solo_mode,
+                    grant_token: session.grant_token().to_string(),
+                    runtime_dir: Some(session.runtime_dir().to_path_buf()),
+                    env: env.clone(),
+                },
+                stderr,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let proxy_invalidate_hook = catalog_proxy
+            .as_ref()
+            .map(CodexCatalogProxy::invalidate_lease_hook);
+        let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin, proxy_invalidate_hook);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
         #[cfg(unix)]
         let pane = super::herdr::Pane::from_env(env).and_then(|_| pane_home(&session));
@@ -505,8 +534,11 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             gateway_base_url: session.gateway_base_url(),
             lease_id: session.lease_id().unwrap_or_default().to_string(),
         });
+        let effective_backend_api_url = catalog_proxy
+            .as_ref()
+            .map_or(session.backend_api_url(), |p| p.local_backend_api_url());
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
-            backend_api_url: session.backend_api_url(),
+            backend_api_url: effective_backend_api_url,
             user_codex_home: Some(session.user_codex_home()),
             runtime_codex_home: Some(home),
             empty_subshell_codex_home: None,
@@ -517,8 +549,23 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             cwd: Some(cwd),
             env,
         });
+        let config_analytics_enabled = resolve_effective_codex_analytics_enabled(
+            Some(&user_cfg_text),
+            Some(session.user_codex_home()),
+            codex_args,
+            Some(cwd),
+        );
+        let analytics = resolve_codex_analytics_flag(
+            codex_args,
+            env.get("PDD_CODEX_ANALYTICS").map(String::as_str),
+            config_analytics_enabled,
+        );
         let forwarded = strip_codex_cli_env_exclude_args(codex_args);
         let mut full_args = cli_flags;
+        if let Some(cli_override) = analytics.cli_override {
+            full_args.push("-c".to_string());
+            full_args.push(cli_override);
+        }
         full_args.extend(forwarded);
         let mut child_env = build_clean_codex_child_env_with_refresh(
             env,
@@ -526,6 +573,9 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(session.grant_token()),
             launch_policy.refresh_token_url_override.as_deref(),
         );
+        if catalog_proxy.is_some() {
+            ensure_loopback_no_proxy(&mut child_env);
+        }
         let seat_meta = CodexSeatMeta {
             label: session.label().map(str::to_string),
             account_id: session.account_id().map(str::to_string),
@@ -565,6 +615,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             env,
         );
         hb.stop();
+        drop(catalog_proxy);
         let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
                 stderr,
