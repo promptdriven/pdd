@@ -92,6 +92,9 @@ Check prompts that touch ports, auth/trust, money/pricing, security, or `kind: n
 4. **Cross-tenant or secret leaks:** Exposing another tenant data, leaking tokens or credentials in errors or logs, or mutating shared state before rejecting an unauthorized call.
 5. **Caller-chosen randomness:** Draws, shuffles, tokens, or generated IDs come from a caller-supplied seed or nonce instead of an injected `rng.*` port, or a caller nonce changes the outcome instead of only deduplicating a retry.
 6. **Unbounded binary, stream, or variant payloads:** A binary or streamed field has no declared media type, encoding, and byte or chunk cap, or a discriminated `oneOf` lets a caller pick a variant by its tag without that variant's own checks.
+7. **Prompt-amendment security laundering (`base -> head`):** Flag any `base -> head` diff in a prompt or contract that weakens authentication, broadens trust boundaries, drops an authorization or refusal requirement, or introduces fallback paths emitting synthetic delivery or verification receipts.
+8. **Confused-deputy and IPC privilege separation:** Flag proxy RPCs or shared dispatchers exposed across listeners of differing trust levels (for example, an unauthenticated local socket proxying privileged control-socket operations) or untrusted-caller target-echo and forged receipt paths.
+9. **Fail-open security scanners:** Flag exception swallowing, catch-all error recovery, or fallback defaults that let security scanners, policy checks, or validators pass open on error.
 
 ## Reporting rules
 
@@ -339,12 +342,37 @@ fn security_re() -> &'static Regex {
     })
 }
 
+fn security_delta_terms_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\b(?:socket|sockets|sock|ipc|rpc|receipt|receipts|delivery[-_ ]?receipt|verification[-_ ]?receipt|fail[-_ ]?open|confused[-_ ]?deputy|unauthenticated|standalone[-_ ]?fallback|synthetic)\b|\.sock\b)").expect("re")
+    })
+}
+
 pub fn select_review_checklists(
     mode: &str,
     targets: &[AiLintTarget],
     manifest: &LinkedManifest,
     graph_facts: &GraphFacts,
     changed_support_files: &[String],
+) -> SelectedChecklists {
+    select_review_checklists_with_delta(
+        mode,
+        targets,
+        manifest,
+        graph_facts,
+        changed_support_files,
+        None,
+    )
+}
+
+pub fn select_review_checklists_with_delta(
+    mode: &str,
+    targets: &[AiLintTarget],
+    manifest: &LinkedManifest,
+    graph_facts: &GraphFacts,
+    changed_support_files: &[String],
+    security_delta: Option<&str>,
 ) -> SelectedChecklists {
     let mut reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
     reasons.insert("contract".to_string(), vec!["always".to_string()]);
@@ -438,12 +466,14 @@ pub fn select_review_checklists(
     let h2_re = H2_RE.get_or_init(|| Regex::new(r"^ {0,3}##\s+(.+)$").expect("re"));
     let deps_re = DEPS_RE.get_or_init(|| Regex::new(r"(?i)^dependencies\b").expect("re"));
 
+    let mut abuse_eligible = false;
     for t in targets {
         if t.kind != "prompt" && t.kind != "code" {
             continue;
         }
         if t.native_only {
             add("abuse", "native_only".to_string());
+            abuse_eligible = true;
         }
         let scan_text = if t.kind == "prompt" {
             let scan = scan_markdown_lines_and_fences(&t.raw);
@@ -465,12 +495,30 @@ pub fn select_review_checklists(
         let combined = format!("{}\n{scan_text}", t.path);
         if auth_trust_re().is_match(&combined) {
             add("abuse", "auth_trust".to_string());
+            abuse_eligible = true;
         }
         if money_pricing_re().is_match(&combined) {
             add("abuse", "money_pricing".to_string());
+            abuse_eligible = true;
         }
         if security_re().is_match(&combined) {
             add("abuse", "security".to_string());
+            abuse_eligible = true;
+        }
+    }
+
+    if let Some(delta) = security_delta.map(str::trim).filter(|s| !s.is_empty()) {
+        if auth_trust_re().is_match(delta)
+            || security_re().is_match(delta)
+            || security_delta_terms_re().is_match(delta)
+        {
+            add("abuse", "security_delta_terms".to_string());
+        } else if abuse_eligible
+            && targets
+                .iter()
+                .any(|t| t.kind == "prompt" || is_contract_doc_path(&t.path))
+        {
+            add("abuse", "security_delta".to_string());
         }
     }
 

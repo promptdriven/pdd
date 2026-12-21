@@ -32,7 +32,7 @@ use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
-use project::apply_global_prompt_space_default;
+use project::{apply_global_prompt_space_default, refresh_existing_global_pdd_blocks};
 use skills::{
     canonical_path, executable_on_path, find_skills, format_cli_skill_skew_warnings,
     has_antigravity_install, has_claude_code_install, is_project_skill_folder, parse_abs_env_path,
@@ -1022,6 +1022,7 @@ where
     }
     drop(mcp_tee);
     let mut notes_skipped = false;
+    let mut handled_global_blocks: HashSet<PathBuf> = HashSet::new();
     if !opts.update {
         if let Some(ref mut hook) = hooks.stage_runtime_client {
             if !hook(node_supported, stdout) {
@@ -1063,6 +1064,7 @@ where
                     &detected_agents,
                 );
                 for path in &outcome.updated_files {
+                    handled_global_blocks.insert(canonical_path(path));
                     let _ = writeln!(
                         stdout,
                         "  ✓ Updated Prompt Space instructions in {}.",
@@ -1070,6 +1072,7 @@ where
                     );
                 }
                 for path in &outcome.unchanged_files {
+                    handled_global_blocks.insert(canonical_path(path));
                     let _ = writeln!(
                         stdout,
                         "  ✓ Prompt Space instructions already current in {}.",
@@ -1077,6 +1080,7 @@ where
                     );
                 }
                 for error in outcome.errors {
+                    handled_global_blocks.insert(canonical_path(&error.path));
                     let _ = writeln!(
                         stderr,
                         "pdd setup: {}: {}\n  Fix: {}\n  Rerun: pdd setup --prompt-space",
@@ -1086,6 +1090,43 @@ where
                     );
                     code = 1;
                 }
+            }
+        }
+    }
+    // Auto-refresh any remaining already-existing global instruction files whose
+    // `<!-- pdd:start -->`...`<!-- pdd:end -->` block is stale, without creating new files
+    // and without touching any Git repository file. Skip when strictly newer skills are
+    // installed (avoid downgrading newer blocks) or when the user explicitly declined
+    // Prompt Space notes interactively in this run.
+    let should_auto_refresh_global = !setup_home.as_os_str().is_empty()
+        && !has_newer_skills
+        && (opts.update || !(guided_interactive && notes_skipped));
+    if should_auto_refresh_global {
+        let refresh = refresh_existing_global_pdd_blocks(&setup_home, &effective_env);
+        for path in &refresh.updated_files {
+            if handled_global_blocks.insert(canonical_path(path)) {
+                let _ = writeln!(
+                    stdout,
+                    "  ✓ Updated Prompt Space instructions in {}.",
+                    show_path(path)
+                );
+            }
+        }
+        let rerun_hint = if opts.update {
+            "pdd setup"
+        } else {
+            "pdd setup --prompt-space"
+        };
+        for error in refresh.errors {
+            if handled_global_blocks.insert(canonical_path(&error.path)) {
+                let _ = writeln!(
+                    stderr,
+                    "pdd setup: {}: {}\n  Fix: {}\n  Rerun: {rerun_hint}",
+                    show_path(&error.path),
+                    error.reason,
+                    error.fix
+                );
+                code = 1;
             }
         }
     }

@@ -692,6 +692,35 @@ pub fn compute_ai_lint_cache_key(
     manifest: &LinkedManifest,
     graph_facts: &GraphFacts,
 ) -> String {
+    compute_ai_lint_cache_key_with_delta(
+        real_root,
+        mode,
+        provider,
+        model,
+        verify_min,
+        review_scope,
+        checklist_docs,
+        targets,
+        manifest,
+        graph_facts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_ai_lint_cache_key_with_delta(
+    real_root: &Path,
+    mode: &str,
+    provider: &str,
+    model: Option<&str>,
+    verify_min: Option<usize>,
+    review_scope: Option<&Value>,
+    checklist_docs: &[ChecklistDoc],
+    targets: &[AiLintTarget],
+    manifest: &LinkedManifest,
+    graph_facts: &GraphFacts,
+    security_delta: Option<&str>,
+) -> String {
     let mut target_hashes: Vec<Value> = targets
         .iter()
         .map(|t| {
@@ -723,6 +752,11 @@ pub fn compute_ai_lint_cache_key(
         .collect();
     cl_hashes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
 
+    let security_delta_sha = security_delta
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sha256_hex(s.as_bytes()));
+
     let payload = json!({
         "cache_schema": AI_LINT_CACHE_SCHEMA,
         "mode": mode,
@@ -734,6 +768,7 @@ pub fn compute_ai_lint_cache_key(
         "targets": target_hashes,
         "linked_manifest": linked_hashes,
         "graph_facts": graph_facts,
+        "security_delta_sha256": security_delta_sha,
     });
     sha256_hex(payload.to_string().as_bytes())
 }

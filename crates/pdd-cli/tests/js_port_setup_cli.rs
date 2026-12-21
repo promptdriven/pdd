@@ -1219,3 +1219,111 @@ fn uninstall_recognizes_the_embedded_runner_bundle() {
         assert!(!path.exists(), "retained managed runner {}", path.display());
     }
 }
+
+#[test]
+fn doctor_warns_init_refreshes_repo_and_setup_refreshes_global_pdd_blocks() {
+    let sb = sandbox();
+    let repo = sb.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_init(&repo, &sb);
+
+    let stale_repo = concat!(
+        "# Custom repo header\n\n",
+        "<!-- pdd:start -->\n",
+        "Use `pdd run` and `pdd workflow run` and `RUNBOOK.md` and `/pdd-prompting`.\n",
+        "<!-- pdd:end -->\n\n",
+        "# Custom repo footer\n",
+    );
+    let stale_codex = concat!(
+        "# Custom Codex header\n\n",
+        "<!-- pdd:start -->\n",
+        "Use `pdd run` and `$pdd-feature`.\n",
+        "<!-- pdd:end -->\n\n",
+        "# Custom Codex footer\n",
+    );
+    let stale_agents = concat!(
+        "# Custom shared agents header\n\n",
+        "<!-- pdd:start -->\n",
+        "Follow `RUNBOOK.md`.\n",
+        "<!-- pdd:end -->\n\n",
+        "# Custom shared agents footer\n",
+    );
+
+    write(&repo.join("AGENTS.md"), stale_repo);
+    write(&sb.home.join(".codex/AGENTS.md"), stale_codex);
+    write(&sb.home.join(".agents/AGENTS.md"), stale_agents);
+
+    let env = sb.env(&[("PDD_SETUP_NO_INSTALL", "1")]);
+
+    // 1. `pdd doctor` detects stale repo + global blocks, exits 1, and leaves all files untouched.
+    let (code, out, err) = text(&pdd(&repo, &env, &["doctor"]));
+    assert_eq!(code, Some(1), "out={out}\nerr={err}");
+    assert!(out.contains("⚠ Instructions"), "{out}");
+    assert!(out.contains("AGENTS.md"), "{out}");
+    assert!(out.contains("pdd run"), "{out}");
+    assert!(out.contains("pdd workflow run"), "{out}");
+    assert!(out.contains("RUNBOOK.md"), "{out}");
+    assert!(out.contains("pdd-prompting"), "{out}");
+    assert!(out.contains("fix: pdd init"), "{out}");
+    assert!(out.contains("~/.codex/AGENTS.md"), "{out}");
+    assert!(out.contains("~/.agents/AGENTS.md"), "{out}");
+    assert!(out.contains("fix: pdd setup"), "{out}");
+    assert_eq!(read(&repo.join("AGENTS.md")), stale_repo);
+    assert_eq!(read(&sb.home.join(".codex/AGENTS.md")), stale_codex);
+    assert_eq!(read(&sb.home.join(".agents/AGENTS.md")), stale_agents);
+
+    // 2. `pdd setup --update` refreshes ONLY global blocks in place, never touches repo or undetected Claude.
+    let (code, out, err) = text(&pdd(&repo, &env, &["setup", "--update"]));
+    assert_eq!(code, Some(0), "out={out}\nerr={err}");
+    assert_eq!(
+        read(&sb.home.join(".codex/AGENTS.md")),
+        format!("# Custom Codex header\n\n{PDD_BLOCK}\n\n# Custom Codex footer\n")
+    );
+    assert_eq!(
+        read(&sb.home.join(".agents/AGENTS.md")),
+        format!("# Custom shared agents header\n\n{PDD_BLOCK}\n\n# Custom shared agents footer\n")
+    );
+    assert!(!sb.home.join(".claude/CLAUDE.md").exists());
+    assert_eq!(read(&repo.join("AGENTS.md")), stale_repo);
+
+    // 3. `pdd init` refreshes ONLY the repo block in place, preserving custom lines above/below.
+    //    Re-introduce a stale global block first to confirm `pdd init` warns read-only on stderr without mutating it.
+    write(&sb.home.join("AGENTS.md"), stale_agents);
+    let (code, out, err) = text(&pdd(&repo, &env, &["init"]));
+    assert_eq!(code, Some(0), "out={out}\nerr={err}");
+    assert_eq!(
+        read(&repo.join("AGENTS.md")),
+        format!("# Custom repo header\n\n{PDD_BLOCK}\n\n# Custom repo footer\n")
+    );
+    assert!(
+        err.contains("stale PDD instruction block")
+            && err.contains("~/AGENTS.md")
+            && err.contains("pdd setup"),
+        "expected read-only global warning on stderr, got: {err}"
+    );
+    assert_eq!(read(&sb.home.join("AGENTS.md")), stale_agents);
+
+    // 4. Refresh remaining stale global block via `pdd setup --update`, then verify `pdd doctor --json` instructions is ok.
+    let (code, _, err) = text(&pdd(&repo, &env, &["setup", "--update"]));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        read(&sb.home.join("AGENTS.md")),
+        format!("# Custom shared agents header\n\n{PDD_BLOCK}\n\n# Custom shared agents footer\n")
+    );
+
+    let (_, json_out, err) = text(&pdd(&repo, &env, &["doctor", "--json"]));
+    let report: Value = serde_json::from_str(&json_out)
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {json_out}\n{err}"));
+    assert_eq!(
+        report["checks"]["instructions"]["status"], "ok",
+        "{json_out}"
+    );
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["check"] != "instructions"),
+        "{json_out}"
+    );
+}

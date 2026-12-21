@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/test-selection.prompt.md
 
+pub mod affected_ci;
 mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
@@ -7,6 +8,11 @@ pub mod preflight;
 pub mod scenario_cmds;
 pub mod story_migrate;
 pub mod story_plan;
+
+pub use affected_ci::{
+    is_non_code_pdd_or_doc_path, is_shared_config_manifest, plan_affected_ci_scope, AffectedCiMode,
+    AffectedCiScopePlan, FALLBACK_SHARED_CONFIG_OR_UNOWNED_CODE,
+};
 
 pub use markdown_refs::{
     contract_alias_context, contract_refs_from_text, markdown_context_paths,
@@ -98,6 +104,7 @@ struct LoadedTestState {
     error: Option<String>,
     short_refusal: Option<ScenarioRefusal>,
     short_warnings: Vec<PatchNullWarning>,
+    prompt_only_steps: Vec<String>,
     raw_line_count: usize,
     raw_had_non_v1_schema: bool,
     story_source: Option<String>,
@@ -261,6 +268,13 @@ impl MatchedTest {
         &self.loaded_state().short_warnings
     }
 
+    pub fn prompt_only_steps(&self) -> &[String] {
+        if self.problem.is_some() {
+            return &[];
+        }
+        &self.loaded_state().prompt_only_steps
+    }
+
     pub fn raw_line_count(&self) -> usize {
         if self.problem.is_some() {
             return 0;
@@ -286,6 +300,7 @@ impl MatchedTest {
 #[derive(Debug, Clone)]
 pub struct StreamedTestInspection {
     patch_warnings: Vec<PatchNullWarning>,
+    prompt_only_steps: Vec<String>,
     legacy: bool,
     documents: Option<(String, String)>,
     entry_paths: Vec<String>,
@@ -309,6 +324,10 @@ impl StreamedTestInspection {
 
     pub fn patch_warnings(&self) -> &[PatchNullWarning] {
         &self.patch_warnings
+    }
+
+    pub fn prompt_only_steps(&self) -> &[String] {
+        &self.prompt_only_steps
     }
 
     pub fn coverage(&self) -> Option<&preflight::StoryCoverage> {
@@ -457,6 +476,7 @@ impl DiscoveredProject {
             )];
             return StreamedTestInspection {
                 patch_warnings: Vec::new(),
+                prompt_only_steps: Vec::new(),
                 legacy: false,
                 documents: None,
                 entry_paths,
@@ -517,6 +537,7 @@ impl DiscoveredProject {
         // `state` (and its parsed/compiled JSON DOM) is dropped immediately here.
         StreamedTestInspection {
             patch_warnings: state.short_warnings,
+            prompt_only_steps: state.prompt_only_steps,
             legacy: state.legacy,
             documents: state.documents,
             entry_paths,
@@ -1120,13 +1141,18 @@ fn load_test_state_from_disk_cached(
     });
     let legacy =
         crate::scenario::legacy_criteria(&to_serde_value(&parsed), story_source.as_deref());
-    let (compiled, changed, mut refusal, warnings) = compile_scenario_exact(
+    let compiled_out = compile_scenario_exact(
         &parsed,
         test_path,
         default_story_path,
         story_source.as_deref(),
         raw_text.contains('$'),
     );
+    let compiled = compiled_out.doc;
+    let changed = compiled_out.changed;
+    let prompt_only_steps = compiled_out.prompt_only_steps;
+    let mut refusal = compiled_out.refusal;
+    let warnings = compiled_out.warnings;
     let doc = to_serde_value(&compiled);
     if let Some(source) = story_source.as_deref().filter(|_| refusal.is_none()) {
         refusal =
@@ -1174,6 +1200,7 @@ fn load_test_state_from_disk_cached(
         error,
         short_refusal: refusal,
         short_warnings: warnings,
+        prompt_only_steps,
         raw_line_count,
         raw_had_non_v1_schema,
         story_source,

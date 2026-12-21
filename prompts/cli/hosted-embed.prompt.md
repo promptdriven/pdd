@@ -36,7 +36,7 @@ A developer can open a session inside the trusted website, see its context in Cl
 
 ## Opening a session from the terminal
 
-Maya runs `pdd run` in a checkout whose origin is `git@github.com:owner/demo.git`. The managed client gives her a session link ending in `/s/demo_42/`. With `PDD_WEB_ORIGIN=https://promptdriven.ai`, her browser opens `https://promptdriven.ai/account?tab=interpreter#s=demo_42&repo=owner%2Fdemo` when no Story label is available. She closes the session in the website. The terminal prints `This session was closed from the website.` and exits `0` after confirmation. **Direct opening stays available through `--direct` or `PDD_DIRECT_OPEN=1`.**
+Maya runs `pdd .` in a checkout whose origin is `git@github.com:owner/demo.git`. The managed client gives her a session link ending in `/s/demo_42/`. With `PDD_WEB_ORIGIN=https://promptdriven.ai`, her browser opens `https://promptdriven.ai/account?tab=interpreter#s=demo_42&repo=owner%2Fdemo` when no Story label is available. She closes the session in the website. The terminal prints `This session was closed from the website.` and exits `0` after confirmation. **Direct opening stays available through `--direct` or `PDD_DIRECT_OPEN=1`.**
 
 ## Browser links and session end
 
