@@ -583,7 +583,7 @@ function inspectSandboxHygiene(sandboxHome, sandboxStateDir) {
   };
 }
 
-function parseAccountsEntries(listJson, listText) {
+export function parseAccountsEntries(listJson, listText) {
   const accountsArr = Array.isArray(listJson?.accounts)
     ? listJson.accounts
     : Array.isArray(listJson)
@@ -594,7 +594,18 @@ function parseAccountsEntries(listJson, listText) {
     return accountsArr
       .filter((a) => a && typeof a === 'object' && typeof a.label === 'string')
       .map((a) => {
-        const liveSessions = Number(a.live_sessions ?? a.active_sessions ?? (a.active ? 1 : 0));
+        let liveSessions = 0;
+        if (typeof a.live_sessions === 'number' && Number.isFinite(a.live_sessions)) {
+          liveSessions = a.live_sessions;
+        } else if (typeof a.active_sessions === 'number' && Number.isFinite(a.active_sessions)) {
+          liveSessions = a.active_sessions;
+        } else if (Array.isArray(a.active_sessions)) {
+          liveSessions = a.active_sessions.length;
+        } else if (Array.isArray(a.active_pids)) {
+          liveSessions = a.active_pids.length;
+        } else if (a.active === true) {
+          liveSessions = 1;
+        }
         const isActive =
           a.active === true ||
           a.selection_state === 'active' ||
@@ -608,7 +619,7 @@ function parseAccountsEntries(listJson, listText) {
           label: a.label,
           active: isActive,
           default: isDefault,
-          live_sessions: Number.isFinite(liveSessions) ? liveSessions : 0,
+          live_sessions: liveSessions,
         };
       });
   }
@@ -1007,6 +1018,7 @@ export async function runCanary(opts) {
 
     const probeLease = probeLeaseRes?.lease || {};
     const probeBase = (
+      probeLease.gateway_api_base_url ||
       probeLease.claude_api_base_url ||
       probeLease.anthropic_base_url ||
       `${proxy.origin}/v1/claude-gateway/${probeLease.lease_id || 'lse_probe'}`

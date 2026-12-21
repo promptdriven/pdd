@@ -31,7 +31,8 @@ function isBucketARequest(method, pathname) {
   return BUCKET_A_PATTERNS.some((rx) => rx.test(p));
 }
 
-function buildMockAccountsPayload() {
+function buildMockAccountsPayload(faultSet = new Set()) {
+  const dropped = faultSet.has('model_drop');
   const accounts = [
     {
       account_id: 'acc_cl_active',
@@ -41,7 +42,7 @@ function buildMockAccountsPayload() {
       is_owner: true,
       owner_login: 'canary-owner',
       plan: 'team',
-      rate_limit_tier: 'default_claude_max_5x',
+      rate_limit_tier: dropped ? null : 'default_claude_max_5x',
       usage: { five_hour_used_percent: 12, seven_day_used_percent: 24 },
     },
     {
@@ -52,7 +53,7 @@ function buildMockAccountsPayload() {
       is_owner: true,
       owner_login: 'canary-owner',
       plan: 'team',
-      rate_limit_tier: 'default_claude_max_5x',
+      rate_limit_tier: dropped ? null : 'default_claude_max_5x',
       usage: { five_hour_used_percent: 5, seven_day_used_percent: 10 },
     },
     {
@@ -104,7 +105,7 @@ function buildMockAccountsPayload() {
 
 export async function startMockCloud({ faults = new Set() } = {}) {
   const faultSet = faults instanceof Set ? faults : new Set(faults || []);
-  const accountsPayload = buildMockAccountsPayload();
+  const accountsPayload = buildMockAccountsPayload(faultSet);
   const activeLeases = new Map();
   let leaseSeq = 1;
   let origin = '';
@@ -188,6 +189,8 @@ export async function startMockCloud({ faults = new Set() } = {}) {
             delivery_mode: 'gateway_grant',
             claude_oauth_token: `pddg_canary_${lid}_cl`,
             anthropic_base_url: gw,
+            gateway_api_base_url: gw,
+            gateway_gb_base_url: gw,
             claude_api_base_url: gw,
             claude_gb_base_url: gw,
             rate_limit_tier: faultSet.has('model_drop') ? null : 'default_claude_max_5x',
@@ -353,7 +356,7 @@ export async function startMockCloud({ faults = new Set() } = {}) {
         });
         return;
       }
-      if (pathname.includes('/codex/responses')) {
+      if (pathname.includes('/codex/responses') || pathname.endsWith('/responses')) {
         sendJson(200, { id: 'resp_canary_1', status: 'completed', output_text: 'ok' });
         return;
       }
@@ -607,12 +610,13 @@ if (idleIdx !== -1) {
     const backend = trimSlash(chatgptBase || openaiBase);
     const apiBase = trimSlash(openaiBase || chatgptBase);
     const modelsUrl = backend.endsWith('/codex') ? backend + '/models' : backend + '/codex/models';
+    const responsesUrl = apiBase.endsWith('/codex') ? apiBase + '/responses' : apiBase + '/codex/responses';
     await req('GET', modelsUrl);
     if (FAULTS.has('dup_codex_models') || process.env.PDD_CANARY_CODEX_DOUBLE_FETCH === '1') {
       await req('GET', modelsUrl);
     }
     await req('GET', backend + '/wham/usage');
-    await req('POST', apiBase + '/codex/responses', { model: 'gpt-5.4', input: 'Say ok' });
+    await req('POST', responsesUrl, { model: 'gpt-5.4', input: 'Say ok' });
   }
 
   // Record a thread rollout_path in sandbox ~/.codex/state_5.sqlite
@@ -685,15 +689,21 @@ if (idleIdx !== -1) {
     });
   }
 
-  function proxyHttpsReq(method, reqPath, bodyObj = null) {
+  function proxyHttpsReq(targetHost, method, reqPath, bodyObj = null) {
     return new Promise((resolve) => {
       const pu = new URL(httpsProxy);
       const ca = caCertPath && fs.existsSync(caCertPath) ? fs.readFileSync(caCertPath) : undefined;
+      const connectHeaders = { Host: targetHost + ':443' };
+      if (pu.username || pu.password) {
+        const creds = decodeURIComponent(pu.username) + ':' + decodeURIComponent(pu.password);
+        connectHeaders['Proxy-Authorization'] = 'Basic ' + Buffer.from(creds, 'utf8').toString('base64');
+      }
       const connectReq = http.request({
         hostname: pu.hostname,
         port: pu.port,
         method: 'CONNECT',
-        path: 'daily-cloudcode-pa.googleapis.com:443',
+        path: targetHost + ':443',
+        headers: connectHeaders,
       });
       connectReq.on('connect', (res, socket) => {
         if (res.statusCode !== 200) {
@@ -703,13 +713,13 @@ if (idleIdx !== -1) {
         }
         const tlsSocket = tls.connect({
           socket,
-          servername: 'daily-cloudcode-pa.googleapis.com',
+          servername: targetHost,
           ca,
           rejectUnauthorized: Boolean(ca),
         }, () => {
           const bodyStr = bodyObj ? JSON.stringify(bodyObj) : '';
           let raw = method + ' ' + reqPath + ' HTTP/1.1\\r\\n';
-          raw += 'Host: daily-cloudcode-pa.googleapis.com\\r\\n';
+          raw += 'Host: ' + targetHost + '\\r\\n';
           raw += 'Authorization: Bearer pdd-agy-placeholder\\r\\n';
           raw += 'Connection: close\\r\\n';
           if (bodyStr) {
@@ -735,28 +745,28 @@ if (idleIdx !== -1) {
   }
 
   if (httpsProxy && caCertPath) {
-    await proxyHttpsReq('GET', '/v1alpha:fetchLicenses');
+    await proxyHttpsReq('aicode.googleapis.com', 'GET', '/v1alpha:fetchLicenses');
     if (FAULTS.has('dup_fetch_config') || process.env.PDD_CANARY_AGY_DOUBLE_FETCH === '1') {
       await Promise.all([
-        proxyHttpsReq('POST', '/v1internal:fetchConfig', {}),
-        proxyHttpsReq('POST', '/v1internal:fetchConfig', {}),
+        proxyHttpsReq('aicode.googleapis.com', 'GET', '/v1alpha:fetchConfig'),
+        proxyHttpsReq('aicode.googleapis.com', 'GET', '/v1alpha:fetchConfig'),
       ]);
     } else {
-      await proxyHttpsReq('POST', '/v1internal:fetchConfig', {});
+      await proxyHttpsReq('aicode.googleapis.com', 'GET', '/v1alpha:fetchConfig');
     }
     if (FAULTS.has('dup_load_code_assist')) {
-      await proxyHttpsReq('POST', '/v1internal:loadCodeAssist', {});
-      await proxyHttpsReq('POST', '/v1internal:loadCodeAssist', {});
+      await proxyHttpsReq('daily-cloudcode-pa.googleapis.com', 'POST', '/v1internal:loadCodeAssist', {});
+      await proxyHttpsReq('daily-cloudcode-pa.googleapis.com', 'POST', '/v1internal:loadCodeAssist', {});
     } else {
-      await proxyHttpsReq('POST', '/v1internal:loadCodeAssist', {});
+      await proxyHttpsReq('daily-cloudcode-pa.googleapis.com', 'POST', '/v1internal:loadCodeAssist', {});
     }
-    await proxyHttpsReq('POST', '/v1internal:streamGenerateContent', { prompt: 'Say ok' });
+    await proxyHttpsReq('daily-cloudcode-pa.googleapis.com', 'POST', '/v1internal:streamGenerateContent', { prompt: 'Say ok' });
   } else if (directUrl) {
     const base = directUrl.replace(/\\/+$/, '');
     await directReq('GET', base + '/v1alpha:fetchLicenses');
-    await directReq('POST', base + '/v1internal:fetchConfig', {});
+    await directReq('GET', base + '/v1alpha:fetchConfig');
     if (FAULTS.has('dup_fetch_config')) {
-      await directReq('POST', base + '/v1internal:fetchConfig', {});
+      await directReq('GET', base + '/v1alpha:fetchConfig');
     }
     await directReq('POST', base + '/v1internal:loadCodeAssist', {});
     if (FAULTS.has('dup_load_code_assist')) {
@@ -933,8 +943,8 @@ if (sub === 'claude' || sub === 'codex' || sub === 'agy') {
     const overlay = {
       env: {
         ANTHROPIC_BASE_URL: lease.anthropic_base_url || '',
-        CLAUDE_CODE_API_BASE_URL: lease.claude_api_base_url || lease.anthropic_base_url || '',
-        CLAUDE_CODE_GB_BASE_URL: lease.claude_gb_base_url || lease.anthropic_base_url || '',
+        CLAUDE_CODE_API_BASE_URL: lease.gateway_api_base_url || lease.claude_api_base_url || lease.anthropic_base_url || '',
+        CLAUDE_CODE_GB_BASE_URL: lease.gateway_gb_base_url || lease.claude_gb_base_url || lease.anthropic_base_url || '',
         CLAUDE_CODE_OAUTH_TOKEN: lease.claude_oauth_token || '',
         CLAUDE_CODE_RATE_LIMIT_TIER: lease.rate_limit_tier || '',
         PDD_ACTIVE_SEAT: account.label || 'cl-active',

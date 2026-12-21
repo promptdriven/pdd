@@ -14,6 +14,7 @@ import {
   render_canary_report,
 } from './evaluator.mjs';
 import { startRecordingProxy } from './proxy.mjs';
+import { parseAccountsEntries } from './run_canary.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUN_CANARY = path.join(HERE, 'run_canary.mjs');
@@ -263,6 +264,24 @@ test('Story AC6: redacts every secret format from findings, run_label, json_repo
   assert.equal(report.issue_title, 'Parity Canary Regression: accounts_live_seat_visibility');
   assert.doesNotMatch(report.markdown, /pddg_leaked_token_999|ghp_secretlabel999/);
   assert.doesNotMatch(JSON.stringify(report.json_report), /pddg_leaked_token_999|ghp_secretlabel999/);
+});
+
+test('parseAccountsEntries handles array active_sessions, array active_pids, and numeric counts', () => {
+  const entries = parseAccountsEntries(
+    {
+      accounts: [
+        { label: 'arr-sessions', active_sessions: [{ pid: 101 }, { pid: 102 }], selection_state: 'active' },
+        { label: 'arr-pids', active_pids: [201], selection_state: 'active' },
+        { label: 'saved-default', active_sessions: [], selection_state: 'default' },
+      ],
+    },
+    ''
+  );
+  assert.deepEqual(entries, [
+    { label: 'arr-sessions', active: true, default: false, live_sessions: 2 },
+    { label: 'arr-pids', active: true, default: false, live_sessions: 1 },
+    { label: 'saved-default', active: false, default: true, live_sessions: 0 },
+  ]);
 });
 
 // ---------------------------------------------------------------------------
