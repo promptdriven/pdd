@@ -2,7 +2,7 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use pdd_accounts::cli::agy_auth::decode_agy_bundle;
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::{AccountsCliInput, AccountsOptionValue};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -11,11 +11,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+
+#[path = "support/agy_exec_guard.rs"]
+mod agy_exec_guard;
+use agy_exec_guard::*;
 
 const GRANT: &str = "pddg_fake_lease_grant";
 const LEASE: &str = "lse_abcdef1234";
@@ -352,14 +356,11 @@ fn wait_for(mut predicate: impl FnMut() -> bool) {
 }
 
 fn fake_script(dir: &Path, script: &str) -> PathBuf {
-    let path = dir.join("agy-fixture");
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+    write_executable_script(dir, "agy-fixture", script)
 }
 
-fn run_wrapper(env: &BTreeMap<String, String>, fixture: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pdd-agy"));
+fn run_wrapper(env: &BTreeMap<String, String>, fixture: &Path) -> GuardedCommand {
+    let mut command = guarded_command(env!("CARGO_BIN_EXE_pdd-agy"));
     command
         .env_clear()
         .envs(env)
@@ -602,7 +603,7 @@ ln -s "$data/fixture/interpreter" "$AGY_TEST_LINK""#,
         fs::read_link(&executable).unwrap(),
         personal.join(".local/share/fixture/interpreter")
     );
-    let output = Command::new(executable).output().unwrap();
+    let output = guarded_command(executable).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"persistent");
 }
@@ -693,8 +694,6 @@ printf data > "$cli/new-data/fixture""#,
 
 #[test]
 fn large_conversation_directories_are_shared_without_copying() {
-    use std::os::unix::process::CommandExt;
-
     let tmp = tempdir().unwrap();
     let cloud = FakeCloud::start(None);
     let env = cloud.env(tmp.path());
@@ -1392,7 +1391,7 @@ fn accepting_an_agy_invite_releases_only_the_local_shared_pointer() {
         .to_string(),
     )
     .unwrap();
-    let outcome = run_accounts_cli(&AccountsCliInput {
+    let outcome = run_accounts_cli_guarded(&AccountsCliInput {
         command_id: "accounts.accept",
         operands: &["inv_pool_b".into()],
         options: &BTreeMap::new(),
@@ -1534,7 +1533,7 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
             )
             .unwrap();
         }
-        let outcome = run_accounts_cli(&AccountsCliInput {
+        let outcome = run_accounts_cli_guarded(&AccountsCliInput {
             command_id: subcommand,
             operands: &[],
             options: &options,
@@ -1544,7 +1543,12 @@ echo "$HOME" > "$AGY_TEST_LOGIN_HOME""#
             stdout_is_tty: true,
             stdin_text: None,
         });
-        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(
+            outcome.exit_code(),
+            0,
+            "{subcommand} failed: message={:?}",
+            outcome.message()
+        );
         assert!(outcome.message().contains("fake@example.invalid"));
         assert!(!outcome.message().contains("fake-actual-refresh"));
         assert_eq!(abandoned.exists(), subcommand == "accounts.import");
@@ -1601,7 +1605,7 @@ echo '{{"auth_method":"consumer","token":{{"refresh_token":"fake-sweep-test"}}}}
         ),
     );
     env.insert("PDD_AGY_BIN".into(), fake.to_string_lossy().into_owned());
-    let outcome = run_accounts_cli(&AccountsCliInput {
+    let outcome = run_accounts_cli_guarded(&AccountsCliInput {
         command_id: "accounts.add",
         operands: &[],
         options: &BTreeMap::from([("--provider".into(), AccountsOptionValue::Text("agy".into()))]),
@@ -1612,7 +1616,14 @@ echo '{{"auth_method":"consumer","token":{{"refresh_token":"fake-sweep-test"}}}}
         stdin_text: None,
     });
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(
+        outcome.exit_code(),
+        0,
+        "accounts.add failed: message={:?}, removable_exists={}, blocked_exists={}",
+        outcome.message(),
+        removable.exists(),
+        blocked.exists(),
+    );
     assert!(!removable.exists());
     assert_eq!(cloud.captured.lock().unwrap().enrollments.len(), 1);
 }

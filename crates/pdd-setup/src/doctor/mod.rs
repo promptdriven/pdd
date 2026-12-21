@@ -1,11 +1,13 @@
 // Prompt: prompts/cli/doctor.prompt.md
 
 mod checks;
+mod instructions;
 
 pub use checks::{
     DoctorFinding, DoctorMcpAgent, DoctorMcpCheck, DoctorSkillRoot, DoctorSkillsCheck,
     DoctorStaleSkill,
 };
+pub use instructions::{DoctorInstructionFile, DoctorInstructionsCheck};
 
 use crate::guided::{
     account_steps, detect_installed_agents, detect_privilege, format_next_steps, prereq_step,
@@ -19,6 +21,7 @@ use crate::install::path_diag::{
 };
 use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
+use instructions::{check_instructions_health, format_instructions_section};
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_infra::cli_version::{check_repo_cli_version, current_cli_version};
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
@@ -192,6 +195,7 @@ pub struct DoctorChecks {
     pub installs: DoctorInstallsCheck,
     pub skills: DoctorSkillsCheck,
     pub mcp: DoctorMcpCheck,
+    pub instructions: DoctorInstructionsCheck,
     pub gh: DoctorGhCheck,
     pub cloud_access: DoctorCloudAccessCheck,
 }
@@ -1127,6 +1131,10 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let (mcp_check, mcp_findings) = check_mcp_health(opts.cwd, opts.env, &home, &install_diag);
     findings.extend(mcp_findings);
 
+    let (instructions_check, instructions_findings) =
+        check_instructions_health(opts.cwd, &home, opts.env);
+    findings.extend(instructions_findings);
+
     let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
     findings.extend(gh_findings);
 
@@ -1198,6 +1206,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
             installs: installs_check,
             skills: skills_check,
             mcp: mcp_check,
+            instructions: instructions_check,
             gh: gh_check,
             cloud_access: cloud_access_check,
         },
@@ -1660,6 +1669,8 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             lines.push(format!("    fix: {fx}"));
         }
     }
+
+    format_instructions_section(report, &mut lines);
 
     let gh_icon = if gh.status == "ok" { "✓" } else { "–" };
     if gh.status == "ok" {

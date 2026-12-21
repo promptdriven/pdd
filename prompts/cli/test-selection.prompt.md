@@ -22,6 +22,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 | `selectTests` | `{ found, words: text[], native: bool }` | `{ selected, native_selections?, unknown: text[], untested: text[] }` | — | `source.capture` |
 | `whyNoTests` | `{ root: text, visible: text[], found? }` | `{ lines: text[] }` | `unbound_port` | `workspace.allows_path` |
 | `selectAffectedTests` | `{ files: text[], changed_files: text[], base_ref?, smoke_tests? }` | `{ mode: "affected" \| "full", selected_tests: text[], total_tests: text[], fallback_reason?, summary }` | — | `fs.read`, `git.diff` |
+| `planAffectedCiScope` | `{ changed_files: text[], code_owners: object, stories_by_prompt: object }` | `{ mode: "prompt-only" \| "code-affected" \| "code-full", run_prompt_space: bool, run_code_space: bool, selected_code_scenarios: text[], fallback_reason?: text }` | — | — |
 
 ## External ports
 
@@ -93,3 +94,21 @@ Selection falls back to `mode: "full"` (reporting `fallback_reason`, `selected_c
 Otherwise it returns `mode: "affected"` combining direct and stem test matches, reverse-import closures (stopping expansion at high-fanout dispatcher hubs with `>= 12` imports), prompt, Story, doc, and skill contract mappings, and any required `smoke_tests`.
 
 For example: changing `package.json` returns `mode: "full"` with a `fallback_reason`, while changing an isolated helper imported by `2` test files returns `mode: "affected"` with those `2` tests plus `smoke_tests`.
+
+### `planAffectedCiScope`
+
+Plans Prompt-Space vs Code-Space `--affected` CI execution from `changed_files`, the file-to-prompt ownership map `code_owners`, and `stories_by_prompt` so teams iterate in one single `tests/<name>.json` file with zero `.delta.json` forks across both batch and PR-by-PR workflows.
+
+**A prompt-only diff runs Prompt Space only and skips `--target code` completely; a code diff scopes `--target code --affected` strictly to scenarios owned by the changed code modules.**
+
+Classify `changed_files` from top to bottom and stop at the first match:
+
+| # | Diff shape | Result |
+|---|---|---|
+| 1 | `changed_files` is non-empty and every path is a non-code PDD or doc path (`prompts/**`, `contracts/**`, `user_stories/**`, `tests/**`, `test/runtime/**`, `product/**`, `docs/**`, `.pdd/cards/**`, `skills/**`, `AGENTS.md`, `CLAUDE.md`, `README.md`) — zero implementation code files touched | `{ mode: "prompt-only", run_prompt_space: true, run_code_space: false, selected_code_scenarios: [] }` |
+| 2 | `changed_files` is empty, or any changed path is a root build or test manifest (`package.json`, `Cargo.toml`, `pdd.json`, `pyproject.toml`, `.github/workflows/**`) or an implementation code path missing from `code_owners` | `{ mode: "code-full", run_prompt_space: true, run_code_space: true, selected_code_scenarios: [], fallback_reason: "shared-config-or-unowned-code" }` |
+| 3 | Every changed implementation code path maps in `code_owners` to a `.prompt.md` path | `{ mode: "code-affected", run_prompt_space: true, run_code_space: true, selected_code_scenarios: <sorted unique scenarios from stories_by_prompt for those owning prompts> }` |
+
+Unchanged modules that are still iterating in Prompt Space are omitted from `selected_code_scenarios` so they are never falsely failed when another module's code changes.
+
+For example: changing only `prompts/orders.prompt.md`, `user_stories/orders.md`, and `tests/orders.json` returns `{ mode: "prompt-only", run_prompt_space: true, run_code_space: false, selected_code_scenarios: [] }`, whereas changing `src/billing.ts` (owned by `prompts/billing.prompt.md`) returns `{ mode: "code-affected", run_prompt_space: true, run_code_space: true, selected_code_scenarios: ["tests/billing.json"] }` without selecting `tests/orders.json`.

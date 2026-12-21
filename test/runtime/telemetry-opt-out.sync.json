@@ -1,0 +1,74 @@
+{
+  "entry_path": "prompts/cli/agent-timing-sync.prompt.md",
+  "initial_world": {
+    "files": {
+      "maya/.pdd/telemetry.json": "{\"enabled\":false}\n",
+      "work/demo/.git/config": "[remote \"origin\"]\n\turl = https://github.com/promptdriven/demo.git\n"
+    },
+    "posts": [],
+    "unused": []
+  },
+  "simulation": {
+    "fs.read": "blob.read(/files)",
+    "fs.write": "blob.write(/files)",
+    "cloud.request": "port.write(/unused)",
+    "http.post": {
+      "action": "port.write",
+      "world_pointer": "/posts",
+      "result_template": {
+        "status": 200,
+        "body": { "ok": true, "accepted": 0, "opted_out": true }
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "skip-when-local-telemetry-file-disabled",
+      "op": "sync_agent_turns",
+      "input": {
+        "cwd": "work/demo",
+        "env": {},
+        "token": "gho_test_token",
+        "home": "maya",
+        "hosted_check_submitted": true
+      },
+      "checks": {
+        "sync-respects-local-and-server-opt-out": [
+          ["result", "/outcome", "=", "skipped"],
+          ["calls", "http.post", "=", 0],
+          ["calls", "fs.write", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "quiet-skip-when-server-returns-opted-out",
+      "op": "upload_agent_turns",
+      "input": {
+        "endpoint": "https://accounts.promptdriven.ai",
+        "token": "gho_test_token",
+        "state_path": "maya/.pdd/agent-timing-state.json",
+        "turns": [
+          {
+            "session_id": "sess-1",
+            "turn_id": "turn-1",
+            "repo_slug": "promptdriven/demo",
+            "agent": "codex",
+            "phase": "prompt",
+            "started_at": "2026-12-19T18:00:00Z",
+            "ended_at": "2026-12-19T18:01:00Z",
+            "duration_seconds": 60,
+            "input_tokens": 120,
+            "output_tokens": 45
+          }
+        ]
+      },
+      "checks": {
+        "sync-respects-local-and-server-opt-out": [
+          ["result", "/outcome", "=", "skipped"],
+          ["calls", "http.post", "=", 1],
+          ["calls", "fs.write", "=", 0]
+        ]
+      }
+    }
+  ]
+}

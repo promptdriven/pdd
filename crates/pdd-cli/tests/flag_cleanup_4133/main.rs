@@ -1,9 +1,9 @@
 //! Flags that `pdd` refuses or parses differently (#4133): unsupported runtime-client forms
-//! fail closed with exit 2 before any network call, retired `pdd run` / `pdd lint` flags are
+//! fail closed with exit 2 before any network call, retired direct-run / `pdd lint` flags are
 //! unknown options before or after a prompt file, `--serve [PORT]` accepts `0` while refusing
 //! leading zeros, and ordinary program arguments after a prompt file still pass through.
 
-#[path = "parity/mock_lint.rs"]
+#[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::parse_argv;
@@ -58,37 +58,28 @@ fn unsupported_and_retired_flags_exit_2_without_network() {
             &["test", "calc", "--fresh", "--lf", "--json"],
             "--cache-clear",
         ),
+        (&["--agent", "codex", "."], "unknown option \"--agent\""),
+        (&[".", "--verbose"], "unknown option \"--verbose\""),
         (
-            &["run", "--agent", "codex", "."],
-            "unknown option \"--agent\"",
-        ),
-        (&["run", ".", "--verbose"], "unknown option \"--verbose\""),
-        (
-            &["run", ".", "--app-map", "map.json"],
+            &[".", "--app-map", "map.json"],
             "unknown option \"--app-map\"",
         ),
         (&["lint", "--verbose"], "unknown option \"--verbose\""),
         (
-            &["run", "prompts/app.prompt.md", "--agent", "codex"],
+            &["prompts/app.prompt.md", "--agent", "codex"],
             "unknown option \"--agent\"",
         ),
         (
-            &[
-                "run",
-                "prompts/app.prompt.md",
-                "--page",
-                "--app-map",
-                "map.json",
-            ],
+            &["prompts/app.prompt.md", "--page", "--app-map", "map.json"],
             "unknown option \"--app-map\"",
         ),
         (
-            &["run", "prompts/app.prompt.md", "--serve", "070"],
+            &["prompts/app.prompt.md", "--serve", "070"],
             "Invalid value \"070\" for --serve",
         ),
         (
-            &["prompts/app.prompt.md", "--agent", "codex"],
-            "Unsupported command or options",
+            &["run", "prompts/app.prompt.md"],
+            "Unknown command \"run\". Run pdd --help to see the commands.",
         ),
     ];
     for (words, expected) in cases {
@@ -126,15 +117,14 @@ fn serve_accepts_zero_and_bare_flag_and_refuses_leading_zeros() {
 #[test]
 fn trailing_retired_options_and_bad_ports_say_no_like_the_prefix_forms() {
     for argv in [
-        &["run", "prompts/app.prompt.md", "--agent", "codex"][..],
-        &["run", "prompts/app.prompt.md", "--app-map", "map.json"],
-        &["run", "prompts/app.prompt.md", "--page", "--agent", "codex"],
-        &["run", "prompts/app.prompt.md", "--serve", "070"],
-        &["run", "prompts/app.prompt.md", "--serve", "65536"],
-        &["run", "prompts/app.prompt.md", "--no-open", "--serve", "00"],
+        &["prompts/app.prompt.md", "--agent", "codex"][..],
         &["prompts/app.prompt.md", "--app-map", "map.json"],
-        &["run", "--agent", "codex", "prompts/app.prompt.md"],
-        &["run", "--serve", "070", "prompts/app.prompt.md"],
+        &["prompts/app.prompt.md", "--page", "--agent", "codex"],
+        &["prompts/app.prompt.md", "--serve", "070"],
+        &["prompts/app.prompt.md", "--serve", "65536"],
+        &["prompts/app.prompt.md", "--no-open", "--serve", "00"],
+        &["--agent", "codex", "prompts/app.prompt.md"],
+        &["--serve", "070", "prompts/app.prompt.md"],
     ] {
         let err =
             parse_argv(&args(argv), |_| None).expect_err(&format!("{argv:?} must be refused"));
@@ -146,27 +136,27 @@ fn trailing_retired_options_and_bad_ports_say_no_like_the_prefix_forms() {
 fn ordinary_program_arguments_after_a_prompt_file_still_pass_through() {
     let cases: &[(&[&str], &[&str])] = &[
         (
-            &["run", "prompts/calc.prompt.md", "add", "1", "2"],
+            &["prompts/calc.prompt.md", "add", "1", "2"],
             &["prompts/calc.prompt.md", "add", "1", "2"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--verbose"],
+            &["prompts/calc.prompt.md", "--verbose"],
             &["prompts/calc.prompt.md", "--verbose"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "add", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "add", "--agent", "codex"],
             &["prompts/calc.prompt.md", "add", "--agent", "codex"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--agent", "codex", "add"],
+            &["prompts/calc.prompt.md", "--agent", "codex", "add"],
             &["prompts/calc.prompt.md", "--agent", "codex", "add"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--", "--agent", "codex"],
+            &["prompts/calc.prompt.md", "--", "--agent", "codex"],
             &["prompts/calc.prompt.md", "--agent", "codex"],
         ),
         (
-            &["run", "prompts/calc.prompt.md", "--serve", "070", "add"],
+            &["prompts/calc.prompt.md", "--serve", "070", "add"],
             &["prompts/calc.prompt.md", "--serve", "070", "add"],
         ),
         (
@@ -183,7 +173,7 @@ fn ordinary_program_arguments_after_a_prompt_file_still_pass_through() {
     }
 
     let session = parse_argv(
-        &args(&["run", "prompts/app.prompt.md", "--serve", "0", "--no-open"]),
+        &args(&["prompts/app.prompt.md", "--serve", "0", "--no-open"]),
         |_| None,
     )
     .unwrap();
@@ -1220,3 +1210,8 @@ export async function runCheck(input, ports) {{
         );
     }
 }
+
+/// Regression tests for #4277: expose `--single-request` on `pdd test`, fail closed before
+/// dispatch when the loaded `@promptdriven/runtime-client` lacks `runCheck.supportsSingleRequest === true`,
+/// and keep `--no-restart-replacement` unchanged.
+mod single_request_4277;

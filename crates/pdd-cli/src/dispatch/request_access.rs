@@ -89,7 +89,7 @@ fn show_lines(snapshot: &Value) -> Vec<String> {
             }
         }
         "approved" => lines.push(
-            "You can now run `pdd test` and `pdd run <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
+            "You can now run `pdd test` and `pdd <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
                 .to_owned(),
         ),
         "not_requested" => lines.push("Submit with `pdd request-access`.".to_owned()),
@@ -513,7 +513,7 @@ mod tests {
             approved_lines,
             vec![
                 "Status: approved".to_owned(),
-                "You can now run `pdd test` and `pdd run <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
+                "You can now run `pdd test` and `pdd <PROMPT.md|STORY|.>` (or open your coding agent to build and run in Prompt Space)."
                     .to_owned(),
             ]
         );

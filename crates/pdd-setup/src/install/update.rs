@@ -11,9 +11,7 @@ use super::native_release::download_and_replace_native_binary;
 pub use super::native_release::{find_native_release_asset, NativeReleaseAsset};
 use super::path_diag::{format_host_install_warnings, DiagnoseHostOptions, ProbeSpawnFn};
 use crate::release::{is_newer_release, parse_release_version, pick_latest_release};
-use crate::skills::{
-    find_skills, parse_abs_env_path, sync_owned_user_skills, SyncSkillsOptions, BUNDLED_VERSION,
-};
+use crate::skills::{find_skills, parse_abs_env_path, SyncSkillsOptions, BUNDLED_VERSION};
 use pdd_infra::fs_safe::{read_json_object_quiet, resolve_pdd_state_base};
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command, ExecResult};
 use regex::Regex;
@@ -652,7 +650,7 @@ fn sync_user_skills_in_process(
 ) {
     let claude_dir = parse_abs_env_path(opts.env, "CLAUDE_CONFIG_DIR");
     let codex_home = parse_abs_env_path(opts.env, "CODEX_HOME");
-    let sync_res = sync_owned_user_skills(&SyncSkillsOptions {
+    let sync_res = crate::project::sync_owned_user_skills_and_global_blocks(&SyncSkillsOptions {
         package_root: skill_pkg_root,
         home: resolved_home,
         claude_config_dir: claude_dir.as_deref(),

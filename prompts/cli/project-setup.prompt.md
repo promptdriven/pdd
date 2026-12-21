@@ -24,6 +24,8 @@ Coding agents follow Prompt Space rules only when their repository or global ins
 | `init_project_with_env` | `{ cwd: text, env }` | `{ root, in_git: bool, language?, test_command?, file, files, updated_files, changed: bool }` | `unsafe_target`, `malformed_markers` | `git.root`, `fs.read`, `fs.write` |
 | `global_prompt_space_targets` | `{ home: text, env, detected_agents: text[] }` | `{ paths: text[] }` | — | — |
 | `apply_global_prompt_space_default` | `{ home: text, env, detected_agents: text[] }` | [GlobalInstructionOutcome](../../contracts/setup.md#globalinstructionoutcome) | — | `project-setup.global_prompt_space_targets`, `fs.read`, `fs.write` |
+| `inspect_pdd_blocks` | `{ cwd: text, home: text, env }` | `{ files: object[] }` | — | `git.root`, `fs.read` |
+| `refresh_existing_global_pdd_blocks` | `{ home: text, env }` | [GlobalInstructionOutcome](../../contracts/setup.md#globalinstructionoutcome) | — | `fs.read`, `fs.write` |
 
 ## External ports
 
@@ -135,3 +137,27 @@ Each failed target is reported in `errors` with its configured path and its own 
 Each structured error returns the exact reason and fix shown in the table. The calling setup command displays the configured path, reason, and fix, with `Rerun: pdd setup --prompt-space` on a separate line.
 
 For example: when only `codex` is detected, `apply_global_prompt_space_default` creates or updates `~/.codex/AGENTS.md` and never touches `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`.
+
+### `inspect_pdd_blocks`
+
+Scans repository and user-global agent instruction files read-only for `<!-- pdd:start -->` to `<!-- pdd:end -->` blocks and classifies each managed file as `ok`, `stale`, or `malformed`.
+
+**Inspection performs zero disk writes, ignores files without PDD markers, and never mutates repository or global instruction files.**
+
+It checks:
+- Repository targets (`AGENTS.md` and `CLAUDE.md`) inside the resolved Git worktree root (or `cwd` outside Git when `cwd` is neither the user home directory nor a known global config directory; outside Git, global targets take precedence).
+- Known user-global targets: `$CODEX_HOME/AGENTS.md` (when absolute), `~/.codex/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md` (when absolute), `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.agents/AGENTS.md`, and `~/AGENTS.md` (when `~` does not lie inside a Git worktree). Global candidates whose resolved target lies inside a Git worktree are skipped as global targets so `pdd doctor` and `pdd init` never recommend `pdd setup` for a Git-tracked file that `pdd setup` refuses to modify.
+
+Physical files are deduplicated by canonical path so symlinks resolving to the same file are reported once. Missing files, unreadable files, and files containing neither `<!-- pdd:start -->` nor `<!-- pdd:end -->` on its own line are skipped. When both markers appear once in order, the span is normalized to `LF` and compared to canonical `PDD_BLOCK`: an exact match reports `{ scope, path, status: "ok", deprecated_refs: [] }`; any mismatch reports `{ scope, path, status: "stale", deprecated_refs, remediation }` with `remediation: "pdd init"` for `repo` scope and `"pdd setup"` for `global` scope. Inside a stale span, `deprecated_refs` lists any retired command, file, or skill names matched on identifier/command boundaries (`pdd workflow run`, `pdd run`, `RUNBOOK.md`, and retired split skill names `pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, `pdd-graph`). Unpaired, nested, out-of-order, or duplicated markers report `status: "malformed"` with repair guidance naming `pdd init` (repo) or `pdd setup` (global).
+
+For example: a repository `AGENTS.md` whose `<!-- pdd:start -->` block mentions `pdd run` and `RUNBOOK.md` returns `{ scope: "repo", path: "<repo>/AGENTS.md", status: "stale", deprecated_refs: ["pdd run", "RUNBOOK.md"], remediation: "pdd init" }` without writing anything.
+
+### `refresh_existing_global_pdd_blocks`
+
+Refreshes stale `<!-- pdd:start -->` to `<!-- pdd:end -->` blocks in already-existing user-global instruction files (`$CODEX_HOME/AGENTS.md`, `~/.codex/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.agents/AGENTS.md`, and `~/AGENTS.md` when `~` does not lie inside a Git worktree), returning [GlobalInstructionOutcome](../../contracts/setup.md#globalinstructionoutcome).
+
+**It only edits inside existing `<!-- pdd:start -->` to `<!-- pdd:end -->` markers in existing user-owned regular global files, preserves all user text outside the markers byte for byte, never creates new files or directories, never appends blocks to files without markers, and never writes to any repository file.**
+
+Symlinks to regular files owned by the current user outside any Git worktree are updated through the symlink while preserving the link, line endings (`LF` or `CRLF`), and permissions, with the same drift verification as `apply_global_prompt_space_default`. Any target whose resolved path lies inside a Git worktree (including a symlink into a repository or a home directory nested inside a Git repo), missing files, files without PDD markers, non-regular files, and files owned by another user are skipped silently. Files with malformed markers are reported in `errors` without modifying the file.
+
+For example: when `~/.codex/AGENTS.md` and `~/.agents/AGENTS.md` contain user notes around an outdated `<!-- pdd:start -->` block, `refresh_existing_global_pdd_blocks` replaces only the marker spans with canonical `PDD_BLOCK`, preserves every surrounding user line unchanged, and leaves `~/.claude/CLAUDE.md` uncreated.

@@ -22,10 +22,10 @@
       "op": "runPdd",
       "input": { "argv": ["--help"] },
       "checks": {
-        "1": [
+        "root-help-interpreter-name": [
           ["result", "/stdout", "contains", "Prompt Interpreter"],
           ["result", "/stdout", "contains", "pdd test"],
-          ["result", "/stdout", "contains", "pdd run"],
+          ["result", "/stdout", "contains", "pdd <PROMPT.md|STORY|.>"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]
@@ -36,7 +36,7 @@
       "op": "runPdd",
       "input": { "argv": ["test", "--help"] },
       "checks": {
-        "2": [
+        "test-help-interpreter-name": [
           ["result", "/stdout", "contains", "Prompt Interpreter"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
@@ -48,22 +48,9 @@
       "op": "runPdd",
       "input": { "argv": ["lint", "--help", "--all"] },
       "checks": {
-        "3": [
+        "lint-help-interpreter-name": [
           ["result", "/stdout", "contains", "Prompt Interpreter"],
           ["result", "/stdout", "contains", "0 AI calls"],
-          ["result", "/stderr", "=", ""],
-          ["result", "/exit_code", "=", 0]
-        ]
-      }
-    },
-    {
-      "id": "run-help-names-prompt-interpreter",
-      "op": "runPdd",
-      "input": { "argv": ["run", "--help"] },
-      "checks": {
-        "4": [
-          ["result", "/stdout", "contains", "Prompt Interpreter"],
-          ["result", "/stdout", "contains", "gh sign-in"],
           ["result", "/stderr", "=", ""],
           ["result", "/exit_code", "=", 0]
         ]
@@ -74,7 +61,7 @@
       "op": "runPdd",
       "input": { "argv": [".", "--help"] },
       "checks": {
-        "4": [
+        "direct-help-interpreter-name": [
           ["result", "/stdout", "contains", "Prompt Interpreter"],
           ["result", "/stdout", "contains", "gh sign-in"],
           ["result", "/stderr", "=", ""],

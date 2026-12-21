@@ -110,6 +110,7 @@ pub struct SyncSkillsOutcome {
     pub errors: Vec<(PathBuf, String)>,
     pub newer_skills: Vec<NewerSkillEntry>,
     pub warnings: Vec<String>,
+    pub ran_version_sync: bool,
 }
 
 struct RetiredCtx {
@@ -1322,6 +1323,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
             errors: Vec::new(),
             newer_skills: Vec::new(),
             warnings: Vec::new(),
+            ran_version_sync: false,
         };
     }
     let home_str = opts.home.to_string_lossy().into_owned();
@@ -1346,6 +1348,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
             errors: Vec::new(),
             newer_skills,
             warnings,
+            ran_version_sync: false,
         };
     }
 
@@ -1391,6 +1394,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
             errors: Vec::new(),
             newer_skills: Vec::new(),
             warnings: Vec::new(),
+            ran_version_sync: true,
         };
     }
 
@@ -1412,6 +1416,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
                     errors,
                     newer_skills,
                     warnings: Vec::new(),
+                    ran_version_sync: false,
                 };
             }
         }
@@ -1475,6 +1480,7 @@ pub fn sync_owned_user_skills(opts: &SyncSkillsOptions<'_>) -> SyncSkillsOutcome
         errors,
         newer_skills,
         warnings,
+        ran_version_sync: true,
     }
 }
 

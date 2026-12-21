@@ -4,6 +4,7 @@ pub mod boundary_rules;
 pub mod config;
 pub mod diff_spotlight;
 mod native_artifact;
+pub mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
@@ -257,6 +258,10 @@ impl LintFinding {
 
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    pub fn category(&self) -> &str {
+        &self.category
     }
 
     pub fn severity(&self) -> &str {

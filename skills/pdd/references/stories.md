@@ -8,6 +8,7 @@ A **Story** states one cohesive standalone user loop (`<= 35` lines, `1–6` cri
 - **Edit the existing Story:** When extending an existing user-facing slice, update its Story and scenario rather than minting a duplicate.
 - **`1` Story per cohesive standalone user loop:** Keep related steps of one loop together (`1–3` Stories for small apps; `<= 35` lines, `1–6` criteria each).
 - **Technical invariants belong in `.prompt.md`:** Keep schema edge cases, normalization, buffer limits, and security invariants in `.prompt.md` (verified natively), never in `user_stories/*.md`.
+- **Responsive viewport checks stay out of Stories:** Never add fake viewport switchers (`Desktop | Tablet | Mobile`) or contrast/overlay test controls to Stories, `contracts/*.md`, or production UI; sweep viewports externally with `pdd test --screen` or a headless browser ([ui-and-screens.md](ui-and-screens.md#4-run-and-test-the-screen)).
 
 ## 2. Story structure
 
@@ -38,7 +39,8 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 
 Place `<slug>.json` in `tests/` or `test/` (or `tests/runtime/` when native tests live in `tests/`). PDD finds `user_stories/<slug>.md` from the filename. Group each step’s checks by the criterion names in that Story. Omit `schema_version`, `story_path`, `criteria`, `criteria_scope`, and `check_exemptions` from the test.
 
-- **Splitting cases:** Add `<slug>.<variant>.json` for another set of steps. Exact checks across all siblings cover the Story together. Each file gets its own starting world. Selecting one file runs just that file and can pass while the Story is partial.
+- **Single-file Prompt-Space edits & `--affected` CI:** Edit the Story's `tests/<slug>.json` directly in place — never fork `.delta.json` companion files for Prompt-Space PRs. Prompt-only PRs run Prompt Space (`pdd test`) without running `--target code` against unchanged code, and code PRs run `pdd test --target code --affected` scoped to changed modules. In rare mixed-module cases where a new Prompt-Space step lands before Code Space catches up, add 1 line `"target": "prompt"` on that step (never on check objects) and remove it when Code Space implements that step. Offline `pdd lint --diff` rejects silent deletion of negative or security probes on surviving criteria (`dropped-negative-probes`).
+- **Splitting cases & anti-deferral (`scenario-oversized`):** When a single scenario genuinely exceeds the advisory `15`-step cap, split into `<slug>.<variant>.json` sibling files (each with its own starting world; exact checks across siblings cover the Story together, and selecting one file runs just that file while the Story stays partial) — never drop Prompt-Space assertions or negative/security probes to Code Space to get under `15` steps.
 - **Editing a promise:** Keep the name when you move, renumber, or clarify the same outcome. Give a changed outcome a new name and update its checks. Names match literally within one Story.
 - **Older repositories:** Run `pdd migrate` to give existing criteria names and update their tests.
 

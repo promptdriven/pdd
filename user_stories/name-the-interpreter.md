@@ -4,10 +4,10 @@ As a developer reading PDD CLI help and messages, I want pdd to refer consistent
 
 ## Acceptance criteria
 
-1. `pdd --help` names the `Prompt Interpreter` for `pdd test` and `pdd run`, prints nothing to stderr, and exits with code 0.
-2. `pdd test --help` states that it runs Story tests on the `Prompt Interpreter`, prints nothing to stderr, and exits with code 0.
-3. `pdd lint --help --all` states that `pdd lint --remote` runs hosted `Prompt Interpreter` cross-prompt lint with `0 AI calls`, prints nothing to stderr, and exits with code 0.
-4. `pdd run --help` and `pdd . --help` state that they run prompts live on the `Prompt Interpreter` using `gh sign-in`, print nothing to stderr, and exit with code 0.
+1. **root-help-interpreter-name** `pdd --help` names the `Prompt Interpreter` for `pdd test` and `pdd <PROMPT.md|STORY|.>`, prints nothing to stderr, and exits with code 0.
+2. **test-help-interpreter-name** `pdd test --help` states that it runs Story tests on the `Prompt Interpreter`, prints nothing to stderr, and exits with code 0.
+3. **lint-help-interpreter-name** `pdd lint --help --all` states that `pdd lint --remote` runs hosted `Prompt Interpreter` cross-prompt lint with `0 AI calls`, prints nothing to stderr, and exits with code 0.
+4. **direct-help-interpreter-name** `pdd . --help` states that direct `pdd <PROMPT.md|STORY|.>` runs prompts live on the `Prompt Interpreter` using `gh sign-in`, prints nothing to stderr, and exits with code 0.
 
 ## What must not change
 
