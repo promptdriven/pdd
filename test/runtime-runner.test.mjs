@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -43,7 +43,7 @@ import { runShim } from '../runtime-jit/try-doors.mjs';
 import { captureRepository, dependencyLinks } from '../runtime-jit/operations.mjs';
 
 function makeTmp(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'pdd-runtime-runner-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pdd-runtime-runner-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -2377,15 +2377,16 @@ function conflictingUsageCapacityRefusalReply(rid) {
 test('packaged launcher + Rust pdd + bridge + real single-request client offline acceptance suite (#4277)', { skip: process.platform === 'win32' }, async t => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
   const resolved = await resolveSingleRequestClientDir();
-  const requireSingleRequestClient = Boolean(resolved.explicitDir)
-    || process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT === '1'
+  const explicitRequirement = Boolean(resolved.explicitDir)
+    || process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT === '1';
+  const requireSingleRequestClient = explicitRequirement
     || (resolved.localVersion !== null && compareSemver(resolved.localVersion, '2.6.0') >= 0);
 
   const nativeBin = process.env.PDD_NATIVE_BIN
     || [join(repoRoot, 'target', 'debug', 'pdd'), join(repoRoot, 'target', 'release', 'pdd')].find(p => existsSync(p));
   if (!nativeBin) {
     assert.ok(
-      !requireSingleRequestClient,
+      !explicitRequirement,
       `Expected built native pdd binary when single-request client verification is required (PDD_NATIVE_BIN=${process.env.PDD_NATIVE_BIN ?? 'unset'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
     );
     t.skip('No built native pdd binary found (build with `cargo build --locked -p pdd-cli --bin pdd`)');
