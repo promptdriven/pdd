@@ -1,4 +1,4 @@
-use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
+use pdd_accounts::cli::{AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::cloud::state::pdd_managed_codex_home;
 use pdd_accounts::config::codex_gateway::materialize_local_codex_auth;
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -209,10 +209,7 @@ fn handle_request(socket: TcpStream, origin: &str, state: &Mutex<MockCloudState>
 }
 
 fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+    super::write_executable_script(dir, name, body)
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) -> String {
@@ -257,7 +254,7 @@ done"#,
                 release = release_file.display(),
             ),
         );
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd-agy"));
+        let mut cmd = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"));
         cmd.env_clear()
             .env("HOME", real_home)
             .env("PDD_ACCOUNTS_URL", cloud_origin)
@@ -340,7 +337,7 @@ cat "$HOME/../session.json" > "$META_COPY""#,
     // Case 1: XDG_STATE_HOME unset -> child gets <real_home>/.local/state
     let out_file = tmp.path().join("out1.txt");
     let meta_copy = tmp.path().join("meta1.json");
-    let status = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let status = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .env("HOME", &real_home)
         .env("PDD_ACCOUNTS_URL", &cloud.origin)
@@ -375,7 +372,7 @@ cat "$HOME/../session.json" > "$META_COPY""#,
     let custom_xdg = tmp.path().join("custom-xdg-state");
     let out_file2 = tmp.path().join("out2.txt");
     let meta_copy2 = tmp.path().join("meta2.json");
-    let status2 = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let status2 = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .env("HOME", &real_home)
         .env("XDG_STATE_HOME", &custom_xdg)
@@ -461,7 +458,7 @@ fn pdd_accounts_commands_succeed_inside_live_agy_session_home() {
     let run_cli =
         |command_id: &str, operands: &[&str], opts: BTreeMap<String, AccountsOptionValue>| -> i32 {
             let owned_ops: Vec<String> = operands.iter().map(|s| (*s).to_string()).collect();
-            let res = run_accounts_cli(&AccountsCliInput {
+            let res = super::run_accounts_cli_guarded(&AccountsCliInput {
                 command_id,
                 operands: &owned_ops,
                 options: &opts,
@@ -588,7 +585,7 @@ printf '\n[marketplaces.demo]\nsource = "%s/plugins/demo"\n' "$CODEX_HOME" >> "$
         ),
     );
 
-    let status = Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
+    let status = super::guarded_command(env!("CARGO_BIN_EXE_pdd-codex"))
         .arg("exec")
         .arg("hello")
         .env_clear()
@@ -682,7 +679,7 @@ PDD_ACCOUNTS_URL="{origin}" PDD_TOKEN="fake-pdd-token" PDD_AGY_BIN="{inner}" "{b
         ),
     );
 
-    let status = Command::new(pdd_agy_bin)
+    let status = super::guarded_command(pdd_agy_bin)
         .env_clear()
         .env("HOME", &real_home)
         .env("PDD_ACCOUNTS_URL", &cloud.origin)
@@ -853,7 +850,7 @@ fn pdd_agy_startup_gc_sweeps_dead_sessions_and_leases_live() {
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
 
     // Obtain a guaranteed-dead PID by spawning and reaping a trivial process
-    let mut short = Command::new("/bin/sh")
+    let mut short = super::guarded_command("/bin/sh")
         .arg("-c")
         .arg("exit 0")
         .spawn()
@@ -941,7 +938,7 @@ fn pdd_agy_startup_gc_sweeps_dead_sessions_and_leases_live() {
 
     let cloud = MockCloud::start(default_accounts());
     let noop_agy = write_exec_script(tmp.path(), "noop-agy.sh", "exit 0");
-    let status = Command::new(env!("CARGO_BIN_EXE_pdd-agy"))
+    let status = super::guarded_command(env!("CARGO_BIN_EXE_pdd-agy"))
         .env_clear()
         .env("HOME", &real_home)
         .env("PDD_STATE_DIR", &state_dir)

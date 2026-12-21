@@ -7,7 +7,9 @@ use pdd_accounts::wrappers::live_seats::live_session_seats;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::tempdir;
 
 const NOW: i64 = 1_800_000_000_000; // 2027-01-15
@@ -241,6 +243,107 @@ fn live_agy_lease_groups_report_live_seats_and_skip_invalidated_or_dead() {
     assert!(!state.join("accounts-state.json").exists());
 }
 
+const HOLD_LOCK_DIR_ENV: &str = "PDD_TEST_HOLD_LOCK_DIR";
+const HOLD_LOCK_READY: &str = "PDD_TEST_FLOCK_ACQUIRED";
+
+/// Self-reexec helper that acquires `pids/<pid>.lock` in an isolated child
+/// process so sibling test threads calling `fork()` cannot transiently inherit
+/// the `flock` open file description past `drop`. Runs as a no-op under normal
+/// `cargo test` when `PDD_TEST_HOLD_LOCK_DIR` is unset.
+#[test]
+fn hold_flock_child() {
+    let Some(dir) = std::env::var_os(HOLD_LOCK_DIR_ENV) else {
+        return;
+    };
+    let lock_path = PathBuf::from(dir).join(format!("{}.lock", std::process::id()));
+    let lock = fs::File::create(lock_path).unwrap();
+    lock.lock().unwrap();
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{HOLD_LOCK_READY}").unwrap();
+    stdout.flush().unwrap();
+    let mut buf = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut buf);
+    drop(lock);
+}
+
+struct LockHolder {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+}
+
+impl LockHolder {
+    fn spawn(pids: &Path, lease_id: &str) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hold_flock_child", "--nocapture"])
+            .env(HOLD_LOCK_DIR_ENV, pids)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut locked = false;
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line.trim() == HOLD_LOCK_READY {
+                locked = true;
+                break;
+            }
+            line.clear();
+        }
+        let stdout = reader.into_inner();
+        if !locked {
+            child.stdout = Some(stdout);
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "lock holder child exited before acquiring lock: status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let record = pids.join(pid.to_string());
+        fs::write(
+            &record,
+            json!({"pid": pid, "lease_id": lease_id}).to_string(),
+        )
+        .unwrap();
+        Self {
+            child: Some(child),
+            stdin,
+            stdout: Some(stdout),
+        }
+    }
+
+    fn release(mut self) {
+        drop(self.stdin.take());
+        let mut child = self.child.take().unwrap();
+        child.stdout = self.stdout.take();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "lock holder child failed: status={:?}, stdout={}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+impl Drop for LockHolder {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn orphaned_claude_v2_replacement_is_not_attributed_to_the_previous_holder() {
     let tmp = tempdir().unwrap();
@@ -266,23 +369,16 @@ fn orphaned_claude_v2_replacement_is_not_attributed_to_the_previous_holder() {
         .to_string(),
     )
     .unwrap();
-    let holder = |pid: u32, lease_id: &str| {
-        let record = pids.join(pid.to_string());
-        fs::write(&record, json!({"pid":pid, "lease_id":lease_id}).to_string()).unwrap();
-        let lock = fs::File::create(record.with_extension("lock")).unwrap();
-        lock.lock().unwrap();
-        lock
-    };
-    let previous = holder(std::process::id(), "lease-a");
-    let replacement = holder(std::process::id() + 1, "lease-b");
+    let previous = LockHolder::spawn(&pids, "lease-a");
+    let replacement = LockHolder::spawn(&pids, "lease-b");
     assert_eq!(
         live_session_seats(&env, NOW)["claude"],
         ["seat-b".to_string()].into()
     );
-    drop(replacement);
+    replacement.release();
     assert!(!live_session_seats(&env, NOW).contains_key("claude"));
     assert!(current.join("lease.json").exists());
-    drop(previous);
+    previous.release();
 }
 
 #[cfg(unix)]
