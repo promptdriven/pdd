@@ -14,7 +14,7 @@ import {
   render_canary_report,
 } from './evaluator.mjs';
 import { startRecordingProxy } from './proxy.mjs';
-import { parseAccountsEntries } from './run_canary.mjs';
+import { parseAccountsEntries, parseWhoamiSeat } from './run_canary.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUN_CANARY = path.join(HERE, 'run_canary.mjs');
@@ -282,6 +282,22 @@ test('parseAccountsEntries handles array active_sessions, array active_pids, and
     { label: 'arr-pids', active: true, default: false, live_sessions: 1 },
     { label: 'saved-default', active: false, default: true, live_sessions: 0 },
   ]);
+});
+
+test('parseWhoamiSeat parses current_pane, live_sessions, and provider-prefixed text output', () => {
+  assert.equal(
+    parseWhoamiSeat({ current_pane: { seat: 'cl-pane' }, live_sessions: [{ provider: 'codex', label: 'cx-active' }] }, ''),
+    'cl-pane'
+  );
+  assert.equal(
+    parseWhoamiSeat({ current_pane: null, live_sessions: [{ provider: 'codex', label: 'cx-active' }], defaults: { codex: 'cx-default' } }, ''),
+    'cx-active'
+  );
+  assert.equal(
+    parseWhoamiSeat(null, 'Live sessions:\ncodex  cx-active  ● active (pinned, pid 12345)\n'),
+    'cx-active'
+  );
+  assert.equal(parseWhoamiSeat(null, 'cx-active\n'), 'cx-active');
 });
 
 // ---------------------------------------------------------------------------

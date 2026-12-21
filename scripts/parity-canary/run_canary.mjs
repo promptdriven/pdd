@@ -641,8 +641,20 @@ export function parseAccountsEntries(listJson, listText) {
   return entries;
 }
 
-function parseWhoamiSeat(whoamiJson, whoamiText) {
+export function parseWhoamiSeat(whoamiJson, whoamiText) {
   if (whoamiJson && typeof whoamiJson === 'object') {
+    if (whoamiJson.current_pane && typeof whoamiJson.current_pane === 'object') {
+      const paneSeat = whoamiJson.current_pane.seat || whoamiJson.current_pane.label;
+      if (typeof paneSeat === 'string' && paneSeat.trim()) {
+        return paneSeat.trim();
+      }
+    }
+    if (Array.isArray(whoamiJson.live_sessions) && whoamiJson.live_sessions.length > 0) {
+      const liveLabel = whoamiJson.live_sessions[0]?.label || whoamiJson.live_sessions[0]?.seat;
+      if (typeof liveLabel === 'string' && liveLabel.trim()) {
+        return liveLabel.trim();
+      }
+    }
     for (const key of ['seat', 'label', 'active_seat']) {
       if (typeof whoamiJson[key] === 'string' && whoamiJson[key].trim()) {
         return whoamiJson[key].trim();
@@ -652,12 +664,19 @@ function parseWhoamiSeat(whoamiJson, whoamiText) {
       return String(whoamiJson.sessions[0].label).trim();
     }
   }
-  const firstLine = String(whoamiText || '')
+  const nonEmptyLines = String(whoamiText || '')
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .find(Boolean);
-  if (!firstLine) return null;
-  // Extract first token or quoted seat label cleanly.
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return null;
+  // Prefer a live session row formatted as "<provider>  <seat-label>  ..." (e.g. `codex  cx-active  ● active (...)`).
+  for (const line of nonEmptyLines) {
+    const provMatch = line.match(/^(?:codex|claude|agy|antigravity)\s+(\S+)/i);
+    if (provMatch && provMatch[1]) {
+      return provMatch[1].replace(/^"|"$/g, '').trim();
+    }
+  }
+  const firstLine = nonEmptyLines[0];
   const quoted = firstLine.match(/"([^"]+)"/);
   if (quoted) return quoted[1].trim();
   return firstLine.split(/\s+/)[0].trim();
