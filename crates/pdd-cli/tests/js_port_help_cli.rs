@@ -463,6 +463,10 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         .options
         .iter()
         .any(|o| o.name == "--no-restart-replacement" && o.kind == OptionKind::Flag));
+    assert!(route
+        .options
+        .iter()
+        .any(|o| o.name == "--single-request" && o.kind == OptionKind::Flag));
 
     let plan = parse_argv(
         &argv(&[
@@ -472,6 +476,7 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
             "--max-total-calls",
             "40",
             "--no-restart-replacement",
+            "--single-request",
             "--no-open",
         ]),
         |_| None,
@@ -490,6 +495,10 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
         plan.options.get("--no-restart-replacement"),
         Some(&OptionValue::Flag)
     );
+    assert_eq!(
+        plan.options.get("--single-request"),
+        Some(&OptionValue::Flag)
+    );
     for ok in ["1", "999999"] {
         assert!(parse_argv(&argv(&["test", "--max-total-calls", ok]), |_| None).is_ok());
     }
@@ -501,9 +510,15 @@ fn test_call_budget_setup_status_and_direct_run_parse() {
     }
     let all = pdd(&sb, &["test", "--help", "--all"]).stdout;
     assert!(pdd(&sb, &["test", "--help"]).stdout.contains("--no-open"));
+    assert_eq!(pdd(&sb, &["test", "--single-request", "--help"]).code, 0);
+    assert_eq!(
+        pdd(&sb, &["test", "--no-restart-replacement", "--help"]).code,
+        0
+    );
     for needle in [
         "--max-total-calls N",
         "--no-restart-replacement",
+        "--single-request",
         "--no-open",
         "1..999999",
     ] {

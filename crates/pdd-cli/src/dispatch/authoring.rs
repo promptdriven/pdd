@@ -66,6 +66,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--resume",
     "--max-total-calls",
     "--no-restart-replacement",
+    "--single-request",
     "--request",
     "--step",
 ];
@@ -268,6 +269,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
         maintenance_timeout_secs: opt_u64(&plan.options, "--maintenance-timeout"),
         fail_fast: has_flag(&plan.options, "--fail-fast"),
         no_restart_replacement: has_flag(&plan.options, "--no-restart-replacement"),
+        single_request: has_flag(&plan.options, "--single-request"),
         steps: opt_list(&plan.options, "--step"),
         poll_ms: None,
     }
@@ -921,6 +923,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     if plan.options.contains_key("--ports") {
         write_stderr_safe("--ports requires --target code or --target both.\n");
         return 2;
+    }
+
+    if has_flag(&plan.options, "--single-request") {
+        if let Some(conflict) = ["--files", "--read", "--retry", "--explain-bindings"]
+            .iter()
+            .find(|flag| plan.options.contains_key(**flag))
+        {
+            write_stderr_safe(&format!(
+                "--single-request requires a new Check and cannot be combined with {conflict}.\n"
+            ));
+            return 2;
+        }
     }
 
     if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
