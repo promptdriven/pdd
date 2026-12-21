@@ -1,16 +1,28 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
+mod dedupe;
 mod stream;
 
+pub(super) use self::dedupe::{DedupeCache, PurgeReason};
+use self::dedupe::{
+    classify_dedupe_request, classify_pre_body, has_unsafe_request_headers,
+    has_unsafe_response_headers, replay_headers_with_content_length, sanitize_response_headers,
+    serialized_header_bytes, sha256_hex, CachedResponse, ClassifyInput, LiveLookup,
+    PreBodyClassification, EMPTY_BODY_SHA256, MAX_CACHE_BYTES, MAX_POST_REQUEST_BODY_BYTES,
+    SINGLEFLIGHT_WAIT_TIMEOUT,
+};
 use self::stream::{
-    apply_gateway_gzip_request_headers, classify_gateway_response, LowCreditStreamScanner,
+    apply_gateway_gzip_request_headers, classify_gateway_response, join_header_values,
+    response_has_flag_header, LowCreditStreamScanner, LEASE_INVALID_HEADER,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyDataStream, BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CONNECTION, HOST, PROXY_AUTHORIZATION};
+use hyper::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION,
+};
 use hyper::http::request::Parts as RequestParts;
 use hyper::http::uri::Authority;
 use hyper::server::conn::http1;
@@ -66,8 +78,20 @@ pub(super) type LeaseInvalidator = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub(super) struct LeaseRoute {
+    pub lease_id: String,
     pub route: Url,
     pub grant: String,
+}
+
+#[cfg(test)]
+fn lease_id_from_route(route: &Url) -> String {
+    route
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 pub(super) type LeaseReacquirer = Arc<dyn Fn() -> Option<LeaseRoute> + Send + Sync>;
@@ -185,12 +209,14 @@ struct Router {
     reacquire_lock: Arc<TokioMutex<()>>,
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
+    dedupe: Arc<DedupeCache>,
 }
 
 pub(super) struct SessionProxy {
     url: String,
     userinfo_url: String,
     ca_cert: PathBuf,
+    dedupe: Arc<DedupeCache>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -225,6 +251,7 @@ impl SessionProxy {
         env.insert("USER_INFO_OVERRIDE_URL".into(), self.userinfo_url.clone());
     }
 
+    #[cfg(test)]
     pub(super) fn start(
         dir: &Path,
         route: Url,
@@ -234,8 +261,33 @@ impl SessionProxy {
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
     ) -> io::Result<Self> {
+        let lease_id = lease_id_from_route(&route);
+        Self::start_with_dedupe(
+            dir,
+            LeaseRoute {
+                lease_id,
+                route,
+                grant,
+            },
+            invalidate_lease,
+            reacquire_lease,
+            direct_upstream,
+            upstream_proxy,
+            Arc::new(DedupeCache::new()),
+        )
+    }
+
+    pub(super) fn start_with_dedupe(
+        dir: &Path,
+        initial_lease: LeaseRoute,
+        invalidate_lease: Option<LeaseInvalidator>,
+        reacquire_lease: Option<LeaseReacquirer>,
+        direct_upstream: Option<Url>,
+        upstream_proxy: UpstreamProxyConfig,
+        dedupe: Arc<DedupeCache>,
+    ) -> io::Result<Self> {
         if let Some(ref direct) = direct_upstream {
-            if !is_loopback_url(&route) || !is_loopback_url(direct) {
+            if !is_loopback_url(&initial_lease.route) || !is_loopback_url(direct) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "direct upstream override requires loopback gateway and upstream URLs",
@@ -246,6 +298,7 @@ impl SessionProxy {
         let upstream_builder = upstream_proxy.apply_to_client(
             reqwest::Client::builder()
                 .no_proxy()
+                .no_gzip()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(HANDSHAKE_TIMEOUT),
         );
@@ -269,7 +322,7 @@ impl SessionProxy {
         let (shutdown, mut stop) = oneshot::channel();
         let router = Arc::new(Router {
             upstream,
-            lease_route: Arc::new(RwLock::new(LeaseRoute { route, grant })),
+            lease_route: Arc::new(RwLock::new(initial_lease)),
             proxy_auth,
             userinfo_path,
             tls,
@@ -278,6 +331,7 @@ impl SessionProxy {
             reacquire_lock: Arc::new(TokioMutex::new(())),
             direct_upstream,
             upstream_proxy,
+            dedupe: Arc::clone(&dedupe),
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -321,6 +375,7 @@ impl SessionProxy {
             url,
             userinfo_url,
             ca_cert,
+            dedupe,
             shutdown: Some(shutdown),
             thread: Some(thread),
         })
@@ -329,6 +384,7 @@ impl SessionProxy {
 
 impl Drop for SessionProxy {
     fn drop(&mut self) {
+        self.dedupe.purge(PurgeReason::ProxyShutdown);
         if let Some(stop) = self.shutdown.take() {
             let _ = stop.send(());
         }
@@ -610,58 +666,467 @@ impl Router {
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .clone();
-        let prefix = format!("{}/{host}", current.route.as_str().trim_end_matches('/'));
-        let Ok(url) = Url::parse(&format!("{prefix}{suffix}")) else {
+        let start_generation = self.dedupe.generation();
+        let Some(url) = build_gateway_url(&current.route, host, suffix) else {
             return respond(StatusCode::BAD_REQUEST);
         };
-        if !url.as_str().starts_with(&format!("{prefix}/")) || url.fragment().is_some() {
-            return respond(StatusCode::BAD_REQUEST);
-        }
+        let unsafe_req_headers = has_unsafe_request_headers(&parts.headers);
         let mut headers = filtered_headers(&parts.headers);
         headers.remove(HOST);
         headers.remove(AUTHORIZATION);
         headers.remove("cookie");
         apply_gateway_gzip_request_headers(&mut headers);
-        let request = self
+        let effective_ae = join_header_values(&headers, &ACCEPT_ENCODING);
+
+        let (path, query) = match suffix.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (suffix, None),
+        };
+        let pre = classify_pre_body(
+            true,
+            Some(&current.lease_id),
+            parts.method.as_str(),
+            host,
+            path,
+            query,
+            unsafe_req_headers,
+        );
+
+        let max_req_body = match pre {
+            PreBodyClassification::Bypass { purge_cache, .. } => {
+                if purge_cache {
+                    self.dedupe.purge(PurgeReason::MutationRpc);
+                }
+                let resp = self
+                    .forward_gateway_streaming(
+                        &current,
+                        start_generation,
+                        url,
+                        parts.method,
+                        headers,
+                        GatewayRequestBody::Incoming(body),
+                    )
+                    .await;
+                if purge_cache {
+                    self.dedupe.purge(PurgeReason::MutationRpc);
+                }
+                return resp;
+            }
+            PreBodyClassification::CandidateGet { .. } => 0usize,
+            PreBodyClassification::CandidatePost { .. } => MAX_POST_REQUEST_BODY_BYTES,
+        };
+
+        // Fast bypass via Content-Length hint before reading a single byte.
+        if let Some(cl) = parse_content_length(&parts.headers) {
+            if cl > max_req_body {
+                return self
+                    .forward_gateway_streaming(
+                        &current,
+                        start_generation,
+                        url,
+                        parts.method,
+                        headers,
+                        GatewayRequestBody::Incoming(body),
+                    )
+                    .await;
+            }
+        }
+
+        let req_body = match read_bounded_request_body(body, max_req_body).await {
+            BoundedBody::Complete(bytes) => bytes,
+            BoundedBody::Exceeded {
+                prefix,
+                overflow_chunk,
+                rest,
+            } => {
+                return self
+                    .forward_gateway_streaming(
+                        &current,
+                        start_generation,
+                        url,
+                        parts.method,
+                        headers,
+                        GatewayRequestBody::Spilled {
+                            prefix,
+                            overflow_chunk,
+                            rest,
+                        },
+                    )
+                    .await;
+            }
+            BoundedBody::Error => return respond(StatusCode::BAD_REQUEST),
+        };
+
+        let body_sha = if req_body.is_empty() {
+            EMPTY_BODY_SHA256.to_string()
+        } else {
+            sha256_hex(&req_body)
+        };
+        let decision = classify_dedupe_request(&ClassifyInput {
+            is_gateway_route: true,
+            lease_id: Some(&current.lease_id),
+            method: parts.method.as_str(),
+            host,
+            path,
+            query,
+            req_body_sha256: Some(&body_sha),
+            req_body_bytes: Some(req_body.len() as i64),
+            accept_encoding: effective_ae.as_deref(),
+            has_unsafe_request_headers: unsafe_req_headers,
+        });
+        let (Some(cache_key), Some(ttl_seconds)) = (decision.cache_key, decision.ttl_seconds)
+        else {
+            return self
+                .forward_gateway_streaming(
+                    &current,
+                    start_generation,
+                    url,
+                    parts.method,
+                    headers,
+                    GatewayRequestBody::Buffered(req_body),
+                )
+                .await;
+        };
+
+        match self.dedupe.lookup_or_begin(cache_key, ttl_seconds) {
+            LiveLookup::CacheHit(cached) => cached_response_to_http(cached),
+            LiveLookup::JoinSingleflight(waiter) => {
+                if let Some(cached) = waiter.wait(SINGLEFLIGHT_WAIT_TIMEOUT).await {
+                    return cached_response_to_http(cached);
+                }
+                // Waiter released (non-stored completion, purge, leader disconnect, or timeout):
+                // forward directly upstream under the active lease without re-entering singleflight.
+                let latest = self
+                    .lease_route
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
+                let latest_gen = self.dedupe.generation();
+                let Some(latest_url) = build_gateway_url(&latest.route, host, suffix) else {
+                    return respond(StatusCode::BAD_REQUEST);
+                };
+                self.forward_gateway_streaming(
+                    &latest,
+                    latest_gen,
+                    latest_url,
+                    parts.method,
+                    headers,
+                    GatewayRequestBody::Buffered(req_body),
+                )
+                .await
+            }
+            LiveLookup::BypassInFlightFull => {
+                self.forward_gateway_streaming(
+                    &current,
+                    start_generation,
+                    url,
+                    parts.method,
+                    headers,
+                    GatewayRequestBody::Buffered(req_body),
+                )
+                .await
+            }
+            LiveLookup::FetchLeader(leader_guard) => {
+                self.forward_gateway_as_leader(
+                    &current,
+                    url,
+                    parts.method,
+                    headers,
+                    req_body,
+                    leader_guard,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn forward_gateway_as_leader(
+        &self,
+        current: &LeaseRoute,
+        url: Url,
+        method: Method,
+        headers: HeaderMap,
+        req_body: Bytes,
+        leader_guard: self::dedupe::LeaderGuard<'_>,
+    ) -> Response<ProxyBody> {
+        let start_gen = leader_guard.generation();
+        let mut request = self
             .upstream
-            .request(parts.method, url)
+            .request(method.clone(), url)
             .headers(headers)
             .bearer_auth(&current.grant);
-        // A bodyless GET stays bodyless. Send other bodies as they arrive.
-        let request = if body.is_end_stream() {
-            request
+        if !(method == Method::GET && req_body.is_empty()) {
+            request = request.body(req_body);
+        }
+        let Ok(upstream) = request.send().await else {
+            drop(leader_guard);
+            return respond(StatusCode::BAD_GATEWAY);
+        };
+        let status = upstream.status();
+        let response_decision = classify_gateway_response(status, upstream.headers());
+        let lease_invalid_header =
+            response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
+
+        if response_decision.invalidate_lease {
+            leader_guard.finish_without_storing(status.as_u16(), lease_invalid_header, false, false);
+            self.commit_lease_invalidation(current, response_decision)
+                .await;
+            return self.stream_gateway_response(
+                upstream,
+                status,
+                response_decision.stream_scan_mode,
+                true,
+                start_gen,
+            );
+        }
+
+        if status != StatusCode::OK {
+            leader_guard.finish_without_storing(status.as_u16(), false, false, false);
+            return self.stream_gateway_response(
+                upstream,
+                status,
+                response_decision.stream_scan_mode,
+                false,
+                start_gen,
+            );
+        }
+
+        let upstream_headers = upstream.headers().clone();
+        if has_unsafe_response_headers(&upstream_headers) {
+            leader_guard.finish(200, false, false, false, upstream_headers, Bytes::new(), 0);
+            return self.stream_gateway_response(
+                upstream,
+                status,
+                response_decision.stream_scan_mode,
+                false,
+                start_gen,
+            );
+        }
+
+        let sanitized = sanitize_response_headers(&upstream_headers);
+        let hdr_bytes = serialized_header_bytes(&sanitized);
+        if hdr_bytes > MAX_CACHE_BYTES
+            || parse_content_length(&upstream_headers)
+                .is_some_and(|cl| cl.saturating_add(hdr_bytes) > MAX_CACHE_BYTES)
+        {
+            leader_guard.finish_oversized();
+            return self.stream_gateway_response(
+                upstream,
+                status,
+                response_decision.stream_scan_mode,
+                false,
+                start_gen,
+            );
+        }
+
+        let max_body_bytes = MAX_CACHE_BYTES - hdr_bytes;
+        let mut scanner = LowCreditStreamScanner::for_mode(response_decision.stream_scan_mode);
+        let mut upstream_stream = upstream.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+
+        while let Some(next_chunk) = upstream_stream.next().await {
+            let chunk = match next_chunk {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    drop(leader_guard);
+                    return respond(StatusCode::BAD_GATEWAY);
+                }
+            };
+            if scanner.push_chunk(&chunk) {
+                leader_guard.finish_without_storing(200, false, true, false);
+                if let Some(invalidate) = self.invalidate_lease.clone() {
+                    let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+                }
+                return self.spill_buffered_and_stream(
+                    status,
+                    sanitized,
+                    Bytes::from(buf),
+                    chunk,
+                    upstream_stream,
+                    scanner,
+                    true,
+                    start_gen,
+                );
+            }
+            if scanner.is_scan_unsafe() {
+                leader_guard.finish_without_storing(200, false, false, true);
+                return self.spill_buffered_and_stream(
+                    status,
+                    sanitized,
+                    Bytes::from(buf),
+                    chunk,
+                    upstream_stream,
+                    scanner,
+                    false,
+                    start_gen,
+                );
+            }
+            if buf.len().saturating_add(chunk.len()) > max_body_bytes {
+                leader_guard.finish_oversized();
+                return self.spill_buffered_and_stream(
+                    status,
+                    sanitized,
+                    Bytes::from(buf),
+                    chunk,
+                    upstream_stream,
+                    scanner,
+                    false,
+                    start_gen,
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        // Complete buffered response within <= 2 MiB budget.
+        let eof_low_credit = scanner.finish();
+        let body_bytes = Bytes::from(buf);
+        let mut replay_headers = sanitized;
+        replay_headers.remove(CONTENT_LENGTH);
+        if let Ok(cl) = hyper::header::HeaderValue::from_str(&body_bytes.len().to_string()) {
+            replay_headers.insert(CONTENT_LENGTH, cl);
+        }
+
+        if eof_low_credit {
+            leader_guard.finish_without_storing(200, false, true, false);
+            if let Some(invalidate) = self.invalidate_lease.clone() {
+                let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+            }
+        } else if scanner.is_scan_unsafe() {
+            leader_guard.finish_without_storing(200, false, false, true);
         } else {
-            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
+            let total_response_bytes = body_bytes.len().saturating_add(hdr_bytes);
+            leader_guard.finish(
+                200,
+                false,
+                false,
+                false,
+                upstream_headers,
+                body_bytes.clone(),
+                total_response_bytes,
+            );
+        }
+
+        let mut response = Response::new(
+            Full::new(body_bytes)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        );
+        *response.status_mut() = status;
+        *response.headers_mut() = replay_headers;
+        response
+    }
+
+    async fn forward_gateway_streaming(
+        &self,
+        current: &LeaseRoute,
+        start_generation: u64,
+        url: Url,
+        method: Method,
+        headers: HeaderMap,
+        body: GatewayRequestBody,
+    ) -> Response<ProxyBody> {
+        let request = self
+            .upstream
+            .request(method.clone(), url)
+            .headers(headers)
+            .bearer_auth(&current.grant);
+        let request = match body {
+            GatewayRequestBody::Incoming(incoming) => {
+                if incoming.is_end_stream() {
+                    request
+                } else {
+                    request.body(reqwest::Body::wrap_stream(BodyDataStream::new(incoming)))
+                }
+            }
+            GatewayRequestBody::Buffered(bytes) => {
+                if method == Method::GET && bytes.is_empty() {
+                    request
+                } else {
+                    request.body(bytes)
+                }
+            }
+            GatewayRequestBody::Spilled {
+                prefix,
+                overflow_chunk,
+                rest,
+            } => {
+                let head = futures_util::stream::iter([
+                    Ok::<Bytes, hyper::Error>(prefix),
+                    Ok::<Bytes, hyper::Error>(overflow_chunk),
+                ]);
+                let combined = head.chain(BodyDataStream::new(rest));
+                request.body(reqwest::Body::wrap_stream(combined))
+            }
         };
         let Ok(upstream) = request.send().await else {
             return respond(StatusCode::BAD_GATEWAY);
         };
         let status = upstream.status();
         let response_decision = classify_gateway_response(status, upstream.headers());
-        let already_invalidated = Arc::new(AtomicBool::new(false));
-        if response_decision.invalidate_lease {
-            if let Some(invalidate) = self.invalidate_lease.clone() {
-                already_invalidated.store(true, Ordering::SeqCst);
-                // Commit the local invalidation before the child can act on the response.
-                let _ = tokio::task::spawn_blocking(move || invalidate()).await;
-            }
-            if response_decision.reacquire_lease {
-                self.try_reacquire_lease(&current).await;
-            }
+        let lease_invalid_header =
+            response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
+        let already_invalidated = if response_decision.invalidate_lease {
+            self.dedupe.purge_if_generation(
+                start_generation,
+                if lease_invalid_header {
+                    PurgeReason::LeaseInvalidHeader
+                } else {
+                    PurgeReason::LeaseInvalidated
+                },
+            );
+            self.commit_lease_invalidation(current, response_decision)
+                .await;
+            true
+        } else {
+            false
+        };
+        self.stream_gateway_response(
+            upstream,
+            status,
+            response_decision.stream_scan_mode,
+            already_invalidated,
+            start_generation,
+        )
+    }
+
+    async fn commit_lease_invalidation(
+        &self,
+        current: &LeaseRoute,
+        response_decision: self::stream::GatewayResponseDecision,
+    ) {
+        if let Some(invalidate) = self.invalidate_lease.clone() {
+            // Commit the local invalidation before the child can act on the response.
+            let _ = tokio::task::spawn_blocking(move || invalidate()).await;
         }
+        if response_decision.reacquire_lease {
+            self.try_reacquire_lease(current).await;
+        }
+    }
+
+    fn stream_gateway_response(
+        &self,
+        upstream: reqwest::Response,
+        status: StatusCode,
+        scan_mode: self::stream::StreamScanMode,
+        initial_invalidated: bool,
+        start_generation: u64,
+    ) -> Response<ProxyBody> {
         let mut headers = filtered_headers(upstream.headers());
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
             headers.remove(name);
         }
+        let already_invalidated = Arc::new(AtomicBool::new(initial_invalidated));
         let stream_invalidator = self.invalidate_lease.clone();
-        let mut scanner = LowCreditStreamScanner::for_mode(response_decision.stream_scan_mode);
+        let dedupe = Arc::clone(&self.dedupe);
+        let mut scanner = LowCreditStreamScanner::for_mode(scan_mode);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             if let Ok(bytes) = &chunk {
-                if let Some(invalidate) = stream_invalidator.as_ref() {
-                    if !already_invalidated.load(Ordering::Relaxed)
-                        && scanner.push_chunk(bytes)
-                        && !already_invalidated.swap(true, Ordering::SeqCst)
-                    {
+                if !already_invalidated.load(Ordering::Relaxed)
+                    && scanner.push_chunk(bytes)
+                    && !already_invalidated.swap(true, Ordering::SeqCst)
+                {
+                    dedupe.purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
+                    if let Some(invalidate) = stream_invalidator.as_ref() {
                         let invalidate = Arc::clone(invalidate);
                         tokio::task::spawn_blocking(move || invalidate());
                     }
@@ -670,6 +1135,53 @@ impl Router {
             chunk.map(Frame::data)
         });
         let mut response = Response::new(StreamBody::new(body_stream).boxed_unsync());
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spill_buffered_and_stream<S>(
+        &self,
+        status: StatusCode,
+        headers: HeaderMap,
+        prefix: Bytes,
+        current_chunk: Bytes,
+        rest: S,
+        mut scanner: LowCreditStreamScanner,
+        initial_invalidated: bool,
+        start_generation: u64,
+    ) -> Response<ProxyBody>
+    where
+        S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    {
+        let already_invalidated = Arc::new(AtomicBool::new(initial_invalidated));
+        let stream_invalidator = self.invalidate_lease.clone();
+        let dedupe = Arc::clone(&self.dedupe);
+        let tail = rest.map(move |chunk| {
+            if let Ok(bytes) = &chunk {
+                if !already_invalidated.load(Ordering::Relaxed)
+                    && scanner.push_chunk(bytes)
+                    && !already_invalidated.swap(true, Ordering::SeqCst)
+                {
+                    dedupe.purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
+                    if let Some(invalidate) = stream_invalidator.as_ref() {
+                        let invalidate = Arc::clone(invalidate);
+                        tokio::task::spawn_blocking(move || invalidate());
+                    }
+                }
+            }
+            chunk.map(Frame::data)
+        });
+        let mut initial_frames: Vec<Result<Frame<Bytes>, reqwest::Error>> = Vec::with_capacity(2);
+        if !prefix.is_empty() {
+            initial_frames.push(Ok(Frame::data(prefix)));
+        }
+        if !current_chunk.is_empty() {
+            initial_frames.push(Ok(Frame::data(current_chunk)));
+        }
+        let combined = futures_util::stream::iter(initial_frames).chain(tail);
+        let mut response = Response::new(StreamBody::new(combined).boxed_unsync());
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
@@ -696,6 +1208,8 @@ impl Router {
                 .write()
                 .unwrap_or_else(|err| err.into_inner());
             *write = fresh;
+            drop(write);
+            self.dedupe.purge(PurgeReason::LeaseRotated);
         }
     }
 
@@ -756,6 +1270,82 @@ impl Router {
         *response.headers_mut() = headers;
         response
     }
+}
+
+enum GatewayRequestBody {
+    Incoming(Incoming),
+    Buffered(Bytes),
+    Spilled {
+        prefix: Bytes,
+        overflow_chunk: Bytes,
+        rest: Incoming,
+    },
+}
+
+enum BoundedBody {
+    Complete(Bytes),
+    Exceeded {
+        prefix: Bytes,
+        overflow_chunk: Bytes,
+        rest: Incoming,
+    },
+    Error,
+}
+
+fn build_gateway_url(route: &Url, host: &str, suffix: &str) -> Option<Url> {
+    let prefix = format!("{}/{host}", route.as_str().trim_end_matches('/'));
+    let url = Url::parse(&format!("{prefix}{suffix}")).ok()?;
+    if !url.as_str().starts_with(&format!("{prefix}/")) || url.fragment().is_some() {
+        return None;
+    }
+    Some(url)
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+async fn read_bounded_request_body(mut body: Incoming, max_bytes: usize) -> BoundedBody {
+    if body.is_end_stream() {
+        return BoundedBody::Complete(Bytes::new());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let Ok(frame) = frame_res else {
+            return BoundedBody::Error;
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if buf.len().saturating_add(data.len()) > max_bytes {
+            return BoundedBody::Exceeded {
+                prefix: Bytes::from(buf),
+                overflow_chunk: data,
+                rest: body,
+            };
+        }
+        buf.extend_from_slice(&data);
+    }
+    BoundedBody::Complete(Bytes::from(buf))
+}
+
+fn cached_response_to_http(cached: CachedResponse) -> Response<ProxyBody> {
+    let headers = replay_headers_with_content_length(&cached);
+    let mut response = Response::new(
+        Full::new(cached.body)
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *response.status_mut() =
+        StatusCode::from_u16(cached.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    *response.headers_mut() = headers;
+    response
 }
 
 fn authority_matches_host(target: &Authority, host: &str) -> bool {
