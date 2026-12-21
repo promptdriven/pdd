@@ -13,7 +13,7 @@ import {
 import {
   createPddModuleHost, detectProvider, findExecutable, NO_AGENT_MESSAGE, parseJson, SIM_AST_ABI, stringifyJson,
 } from '../runtime-jit/module-host.mjs';
-import { captureRepository, discoverOperations } from '../runtime-jit/operations.mjs';
+import { captureRepository, discoverOperations, expandScenario } from '../runtime-jit/operations.mjs';
 import { proveOptionA, runCheck, startRuntimeServer } from '../scripts/prove-client-jit.mjs';
 import { makeRepo, PROMPT, RULE, scenario, SCENARIO, STORY, VECTORS, write } from './helpers/client-jit-repo.mjs';
 
@@ -496,6 +496,66 @@ test('vectors come from plain Story scenarios when there is no test/client-jit f
   write(root, VECTORS, { entry_path: PROMPT, operation: 'increment', vectors: [{ input: { value: 41 }, expected: 42 }] });
   const [explicit] = discoverOperations({ sources: captureRepository(root).sources });
   assert.deepEqual([explicit.vectors, explicit.vector_source], [[{ input: { value: 41 }, expected: 42 }], 'vectors']);
+});
+
+// #4274: a compact step that names its input. The compact compiler resolves `from` first, then the
+// merge `patch`, then the pointer `set`. The step and its vector must carry that object.
+test('a named step input is resolved before a vector is derived from it', t => {
+  const root = scratch(t);
+  makeRepo(root);
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  const base = { value: 2, keep: { a: 1, b: 2 } };
+  const steps = [
+    { id: 'named', op: 'increment', from: 'base', checks: { 1: [['result', '', '=', 3]] } },
+    { id: 'patched', op: 'increment', from: 'base', patch: { value: 4, keep: { b: null } }, checks: { 1: [['result', '', '=', 5]] } },
+    { id: 'set', op: 'increment', from: 'base', patch: { value: 4 }, set: { '/value': 6, '/keep/c': 3 }, checks: { 1: [['result', '', '=', 7]] } },
+    { id: 'direct', op: 'increment', input: { value: 8, keep: { a: 1, b: 2 } }, checks: { 1: [['result', '', '=', 9]] } },
+    { id: 'direct-other', op: 'increment', input: { value: 10, keep: { a: 1, b: 2 } }, checks: { 1: [['result', '', '=', 11]] } },
+    { id: 'earlier', op: 'increment', from: 'step:patched', set: { '/value': 12 }, checks: { 1: [['result', '', '=', 13]] } },
+  ];
+  write(root, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT, seeds: { base }, steps });
+  const expected = [
+    { value: 2, keep: { a: 1, b: 2 } },
+    { value: 4, keep: { a: 1 } },
+    { value: 6, keep: { a: 1, b: 2, c: 3 } },
+    { value: 8, keep: { a: 1, b: 2 } },
+    { value: 10, keep: { a: 1, b: 2 } },
+    { value: 12, keep: { a: 1 } },
+  ];
+  const capture = captureRepository(root);
+  const files = new Map(capture.sources.map(({ path, bytes }) => [path, Buffer.from(bytes)]));
+  const scenario = expandScenario(JSON.parse(files.get('tests/increment.json').toString('utf8')), 'tests/increment.json', files);
+  assert.deepEqual(scenario.steps.map(step => step.input), expected);
+  const [row] = discoverOperations({ sources: capture.sources });
+  assert.deepEqual(row.vectors.map(vector => vector.input), expected);
+  assert.deepEqual(row.vectors.map(vector => vector.expected), [3, 5, 7, 9, 11, 13]);
+  // The seed itself is a fresh copy for every step.
+  assert.deepEqual(base, { value: 2, keep: { a: 1, b: 2 } });
+});
+
+test('a step input the reader cannot resolve is refused with a reason, never read as {}', t => {
+  const root = scratch(t);
+  makeRepo(root);
+  rmSync(join(root, 'test'), { recursive: true, force: true });
+  const ok = { op: 'increment', input: { value: 1 }, checks: { 1: [['result', '', '=', 2]] } };
+  const cases = [
+    [{ from: 'missing' }, 'Unknown seed or earlier step "missing".'],
+    [{ from: 'step:later' }, 'Unknown earlier step "later" in "step:later".'],
+    [{ from: 'wrapped' }, 'Seed "wrapped" uses a macro'],
+    [{ from: 'base', set: { '/list/2': 1 } }, 'array index "2" is out of bounds'],
+    [{ from: 'base', patch: { value: { $step: 'x' } } }, '"patch" uses a macro'],
+  ];
+  for (const [form, reason] of cases) {
+    write(root, 'tests/increment.json', { story_path: STORY, entry_path: PROMPT,
+      seeds: { base: { value: 1, list: [] }, wrapped: { $use: 'base' } },
+      steps: [ok, { id: 'bad', op: 'increment', ...form, checks: { 1: [['result', '', '=', 2]] } }, { id: 'later', ...ok }] });
+    const files = new Map(captureRepository(root).sources.map(({ path, bytes }) => [path, Buffer.from(bytes)]));
+    const step = expandScenario(JSON.parse(files.get('tests/increment.json').toString('utf8')), 'tests/increment.json', files).steps[1];
+    assert(!Object.hasOwn(step, 'input'), `${JSON.stringify(form)} still has an input`);
+    assert(step.unresolved?.includes(reason), `${JSON.stringify(form)}: ${step.unresolved}`);
+    const [row] = discoverOperations({ sources: captureRepository(root).sources });
+    assert.deepEqual(row.vectors, [{ input: { value: 1 }, expected: 2 }], JSON.stringify(form));
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -356,8 +356,10 @@ export async function localCheck(host, { root, stories = [] } = {}) {
         if (stories.length && !stories.some(name => story_path.includes(name) || testPath.includes(name))) continue;
         let scenario = null;
         try { scenario = expandScenario(parseJson(files.get(testPath).toString('utf8')), testPath, files); } catch { /* invalid */ }
-        if (!scenario?.steps?.length || !scenario.criteria.length) {
-          results.push({ test_path: testPath, story_path, state: 'not_run', reason: 'unsupported-scenario', steps: [] });
+        const unresolved = scenario?.steps?.find(step => step.unresolved);
+        if (!scenario?.steps?.length || !scenario.criteria.length || unresolved) {
+          results.push({ test_path: testPath, story_path, state: 'not_run', reason: 'unsupported-scenario',
+            ...(unresolved ? { detail: `Step ${unresolved.step_id}: ${unresolved.unresolved}` } : {}), steps: [] });
           continue;
         }
         const steps = scenario.steps.map(step => describe(step.entry_path, step.operation));

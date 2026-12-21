@@ -251,7 +251,16 @@ export function expandScenario(json, path, files) {
   const slug = posix.basename(path, '.json').split('.')[0];
   const story_path = typeof json.story_path === 'string' ? json.story_path : 'user_stories/' + slug + '.md';
   const criteria = Array.isArray(json.criteria) ? json.criteria : storyCriteria(files.get(story_path)?.toString('utf8'));
+  const earlier = new Map();
   const steps = json.steps.map((step, index) => {
+    const step_id = step.step_id ?? step.id ?? 'step-' + (index + 1);
+    let input;
+    let unresolved = null;
+    try { input = stepInput(step, json.seeds, earlier); } catch (error) {
+      if (!(error instanceof Unresolved)) throw error;
+      unresolved = error.message;
+    }
+    if (!unresolved) earlier.set(step_id, input);
     let checks = step.checks ?? [];
     if (!Array.isArray(checks)) {
       checks = Object.entries(checks).flatMap(([number, list]) => (Array.isArray(list) ? list : []).map(check => {
@@ -264,14 +273,114 @@ export function expandScenario(json, path, files) {
       }));
     }
     return {
-      step_id: step.step_id ?? step.id ?? 'step-' + (index + 1), entry_path: step.entry_path ?? json.entry_path, operation: step.operation ?? step.op,
-      input: step.input ?? {}, checks,
+      step_id, entry_path: step.entry_path ?? json.entry_path, operation: step.operation ?? step.op,
+      ...(unresolved ? { unresolved } : { input }), checks,
     };
   });
   return {
     schema_version: 'prompt-runtime.program-scenario.v1', story_path, criteria,
     initial_world: json.initial_world ?? {}, context: [], steps,
   };
+}
+
+// A compact step's input, built in the compact compiler's order (#4274): the base named by `from`
+// (a seed, `step:<id>` or an earlier step's id) or the direct `input`, then the merge `patch`, then
+// the pointer `set`. A form this reader does not resolve throws Unresolved with the reason.
+class Unresolved extends Error {}
+const MACROS = ['$use', '$from', '$json', '$step', '$seed', '$ref'];
+const hasMacro = value => Array.isArray(value) ? value.some(hasMacro)
+  : plainObject(value) && Object.entries(value).some(([key, item]) => MACROS.includes(key) || hasMacro(item));
+
+function stepInput(step, seeds, earlier) {
+  const patch = Object.hasOwn(step, 'patch');
+  const set = Object.hasOwn(step, 'set');
+  let input;
+  if (Object.hasOwn(step, 'from')) input = baseInput(step.from, seeds, earlier);
+  else if (!patch && !set) return step.input ?? {};
+  else input = structuredClone(step.input ?? {});
+  if (patch) {
+    if (hasMacro(step.patch)) throw new Unresolved('"patch" uses a macro this reader does not resolve.');
+    input = mergePatch(input, step.patch);
+  }
+  if (set) {
+    if (hasMacro(step.set)) throw new Unresolved('"set" uses a macro this reader does not resolve.');
+    input = setPointers(input, step.set);
+  }
+  return input;
+}
+
+function baseInput(ref, seeds, earlier) {
+  if (typeof ref !== 'string' || !ref.trim()) throw new Unresolved('"from" must name a seed or an earlier step.');
+  if (ref.startsWith('step:')) {
+    const id = ref.slice(5);
+    if (!earlier.has(id)) throw new Unresolved(`Unknown earlier step "${id}" in "${ref}".`);
+    return structuredClone(earlier.get(id));
+  }
+  if (ref.startsWith('$seed.')) throw new Unresolved(`"${ref}" is a file seed, which this reader does not resolve.`);
+  if (seeds !== undefined && !plainObject(seeds)) throw new Unresolved('Top-level "seeds" must be a JSON object.');
+  if (seeds && Object.hasOwn(seeds, ref)) {
+    if (hasMacro(seeds[ref])) throw new Unresolved(`Seed "${ref}" uses a macro this reader does not resolve.`);
+    return structuredClone(seeds[ref]);
+  }
+  if (earlier.has(ref)) return structuredClone(earlier.get(ref));
+  throw new Unresolved(`Unknown seed or earlier step "${ref}".`);
+}
+
+// Own data properties only, so a "__proto__" key stays a plain key.
+function put(object, key, value) {
+  Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+// JSON Merge Patch (RFC 7386): null removes a key, an object merges, anything else replaces.
+function mergePatch(target, patch) {
+  if (!plainObject(patch)) return structuredClone(patch);
+  const out = plainObject(target) ? target : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete out[key];
+    else put(out, key, mergePatch(Object.hasOwn(out, key) ? out[key] : {}, value));
+  }
+  return out;
+}
+
+function pointerTokens(pointer) {
+  if (pointer === '') return [];
+  if (!pointer.startsWith('/')) throw new Unresolved(`Invalid JSON Pointer "${pointer}"; pointers must be "" or start with "/".`);
+  return pointer.slice(1).split('/').map(part => {
+    if (/~(?![01])/.test(part)) throw new Unresolved(`Invalid JSON Pointer "${pointer}"; "~" must be followed by 0 or 1.`);
+    return part.replace(/~1/g, '/').replace(/~0/g, '~');
+  });
+}
+
+const arrayIndex = token => (/^\d+$/.test(token) ? Number(token) : -1);
+
+// Pointer assignments in order. Missing object members are created; arrays grow only at their end.
+function setPointers(base, set) {
+  if (!plainObject(set)) throw new Unresolved('"set" overrides must be a JSON object mapping JSON Pointers to values.');
+  let root = base;
+  for (const [pointer, raw] of Object.entries(set)) {
+    const value = structuredClone(raw);
+    const tokens = pointerTokens(pointer);
+    if (!tokens.length) { root = value; continue; }
+    let holder = root;
+    for (const token of tokens.slice(0, -1)) {
+      if (Array.isArray(holder)) {
+        const index = arrayIndex(token);
+        if (index < 0 || index >= holder.length) throw new Unresolved(`JSON Pointer "${pointer}" index "${token}" is out of bounds.`);
+        holder = holder[index];
+      } else if (plainObject(holder)) {
+        if (!Object.hasOwn(holder, token) || (holder[token] === null || typeof holder[token] !== 'object')) put(holder, token, {});
+        holder = holder[token];
+      } else throw new Unresolved(`JSON Pointer "${pointer}" cannot traverse scalar at "${token}".`);
+    }
+    const last = tokens.at(-1);
+    if (Array.isArray(holder)) {
+      const index = last === '-' ? holder.length : arrayIndex(last);
+      if (index < 0 || index > holder.length) throw new Unresolved(`JSON Pointer "${pointer}" array index "${last}" is out of bounds.`);
+      holder[index] = value;
+    } else if (plainObject(holder)) put(holder, last, value);
+    else throw new Unresolved(`JSON Pointer "${pointer}" target parent is not an object or array.`);
+  }
+  return root;
 }
 
 const isWhole = path => path === '' || path === '/';
@@ -379,7 +488,7 @@ export function discoverOperations({ sources }) {
       });
       vector_source = approved.length ? 'stories' : null;
     }
-    const inputs = [...items.map(item => item.step.input), ...approved.map(vector => vector.input)];
+    const inputs = [...items.filter(item => !item.step.unresolved).map(item => item.step.input), ...approved.map(vector => vector.input)];
     const objectInput = inputs.length > 0 && inputs.every(plainObject);
     const codes = Array.isArray(set?.errors) ? set.errors.filter(code => typeof code === 'string') : null;
     rows.push({
