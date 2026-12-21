@@ -64,8 +64,8 @@ Trusted only from `origin/<base>` — never read from a PR or working tree. Chan
 2. Triage open issues read-only, flag semantic `[SMELL]` root-cause bursts without blocking healthy lanes, and launch ready units continuously in isolated worktrees.
 3. Clear bugs and settled specs move from proved Prompt Space into Code Space. For product and UX decisions, an Owner opens a proved Stage 1 PR and waits for approval of its exact prompt revision. The next coordinator wakeup resumes the same PR after approval.
 4. Before every launch, reclaim eligible retired clean pushed worktrees and check the destination. Pause launches at `2 GB` available or less. A busy host reduces concurrency. Reclaim again after each confirmed push and worker exit.
-5. Run real BEFORE → AFTER proof with a deliberate-break probe and write a `pdd.autopilot.receipt.v1` receipt.
-6. A separate cross-family blind Reviewer audits `<head_sha>` against `REVIEW.md` and `pdd autopilot verify-receipt` + `pdd autopilot ship-check` enforce merge readiness.
+5. Run real BEFORE → AFTER proof with a deliberate-break probe. The Owner writes a builder exit record.
+6. A separate cross-family blind Reviewer audits `<head_sha>` against `REVIEW.md`. The coordinator writes the `pdd.autopilot.receipt.v1` receipt from independent proof and review records, then checks merge readiness.
 7. `observe`: `ship-check` refuses auto-merge and posts a `[SHIP]` Founder Inbox card. `auto`: Lead merges pinned to `<head_sha>` only when BOTH trusted `origin/<base>:WORKFLOW.md` and the personal profile set `mode: auto`, the issue is not operator-marked, and `ship-check --ci-green` exits `0`. Protected paths always block automated merge and deployment.
 8. Retrospectives promote repeating deterministic steps into repo-specific Prompt-Space specs under `.pdd/autopilot/`, and a daily high-reasoning cross-family miss-triage report explains skipped issues and recommends triage improvements.
 

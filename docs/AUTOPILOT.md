@@ -27,7 +27,7 @@ Autopilot runs cleanly headless by default with zero heavy daemons or bundled mu
 
 | Runner | When it runs | Best for |
 |---|---|---|
-| **Native subagents / `exec`** *(default)* | Zero extra setup — works Day-0 inside Antigravity, Claude Code, Codex, and Gemini using structured JSON exit receipts (`pdd.autopilot.receipt.v1`) | Fast, reliable unattended runs with zero TUI polling |
+| **Native subagents / `exec`** *(default)* | Zero extra setup — works Day-0 inside Antigravity, Claude Code, Codex, and Gemini using structured JSON exit records | Fast, reliable unattended runs with zero TUI polling |
 | **Isolated Herdr cockpit** *(`--cockpit` or `runner: herdr`)* | Optional via `pdd install herdr`; runs strictly inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
 
 Install the optional Herdr cockpit in one command:
@@ -36,7 +36,7 @@ Install the optional Herdr cockpit in one command:
 pdd install herdr
 ```
 
-In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit receipt on disk rather than TUI idle heuristics.
+In Herdr cockpit mode, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit record on disk rather than TUI idle heuristics.
 
 ## Product Brain, Token-Budgeted Product Plan & 5-Minute Founder Inbox
 

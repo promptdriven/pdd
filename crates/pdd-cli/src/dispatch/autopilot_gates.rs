@@ -167,23 +167,32 @@ fn parse_env_entry(line: &str, env: &mut BTreeMap<String, String>) -> Result<(),
         return Err(());
     }
     let value = strip_inline_comment(value).trim();
-    let value = match value.as_bytes().first() {
-        Some(b'"') => serde_json::from_str::<String>(value).map_err(|_| ())?,
-        Some(b'\'') => value
-            .strip_prefix('\'')
-            .and_then(|v| v.strip_suffix('\''))
-            .filter(|v| !v.replace("''", "").contains('\''))
-            .ok_or(())?
-            .replace("''", "'"),
-        Some(b'[' | b'{' | b'&' | b'*' | b'!' | b'|' | b'>') | None => return Err(()),
-        Some(_) if !value.contains(": ") && !value.contains(":\t") => value.to_owned(),
-        Some(_) => return Err(()),
-    };
+    if matches!(
+        value.as_bytes().first(),
+        Some(b'[' | b'{' | b'&' | b'*' | b'!' | b'|' | b'>') | None
+    ) || (!value.starts_with(['"', '\'']) && (value.contains(": ") || value.contains(":\t")))
+    {
+        return Err(());
+    }
+    let value = decode_scalar(value)?;
     if value.contains('\0') {
         return Err(());
     }
     env.insert(key, value);
     Ok(())
+}
+
+fn decode_scalar(value: &str) -> Result<String, ()> {
+    match value.as_bytes().first() {
+        Some(b'"') => serde_json::from_str::<String>(value).map_err(|_| ()),
+        Some(b'\'') => value
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .filter(|value| !value.replace("''", "").contains('\''))
+            .map(|value| value.replace("''", "'"))
+            .ok_or(()),
+        _ => Ok(value.to_owned()),
+    }
 }
 
 fn invalid_env() -> GateViolation {
@@ -241,15 +250,38 @@ fn parse_inline_yaml_list(val: &str) -> Result<Vec<String>, ()> {
     if inner.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let item = unquote_yaml_scalar(part);
-        if item.is_empty() {
-            return Err(());
+    let mut quote = None;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut chars = inner.char_indices();
+    while let Some((position, ch)) = chars.next() {
+        match (quote, ch) {
+            (Some('"'), '\\') => {
+                chars.next();
+            }
+            (Some(open), ch) if ch == open => quote = None,
+            (None, ch @ ('"' | '\'')) => quote = Some(ch),
+            (None, ',') => {
+                parts.push(&inner[start..position]);
+                start = position + 1;
+            }
+            _ => {}
         }
-        out.push(item);
     }
-    Ok(out)
+    if quote.is_some() {
+        return Err(());
+    }
+    parts.push(&inner[start..]);
+    parts
+        .into_iter()
+        .map(|part| {
+            let value = decode_scalar(part.trim())?;
+            if value.trim().is_empty() {
+                return Err(());
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
@@ -299,15 +331,23 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
         let is_list_item = trimmed.starts_with('-');
         if in_protected_list && (is_list_item || !is_top_level) {
             if let Some(item_raw) = trimmed.strip_prefix('-') {
-                let item = unquote_yaml_scalar(item_raw);
-                if item.is_empty() {
+                let item = decode_scalar(strip_inline_comment(item_raw).trim());
+                if let Ok(item) = item.and_then(|item| {
+                    if item.trim().is_empty() {
+                        Err(())
+                    } else {
+                        Ok(item)
+                    }
+                }) {
+                    if let Some(list) = custom_protected.as_mut() {
+                        list.push(item);
+                    }
+                } else {
                     violations.push(GateViolation::new(
                         "invalid_protected_paths",
                         "WORKFLOW.md protected_paths contains an empty entry.",
                         Some("WORKFLOW.md"),
                     ));
-                } else if let Some(list) = custom_protected.as_mut() {
-                    list.push(item);
                 }
             } else {
                 violations.push(GateViolation::new(
@@ -324,7 +364,14 @@ fn parse_workflow_frontmatter(raw: &str) -> ParsedWorkflow {
             let Some((key, rest)) = line.split_once(':') else {
                 continue;
             };
-            let key = unquote_yaml_scalar(key);
+            let Ok(key) = decode_scalar(key.trim()) else {
+                violations.push(GateViolation::new(
+                    "invalid_workflow_frontmatter",
+                    "WORKFLOW.md contains an unreadable policy key.",
+                    Some("WORKFLOW.md"),
+                ));
+                continue;
+            };
             let duplicate_code = match key.as_str() {
                 "env" => "invalid_env",
                 "mode" => "invalid_mode",
@@ -1404,13 +1451,16 @@ fn default_remote_base(root: &Path) -> Option<String> {
         .map(String::from)
 }
 
-fn is_trusted_default_remote_base(cwd: &Path, git_ref: &str) -> bool {
+fn is_trusted_default_remote_base(cwd: &Path, git_ref: &str, pinned_sha: &str) -> bool {
     let Some(root) = git_root(cwd) else {
         return false;
     };
     let resolved = git_exec(&root, &["rev-parse", "--symbolic-full-name", git_ref]);
     resolved.ok()
-        && default_remote_base(&root).is_some_and(|base| resolved.stdout_utf8().trim() == base)
+        && default_remote_base(&root).is_some_and(|base| {
+            resolved.stdout_utf8().trim() == base
+                && resolve_commit(&root, &base).as_deref() == Some(pinned_sha)
+        })
 }
 
 pub(crate) fn read_worker_environment(root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -1559,16 +1609,6 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     let head_sha_override = plan.options.get("--head-sha").and_then(OptionValue::as_str);
 
     let (mut policy, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
-    if base_sha.is_some() && !is_trusted_default_remote_base(opts.cwd, base_ref) {
-        policy.ok = false;
-        policy.violations.push(GateViolation::new(
-            "untrusted_base_ref",
-            format!(
-                "Base ref \"{base_ref}\" must resolve to the remote default branch (refs/remotes/origin/HEAD, or origin/main|origin/master)."
-            ),
-            None,
-        ));
-    }
     if matches!(
         (base_sha.as_deref(), diff_sha.as_deref()),
         (Some(b), Some(d)) if b.eq_ignore_ascii_case(d)
@@ -1600,6 +1640,19 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
                 None,
             ));
         }
+    }
+    if base_sha
+        .as_deref()
+        .is_some_and(|sha| !is_trusted_default_remote_base(opts.cwd, base_ref, sha))
+    {
+        policy.ok = false;
+        policy.violations.push(GateViolation::new(
+            "untrusted_base_ref",
+            format!(
+                "Base ref \"{base_ref}\" must still point to the checked commit on the remote default branch."
+            ),
+            None,
+        ));
     }
     let result = ship_check(&policy, &receipt, ci_green);
 
@@ -1681,6 +1734,35 @@ mod tests {
                 "reviewer_session": "reviewer-1"
             }
         })
+    }
+
+    #[test]
+    fn protected_inline_paths_keep_commas_inside_quoted_values() {
+        let workflow = r#"---
+mode: auto
+protected_paths: ["reports/usage,archive.csv", 'reports/audit,archive.csv', reports/private/**]
+---"#;
+        let changed_files = [
+            "reports/usage,archive.csv",
+            "reports/audit,archive.csv",
+            "reports/private/raw.csv",
+        ]
+        .map(String::from);
+        let result = check_policy(&PolicyInput {
+            base_ref: "origin/main",
+            diff_ref: "HEAD",
+            workflow_md: Some(workflow),
+            triage_md: None,
+            product_plan_md: None,
+            diff_product_plan_md: None,
+            changed_files: &changed_files,
+        });
+        assert!(!result.ok);
+        assert_eq!(result.violations.len(), 3);
+        for (file, violation) in changed_files.iter().zip(result.violations.iter()) {
+            assert_eq!(violation.code, "protected_path_modified");
+            assert_eq!(violation.path.as_ref(), Some(file));
+        }
     }
 
     #[test]

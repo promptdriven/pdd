@@ -37,7 +37,7 @@ A person reviews prompts before code exists. Report open product/UX choices as q
 
 ## Output
 
-Report at most 7 P0/P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Record the verdict in the `blind_review` object of `pdd.autopilot.receipt.v1` pinned to `<head_sha>` with distinct `reviewer_family` and `reviewer_session`, verified by `pdd autopilot verify-receipt`.
+Report at most 7 P0/P1 findings in total, most severe first. `SHIP` requires zero P0 and zero P1 findings. Send the verdict with the exact reviewed head to the coordinator. The coordinator fills the shipping receipt's `blind_review` object from the reviewer session and checks it with `pdd autopilot verify-receipt`.
 
 ```text
 VERDICT: SHIP | REQUEST_CHANGES

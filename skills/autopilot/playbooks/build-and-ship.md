@@ -6,12 +6,12 @@ Run continuous rolling single-issue Owners in isolated worktrees off `origin/<ba
 
 Customize defaults in `~/.config/pdd-autopilot/profile.md` (or `$PDD_AUTOPILOT_PROFILE`): `mode` (`observe` | `auto`), `cli` (`agy` | `claude` | `codex` | `gemini`), `runner` (`subagents` | `exec` | `herdr`), `reviewer_cli` (different model family), and `state_root`. Missing profile defaults safely to `mode: observe`, `runner: subagents`.
 
-- **Default (`subagents` / `exec`):** Structured headless workers with zero extra installs. Each worker writes a JSON exit receipt (`$RUN/receipt-issue-<N>.json`, schema `pdd.autopilot.receipt.v1`) when done.
+- **Default (`subagents` / `exec`):** Structured headless workers with zero extra installs. Each Owner writes a JSON exit record at `$RUN/builder-issue-<N>.json` when done. It contains the runner identity, branch, pushed SHA, phase, and builder proof.
 - **Optional isolated Herdr cockpit (`--cockpit` or `runner: herdr`):** Install once with `pdd install herdr`. Strictly isolate every Autopilot run inside `--session pdd-autopilot-<repo>` with `--no-focus` so it never hijacks your active terminal:
   - Create worktree/pane: `herdr --session pdd-autopilot-<repo> worktree create --cwd <repo> --branch pdd/issue-<N>-<slug> --base origin/<base> --path ../wt-<repo>-issue-<N> --no-focus`
   - Dispatch task: `herdr --session pdd-autopilot-<repo> agent prompt <agent-id> "<prompt>"`
   - Inspect / wait: `herdr --session pdd-autopilot-<repo> agent list`, `herdr --session pdd-autopilot-<repo> agent get <agent-id>`, or `herdr --session pdd-autopilot-<repo> agent wait <agent-id> --until done --until blocked --timeout <ms>` (never poll `herdr workspace list` for `agent_status`).
-  - **Completion truth:** Always confirm completion via the worker's structured JSON exit receipt on disk (`pdd.autopilot.receipt.v1`), never flaky TUI idle state alone.
+  - **Completion truth:** Confirm completion with the worker's JSON exit record and process exit. Pane status alone does not confirm retirement.
 
 ## 2. Worker launch and reclaim
 
@@ -42,7 +42,7 @@ Keep pending Stage 1 PRs in the coordinator's durable queue, even though ordinar
 ### Code Space proof
 
 4. **Live Proof AFTER & Deliberate-Break Probe:** Run the real built binary / loopback server / UI screen on this branch, save `$RUN/live-issue-<N>-after.txt` (never mocked-only proof), temporarily break the fix to confirm tests fail for the real defect, restore, and remove dead code.
-5. **Commit, restack, push, open PR & write receipt:** Stage only fenced files by name (never `git add -A`), rebase onto `origin/<base>` before first push, re-verify, open 1 PR with `Closes #<N>` (or `Refs #<N>`), `Prompt Space:`, `Break-It:`, `Live Proof:`, `Blind Review:`, and `Not proved:`, and save the builder proof in the run store. The coordinator writes `$RUN/receipt-issue-<N>.json` only after it receives the real-surface and deliberate-break results independently and obtains the verdict from its separately dispatched reviewer. Return control to the coordinator after push so it can reclaim the retired checkout:
+5. **Commit, restack, push, and open the PR:** Stage only fenced files by name (never `git add -A`), rebase onto `origin/<base>` before first push, re-verify, open 1 PR with `Closes #<N>` (or `Refs #<N>`), `Prompt Space:`, `Break-It:`, `Live Proof:`, `Blind Review:`, and `Not proved:`, and save the builder proof in the run store. The coordinator writes `$RUN/receipt-issue-<N>.json` only after it receives the real-surface and deliberate-break results independently and obtains the verdict from its separately dispatched reviewer. Return control to the coordinator after push so it can reclaim the retired checkout:
    ```json
    {
      "schema": "pdd.autopilot.receipt.v1",
@@ -74,6 +74,6 @@ Keep pending Stage 1 PRs in the coordinator's durable queue, even though ordinar
    ```
    - When the gates pass in **`mode: observe`**, `ship-check` refuses auto-merge (`observe_mode_inbox_only`) and emits a crisp `<= 10`-line `[SHIP]` card. Append it to `$STATE/inbox.md` and `$STATE/inbox.jsonl` for the human to merge.
    - In **`mode: auto`** (set in BOTH trusted `origin/<base>:WORKFLOW.md` and personal profile): merge ONLY when `ship-check` exits `0` (`ship_approved`) and the issue is not operator-marked, via `gh pr merge <PR> --squash --match-head-commit <head_sha>` (or `--auto` with merge queue).
-   - An exit other than `0` always blocks automated merge and deployment. Recheck the head and base before either action. Send protected changes to a person with an `[ESCALATE]` card.
+   - An exit other than `0` always blocks automated merge and deployment. Recheck the PR head and fetch the base before either action. If either differs from the gate report's `head_sha` or `base_sha`, rerun verification against the current refs. Send protected changes to a person with an `[ESCALATE]` card.
    - **Without `pdd` installed:** Leave verified PRs at `merge-ready` with a `[SHIP]` inbox card and never auto-merge.
 - **Multi-repo runs (`orchestrate`):** One Coordinator manages one Lead per repo (max spawn depth 3: Coordinator → Lead → Owner/Reviewer).
