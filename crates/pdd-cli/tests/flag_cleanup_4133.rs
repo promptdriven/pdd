@@ -1906,7 +1906,7 @@ Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
         enum MockMode {
             ZeroWorkThenPass,
             ConflictingUsageThenPass,
-            AlwaysPass,
+            ImmediateSuccess,
         }
 
         let start_server = |mode: MockMode| -> (String, Arc<Mutex<Vec<Value>>>) {
@@ -2075,7 +2075,7 @@ Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
         assert_eq!(doc["rows"][0]["state"], json!("partial"));
 
         // 3. Single success succeeds (exit 0, calls=3) and forwards both caps.
-        let (origin, posts) = start_server(MockMode::AlwaysPass);
+        let (origin, posts) = start_server(MockMode::ImmediateSuccess);
         let (code, out, err) = run_via_launcher(
             &origin,
             &[
@@ -2104,7 +2104,7 @@ Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
 
         // 4. Both --max-calls and --max-total-calls caps are enforced below the 2-step floor (0 POSTs).
         for flag in ["--max-calls", "--max-total-calls"] {
-            let (origin, posts) = start_server(MockMode::AlwaysPass);
+            let (origin, posts) = start_server(MockMode::ImmediateSuccess);
             let (code, out, err) = run_via_launcher(
                 &origin,
                 &[
@@ -2139,7 +2139,7 @@ Object.defineProperty(runCheck, 'supportsSingleRequest', { value: true });
         }
 
         // 5. Multi-scenario selection is rejected under --single-request (exit 2, 0 POSTs).
-        let (origin, posts) = start_server(MockMode::AlwaysPass);
+        let (origin, posts) = start_server(MockMode::ImmediateSuccess);
         let (code, _out, err) = run_via_launcher(
             &origin,
             &[
