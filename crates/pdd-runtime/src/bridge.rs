@@ -1359,8 +1359,10 @@ fn run_check_command(
 }
 
 fn home_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
-    env.get("HOME")
-        .filter(|h| !h.trim().is_empty())
+    pdd_infra::subprocess::lookup_env_ci(env, "HOME")
+        .or_else(|| pdd_infra::subprocess::lookup_env_ci(env, "USERPROFILE"))
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
 }

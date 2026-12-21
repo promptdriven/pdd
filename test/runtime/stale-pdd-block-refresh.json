@@ -1,0 +1,442 @@
+{
+  "entry_path": "prompts/cli/doctor.prompt.md",
+  "initial_world": {
+    "files": {
+      "/repo/AGENTS.md": {
+        "kind": "file",
+        "owned_by_user": true,
+        "mode": 420,
+        "content": "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nRun `pdd run` or `pdd workflow run` and check `RUNBOOK.md` with `/pdd-prompting`.\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
+      },
+      "/home/nora/.codex": {
+        "kind": "directory",
+        "entries": [
+          "AGENTS.md",
+          "config.toml"
+        ]
+      },
+      "/home/nora/.codex/AGENTS.md": {
+        "kind": "file",
+        "owned_by_user": true,
+        "mode": 420,
+        "content": "# Nora's Codex rules above\n\n<!-- pdd:start -->\nUse `pdd run` and `$pdd-feature`.\n<!-- pdd:end -->\n\n# Nora's Codex rules below\n"
+      },
+      "/home/nora/.codex/config.toml": {
+        "kind": "file",
+        "owned_by_user": true,
+        "mode": 384,
+        "content": "# Codex config\n"
+      },
+      "/home/nora/.agents": {
+        "kind": "directory",
+        "entries": [
+          "AGENTS.md",
+          "skills"
+        ]
+      },
+      "/home/nora/.agents/AGENTS.md": {
+        "kind": "file",
+        "owned_by_user": true,
+        "mode": 420,
+        "content": "# Shared agent notes\n\n<!-- pdd:start -->\nFollow `RUNBOOK.md` and `pdd workflow run`.\n<!-- pdd:end -->\n"
+      },
+      "/home/nora/.agents/skills": {
+        "kind": "directory",
+        "entries": []
+      },
+      "/opt/pdd/bin/pdd.mjs": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/opt/pdd/package.json": {
+        "kind": "file",
+        "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.7\"}"
+      },
+      "/opt/pdd/skills": {
+        "kind": "directory",
+        "entries": [
+          "pdd",
+          "autopilot"
+        ]
+      },
+      "/opt/pdd/skills/pdd": {
+        "kind": "directory",
+        "entries": [
+          "SKILL.md"
+        ]
+      },
+      "/opt/pdd/skills/pdd/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: pdd\nmetadata:\n  pdd-skills: 0.2.7\n---\n# Fixture skill\n"
+      },
+      "/opt/pdd/skills/autopilot": {
+        "kind": "directory",
+        "entries": [
+          "SKILL.md"
+        ]
+      },
+      "/opt/pdd/skills/autopilot/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: autopilot\nmetadata:\n  pdd-skills: 0.2.7\n---\n# Fixture skill\n"
+      },
+      "/usr/bin/codex": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/usr/bin/node": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/usr/bin/git": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/usr/bin/gh": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      }
+    },
+    "probes": {
+      "count": 0
+    },
+    "access_checks": [],
+    "git_checks": []
+  },
+  "simulation": {
+    "access.get": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {
+        "status": "approved"
+      }
+    },
+    "cloud_access.check": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {
+        "status": "approved",
+        "stdout": ""
+      }
+    },
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "process.spawn": {
+      "action": "fixture.lookup",
+      "world_pointer": "/probes/count",
+      "cases": [
+        {
+          "args": {
+            "command": "git",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "git version 2.43.0\n"
+          }
+        },
+        {
+          "args": {
+            "command": "node",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "v22.23.5\n"
+          }
+        },
+        {
+          "args": {
+            "command": "gh",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "gh version 2.80.0\n"
+          }
+        },
+        {
+          "args": {
+            "command": "codex",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "codex 0.100.0\n"
+          }
+        }
+      ]
+    },
+    "git.root": {
+      "action": "port.write",
+      "world_pointer": "/git_checks",
+      "result_template": {
+        "root": "/repo"
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "doctor-detects-stale-blocks",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_doctor",
+      "input": {
+        "cwd": "/repo",
+        "home": "/home/nora",
+        "env": {
+          "HOME": "/home/nora",
+          "PATH": "/usr/bin",
+          "GH_TOKEN": "synthetic-fixture-token"
+        },
+        "package_root": "/opt/pdd",
+        "json": true
+      },
+      "checks": {
+        "doctor-warns-stale-repo-block": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "stale-pdd-block"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "AGENTS.md"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "pdd run"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "pdd workflow run"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "RUNBOOK.md"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "pdd-prompting"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "pdd init"
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/files/~1repo~1AGENTS.md/content",
+            "=",
+            "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nRun `pdd run` or `pdd workflow run` and check `RUNBOOK.md` with `/pdd-prompting`.\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
+          ]
+        ],
+        "doctor-warns-stale-global-block": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "stale-pdd-block"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            ".codex/AGENTS.md"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            ".agents/AGENTS.md"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "pdd setup"
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/files/~1home~1nora~1.codex~1AGENTS.md/content",
+            "=",
+            "# Nora's Codex rules above\n\n<!-- pdd:start -->\nUse `pdd run` and `$pdd-feature`.\n<!-- pdd:end -->\n\n# Nora's Codex rules below\n"
+          ],
+          [
+            "world",
+            "/files/~1home~1nora~1.agents~1AGENTS.md/content",
+            "=",
+            "# Shared agent notes\n\n<!-- pdd:start -->\nFollow `RUNBOOK.md` and `pdd workflow run`.\n<!-- pdd:end -->\n"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "setup-update-refreshes-global-only",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/repo",
+        "env": {
+          "HOME": "/home/nora",
+          "PATH": "/usr/bin",
+          "GH_TOKEN": "synthetic-fixture-token",
+          "PDD_SETUP_NO_INSTALL": "1"
+        },
+        "yes": false,
+        "update": true,
+        "interactive": false,
+        "stdin": "",
+        "agents": [],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "setup-refreshes-global-blocks": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/files/~1home~1nora~1.codex~1AGENTS.md/content",
+            "=",
+            "# Nora's Codex rules above\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n\n# Nora's Codex rules below\n"
+          ],
+          [
+            "world",
+            "/files/~1home~1nora~1.agents~1AGENTS.md/content",
+            "=",
+            "# Shared agent notes\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n"
+          ],
+          [
+            "world",
+            "/files/~1home~1nora~1.claude~1CLAUDE.md",
+            "exists",
+            false
+          ],
+          [
+            "world",
+            "/files/~1repo~1AGENTS.md/content",
+            "=",
+            "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nRun `pdd run` or `pdd workflow run` and check `RUNBOOK.md` with `/pdd-prompting`.\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "init-refreshes-repo-block",
+      "entry_path": "prompts/cli/project-setup.prompt.md",
+      "op": "init_project_with_env",
+      "input": {
+        "cwd": "/repo",
+        "env": {
+          "HOME": "/home/nora"
+        }
+      },
+      "checks": {
+        "init-refreshes-repo-block": [
+          [
+            "result",
+            "/changed",
+            "=",
+            true
+          ],
+          [
+            "world",
+            "/files/~1repo~1AGENTS.md/content",
+            "=",
+            "# Team header \u2014 keep verbatim\n\n<!-- pdd:start -->\nBuild and run new apps, features, and behavior changes in Prompt Space first \u2014 write zero implementation code until the user asks to move to Code Space.\nAuthor or update the owning `.prompt.md`, diagrams (`pdd draw`), and Story cases, then prove and run them live on the Prompt Interpreter (`pdd lint`, `pdd test`, `pdd <PROMPT.md|STORY>`) so the user can use and iterate on the working app directly in Prompt Space.\nIf Prompt Interpreter checks fail or are unavailable, stop and report the blocker. Do not write implementation code past that blocker unless the person explicitly opts out. If the Interpreter is unavailable, help the person check `pdd request-access --status` and finish access with `gh auth login` and `pdd request-access` as needed.\nMove to Code Space only when the user asks (and verify against the same Story cases and repo checks). Follow the installed `pdd` skill (`$pdd` in Codex; `/pdd` in Claude Code, Gemini, and Antigravity).\n<!-- pdd:end -->\n\n## Team footer \u2014 keep verbatim\n"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "doctor-clean-after-refresh",
+      "entry_path": "prompts/cli/doctor.prompt.md",
+      "op": "run_doctor",
+      "input": {
+        "cwd": "/repo",
+        "home": "/home/nora",
+        "env": {
+          "HOME": "/home/nora",
+          "PATH": "/usr/bin",
+          "GH_TOKEN": "synthetic-fixture-token"
+        },
+        "package_root": "/opt/pdd",
+        "json": true
+      },
+      "checks": {
+        "doctor-clean-after-refresh": [
+          [
+            "result",
+            "/output",
+            "not_contains",
+            "stale-pdd-block"
+          ],
+          [
+            "result",
+            "/report/checks/instructions/status",
+            "=",
+            "ok"
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

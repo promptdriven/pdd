@@ -210,7 +210,7 @@ fn repo_root_local_cli_works_while_hosted_commands_enforce_runtime_scope() {
         &["test", "tests/billing.json"][..],
         &["test", "--files", "tests/billing.json"][..],
         &["lint", "--remote", "prompts/modules/billing.prompt.md"][..],
-        &["run", "prompts/modules/billing.prompt.md"][..],
+        &["prompts/modules/billing.prompt.md"][..],
     ] {
         let (code, out, err) = run_pdd(&root, args, &[]);
         assert_eq!(code, 4, "args={args:?}\nout={out}\nerr={err}");
@@ -250,7 +250,7 @@ fn hosted_commands_fail_closed_on_symlink_target_and_symlink_pdd_json() {
     // both on explicit operands AND on unscoped `pdd test` / `--files` / `--affected --files`!
     for args in [
         &["test", "runtime/prompts/leak.prompt.md"][..],
-        &["run", "runtime/prompts/leak.prompt.md"][..],
+        &["runtime/prompts/leak.prompt.md"][..],
         &["test", "--files"][..],
         &["test", "--affected", "--files"][..],
         &["test"][..],
@@ -277,7 +277,7 @@ fn hosted_commands_fail_closed_on_symlink_target_and_symlink_pdd_json() {
         &["test", "--files"][..],
         &["test", "--affected", "--files"][..],
         &["lint", "--remote"][..],
-        &["run", "runtime/prompts/app.prompt.md"][..],
+        &["runtime/prompts/app.prompt.md"][..],
         &["mcp"][..],
     ] {
         let (code, out, err) = run_pdd(&root, args, &[]);

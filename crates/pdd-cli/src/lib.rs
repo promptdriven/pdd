@@ -6,4 +6,4 @@ pub mod parser;
 pub use catalog::{render_help, render_topic};
 pub use completion::render_completion;
 pub use dispatch::{derive_package_root, run_cli, RunCliOptions};
-pub use parser::{parse_argv, CommandInputError, OptionValue, ParsedPlan};
+pub use parser::{parse_argv, parse_argv_with_entry, CommandInputError, OptionValue, ParsedPlan};

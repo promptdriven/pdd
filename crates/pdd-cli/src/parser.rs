@@ -5,6 +5,7 @@
 use crate::catalog::{
     public_command_routes, OperandType, OptionKind, OptionSpec, RouteSpec, REMOVED_COMMANDS,
 };
+use pdd_core::project_entry::ProjectEntryResolution;
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
@@ -35,7 +36,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--no-wait",
 ];
 const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--product"];
-/// Removed `pdd run` options that were read after a prompt file, each with one value. After the
+/// Removed direct-run options that were read after a prompt file, each with one value. After the
 /// file they say no instead of reaching the program as arguments.
 const RETIRED_DIRECT_TRAILING_OPTIONS: &[&str] = &["--agent", "--app-map"];
 
@@ -130,14 +131,16 @@ fn split_option_token(word: &str) -> (&str, Option<&str>) {
 
 fn route_cmd_name(route: &RouteSpec) -> String {
     if route.prefix.is_empty() {
-        "pdd run".to_string()
+        "pdd".to_string()
     } else {
         format!("pdd {}", route.prefix.join(" "))
     }
 }
 
 fn route_help_cmd(route: &RouteSpec) -> String {
-    if route.prefix.is_empty() || route.prefix[0].starts_with('-') {
+    if route.prefix.is_empty() {
+        "pdd . --help".to_string()
+    } else if route.prefix[0].starts_with('-') {
         "pdd --help".to_string()
     } else {
         format!("pdd {} --help", route.prefix.join(" "))
@@ -353,10 +356,6 @@ fn explicit_routes_sorted() -> Vec<&'static RouteSpec> {
         .collect();
     list.sort_by_key(|a| std::cmp::Reverse(a.prefix.len()));
     list
-}
-
-fn run_route() -> Option<&'static RouteSpec> {
-    public_command_routes().iter().find(|r| r.id == "run")
 }
 
 fn direct_route() -> Option<&'static RouteSpec> {
@@ -961,54 +960,32 @@ fn parse_direct_tail(
     })
 }
 
-fn parse_run_subcommand<F>(
-    run_spec: &'static RouteSpec,
-    rest: &[String],
-    resolve_target: &F,
-) -> Result<ParsedPlan, CommandInputError>
-where
-    F: Fn(&str) -> Option<ResolvedDirectTarget>,
-{
-    let run_prefix = vec!["run".to_string()];
-    if rest.is_empty() {
-        return Ok(help_plan(&run_prefix, None));
+fn apply_project_entry(
+    mut plan: ParsedPlan,
+    project_entry: Option<&ProjectEntryResolution>,
+) -> Result<ParsedPlan, CommandInputError> {
+    if plan.local != "runtime-try"
+        || !plan.operands.is_empty()
+        || plan.options.contains_key("--call")
+        || DIRECT_SESSION_CONTROL_OPTIONS
+            .iter()
+            .any(|flag| plan.options.contains_key(*flag))
+    {
+        return Ok(plan);
     }
-    if HELP_WORDS.contains(&rest[0].as_str()) {
-        let show_all = rest.get(1).map(String::as_str) == Some("--all");
-        return Ok(help_plan_ext(&run_prefix, None, show_all));
-    }
-    if rest.len() == 2 && rest[0] == "--all" && HELP_WORDS.contains(&rest[1].as_str()) {
-        return Ok(help_plan_ext(&run_prefix, None, true));
-    }
-    if is_retired_app_map_target(&rest[0]) {
-        return Err(fail_removed_app_map());
-    }
-    if is_direct_prompt_target(&rest[0]) {
-        return parse_direct_file(run_spec, &rest[0], &rest[1..], BTreeMap::new());
-    }
-    if rest[0] == "." {
-        if rest.len() == 3
-            && ((HELP_WORDS.contains(&rest[1].as_str()) && rest[2] == "--all")
-                || (rest[1] == "--all" && HELP_WORDS.contains(&rest[2].as_str())))
-        {
-            return Ok(help_plan_ext(&run_prefix, None, true));
+    if let Some(pe) = project_entry.filter(|p| p.present) {
+        if !pe.valid {
+            return Err(CommandInputError::new(
+                pe.error
+                    .clone()
+                    .unwrap_or_else(|| "Invalid pdd.json \"entry\".".to_string()),
+            ));
         }
-        return parse_direct_tail(run_spec, &rest[1..], BTreeMap::new(), 0);
-    }
-    if rest[0].starts_with('-') {
-        return parse_direct_leading_options(run_spec, rest, resolve_target);
-    }
-    if let Some(resolved) = resolve_target(&rest[0]) {
-        if resolved.kind == "prompt" {
-            return parse_direct_file(run_spec, &resolved.operand, &rest[1..], BTreeMap::new());
-        }
-        if resolved.kind == "story" {
-            let mut words = vec![resolved.operand];
-            words.extend_from_slice(&rest[1..]);
-            return parse_direct_tail(run_spec, &words, BTreeMap::new(), 1);
+        if let Some(entry) = pe.entry.as_ref() {
+            plan.operands.push(entry.clone());
         }
     }
-    parse_direct_tail(run_spec, rest, BTreeMap::new(), 1)
+    Ok(plan)
 }
 
 fn parse_direct_leading_options<F>(
@@ -1192,6 +1169,17 @@ pub fn parse_argv<F>(input: &[String], resolve_target: F) -> Result<ParsedPlan, 
 where
     F: Fn(&str) -> Option<ResolvedDirectTarget>,
 {
+    parse_argv_with_entry(input, None, resolve_target)
+}
+
+pub fn parse_argv_with_entry<F>(
+    input: &[String],
+    project_entry: Option<&ProjectEntryResolution>,
+    resolve_target: F,
+) -> Result<ParsedPlan, CommandInputError>
+where
+    F: Fn(&str) -> Option<ResolvedDirectTarget>,
+{
     refuse_removed(input)?;
     if input.iter().any(|w| w.contains('\0')) {
         return Err(fail());
@@ -1202,7 +1190,30 @@ where
         0
     };
     let argv = expand_quiet(input, at);
-    if argv.is_empty() || (argv.len() == 1 && HELP_WORDS.contains(&argv[0].as_str())) {
+    if argv.is_empty() {
+        if let Some(pe) = project_entry.filter(|p| p.present) {
+            if !pe.valid {
+                return Err(CommandInputError::new(
+                    pe.error
+                        .clone()
+                        .unwrap_or_else(|| "Invalid pdd.json \"entry\".".to_string()),
+                ));
+            }
+            if let (Some(direct), Some(entry)) = (direct_route(), pe.entry.as_ref()) {
+                return Ok(ParsedPlan {
+                    command_id: direct.id.to_string(),
+                    local: direct.local.to_string(),
+                    operands: vec![entry.clone()],
+                    options: BTreeMap::new(),
+                    help_prefix: Vec::new(),
+                    topic: None,
+                    show_all: false,
+                });
+            }
+        }
+        return Ok(help_plan(&[], None));
+    }
+    if argv.len() == 1 && HELP_WORDS.contains(&argv[0].as_str()) {
         return Ok(help_plan(&[], None));
     }
     if argv.len() == 2
@@ -1239,12 +1250,6 @@ where
             return help_for(&tail[..tail.len() - 1], true);
         }
         return help_for(tail, false);
-    }
-
-    if argv[0] == "run" {
-        if let Some(run_spec) = run_route() {
-            return parse_run_subcommand(run_spec, &argv[1..], &resolve_target);
-        }
     }
 
     let matched = find_route(&argv);
@@ -1348,10 +1353,12 @@ where
             {
                 return Ok(help_plan_ext(&[".".to_string()], None, true));
             }
-            return parse_direct_tail(direct, &argv[1..], BTreeMap::new(), 0);
+            let plan = parse_direct_tail(direct, &argv[1..], BTreeMap::new(), 0)?;
+            return apply_project_entry(plan, project_entry);
         }
         if argv[0].starts_with('-') {
-            return parse_direct_leading_options(direct, &argv, &resolve_target);
+            let plan = parse_direct_leading_options(direct, &argv, &resolve_target)?;
+            return apply_project_entry(plan, project_entry);
         }
         if let Some(resolved) = resolve_target(&argv[0]) {
             if resolved.kind == "prompt" {
