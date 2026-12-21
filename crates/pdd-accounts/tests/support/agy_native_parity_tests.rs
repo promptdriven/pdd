@@ -228,7 +228,12 @@ for d in \
     .gemini/antigravity-cli/annotations \
     .gemini/antigravity-cli/implicit \
     .gemini/antigravity-cli/scratch \
+    .gemini/antigravity-cli/media_cas \
+    .gemini/antigravity-cli/bin \
+    .gemini/antigravity-cli/builtin \
     .gemini/antigravity-browser-profile \
+    .gemini/antigravity/cache \
+    .gemini/config/cache \
     .gemini/config/plugins \
     .gemini/config/projects \
     .gemini/config/sidecars

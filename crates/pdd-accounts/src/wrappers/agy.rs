@@ -52,6 +52,271 @@ use uuid::Uuid;
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
 const LOCK_LABEL: &str = "pdd-agy runtime";
 const REUSE_PROBE_TIMEOUT_MS: i64 = 2500;
+const FAST_PATH_WARM_WINDOW_MS: i64 = 60_000;
+const ORPHAN_METADATA_LESS_GRACE_MS: u64 = 600_000;
+
+const OFFLINE_PASSTHROUGH_TOKENS: [&str; 12] = [
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+    "help",
+    "changelog",
+    "mcp",
+    "plugin",
+    "plugins",
+    "conversations",
+    "agent",
+    "agents",
+];
+
+const INFERENCE_OR_SESSION_FLAGS: [&str; 15] = [
+    "-p",
+    "--print",
+    "--prompt",
+    "-i",
+    "--prompt-interactive",
+    "-m",
+    "--model",
+    "--conversation",
+    "-r",
+    "--resume",
+    "-c",
+    "--continue",
+    "--hub",
+    "--remote-agent",
+    "--remote-control",
+];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OfflinePassthroughDecision<'a> {
+    offline_passthrough: bool,
+    matched_token: Option<&'a str>,
+    reason: Option<&'static str>,
+}
+
+fn token_is_inference_or_session_flag(token: &str) -> bool {
+    INFERENCE_OR_SESSION_FLAGS.iter().any(|flag| {
+        token == *flag
+            || token
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+fn classify_agy_offline_passthrough(
+    rest_args: &[String],
+    has_wrapper_session_flag: bool,
+) -> OfflinePassthroughDecision<'_> {
+    let Some(first) = rest_args.first().map(String::as_str) else {
+        return OfflinePassthroughDecision {
+            offline_passthrough: false,
+            matched_token: None,
+            reason: Some("empty_args"),
+        };
+    };
+    if has_wrapper_session_flag {
+        return OfflinePassthroughDecision {
+            offline_passthrough: false,
+            matched_token: None,
+            reason: Some("wrapper_session_flag"),
+        };
+    }
+    if rest_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| token_is_inference_or_session_flag(arg.as_str()))
+    {
+        return OfflinePassthroughDecision {
+            offline_passthrough: false,
+            matched_token: None,
+            reason: Some("inference_flag_present"),
+        };
+    }
+    if OFFLINE_PASSTHROUGH_TOKENS.contains(&first) {
+        return OfflinePassthroughDecision {
+            offline_passthrough: true,
+            matched_token: Some(first),
+            reason: None,
+        };
+    }
+    OfflinePassthroughDecision {
+        offline_passthrough: false,
+        matched_token: None,
+        reason: Some("not_offline_command"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedLeaseFastPath {
+    FastReuse,
+    ProbeCloud,
+    InvalidLocal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SharedLeaseFastPathDecision {
+    decision: SharedLeaseFastPath,
+    reason: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SharedLeaseFastPathInput<'a> {
+    invalidated: bool,
+    account_id: Option<&'a str>,
+    has_live_pids: bool,
+    remaining_ms: i64,
+    min_remaining_ms: i64,
+    heartbeat_age_ms: Option<i64>,
+    warm_window_ms: i64,
+    requested_pool: Option<&'a str>,
+    cached_pool: Option<&'a str>,
+    cached_gemini_depleted: Option<bool>,
+    cached_claude_gpt_depleted: Option<bool>,
+    cached_used_gemini_fallback: bool,
+    pinned_default_id: Option<&'a str>,
+}
+
+fn non_blank(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn decide_shared_lease_fast_path(input: SharedLeaseFastPathInput<'_>) -> SharedLeaseFastPathDecision {
+    if input.invalidated
+        || !input.has_live_pids
+        || input.remaining_ms <= input.min_remaining_ms
+    {
+        return SharedLeaseFastPathDecision {
+            decision: SharedLeaseFastPath::InvalidLocal,
+            reason: "not_reusable_locally",
+        };
+    }
+    let Some(account_id) = non_blank(input.account_id) else {
+        return SharedLeaseFastPathDecision {
+            decision: SharedLeaseFastPath::ProbeCloud,
+            reason: "missing_account_id",
+        };
+    };
+    if let Some(pin) = non_blank(input.pinned_default_id) {
+        if pin != account_id {
+            return SharedLeaseFastPathDecision {
+                decision: SharedLeaseFastPath::ProbeCloud,
+                reason: "pinned_default_mismatch",
+            };
+        }
+    }
+    match input.heartbeat_age_ms {
+        Some(age) if age >= 0 && age <= input.warm_window_ms => {}
+        _ => {
+            return SharedLeaseFastPathDecision {
+                decision: SharedLeaseFastPath::ProbeCloud,
+                reason: "heartbeat_stale",
+            };
+        }
+    }
+    let Some(cached_pool) = non_blank(input.cached_pool) else {
+        return SharedLeaseFastPathDecision {
+            decision: SharedLeaseFastPath::ProbeCloud,
+            reason: "missing_cached_pool",
+        };
+    };
+    match non_blank(input.requested_pool) {
+        Some("gemini") => {
+            if input.cached_gemini_depleted != Some(false) {
+                return SharedLeaseFastPathDecision {
+                    decision: SharedLeaseFastPath::ProbeCloud,
+                    reason: "pool_mismatch",
+                };
+            }
+        }
+        Some("claude_gpt") => {
+            if cached_pool != "claude_gpt" || input.cached_claude_gpt_depleted != Some(false) {
+                return SharedLeaseFastPathDecision {
+                    decision: SharedLeaseFastPath::ProbeCloud,
+                    reason: "pool_mismatch",
+                };
+            }
+        }
+        Some(_) => {
+            return SharedLeaseFastPathDecision {
+                decision: SharedLeaseFastPath::ProbeCloud,
+                reason: "pool_mismatch",
+            };
+        }
+        None => {
+            let gemini_ok = input.cached_gemini_depleted == Some(false);
+            let fallback_ok =
+                input.cached_used_gemini_fallback && input.cached_claude_gpt_depleted == Some(false);
+            if !gemini_ok && !fallback_ok {
+                return SharedLeaseFastPathDecision {
+                    decision: SharedLeaseFastPath::ProbeCloud,
+                    reason: "pool_mismatch",
+                };
+            }
+        }
+    }
+    SharedLeaseFastPathDecision {
+        decision: SharedLeaseFastPath::FastReuse,
+        reason: "warm_local_match",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SessionSweepDecision {
+    sweep: bool,
+    reason: &'static str,
+}
+
+fn should_sweep_session_dir(
+    valid_session_name: bool,
+    is_current_session: bool,
+    is_safe_dir: bool,
+    recorded_pids_count: usize,
+    any_pid_alive: bool,
+    dir_age_ms: Option<u64>,
+    grace_window_ms: u64,
+) -> SessionSweepDecision {
+    if !valid_session_name {
+        return SessionSweepDecision {
+            sweep: false,
+            reason: "invalid_name",
+        };
+    }
+    if is_current_session {
+        return SessionSweepDecision {
+            sweep: false,
+            reason: "current_session",
+        };
+    }
+    if !is_safe_dir {
+        return SessionSweepDecision {
+            sweep: false,
+            reason: "unsafe_dir",
+        };
+    }
+    if recorded_pids_count > 0 {
+        if any_pid_alive {
+            return SessionSweepDecision {
+                sweep: false,
+                reason: "pid_alive",
+            };
+        }
+        return SessionSweepDecision {
+            sweep: true,
+            reason: "dead_recorded_pids",
+        };
+    }
+    if dir_age_ms.is_some_and(|age| age >= grace_window_ms) {
+        return SessionSweepDecision {
+            sweep: true,
+            reason: "stale_metadata_less_orphan",
+        };
+    }
+    SessionSweepDecision {
+        sweep: false,
+        reason: "within_grace_window",
+    }
+}
 
 const HELP: &str = "\
 pdd agy — Launch Antigravity CLI through your PDD Cloud account pool.
@@ -179,6 +444,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_value(Value::Object(object)).ok()
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedPoolState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gemini_depleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_gpt_depleted: Option<bool>,
+    #[serde(default)]
+    used_gemini_fallback: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Lease {
     #[serde(rename = "lease_id")]
@@ -198,6 +475,8 @@ struct Lease {
     invalidated: bool,
     expires_at: String,
     last_heartbeat_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_pool_state: Option<CachedPoolState>,
 }
 
 impl Lease {
@@ -280,7 +559,33 @@ impl Lease {
             invalidated: false,
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
+            cached_pool_state: None,
         })
+    }
+
+    fn record_pool_state(
+        &mut self,
+        requested_pool: &str,
+        summary: Option<&Value>,
+        used_gemini_fallback: bool,
+    ) {
+        let (gemini_depleted, claude_gpt_depleted) = if let Some(acc) = summary {
+            (
+                Some(extract_group_quota(acc, AgyModelGroup::Gemini).is_depleted()),
+                Some(extract_group_quota(acc, AgyModelGroup::ClaudeGpt).is_depleted()),
+            )
+        } else {
+            match requested_pool {
+                "claude_gpt" => (None, Some(false)),
+                _ => (Some(false), None),
+            }
+        };
+        self.cached_pool_state = Some(CachedPoolState {
+            pool: Some(requested_pool.to_string()),
+            gemini_depleted,
+            claude_gpt_depleted,
+            used_gemini_fallback,
+        });
     }
 
     fn reusable(&self) -> bool {
@@ -429,7 +734,12 @@ impl Lease {
             self.owner_login = login.as_str().map(str::to_string);
         }
         self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
-        !self.account_id.is_empty() && self.account_id != prev_account_id
+        let rotated = !self.account_id.is_empty() && self.account_id != prev_account_id;
+        if rotated {
+            // Clear cached quota-group metadata when heartbeat moves the lease to another seat.
+            self.cached_pool_state = None;
+        }
+        rotated
     }
 
     fn validate_for_reuse(
@@ -624,6 +934,51 @@ fn find_shared_lease(
     }
 
     remember_secret(&lease.grant);
+
+    let now_ms = now_epoch_ms();
+    let remaining_ms = parse_iso_to_epoch_ms(&lease.expires_at)
+        .map(|expiry| expiry - now_ms)
+        .unwrap_or(0);
+    let heartbeat_age_ms = parse_iso_to_epoch_ms(&lease.last_heartbeat_at).map(|ts| now_ms - ts);
+    let requested_pool = requested.map(AgyModelGroup::requested_pool);
+    let cached = lease.cached_pool_state.as_ref();
+    let fast_decision = decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+        invalidated: lease.invalidated,
+        account_id: Some(lease.account_id.as_str()),
+        has_live_pids: true,
+        remaining_ms,
+        min_remaining_ms: MIN_REUSABLE_LEASE_REMAINING_MS,
+        heartbeat_age_ms,
+        warm_window_ms: FAST_PATH_WARM_WINDOW_MS,
+        requested_pool,
+        cached_pool: cached.and_then(|c| c.pool.as_deref()),
+        cached_gemini_depleted: cached.and_then(|c| c.gemini_depleted),
+        cached_claude_gpt_depleted: cached.and_then(|c| c.claude_gpt_depleted),
+        cached_used_gemini_fallback: cached.is_some_and(|c| c.used_gemini_fallback),
+        pinned_default_id,
+    });
+    if fast_decision.decision == SharedLeaseFastPath::FastReuse {
+        if !has_live_pids() {
+            return Ok(SharedLookup {
+                reusable: None,
+                preserve_shared: false,
+                accounts: None,
+            });
+        }
+        return Ok(SharedLookup {
+            reusable: Some((current.group, lease)),
+            preserve_shared: false,
+            accounts: None,
+        });
+    }
+    if fast_decision.decision == SharedLeaseFastPath::InvalidLocal {
+        return Ok(SharedLookup {
+            reusable: None,
+            preserve_shared: false,
+            accounts: None,
+        });
+    }
+
     let (disposition, accounts) =
         lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env);
     match disposition {
@@ -635,6 +990,18 @@ fn find_shared_lease(
                     accounts,
                 });
             }
+            let effective_pool = requested
+                .unwrap_or(AgyModelGroup::Gemini)
+                .requested_pool();
+            let used_fallback = accounts.as_deref().is_some_and(|list| {
+                requested.is_none()
+                    && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
+            });
+            let summary = accounts
+                .as_deref()
+                .and_then(|list| lease.summary(list))
+                .cloned();
+            lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
             write_json(&lease_path, &lease)?;
             Ok(SharedLookup {
                 reusable: Some((current.group, lease)),
@@ -965,7 +1332,7 @@ fn join(
                 }
                 (reply, used_fallback)
             };
-            let lease = match Lease::from_reply(&reply) {
+            let mut lease = match Lease::from_reply(&reply) {
                 Ok(lease) => lease,
                 Err(error) => {
                     if let Some(id) = reply
@@ -981,7 +1348,14 @@ fn join(
             let summary = accounts
                 .as_deref()
                 .and_then(|list| lease.summary(list))
-                .or_else(|| reply.get("account").filter(|a| a.is_object()));
+                .or_else(|| reply.get("account").filter(|a| a.is_object()))
+                .cloned();
+            if preferred.is_none() {
+                let effective_pool = requested
+                    .unwrap_or(AgyModelGroup::Gemini)
+                    .requested_pool();
+                lease.record_pool_state(effective_pool, summary.as_ref(), used_gemini_fallback);
+            }
             if let Some(fb) = extract_preferred_unavailable_fallback(&reply) {
                 notices.push(format_preferred_unavailable_fallback_notice(
                     &fb,
@@ -994,12 +1368,12 @@ fn join(
             if let Some(pinned_label) = preferred {
                 let target_group = requested.unwrap_or(AgyModelGroup::Gemini);
                 if let Some(warn) =
-                    lease.pinned_depleted_warning(summary, pinned_label, target_group)
+                    lease.pinned_depleted_warning(summary.as_ref(), pinned_label, target_group)
                 {
                     notices.push(warn);
                 }
             } else if used_gemini_fallback {
-                notices.push(lease.gemini_fallback_notice(summary));
+                notices.push(lease.gemini_fallback_notice(summary.as_ref()));
             }
             (group, lease, true)
         };
@@ -1281,6 +1655,24 @@ fn sweep_orphaned_session_dir(
     expected_uid: Option<u32>,
     is_pid_alive: &dyn Fn(u32) -> bool,
 ) {
+    sweep_orphaned_session_dir_at(
+        dir,
+        current_session_name,
+        expected_uid,
+        is_pid_alive,
+        std::time::SystemTime::now(),
+        ORPHAN_METADATA_LESS_GRACE_MS,
+    );
+}
+
+fn sweep_orphaned_session_dir_at(
+    dir: &Path,
+    current_session_name: Option<&str>,
+    expected_uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    now: std::time::SystemTime,
+    grace_window_ms: u64,
+) {
     if !is_safe_readable_dir(dir, expected_uid) {
         return;
     }
@@ -1289,11 +1681,14 @@ fn sweep_orphaned_session_dir(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_valid_session_name(&name) || current_session_name == Some(name.as_str()) {
+        let valid_name = is_valid_session_name(&name);
+        let is_current = current_session_name == Some(name.as_str());
+        if !valid_name || is_current {
             continue;
         }
         let path = dir.join(&name);
-        if !is_safe_readable_dir(&path, expected_uid) {
+        let safe_dir = is_safe_readable_dir(&path, expected_uid);
+        if !safe_dir {
             continue;
         }
         let mut pids = Vec::with_capacity(2);
@@ -1305,7 +1700,27 @@ fn sweep_orphaned_session_dir(
         if let Some(pid) = extract_pid_from_json_file(&path.join("membership.json"), expected_uid) {
             pids.push(pid);
         }
-        if !pids.is_empty() && !pids.iter().any(|&pid| is_pid_alive(pid)) {
+        let any_alive = pids.iter().any(|&pid| is_pid_alive(pid));
+        let dir_age_ms = if pids.is_empty() {
+            fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|dur| dur.as_millis().min(u128::from(u64::MAX)) as u64)
+        } else {
+            None
+        };
+        if should_sweep_session_dir(
+            valid_name,
+            is_current,
+            safe_dir,
+            pids.len(),
+            any_alive,
+            dir_age_ms,
+            grace_window_ms,
+        )
+        .sweep
+        {
             let _ = fs::remove_dir_all(&path);
         }
     }
@@ -1367,14 +1782,18 @@ fn sweep_orphaned_runtime_dirs(
 }
 
 fn conversation_id(args: &[String]) -> Option<&str> {
-    let flag = "--conversation";
-    let mut args = args.iter().take_while(|arg| *arg != "--");
-    while let Some(arg) = args.next() {
-        if arg == flag {
-            return args.next().map(String::as_str);
+    let mut iter = args.iter().take_while(|arg| arg.as_str() != "--");
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "--conversation" | "--resume" | "-r") {
+            if let Some(next) = iter.next() {
+                if !next.is_empty() {
+                    return Some(next.as_str());
+                }
+            }
+            continue;
         }
         if let Some((name, id)) = arg.split_once('=') {
-            if name == flag {
+            if matches!(name, "--conversation" | "--resume" | "-r") && !id.is_empty() {
                 return Some(id);
             }
         }
@@ -1542,6 +1961,7 @@ fn run_session(
         .resume_index()
         .map_err(io_error)?
         .unwrap_or_default();
+    let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
     if let Some(id) = conversation_id(rest_args) {
         super::herdr_socket::report_resume(env, "agy", id);
     }
@@ -1551,12 +1971,16 @@ fn run_session(
         let root = &root;
         let resume = scope.spawn(move || {
             let mut previous = previous;
+            let mut last_fingerprint = initial_resume_fp;
             loop {
                 let done = !matches!(
                     wake.recv_timeout(Duration::from_millis(100)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
-                if let Some(latest) = profile.resume_index().map_err(io_error)? {
+                if let Some(latest) = profile
+                    .resume_index_if_changed(&mut last_fingerprint, done)
+                    .map_err(io_error)?
+                {
                     if latest != previous {
                         if let Some(workspace) = cwd.to_str() {
                             if let Some(id) = latest
@@ -1728,6 +2152,25 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
             }
             _ => {}
         }
+        let has_wrapper_session_flag =
+            parsed.preferred_account().is_some() || parsed.allow_paid_credits().is_some();
+        if classify_agy_offline_passthrough(&rest_args, has_wrapper_session_flag)
+            .offline_passthrough
+        {
+            let command = env
+                .get("PDD_AGY_BIN")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("agy");
+            let signals = WrapperSignalGuard::install();
+            let passthrough_env = strip_pdd_env(env);
+            let result = spawn_session_binary(command, &rest_args, cwd, &passthrough_env);
+            if let Some(error) = result.spawn_error() {
+                return Err(io_error(error).with_exit_code(result.exit_code()));
+            }
+            let received_signal = signals.received_signal_name();
+            return Ok(received_signal.map_or(result.exit_code(), signal_to_exit_code));
+        }
         run_session(
             parsed,
             &rest_args,
@@ -1878,5 +2321,296 @@ mod startup_gc_tests {
         assert!(!runtime.join("shared.json").exists());
         assert!(live_lease.exists());
         assert!(sym_pids_lease.exists());
+    }
+
+    #[test]
+    fn sweeps_stale_metadata_less_orphan_past_grace_window_while_keeping_recent_ones() {
+        let tmp = tempdir().unwrap();
+        let runtime = tmp.path().join("agy-runtime");
+        let sessions = tmp.path().join("agy-rt");
+        create_private_dir_atomic(&runtime, true).unwrap();
+        create_private_dir_atomic(&sessions, true).unwrap();
+
+        let orphan_legacy = runtime.join(format!("session-{}", Uuid::new_v4()));
+        let orphan_short = sessions.join("s-dead9999");
+        let recent_short = sessions.join("s-new00001");
+        create_private_dir_atomic(&orphan_legacy, false).unwrap();
+        create_private_dir_atomic(&orphan_short, false).unwrap();
+        create_private_dir_atomic(&recent_short, false).unwrap();
+
+        let now = std::time::SystemTime::now();
+        // With `now` only 30s in the future, none of the brand-new metadata-less dirs should be swept.
+        let near_future = now + Duration::from_secs(30);
+        sweep_orphaned_session_dir_at(
+            &runtime,
+            None,
+            Some(current_uid()),
+            &|_| false,
+            near_future,
+            ORPHAN_METADATA_LESS_GRACE_MS,
+        );
+        sweep_orphaned_session_dir_at(
+            &sessions,
+            None,
+            Some(current_uid()),
+            &|_| false,
+            near_future,
+            ORPHAN_METADATA_LESS_GRACE_MS,
+        );
+        assert!(orphan_legacy.exists());
+        assert!(orphan_short.exists());
+        assert!(recent_short.exists());
+
+        // With `now` 11 minutes ahead, metadata-less orphans past the 10-minute grace window sweep cleanly
+        // while current_session_name is still preserved!
+        let far_future = now + Duration::from_secs(660);
+        sweep_orphaned_session_dir_at(
+            &runtime,
+            None,
+            Some(current_uid()),
+            &|_| false,
+            far_future,
+            ORPHAN_METADATA_LESS_GRACE_MS,
+        );
+        sweep_orphaned_session_dir_at(
+            &sessions,
+            Some("s-new00001"),
+            Some(current_uid()),
+            &|_| false,
+            far_future,
+            ORPHAN_METADATA_LESS_GRACE_MS,
+        );
+        assert!(!orphan_legacy.exists());
+        assert!(!orphan_short.exists());
+        assert!(recent_short.exists());
+    }
+
+    #[test]
+    fn launch_policy_offline_fast_path_orphan_and_resume_flag_invariants() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Criterion 1: offline passthrough allowlist & guards
+        for tok in OFFLINE_PASSTHROUGH_TOKENS {
+            let argv = args(&[tok]);
+            let res = classify_agy_offline_passthrough(&argv, false);
+            assert!(res.offline_passthrough, "{tok} must passthrough offline");
+            assert_eq!(res.matched_token, Some(tok));
+            assert_eq!(res.reason, None);
+        }
+        assert!(classify_agy_offline_passthrough(&args(&["mcp", "list"]), false).offline_passthrough);
+        assert!(
+            classify_agy_offline_passthrough(&args(&["conversations", "list"]), false)
+                .offline_passthrough
+        );
+        assert_eq!(
+            classify_agy_offline_passthrough(&args(&["--help", "--model", "gemini-2.5-pro"]), false)
+                .reason,
+            Some("inference_flag_present")
+        );
+        assert_eq!(
+            classify_agy_offline_passthrough(&args(&["-p", "hello"]), false).reason,
+            Some("inference_flag_present")
+        );
+        assert_eq!(
+            classify_agy_offline_passthrough(&args(&["--version"]), true).reason,
+            Some("wrapper_session_flag")
+        );
+        assert_eq!(
+            classify_agy_offline_passthrough(&args(&[]), false).reason,
+            Some("empty_args")
+        );
+        assert_eq!(
+            classify_agy_offline_passthrough(&args(&["usage"]), false).reason,
+            Some("not_offline_command")
+        );
+
+        // Criterion 3: warm shared lease fast-path reuse vs Cloud probe fallback
+        let warm_base = SharedLeaseFastPathInput {
+            invalidated: false,
+            account_id: Some("acc_a"),
+            has_live_pids: true,
+            remaining_ms: 1_800_000,
+            min_remaining_ms: 60_000,
+            heartbeat_age_ms: Some(12_000),
+            warm_window_ms: 60_000,
+            requested_pool: None,
+            cached_pool: Some("gemini"),
+            cached_gemini_depleted: Some(false),
+            cached_claude_gpt_depleted: Some(false),
+            cached_used_gemini_fallback: false,
+            pinned_default_id: None,
+        };
+        assert_eq!(
+            decide_shared_lease_fast_path(warm_base),
+            SharedLeaseFastPathDecision {
+                decision: SharedLeaseFastPath::FastReuse,
+                reason: "warm_local_match",
+            }
+        );
+        assert_eq!(
+            decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+                heartbeat_age_ms: Some(75_000),
+                ..warm_base
+            })
+            .reason,
+            "heartbeat_stale"
+        );
+        assert_eq!(
+            decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+                requested_pool: Some("claude_gpt"),
+                ..warm_base
+            })
+            .reason,
+            "pool_mismatch"
+        );
+        assert_eq!(
+            decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+                pinned_default_id: Some("acc_b"),
+                ..warm_base
+            })
+            .reason,
+            "pinned_default_mismatch"
+        );
+        assert_eq!(
+            decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+                account_id: Some(""),
+                ..warm_base
+            })
+            .reason,
+            "missing_account_id"
+        );
+        assert_eq!(
+            decide_shared_lease_fast_path(SharedLeaseFastPathInput {
+                invalidated: true,
+                ..warm_base
+            }),
+            SharedLeaseFastPathDecision {
+                decision: SharedLeaseFastPath::InvalidLocal,
+                reason: "not_reusable_locally",
+            }
+        );
+
+        // Criterion 4: orphan sweep decision grid
+        assert_eq!(
+            should_sweep_session_dir(true, false, true, 0, false, Some(600_000), 600_000),
+            SessionSweepDecision {
+                sweep: true,
+                reason: "stale_metadata_less_orphan",
+            }
+        );
+        assert_eq!(
+            should_sweep_session_dir(true, false, true, 0, false, Some(30_000), 600_000),
+            SessionSweepDecision {
+                sweep: false,
+                reason: "within_grace_window",
+            }
+        );
+        assert_eq!(
+            should_sweep_session_dir(true, false, false, 0, false, Some(9_999_999), 600_000),
+            SessionSweepDecision {
+                sweep: false,
+                reason: "unsafe_dir",
+            }
+        );
+        assert_eq!(
+            should_sweep_session_dir(true, false, true, 1, false, Some(100), 600_000),
+            SessionSweepDecision {
+                sweep: true,
+                reason: "dead_recorded_pids",
+            }
+        );
+
+        // Criterion 5: -r / --resume / --conversation extraction
+        assert_eq!(conversation_id(&args(&["-r", "conv-7", "hi"])), Some("conv-7"));
+        assert_eq!(conversation_id(&args(&["-r=conv-7b"])), Some("conv-7b"));
+        assert_eq!(conversation_id(&args(&["--resume=conv-8"])), Some("conv-8"));
+        assert_eq!(
+            conversation_id(&args(&["--resume", "conv-8b"])),
+            Some("conv-8b")
+        );
+        assert_eq!(
+            conversation_id(&args(&["--conversation", "conv-9"])),
+            Some("conv-9")
+        );
+        assert_eq!(conversation_id(&args(&["--", "-r", "ignored"])), None);
+        assert_eq!(conversation_id(&args(&["--", "--resume=ignored"])), None);
+        assert_eq!(conversation_id(&args(&["-r"])), None);
+        assert_eq!(conversation_id(&args(&["--resume="])), None);
+    }
+
+    #[test]
+    fn formal_property_grid_fast_path_and_orphan_sweep_never_violate_safety_invariants() {
+        // Exhaustive small-domain grid verifying Rules to check from agy-launch-parity.md.
+        for invalidated in [false, true] {
+            for has_live_pids in [false, true] {
+                for account_id in [None, Some(""), Some("acc_a")] {
+                    for hb_age in [None, Some(-1), Some(0), Some(60_000), Some(60_001)] {
+                        for req_pool in [None, Some("gemini"), Some("claude_gpt")] {
+                            for cached_pool in [None, Some("gemini"), Some("claude_gpt")] {
+                                for gem_dep in [None, Some(false), Some(true)] {
+                                    for cg_dep in [None, Some(false), Some(true)] {
+                                        let res = decide_shared_lease_fast_path(
+                                            SharedLeaseFastPathInput {
+                                                invalidated,
+                                                account_id,
+                                                has_live_pids,
+                                                remaining_ms: 120_000,
+                                                min_remaining_ms: 60_000,
+                                                heartbeat_age_ms: hb_age,
+                                                warm_window_ms: 60_000,
+                                                requested_pool: req_pool,
+                                                cached_pool,
+                                                cached_gemini_depleted: gem_dep,
+                                                cached_claude_gpt_depleted: cg_dep,
+                                                cached_used_gemini_fallback: false,
+                                                pinned_default_id: None,
+                                            },
+                                        );
+                                        if invalidated || !has_live_pids {
+                                            assert_eq!(
+                                                res.decision,
+                                                SharedLeaseFastPath::InvalidLocal
+                                            );
+                                        }
+                                        if res.decision == SharedLeaseFastPath::FastReuse {
+                                            assert!(!invalidated && has_live_pids);
+                                            assert!(account_id.is_some_and(|s| !s.is_empty()));
+                                            assert!(hb_age.is_some_and(|a| (0..=60_000).contains(&a)));
+                                            assert!(cached_pool.is_some());
+                                            if req_pool == Some("claude_gpt") {
+                                                assert_eq!(cached_pool, Some("claude_gpt"));
+                                                assert_eq!(cg_dep, Some(false));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for valid_name in [false, true] {
+            for is_current in [false, true] {
+                for is_safe in [false, true] {
+                    for pids in [0usize, 1] {
+                        for any_alive in [false, true] {
+                            for age in [None, Some(0u64), Some(599_999), Some(600_000)] {
+                                let res = should_sweep_session_dir(
+                                    valid_name, is_current, is_safe, pids, any_alive, age, 600_000,
+                                );
+                                if !valid_name || is_current || !is_safe || (pids > 0 && any_alive) {
+                                    assert!(!res.sweep);
+                                }
+                                if pids == 0 && age.is_none_or(|a| a < 600_000) {
+                                    assert!(!res.sweep);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
