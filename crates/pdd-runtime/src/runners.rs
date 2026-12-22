@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use pdd_infra::managed_assets::{COMPLETE_MARKER, EMBEDDED_RUNNERS};
 pub use pdd_infra::managed_assets::{
-    RUNNER_BRIDGE, RUNNER_CACHE, RUNNER_MODULE_HOST, RUNNER_OPERATIONS, RUNNER_RUNTIME_RUNNER,
-    RUNNER_SIM_AST_VM, RUNNER_TRY_DOORS,
+    RUNNER_BRIDGE, RUNNER_CACHE, RUNNER_DOOR_V2_JS, RUNNER_MODULE_HOST, RUNNER_OPERATIONS,
+    RUNNER_RUNTIME_RUNNER, RUNNER_SIM_AST_VM, RUNNER_TRY_DOORS,
 };
 
 /// Deterministic SHA-256 hex digest of all embedded `runtime-jit/` runner files.
