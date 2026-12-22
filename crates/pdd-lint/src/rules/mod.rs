@@ -621,6 +621,14 @@ pub fn lint_repo_project_with_svg(
         .unwrap_or_default();
     let scope_product_plan = req.scope.as_ref().is_some_and(|s| s.product_plan());
     let is_diff_scope = req.scope.as_ref().is_some_and(|s| s.mode() == "diff");
+    let sparse_exclusions: Option<BTreeSet<String>> = req.scope.as_ref().map(|scope| {
+        scope
+            .sparse_exclusions()
+            .iter()
+            .filter(|path| policy.allows(path))
+            .cloned()
+            .collect()
+    });
     let caches: &mut ScopeCaches = match req.scope.as_deref_mut() {
         Some(sc) => sc.caches_mut(),
         None => &mut fallback_caches,
@@ -632,6 +640,14 @@ pub fn lint_repo_project_with_svg(
 
     let mut broken_header_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut owners_by_code: HashMap<String, Vec<String>> = HashMap::new();
+    let excluded_owner = |path: &str| {
+        path.ends_with(".prompt.md")
+            && is_canonical_repo_path(path)
+            && !is_secret_path(path)
+            && sparse_exclusions
+                .as_ref()
+                .is_some_and(|paths| paths.contains(path))
+    };
     for code_path in &header_candidate_paths {
         let Some(head) = caches.get_head(&real_root, code_path) else {
             continue;
@@ -641,7 +657,7 @@ pub fn lint_repo_project_with_svg(
             let mut prompts_for_code = Vec::with_capacity(entries.len());
             for entry in entries {
                 let p = entry.prompt();
-                if !allowed_set.contains(p) {
+                if !allowed_set.contains(p) && !excluded_owner(p) {
                     broken_header_candidates.push((code_path.clone(), entry.line(), p.to_string()));
                 }
                 prompts_for_code.push(p.to_string());
@@ -724,7 +740,7 @@ pub fn lint_repo_project_with_svg(
         let owners: Vec<&str> = owners
             .iter()
             .map(String::as_str)
-            .filter(|owner| all_prompt_set.contains(owner))
+            .filter(|owner| all_prompt_set.contains(owner) || excluded_owner(owner))
             .collect();
         if owners.len() < 2 {
             continue;
@@ -763,6 +779,7 @@ pub fn lint_repo_project_with_svg(
             |p| caches.get_prompt(&real_root, p),
             Some(&real_root),
             lint_policy.allowed_external_link_prefixes(),
+            sparse_exclusions.as_ref(),
         ));
     }
 
@@ -869,7 +886,22 @@ pub fn lint_repo_project_with_svg(
                 ));
                 continue;
             }
-            DetailedUtf8::Unreadable => continue,
+            DetailedUtf8::Unreadable => {
+                if fs::symlink_metadata(real_root.join(story_path))
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    raw_findings.push(RawFinding::with_fix(
+                        story_path,
+                        1,
+                        0,
+                        "source-missing",
+                        "Story source",
+                        "error",
+                        "Story file is missing from the working tree.",
+                        "Restore the Story or update its references",
+                    ));
+                }
+            }
             DetailedUtf8::Ok(content) => {
                 raw_findings.extend(collect_conflict_marker_findings(&content, story_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));

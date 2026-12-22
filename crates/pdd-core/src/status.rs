@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/status.prompt.md
 
-use crate::discovery::discover_project;
+use crate::discovery::{discover_project_with_files, sparse_story_dependencies};
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,
     EvaluatedChangedMapReport, ReminderItem,
@@ -9,7 +9,7 @@ use crate::ownership::{find_owners, normalize_candidate_rel};
 use crate::verification_records::{inspect_staleness, StalenessWarning};
 use crate::verify_paths::{load_verify_config, match_verify_paths};
 use pdd_infra::fs_safe::read_bounded_utf8;
-use pdd_infra::git::git_root;
+use pdd_infra::git::{git_root, git_workspace_files, sparse_scope_note, SPARSE_PATH_GUIDANCE};
 use pdd_infra::path::{is_canonical_repo_path, rel_posix};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
@@ -96,6 +96,8 @@ pub struct StatusView {
     tests: Vec<String>,
     orphans: Vec<String>,
     discovery_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sparse_excluded_paths: Option<usize>,
     staleness: Vec<StalenessWarning>,
     verify: StatusVerifySection,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,8 +259,10 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         target_paths = Vec::new();
     }
 
-    let discovered =
-        discover_project(&root, true).map_err(|e| (e.exit_code(), e.message().to_string()))?;
+    let listing =
+        git_workspace_files(&root).map_err(|msg| (4, format!("git-files-unavailable: {msg}")))?;
+    let discovered = discover_project_with_files(&root, Some(&listing.files), true)
+        .map_err(|e| (e.exit_code(), e.message().to_string()))?;
     let mut prompt_paths: Vec<String> = discovered
         .discovery_visible()
         .iter()
@@ -352,7 +356,21 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         None
     };
 
-    let discovery_warnings = discovered.warnings().to_vec();
+    let mut discovery_warnings = discovered.warnings().to_vec();
+    for path in prompt_paths.iter().chain(&test_paths) {
+        if fs::symlink_metadata(root.join(path))
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            discovery_warnings.push(format!(
+                "Warning: {path}: discovery unavailable (file not found)."
+            ));
+        }
+    }
+    discovery_warnings.extend(
+        sparse_story_dependencies(&discovered, &listing.sparse_exclusions, |_| true)
+            .into_iter()
+            .map(|(source, target)| format!("Warning: {source} requires {target}, which is absent from the sparse checkout. {SPARSE_PATH_GUIDANCE}")),
+    );
     let discovery_warning_count = discovery_warnings.len();
     let staleness = if req.files || changed_mode {
         Vec::new()
@@ -388,6 +406,8 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         tests: test_paths,
         orphans: orphan_paths,
         discovery_warnings,
+        sparse_excluded_paths: (!listing.sparse_exclusions.is_empty())
+            .then_some(listing.sparse_exclusions.len()),
         staleness,
         verify: StatusVerifySection {
             test: verify_config.test_cmd().map(String::from),
@@ -642,11 +662,25 @@ pub fn run_status_with_options(req: StatusRequest<'_>) -> i32 {
         );
         let _ = write_stdout_epipe_safe(&payload);
     } else {
-        let lines = if req.files {
+        let mut lines = if req.files {
             format_files_lines(&view, req.all)
         } else {
             format_status_lines(&view, req.check)
         };
+        if let Some(excluded) = view.sparse_excluded_paths {
+            lines.extend(sparse_scope_note(
+                excluded,
+                "inventory covers the selected worktree",
+            ));
+            if req.files {
+                lines.extend(
+                    view.discovery_warnings
+                        .iter()
+                        .filter(|warning| warning.contains(SPARSE_PATH_GUIDANCE))
+                        .cloned(),
+                );
+            }
+        }
         for line in lines {
             if !write_stdout_epipe_safe(&format!("{line}\n")) {
                 break;

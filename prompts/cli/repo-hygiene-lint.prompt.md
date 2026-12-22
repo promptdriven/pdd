@@ -19,8 +19,8 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `load_project_lint_config` | `{ root: text, enforce_base_trust: bool, base_ref? }` | `{ rules, disable, deny, ignore_paths, notes }` | `pdd-config-invalid` | `fs.read`, `git.exec` |
-| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git.exec`, `lint_files.walk` |
-| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings?, fix?: bool }` | `{ ok: bool, exit_code: int, summary_line, counts, findings: LintFinding[], problems, warnings, metrics?, fixes_applied? }` | `discovery_failed`, `invalid_args` | `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
+| `resolve_lint_scope` | `{ root: text, targets: text[], diff_base?, no_git: bool }` | `{ visible_files, scoped_prompts, scoped_stories, scoped_scenarios, diff_info? }` | `invalid_diff_base`, `unmatched_target` | `git_files.list`, `git.exec`, `lint_files.walk` |
+| `run_offline_lint` | `{ cwd: text, targets: text[], diff_base?, no_git: bool, json: bool, metrics: bool, max_warnings?, fix?: bool }` | `{ ok: bool, exit_code: int, summary_line, counts: { prompts: int, stories: int, tests: int, drawings: int }, findings: LintFinding[], problems, warnings, notes?, metrics?, fixes_applied? }` | `discovery_failed`, `invalid_args` | `git_files.list`, `prompt-draw.draw_paths_in`, `lint-exit-status.lint_exit_status`, `story-lint.lint_story`, `scenario-compile.compileScenario`, `svg-layout.collect_svg_layout_findings`, `arch-graph.derive_arch_graph`, `fs.read` |
 | `apply_safe_lint_fixes` | `{ root: text, target_prompts: text[], visible_files: text[], no_git: bool }` | `{ fixes_applied: { code: text, path: text, description: text }[] }` | `io_error` | `prompt-draw.draw_paths_in`, `fs.read`, `fs.write` |
 | `check_diff_tamper` | `{ gitattributes: { path: text, before: text, after: text }[], numstat: text[] }` | `{ warnings: LintFinding[] }` | — | — |
 
@@ -29,6 +29,8 @@ Broken dependency links, missing contract anchors, or boundary crossings waste t
 - `fs.read` takes `{ path }` with an absolute file path and returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent file returns null as the value.
 - `lint_files.walk` takes the absolute root as `{ path }` and returns `{ paths }` with absolute file paths when `no_git` is true. Lint reports paths relative to the root.
 - `fs.write` takes `{ path, file }` with an absolute file path and saves `file: { kind: "file", content: text }`.
+- `git_files.list` takes the absolute Git root as `{ root }` and returns `{ files, sparse_exclusions }` as repository-relative path lists.
+- `prompt-draw.draw_paths_in` receives `{ cwd, paths, check: false, theme: "auto" }` for lint fixes. `cwd` is the absolute root and `paths` lists the scoped prompts relative to that root. Uses the default output directory and returns the renderer's card report.
 - `git.exec`
 
 ## Dependencies
@@ -107,6 +109,12 @@ It says no when:
 - `diff_base` cannot be resolved in Git or is combined with `no_git: true` → `invalid_diff_base`
 - an explicit target path matches no visible file → `unmatched_target`
 
+## Checking a sparse checkout
+
+**Offline lint checks the selected worktree and any dependencies required by its documents.** Skip absent tracked paths that Git marks `skip-worktree` during discovery. Include unignored untracked documents, and report genuine deletions of selected sources and broken references with the usual errors. A diff can still report a staged deletion or rename. If a selected prompt, Story, or test requires a path that Git excluded, report a failure naming the referring document and the excluded path, explain that it is missing from the sparse checkout, and suggest expanding the sparse checkout to include it or rerunning in a full checkout. Apply this to dependencies in Markdown, Story test and prompt references, and scenario entry prompts. Give the same guidance when an explicit target matches only excluded files.
+
+When paths are excluded, print an informational `Sparse checkout` note with the number of excluded tracked paths, the scope covered, and the option to rerun in a full checkout for a repository-wide check. Include the note in `notes` for JSON output. The note does not count toward warning limits. The `counts` object gives the numbers of `prompts`, `stories`, `tests`, and `drawings` checked in the selected scope. With zero errors and no warning limit exceeded, report `0 errors` and exit `0`. A missing required dependency or a genuine selected deletion still exits `1`.
+
 ### `run_offline_lint`
 
 **Plain lint, advisory AI lint, and prove share the offline structural checks.**
@@ -133,7 +141,7 @@ Plain `pdd lint` without `--fix` stays read-only. With `--fix`, it skips ignored
 3. **Trailing newline normalization (`trailing-newline`):** ensure non-empty scoped `.prompt.md` files end with a newline (matching CRLF when present, else LF).
 4. **Prompt card sync (`prompt-card-sync`):** invoke `prompt-draw.draw_paths_in` on scoped prompts so missing or stale `.pdd/cards/*.prompt.svg` cards and their prompt image links stay synchronized with the post-fix prompts.
 
-It never weakens lint rules and never edits Stories, scenario JSON tests, contracts, `pdd.json`, source code, missing contract anchors, nonexistent link targets, ambiguous case collisions, or security and SVG rules. After applying fixes, `run_offline_lint` re-enumerates visible files, re-runs full offline lint, and returns the post-fix exit code. In `--json` mode with `--fix`, `pdd.local-lint.v1` includes `fixes_applied` (a deterministically sorted array, `[]` when no fixes were needed). In text mode, each applied fix prints `Fixed: <path> [<code>] <description>` to `stdout` before the lint summary. Running `--fix` again on an already-clean prompt performs zero writes and returns `fixes_applied: []`.
+It never weakens lint rules and never edits Stories, scenario JSON tests, contracts, `pdd.json`, source code, missing contract anchors, nonexistent link targets, ambiguous case collisions, or security and SVG rules. After applying fixes, `run_offline_lint` re-enumerates visible files, re-runs full offline lint, and returns the post-fix exit code. In `--json` mode with `--fix`, `pdd.local-lint.v1` includes `fixes_applied` (a deterministically sorted array, `[]` when no fixes were needed). In text mode, each applied fix prints `Fixed: <path> [<code>] <description>` to `stdout` before the lint summary. The same invocation reports each synced SVG with `prompt-card-sync` and ends with the post-fix `Lint OK` and `0 errors` when clean. Running `--fix` again on an already-clean prompt performs zero writes and returns `fixes_applied: []`.
 
 It says no when:
 

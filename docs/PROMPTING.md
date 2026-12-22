@@ -439,8 +439,10 @@ A question or change request is never treated as approval. Your agent updates th
 
 Your coding agent follows the canonical references bundled inside `/pdd`:
 
-- [Prompting guide for agents](../skills/pdd/references/prompting.md) — Module ownership, `// Prompt:` headers, 100% Truth, `kind: native-only`, and approvals.
-- [Story guide](../skills/pdd/references/stories.md) — Stories, compact JSON scenarios, check targets, simulation bindings, and operators.
+- Module ownership, `// Prompt:` headers, 100% Truth, and approvals. [Prompting guide for agents](../skills/pdd/references/prompting.md)
+- Stories, compact JSON scenarios, and check operators. [Story guide](../skills/pdd/references/stories.md)
+- CLI contracts, native adapters, external effects, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
+- Shared worlds, simulation bindings, and owner-local runs. [Story harnesses](../skills/pdd/references/story-harnesses.md)
 - [UI and screens](../skills/pdd/references/ui-and-screens.md) — Screens in prose, `.ui.svg` mockups, responsive multi-device layout, error UX, `Fidelity:`, timers, keys, and live runs.
 - [The `/pdd` skill](../skills/pdd/SKILL.md) — Step-by-step workflow your agent follows.
 

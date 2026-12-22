@@ -2374,34 +2374,7 @@ function conflictingUsageCapacityRefusalReply(rid) {
   };
 }
 
-test('packaged launcher + Rust pdd + bridge + real single-request client offline acceptance suite (#4277)', { skip: process.platform === 'win32' }, async t => {
-  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const resolved = await resolveSingleRequestClientDir();
-  const explicitRequirement = Boolean(resolved.explicitDir)
-    || process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT === '1';
-  const requireSingleRequestClient = explicitRequirement
-    || (resolved.localVersion !== null && compareSemver(resolved.localVersion, '2.6.0') >= 0);
-
-  const nativeBin = process.env.PDD_NATIVE_BIN
-    || [join(repoRoot, 'target', 'debug', 'pdd'), join(repoRoot, 'target', 'release', 'pdd')].find(p => existsSync(p));
-  if (!nativeBin) {
-    assert.ok(
-      !explicitRequirement,
-      `Expected built native pdd binary when single-request client verification is required (PDD_NATIVE_BIN=${process.env.PDD_NATIVE_BIN ?? 'unset'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
-    );
-    t.skip('No built native pdd binary found (build with `cargo build --locked -p pdd-cli --bin pdd`)');
-    return;
-  }
-  if (!resolved.found) {
-    assert.ok(
-      !requireSingleRequestClient,
-      `Expected @promptdriven/runtime-client exporting runCheck.supportsSingleRequest === true (explicitDir=${resolved.explicitDir || 'none'}, localVersion=${resolved.localVersion ?? 'missing'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
-    );
-    t.skip(`runtime-client ${resolved.version ?? 'uninstalled'} < 2.6.0 (package-lock.json pins 2.4.1; 2.6.0+ ships runCheck.supportsSingleRequest)`);
-    return;
-  }
-  const realClientDir = resolved.dir;
-
+async function packagedCheckFixture(t, repoRoot, nativeBin, realClientDir) {
   const launcher = join(repoRoot, 'bin', 'pdd.mjs');
   const runner = join(repoRoot, 'runtime-jit', 'runtime-runner.mjs');
   const work = makeTmp(t);
@@ -2463,7 +2436,7 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
   git(['add', '-A']);
   git(['commit', '-q', '-m', 'init']);
 
-  let checkHandler = () => ({ status: 200, headers: {}, body: {} });
+  let checkHandler = ({ rid, tarFiles }) => ({ body: passingCheckReply(rid, tarFiles) });
   const checkPosts = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -2487,7 +2460,8 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
         const rid = request?.requestId ?? '22222222-2222-4222-8222-222222222222';
         const attempt = checkPosts.length + 1;
         checkPosts.push({ attempt, rid, request });
-        const reply = checkHandler({ attempt, rid, request, tarFiles });
+        const scenarioFiles = tarFiles.filter(file => file.path === request?.scenario);
+        const reply = checkHandler({ attempt, rid, request, tarFiles: scenarioFiles.length ? scenarioFiles : tarFiles });
         res.writeHead(reply.status ?? 200, { 'content-type': 'application/json', ...(reply.headers ?? {}) });
         res.end(JSON.stringify(reply.body));
         return;
@@ -2500,7 +2474,7 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
   t.after(() => new Promise(resolvePromise => server.close(resolvePromise)));
   const origin = `http://127.0.0.1:${server.address().port}`;
 
-  const runPackaged = (args, runStateDir) => new Promise((resolvePromise, rejectPromise) => {
+  const runPackaged = (args, runStateDir, { selectedRunner = runner, runtimeOrigin = origin } = {}) => new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [launcher, ...args], {
       cwd: repo,
       env: {
@@ -2509,9 +2483,9 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
         XDG_CONFIG_HOME: join(home, 'config'),
         PDD_STATE_DIR: runStateDir,
         PDD_NATIVE_BIN: nativeBin,
-        PDD_RUNTIME_RUNNER_PATH: runner,
+        PDD_RUNTIME_RUNNER_PATH: selectedRunner,
         PDD_RUNTIME_CLIENT_PATH: realClientDir,
-        PDD_RUNTIME_URL: origin,
+        PDD_RUNTIME_URL: runtimeOrigin,
         PDD_NO_UPDATE_CHECK: '1',
         PDD_TELEMETRY: '0',
         PDD_NO_OPEN: '1',
@@ -2532,13 +2506,50 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
     }));
   });
 
+  return {
+    repo, checkPosts, runPackaged, stateDir,
+    setCheckHandler(handler) { checkHandler = handler; },
+  };
+}
+
+test('packaged launcher + Rust pdd + bridge + real single-request client offline acceptance suite (#4277)', { skip: process.platform === 'win32' }, async t => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const resolved = await resolveSingleRequestClientDir();
+  const explicitRequirement = Boolean(resolved.explicitDir)
+    || process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT === '1';
+  const requireSingleRequestClient = explicitRequirement
+    || (resolved.localVersion !== null && compareSemver(resolved.localVersion, '2.6.0') >= 0);
+
+  const nativeBin = process.env.PDD_NATIVE_BIN
+    || [join(repoRoot, 'target', 'debug', 'pdd'), join(repoRoot, 'target', 'release', 'pdd')].find(p => existsSync(p));
+  if (!nativeBin) {
+    assert.ok(
+      !explicitRequirement,
+      `Expected built native pdd binary when single-request client verification is required (PDD_NATIVE_BIN=${process.env.PDD_NATIVE_BIN ?? 'unset'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
+    );
+    t.skip('No built native pdd binary found (build with `cargo build --locked -p pdd-cli --bin pdd`)');
+    return;
+  }
+  if (!resolved.found) {
+    assert.ok(
+      !requireSingleRequestClient,
+      `Expected @promptdriven/runtime-client exporting runCheck.supportsSingleRequest === true (explicitDir=${resolved.explicitDir || 'none'}, localVersion=${resolved.localVersion ?? 'missing'}, PDD_REQUIRE_SINGLE_REQUEST_CLIENT=${process.env.PDD_REQUIRE_SINGLE_REQUEST_CLIENT ?? 'unset'}).`,
+    );
+    t.skip(`runtime-client ${resolved.version ?? 'uninstalled'} < 2.6.0 (package-lock.json pins 2.4.1; 2.6.0+ ships runCheck.supportsSingleRequest)`);
+    return;
+  }
+  const realClientDir = resolved.dir;
+
+  const { checkPosts, runPackaged, stateDir, setCheckHandler } =
+    await packagedCheckFixture(t, repoRoot, nativeBin, realClientDir);
+
   // 1. Complete zero-work capacity refusal stops at 1 POST (exit 4, calls=0).
   checkPosts.length = 0;
-  checkHandler = ({ attempt, rid, tarFiles }) => (
+  setCheckHandler(({ attempt, rid, tarFiles }) => (
     attempt === 1
       ? { status: 200, headers: { 'retry-after': '1' }, body: zeroWorkCapacityRefusalReply(rid) }
       : { status: 200, body: passingCheckReply(rid, tarFiles, 3) }
-  );
+  ));
   const refusalRes = await runPackaged(
     ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--json'],
     join(stateDir, 'case-zero-work'),
@@ -2551,11 +2562,11 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
 
   // 2. Missing/conflicting usage stops at 1 POST (exit 3, calls='unknown').
   checkPosts.length = 0;
-  checkHandler = ({ attempt, rid, tarFiles }) => (
+  setCheckHandler(({ attempt, rid, tarFiles }) => (
     attempt === 1
       ? { status: 200, headers: { 'retry-after': '1' }, body: conflictingUsageCapacityRefusalReply(rid) }
       : { status: 200, body: passingCheckReply(rid, tarFiles, 3) }
-  );
+  ));
   const uncertainRes = await runPackaged(
     ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--json'],
     join(stateDir, 'case-conflicting-usage'),
@@ -2570,7 +2581,7 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
 
   // 3. Single success succeeds (exit 0, calls=3) and forwards --max-calls / --max-total-calls.
   checkPosts.length = 0;
-  checkHandler = ({ rid, tarFiles }) => ({ status: 200, body: passingCheckReply(rid, tarFiles, 3) });
+  setCheckHandler(({ rid, tarFiles }) => ({ status: 200, body: passingCheckReply(rid, tarFiles, 3) }));
   const successRes = await runPackaged(
     ['test', 'tests/calc.json', '--single-request', '--cache-clear', '--max-calls', '7', '--max-total-calls', '9', '--json'],
     join(stateDir, 'case-success'),
@@ -2649,37 +2660,11 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
     await new Promise(resolvePromise => ctrlServer.listen(0, '127.0.0.1', resolvePromise));
     try {
       const ctrlOrigin = `http://127.0.0.1:${ctrlServer.address().port}`;
-      const res = await new Promise((resolvePromise, rejectPromise) => {
-        const child = spawn(process.execPath, [launcher, 'test', 'tests/calc.json', '--cache-clear', '--json', ...extraArgs], {
-          cwd: repo,
-          env: {
-            PATH: isolatedPath,
-            HOME: home,
-            XDG_CONFIG_HOME: join(home, 'config'),
-            PDD_STATE_DIR: join(stateDir, `case-${label}`),
-            PDD_NATIVE_BIN: nativeBin,
-            PDD_RUNTIME_RUNNER_PATH: runner,
-            PDD_RUNTIME_CLIENT_PATH: realClientDir,
-            PDD_RUNTIME_URL: ctrlOrigin,
-            PDD_NO_UPDATE_CHECK: '1',
-            PDD_TELEMETRY: '0',
-            PDD_NO_OPEN: '1',
-            PDD_RUNTIME_CLIENT_NO_BG_REFRESH: '1',
-            PDD_RUNTIME_CLIENT_NO_INSTALL: '1',
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        const out = [];
-        const err = [];
-        child.stdout.on('data', d => out.push(d));
-        child.stderr.on('data', d => err.push(d));
-        child.on('error', rejectPromise);
-        child.on('close', code => resolvePromise({
-          code: code ?? -1,
-          stdout: Buffer.concat(out).toString('utf8'),
-          stderr: Buffer.concat(err).toString('utf8'),
-        }));
-      });
+      const res = await runPackaged(
+        ['test', 'tests/calc.json', '--cache-clear', '--json', ...extraArgs],
+        join(stateDir, `case-${label}`),
+        { runtimeOrigin: ctrlOrigin },
+      );
       assert.equal(res.code, 0, `${label} recovery must pass: stdout=${res.stdout}\nstderr=${res.stderr}`);
       assert.equal(seenIds.length, 2, `${label} must perform 2-POST proven-zero-work recovery (got ${seenIds.length})`);
       assert.notEqual(seenIds[0], seenIds[1], `${label} must use two distinct request IDs`);
@@ -2693,4 +2678,218 @@ test('packaged launcher + Rust pdd + bridge + real single-request client offline
     runRecoveryControl('ordinary-recovery', []),
     runRecoveryControl('no-restart-replacement-recovery', ['--no-restart-replacement']),
   ]);
+});
+
+test('packaged CLI keeps scenario-only and full Story verification distinct', { skip: process.platform === 'win32' }, async t => {
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const nativeBin = process.env.PDD_NATIVE_BIN
+    || join(process.env.CARGO_TARGET_DIR || join(repoRoot, 'target'), 'debug', 'pdd');
+  if (!existsSync(nativeBin)) {
+    t.skip('No built native pdd binary found');
+    return;
+  }
+  const realClientDir = join(repoRoot, 'node_modules', '@promptdriven', 'runtime-client');
+  const { repo, stateDir, checkPosts, runPackaged, setCheckHandler } =
+    await packagedCheckFixture(t, repoRoot, nativeBin, realClientDir);
+  const passing = ({ rid, tarFiles }) => {
+    const body = passingCheckReply(rid, tarFiles);
+    body.engine_sha = 'eae2202a68d00ab762fcbbf1eba0d8607a132a15';
+    body.usage.requested_model = 'fixture-model';
+    body.result.report.criterion_results = [...new Set(body.result.checks.map(check => check.criterion_id))]
+      .map(criterion_id => ({ criterion_id, status: 'passed' }));
+    return { body };
+  };
+  setCheckHandler(passing);
+  const target = 'tests/calc.json';
+  const companion = 'tests/calc.mul.json';
+  const scenarioPath = join(repo, target);
+  const fullScenario = JSON.parse(readFileSync(scenarioPath, 'utf8'));
+  const storyPath = join(repo, 'user_stories', 'calc.md');
+  const storySource = readFileSync(storyPath, 'utf8');
+  writeFileSync(storyPath, storySource + '3. **another-product** Multiplying 1 and 3 returns 3.\n');
+  fullScenario.steps.push({
+    id: 's3', op: 'mul', input: { a: 1, b: 3 },
+    checks: { 'another-product': [['result', '/value', '=', 3]] },
+  });
+  writeFileSync(scenarioPath, JSON.stringify({ ...fullScenario, steps: [fullScenario.steps[0]] }));
+  writeFileSync(join(repo, companion), JSON.stringify({ ...fullScenario, steps: fullScenario.steps.slice(1) }));
+  rmSync(join(repo, 'tests', 'beta.json'));
+  rmSync(join(repo, 'user_stories', 'beta.md'));
+  const staged = spawnSync('git', ['add', '-A'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(staged.status, 0, staged.stderr);
+  const committed = spawnSync('git', ['commit', '-qm', 'Split fixture Story'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(committed.status, 0, committed.stderr);
+
+  const run = args => runPackaged(args, stateDir);
+  const report = async (args, code) => {
+    const result = await run([...args, '--json']);
+    assert.equal(result.code, code, `${result.stdout}\n${result.stderr}`);
+    const doc = JSON.parse(result.stdout);
+    assert.equal(doc.exit_code, code);
+    return doc;
+  };
+  const probe = join(dirname(stateDir), 'inspect-payload.mjs');
+  writeFileSync(probe, `import { readFileSync } from 'node:fs';
+const input = JSON.parse(readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8'));
+console.log(JSON.stringify({words:input.words, cache:input.cache, scope:input.partial_story_tests, options:input.options, paths:Object.keys(input.compiled_scenarios)}));`);
+  const probeResult = await runPackaged(['test', target, '--json'], stateDir, { selectedRunner: probe });
+  assert.equal(probeResult.code, 0, probeResult.stderr);
+  const probePayload = JSON.parse(probeResult.stdout);
+  assert.deepEqual(probePayload.scope, [target], probeResult.stdout);
+  assert.equal(probePayload.cache, false);
+  for (const route of [['test'], ['lint', '--remote']]) {
+    const result = await runPackaged([...route, target, '--scenario-only', '--json'], stateDir, { selectedRunner: probe });
+    assert.equal(result.code, 0, result.stderr);
+    const forwarded = JSON.parse(result.stdout);
+    assert.equal(forwarded.options['--scenario-only'], true);
+    assert.deepEqual(forwarded.words, [target]);
+    assert.equal(forwarded.cache, false);
+    if (route[0] === 'lint') {
+      assert.equal(forwarded.options['--lint'], true);
+      assert.equal(forwarded.options['--remote'], true);
+    }
+  }
+  const cache = join(repo, '.pdd', 'cache', 'test', 'stories.json');
+  const record = join(repo, '.pdd', 'records', 'prompts', 'calc.json');
+  for (const route of [['test'], ['lint', '--remote']]) {
+    const strict = await report([...route, target], 5);
+    if (existsSync(cache)) assert.fail(`Cache after strict ${route.join(' ')}: ${readFileSync(cache, 'utf8')}`);
+    assert.equal(strict.partial_story, true);
+    assert.deepEqual(strict.omitted_criteria, ['mul-ok', 'another-product']);
+    assert.match(strict.summary_line, /run the full Story or pass --scenario-only/);
+    const extra = route[0] === 'lint' ? ['--details'] : ['--no-jit', '--fresh'];
+    const partial = await report([...route, target, '--scenario-only', ...extra], 0);
+    assert.equal(partial.scenario_only, true);
+    assert.equal(partial.scenario_passed, true);
+    assert.equal(partial.story_passed, false);
+    assert.deepEqual(partial.omitted_criteria, ['mul-ok', 'another-product']);
+    if (existsSync(cache)) assert.fail(`Cache after scenario-only ${route.join(' ')}: ${readFileSync(cache, 'utf8')}`);
+    assert.equal(existsSync(record), false);
+    const read = await report(['test', '--read', partial.batch], 0);
+    assert.equal(read.scenario_only, true);
+    assert.equal(read.partial_story, true);
+    assert.deepEqual(read.omitted_criteria, ['mul-ok', 'another-product']);
+  }
+
+  const human = await run(['test', target, '--scenario-only']);
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /Scenario passed \(Story partial; omitted: mul-ok, another-product\)/);
+
+  setCheckHandler(({ rid, tarFiles }) => {
+    const body = passingCheckReply(rid, tarFiles);
+    body.state = 'failed';
+    body.result.passed = false;
+    const [first] = body.result.checks;
+    first.passed = false;
+    first.actual = -1;
+    body.result.failed_checks = [first];
+    body.result.report.samples[0].steps[0].verdict = 'failed';
+    return { body };
+  });
+  const failed = await report(['test', target, '--scenario-only'], 1);
+  assert.equal(failed.scenario_passed, false);
+  assert.equal(failed.story_passed, false);
+  assert.equal(existsSync(record), false);
+  assert.equal(existsSync(cache), false);
+  setCheckHandler(passing);
+
+  const flaggedFull = await report(['test', 'calc', '--scenario-only'], 0);
+  assert.equal(flaggedFull.story_passed, true);
+  assert.equal(flaggedFull.partial_story, false);
+  assert.equal(existsSync(record), false);
+  assert.equal(existsSync(cache), false);
+
+  const beforeFull = checkPosts.length;
+  const full = await report(['test', 'calc'], 0);
+  assert.equal(full.stories[0].state, 'passed');
+  assert.equal(checkPosts.length, beforeFull + 2);
+  assert.equal(existsSync(record), true);
+  const cacheContents = readFileSync(cache, 'utf8');
+  const recordContents = readFileSync(record, 'utf8');
+  const storyCache = JSON.parse(cacheContents).stories['user_stories/calc.md'];
+  assert.equal(storyCache.outcome, 'passed');
+  assert.deepEqual(storyCache.pass.tests, [target, companion].sort());
+
+  // A second companion still matters when the selected file checks every criterion.
+  writeFileSync(scenarioPath, JSON.stringify(fullScenario));
+  const omittedSibling = await report(['test', target, '--scenario-only'], 0);
+  assert.equal(omittedSibling.partial_story, true);
+  assert.deepEqual(omittedSibling.omitted_criteria, []);
+  assert.match(omittedSibling.summary_line, /unselected sibling scenarios not run/);
+  const companionSource = readFileSync(join(repo, companion), 'utf8');
+  rmSync(join(repo, companion));
+  const savedSibling = await report(['test', '--read', omittedSibling.batch], 0);
+  writeFileSync(join(repo, companion), companionSource);
+  assert.equal(savedSibling.partial_story, true);
+  assert.deepEqual(savedSibling.omitted_criteria, []);
+  const strictSibling = await report(['test', target], 5);
+  assert.deepEqual(strictSibling.omitted_criteria, []);
+
+  const freshPartial = await report(['test', target, '--fresh'], 5);
+  assert.equal(freshPartial.partial_story, true);
+  assert.equal(readFileSync(cache, 'utf8'), cacheContents);
+  assert.equal(readFileSync(record, 'utf8'), recordContents);
+  const postsBeforeRefusal = checkPosts.length;
+  writeFileSync(scenarioPath, '{');
+  const refused = await report(['test', target, '--scenario-only'], 4);
+  assert.equal(refused.scenario_only, true);
+  assert.equal(refused.scenario_passed, false);
+  assert.equal(refused.story_passed, false);
+  assert.equal(checkPosts.length, postsBeforeRefusal);
+  assert.equal(readFileSync(cache, 'utf8'), cacheContents);
+  assert.equal(readFileSync(record, 'utf8'), recordContents);
+});
+
+test('runtime runner forwards scenario-only mode and guards its outcome and receipt', async t => {
+  const work = makeTmp(t);
+  const clientDir = join(work, 'client');
+  const receipt = join(work, 'receipt.json');
+  writeFakeClient(clientDir, '2.6.0');
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+export async function runCheck(input, ports) {
+  const lint = input.options['--lint'] === true;
+  const mode = input.words[0];
+  const code = mode === 'auth' ? 5 : mode === 'refused' ? 4 : mode === 'coverage' ? 5 : 0;
+  const row = {
+    test: 'tests/calc.json', state: code ? 'not_run' : 'passed',
+    checks: lint ? null : { total: mode === 'empty' ? 0 : 1, passed: mode === 'empty' ? 0 : 1 },
+    not_checked: [{ criterion_id: 'mul-ok' }],
+    ...(mode === 'auth' ? { note: { code: 'auth_missing' } } : {}),
+    ...(mode === 'coverage' ? { note: { code: 'criteria-not-checked' } } : {}),
+  };
+  ports.exitCodeFor([row], {}, { outcomeOverall: () => row.state });
+  ports.stdout.write(JSON.stringify({
+    exit_code: code, rows: [row], input_options: input.options, input_cache: input.cache,
+  }));
+  return code;
+}
+`);
+
+  for (const lint of [false, true]) {
+    const options = {
+      '--scenario-only': true, '--json': true,
+      ...(lint ? { '--lint': true, '--remote': true } : { '--cache-clear': true }),
+    };
+    const result = await runRunnerSubprocess('check', {
+      clientDir, payload: { cwd: work, words: ['passing'], options, verification_receipt: receipt },
+    });
+    const report = JSON.parse(result.stdout);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(report.input_options, options);
+    assert.equal(report.input_cache, false);
+    assert.equal(report.scenario_passed, true);
+    assert.equal(report.story_passed, false);
+    assert.equal(existsSync(receipt), false);
+  }
+  for (const [mode, code] of [['empty', 1], ['auth', 5], ['refused', 4], ['coverage', 5]]) {
+    const result = await runRunnerSubprocess('check', {
+      clientDir,
+      payload: { cwd: work, words: [mode], options: { '--scenario-only': true, '--json': true } },
+    });
+    const report = JSON.parse(result.stdout);
+    assert.equal(result.code, code, result.stderr);
+    assert.equal(report.exit_code, code);
+    assert.equal(report.scenario_passed, false);
+    assert.equal(report.story_passed, false);
+  }
 });
