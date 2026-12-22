@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": { "@promptdriven/runtime-client": "2.6.0" }
+}
