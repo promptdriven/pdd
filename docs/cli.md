@@ -43,7 +43,7 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd status --changed [PATH...] [--from RANGE] [--branch] [--all] [--check] [--json]` | Inspect changed code files against their owning prompts and changed symbols using local Git and working files only (read-only, zero AI calls). --from, --branch, or --check implies --changed; --check fails with exit 1 on broken ownership links or stale legacy hashes. |
 | `pdd owner <file...> [--json]` | Show which prompt owns each file from top-of-file Prompt: comments (including Generated from comments); local files only. |
 | `pdd migrate` | Move prompt owners into file comments and convert Story tests to named criteria. |
-| `pdd update [--dry-run]` | Update pdd through npm, Volta, uv tool, or pipx and refresh skills and global instruction blocks. |
+| `pdd update [--dry-run] [--json]` | Update pdd and refresh skills and the managed runtime client. Use --dry-run or --json to preview CLI and runtime-client releases without installing. |
 | `pdd install <tool> [--yes] [--dry-run] [--json]` | Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; asks [y/N] on an interactive TTY unless --yes is passed; pass --dry-run to preview the command without executing. |
 | `pdd doctor [--json]` | Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, instruction blocks, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found. |
 | `pdd request-access [--accept-terms --use-case CASE \| --status \| --wait]` | Request PDD Cloud access, check waitlist status, or wait for review. |
@@ -54,7 +54,9 @@ The command tables on this page come from the command catalog of pdd. To refresh
 | `pdd uninstall [--yes] [--dry-run] [--verbose] [--skills-dir PATH]` | Cleanly remove PDD skills, MCP registrations, managed runtime-client cache, PDD state folder, and legacy shell blocks without touching your own ~/.claude or ~/.codex data. Summarizes cache/state directories by path, file count, and size by default; pass --verbose to list every individual file. |
 <!-- END GENERATED: cli-commands:setup -->
 
-`pdd update` uses npm for npm and Volta installations. For user-owned Python tool installations, it runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` and then runs `pdd setup --update` from that installation. Pass `--dry-run` to print the Python upgrade command or check release availability without changing the installation. If the package manager is unavailable or the upgrade fails, PDD prints the command to run manually. For plain pip installations, run `pip install -U pdd-cli`.
+`pdd update` uses npm for npm and Volta installations. For user-owned Python tool installations, it runs `uv tool upgrade pdd-cli` or `pipx upgrade pdd-cli` and then runs `pdd setup --update` from that installation. If the package manager is unavailable or the upgrade fails, PDD prints the command to run manually. For plain pip installations, run `pip install -U pdd-cli`.
+
+`pdd update --dry-run` previews the CLI release or Python upgrade command and checks separately for a compatible managed `@promptdriven/runtime-client` release. The preview reports the same managed release that `pdd update` selects. `pdd update --json` runs the same read-only preview with separate `cli` and `runtime_client` fields.
 
 While a newer npm release is publishing, PDD uses the latest version npm has available and tells you when to retry. On supported platforms, it also reinstalls the current npm version if its native package is missing. To run the latest `main`, build it with Rust: `cargo install --locked --git https://github.com/promptdriven/pdd pdd-cli pdd-accounts`.
 

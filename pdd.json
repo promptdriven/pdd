@@ -29,13 +29,36 @@
           "crates/pdd-setup/src/project/global_file.rs",
           "crates/pdd-cli/src/main.rs",
           "crates/pdd-cli/src/dispatch/mod.rs",
-          "crates/pdd-cli/tests/auto_update.rs",
+          "crates/pdd-cli/tests/auto_update/**",
           "prompts/cli/cli-update.prompt.md",
           "user_stories/cli-auto-update.md",
           "test/runtime/cli-auto-update*.json"
         ],
         "needs": ["cargo", "python3"],
         "run": "cargo test --locked -p pdd-setup --lib -- --test-threads=1 && cargo test --locked -p pdd-cli --test auto_update"
+      },
+      {
+        "id": "cli-update-preview",
+        "name": "Read-only CLI and managed runtime-client update preview",
+        "when": [
+          "Cargo.lock",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/ecosystem.rs",
+          "crates/pdd-cli/tests/cli_dispatch.rs",
+          "crates/pdd-cli/tests/auto_update/**",
+          "crates/pdd-runtime/Cargo.toml",
+          "crates/pdd-runtime/src/manager.rs",
+          "crates/pdd-runtime/tests/manager_and_bridge.rs",
+          "crates/pdd-setup/Cargo.toml",
+          "crates/pdd-setup/src/install/update.rs",
+          "crates/pdd-setup/src/install/update/**",
+          "docs/cli.md",
+          "prompts/cli/cli-update.prompt.md",
+          "user_stories/update-dry-run-runtime-client.md",
+          "test/runtime/update-dry-run-runtime-client.json"
+        ],
+        "needs": ["cargo"],
+        "run": "cargo test --locked -p pdd-runtime --test manager_and_bridge && cargo test --locked -p pdd-setup --lib install::update::preview && cargo test --locked -p pdd-cli --test docs --test cli_dispatch --test auto_update"
       },
       {
         "id": "verification-records",

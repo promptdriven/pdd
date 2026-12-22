@@ -54,6 +54,8 @@ The catalog groups commands for the lean 10-crate CLI:
 
 Help for `pdd draw` names `.pdd/cards/` as the default card destination and explains that write mode updates the prompt's image link. Help for `pdd init` names the generated-card attributes for `.pdd/cards/**` and `*.prompt.svg`.
 
+`pdd update --dry-run` previews CLI and managed runtime-client releases. The `--json` flag selects the same read-only check with JSON output and can appear with or without `--dry-run`. The parser rejects `pdd update --check` and `pdd upgrade --check` with exit `2`.
+
 User-facing help always names the hosted service the `Prompt Interpreter` (or "PDD interpreter").
 
 ## Catalog lookups
