@@ -860,10 +860,7 @@ fn windows_paths_match_drive_unc_and_verbatim_spellings() {
             |_, _, _| true,
         );
         assert_eq!(
-            result
-                .target_path
-                .as_deref()
-                .map(|path| normalize_path(path)),
+            result.target_path.as_deref().map(normalize_path),
             Some(expected.into())
         );
     }

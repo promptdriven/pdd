@@ -771,6 +771,17 @@ struct PlannedUpdate {
 }
 
 impl RolloutRepairReport {
+    fn new(clean: bool) -> Self {
+        Self {
+            clean,
+            ..Default::default()
+        }
+    }
+
+    fn mark_incomplete(&mut self) {
+        self.clean = false;
+    }
+
     fn note_reference(&mut self, path: &str) {
         let normalized = normalize_path(path);
         for part in normalized.split('/') {
@@ -826,93 +837,90 @@ impl RolloutRepairReport {
             .extend(report.skipped_rollout_updates);
         self.referenced_panes.extend(report.referenced_panes);
     }
-}
 
-fn repair_one_sqlite_db(
-    db_path: &Path,
-    user_codex_home: &Path,
-    runtime_root: Option<&Path>,
-    active_runtime_dirs: &[PathBuf],
-) -> rusqlite::Result<RolloutRepairReport> {
-    let mut report = RolloutRepairReport {
-        clean: true,
-        ..Default::default()
-    };
-    let mut read = open_state_db(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if !read.is_readonly(rusqlite::DatabaseName::Main)? {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    let snapshot = read.transaction()?;
-    let mut updates = Vec::new();
-    for table in rollout_tables(&snapshot)? {
-        let rows = table.rows(&snapshot)?;
-        let thread = matches!(table, RolloutTable::Threads);
-        let mut migration_paths: HashMap<String, Vec<Value>> = HashMap::new();
-        if !thread {
-            for (id, path) in &rows {
-                migration_paths
-                    .entry(path.clone())
-                    .or_default()
-                    .push(id.clone());
-            }
+    fn repair_one_sqlite_db(
+        db_path: &Path,
+        user_codex_home: &Path,
+        runtime_root: Option<&Path>,
+        active_runtime_dirs: &[PathBuf],
+    ) -> rusqlite::Result<Self> {
+        let mut report = Self::new(true);
+        let mut read = open_state_db(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !read.is_readonly(rusqlite::DatabaseName::Main)? {
+            return Err(rusqlite::Error::InvalidQuery);
         }
-        for (id, old_path) in rows {
-            report.scanned += usize::from(thread);
-            let result = canonicalize_rollout_path_with_checker(
-                &old_path,
-                user_codex_home,
-                runtime_root,
-                active_runtime_dirs,
-                |_, bucket, rel| is_safe_durable_rollout_file(user_codex_home, bucket, rel),
-            );
-            let new_path = result.target_path.filter(|path| {
-                if thread {
-                    return true;
+        let snapshot = read.transaction()?;
+        let mut updates = Vec::new();
+        for table in rollout_tables(&snapshot)? {
+            let rows = table.rows(&snapshot)?;
+            let thread = matches!(table, RolloutTable::Threads);
+            let mut migration_paths: HashMap<String, Vec<Value>> = HashMap::new();
+            if !thread {
+                for (id, path) in &rows {
+                    migration_paths
+                        .entry(path.clone())
+                        .or_default()
+                        .push(id.clone());
                 }
-                let claims = migration_paths.entry(path.clone()).or_default();
-                if claims.contains(&id) {
-                    return false;
-                }
-                claims.push(id.clone());
-                true
-            });
-            if let Some(new_path) = new_path {
-                updates.push(PlannedUpdate {
-                    table,
-                    id,
-                    old_path,
-                    new_path,
+            }
+            for (id, old_path) in rows {
+                report.scanned += usize::from(thread);
+                let result = canonicalize_rollout_path_with_checker(
+                    &old_path,
+                    user_codex_home,
+                    runtime_root,
+                    active_runtime_dirs,
+                    |_, bucket, rel| is_safe_durable_rollout_file(user_codex_home, bucket, rel),
+                );
+                let new_path = result.target_path.filter(|path| {
+                    if thread {
+                        return true;
+                    }
+                    let claims = migration_paths.entry(path.clone()).or_default();
+                    if claims.contains(&id) {
+                        return false;
+                    }
+                    claims.push(id.clone());
+                    true
                 });
-            } else {
-                report.skipped += usize::from(thread);
-                report.note_reference(&old_path);
+                if let Some(new_path) = new_path {
+                    updates.push(PlannedUpdate {
+                        table,
+                        id,
+                        old_path,
+                        new_path,
+                    });
+                } else {
+                    report.skipped += usize::from(thread);
+                    report.note_reference(&old_path);
+                }
             }
         }
-    }
-    snapshot.commit()?;
-    drop(read);
-    if updates.is_empty() {
-        return Ok(report);
-    }
-
-    let mut write = open_state_db(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let tx = write.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for update in updates {
-        let changed = update.table.update(&tx, &update)?;
-        report.clean &= changed != 0;
-        report.record_write(update, changed);
-    }
-
-    // Include conflicts, concurrent changes between connections, and untouched
-    // rows from either table before making the pane eligible for removal.
-    report.referenced_panes.clear();
-    for table in rollout_tables(&tx)? {
-        for (_, path) in table.rows(&tx)? {
-            report.note_reference(&path);
+        snapshot.commit()?;
+        drop(read);
+        if updates.is_empty() {
+            return Ok(report);
         }
+
+        let mut write = open_state_db(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = write.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for update in updates {
+            let changed = update.table.update(&tx, &update)?;
+            report.clean &= changed != 0;
+            report.record_write(update, changed);
+        }
+
+        // Include conflicts, concurrent changes between connections, and untouched
+        // rows from either table before making the pane eligible for removal.
+        report.referenced_panes.clear();
+        for table in rollout_tables(&tx)? {
+            for (_, path) in table.rows(&tx)? {
+                report.note_reference(&path);
+            }
+        }
+        tx.commit()?;
+        Ok(report)
     }
-    tx.commit()?;
-    Ok(report)
 }
 
 pub fn repair_codex_sqlite_rollout_paths(
@@ -925,14 +933,16 @@ pub fn repair_codex_sqlite_rollout_paths(
     let Ok((files, clean)) = discover_state_sqlite_files(sqlite_dir) else {
         return RolloutRepairReport::default();
     };
-    let mut report = RolloutRepairReport {
-        clean: clean && !files.is_empty(),
-        ..Default::default()
-    };
+    let mut report = RolloutRepairReport::new(clean && !files.is_empty());
     for path in files {
-        match repair_one_sqlite_db(&path, user_codex_home, runtime_root, active_runtime_dirs) {
+        match RolloutRepairReport::repair_one_sqlite_db(
+            &path,
+            user_codex_home,
+            runtime_root,
+            active_runtime_dirs,
+        ) {
             Ok(db_report) => report.extend(db_report),
-            Err(_) => report.clean = false,
+            Err(_) => report.mark_incomplete(),
         }
     }
     report
