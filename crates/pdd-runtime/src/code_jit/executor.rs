@@ -428,7 +428,7 @@ impl Executor {
         Err(error("http-not-ready"))
     }
 }
-struct Process(Child);
+pub(super) struct Process(pub(super) Child);
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -436,8 +436,8 @@ impl Drop for Process {
     }
 }
 pub struct Http {
-    child: Process,
-    host: Executor,
+    pub(super) child: Process,
+    pub(super) host: Executor,
     client: Client,
     base: String,
 }

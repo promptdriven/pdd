@@ -26,7 +26,7 @@
 ## How it works
 
 - **Runs inside your coding agent:** Keep working in Codex, Claude Code, Gemini CLI, or Antigravity with `/pdd` (`$pdd` in Codex) and `/autopilot` (`$autopilot` in Codex).
-- **Test behavior before writing code:** Run live previews on the Prompt Interpreter (`pdd run`, `pdd test`) and adjust prompts until every Story passes.
+- **Test behavior before writing code:** Run live previews on the Prompt Interpreter (`pdd .`, `pdd test`) and adjust prompts until every Story passes.
 - **Ship verified code:** Once your prompts feel right, build the code, verify it with `pdd lint`, `pdd draw --check`, and `pdd prove`, and open a PR when ready.
 
 ## Quick start
@@ -52,7 +52,7 @@
 ## Runtime requirements
 
 - **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) run natively from the compiled Rust binary in the wheel with **no Node.js required**.
-- **Hosted Prompt Interpreter & Client JIT commands** (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`, `pdd jit ...`, `pdd test --jit`) require **Node.js >= 22.16.0** (`pdd setup` pre-stages `@promptdriven/runtime-client`). Client JIT also uses the local host from the npm package (`runtime-jit/`), or `PDD_JIT_BRIDGE_PATH` pointing to its `runtime-jit/bridge.mjs`.
+- **Hosted Prompt Interpreter & Client JIT commands** (`pdd test`, `pdd .`, `pdd lint --remote`, `pdd mcp`, `pdd jit ...`, `pdd test --jit`) require **Node.js >= 22.16.0** (`pdd setup` pre-stages `@promptdriven/runtime-client`). Client JIT also uses the local host from the npm package (`runtime-jit/`), or `PDD_JIT_BRIDGE_PATH` pointing to its `runtime-jit/bridge.mjs`.
 
 ## Docs
 

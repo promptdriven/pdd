@@ -6,6 +6,7 @@
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod code_jit;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;
@@ -778,19 +779,17 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
-        // Only the opt-in --jit flag starts Node; --no-jit is the ordinary Check.
+        // Validate opt-in Client JIT arguments before choosing the execution boundary.
         "runtime-check" if plan.options.get("--jit").is_some_and(OptionValue::is_flag) => {
             dispatch_jit(&plan, opts)
         }
-        "runtime-check" => refuse_offline_without_jit(&plan).unwrap_or_else(|| {
-            let mut plain = plan.clone();
-            plain.options.remove("--no-jit");
-            dispatch_test(&plain, opts)
-        }),
+        "runtime-check" => {
+            refuse_offline_without_jit(&plan).unwrap_or_else(|| dispatch_test(&plan, opts))
+        }
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
-        "mcp" => dispatch_mcp(opts),
+        "mcp" => code_jit::dispatch(&plan, opts, None).unwrap_or_else(|| dispatch_mcp(opts)),
         "setup" => dispatch_setup(&plan, opts),
         "uninstall" => dispatch_uninstall(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),

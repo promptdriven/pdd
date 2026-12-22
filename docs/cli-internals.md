@@ -30,9 +30,9 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 | Metrics | `crates/pdd-metrics` | Daily/weekly issue pool, PR throughput, merge conversion, in-review backlog, and regression reporting (`pdd metrics`). |
 | Primary CLI | `crates/pdd-cli` | `pdd` binary entrypoint, command catalog (`routes.rs`, `help_data.rs`), parser, dispatcher (including the offline `pdd autopilot` guide and `pdd install herdr`), and `bash`/`zsh` shell completion generator. |
 | npm launcher | `bin/` | Thin Node.js launcher (`launcher.mjs`, `pdd.mjs`, `pdd-codex.mjs`, `pdd-claude.mjs`, `pdd-agy.mjs`) that execs the prebuilt native Rust binary from `@promptdriven/pdd-<platform>`. |
-| Client JIT & runtime runner host | `runtime-jit/` | Node.js (>= 22.16.0) host scripts: `runtime-runner.mjs` (delegates hosted `pdd test`, `pdd run`, `pdd mcp`, `pdd jobs`, and `pdd lint --remote` to managed `@promptdriven/runtime-client`) and `bridge.mjs` + `module-host.mjs` + `cache.mjs` + `operations.mjs` + `sim-ast-vm.py` (Client JIT local execution host). |
+| Client JIT & runtime runner host | `runtime-jit/` | Node.js (>= 22.16.0) host scripts: `runtime-runner.mjs` (delegates hosted `pdd test`, `pdd .`, `pdd mcp`, `pdd jobs`, and `pdd lint --remote` to managed `@promptdriven/runtime-client`) and `bridge.mjs` + `module-host.mjs` + `cache.mjs` + `operations.mjs` + `sim-ast-vm.py` (Client JIT local execution host). |
 
-**Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd doctor`, `pdd autopilot`, `pdd help`, plus local `pdd uninstall`) run natively in the compiled Rust binary with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
+**Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd init`, `pdd prove`, `pdd doctor`, `pdd autopilot`, `pdd help`, plus local `pdd uninstall`) run natively in the compiled Rust binary with zero network, zero AI, and zero Node calls. Native Rust **Cloud & network commands** (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) also run natively without Node. Hosted Prompt Interpreter commands (`pdd test`, `pdd .`, `pdd lint --remote`, `pdd mcp`), Client JIT (`pdd test --jit`, `pdd jit`), and the npm launcher require **Node.js >= 22.16.0**.
 
 ### Managed `@promptdriven/runtime-client` seam
 
@@ -42,7 +42,7 @@ PDD is built as a 10-crate Rust workspace (`crates/pdd-*`) paired with a thin No
 2. Higher SemVer between `~/.pdd/runtime-client/current` (managed copy) and the copy bundled alongside `@promptdriven/pdd`.
 3. First-run atomic install of `@promptdriven/runtime-client@>=2.2.0 <3.0.0` into `~/.pdd/runtime-client/` when neither managed nor bundled copy exists (also pre-staged during `pdd setup` and refreshed during `pdd update`).
 
-Only `pdd test`, `pdd lint --remote`, `pdd run <PROMPT.md|STORY|.>` (and shorthand `pdd <PROMPT.md|STORY|.>`), and `pdd mcp` contact the Prompt Interpreter (`PDD_RUNTIME_URL`, defaulting to `DEFAULT_RUNTIME_URL` in `crates/pdd-runtime/src/client/auth.rs`) using the user's `gh` token.
+Only `pdd test`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, and `pdd mcp` contact the Prompt Interpreter (`PDD_RUNTIME_URL`, defaulting to `DEFAULT_RUNTIME_URL` in `crates/pdd-runtime/src/client/auth.rs`) using the user's `gh` token.
 
 ## Setup, skills and health checks
 
@@ -150,7 +150,7 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 - `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), ignore paths (`ignore_paths`), and allow cross-root non-dependency navigation links (`allowed_external_link_prefixes`). Offline lint validates `lint`, `verify`, and `runtime` settings.
   - For `kind: native-only` prompts, `native-only-stale-path` checks only explicit repository artifact declarations: frontmatter `owns:` entries (YAML list or single path), ``Own `path` `` lines, and relative Markdown links (`[label](path)`) to repository files (honoring exact letter case, workspace/lint exclusions, external/URL skips, and `lint.allowed_external_link_prefixes`). Plain backticked strings in prose or tables — such as generated build outputs (`site/dist/docs/page.html`) or published browser URLs (`./docs/page.html`) — are not treated as repository paths.
-- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root.
+- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd .`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root.
 - `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
 
 `pdd prove` and `pdd prove --trust-base` read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. Use `--trust-worktree` to try local recipes or an explicit `--focused CMD`. Changes outside Prompt Space need at least one proof command even when `verify.test_paths` excludes the full suite. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
@@ -221,7 +221,7 @@ The hyphen forms `pdd-codex`, `pdd-claude`, and `pdd-agy` work identically.
 
 ## What a check sends
 
-Hosted `pdd test` and `pdd run` authenticate with `gh auth status` and upload only the selected Stories, authored tests, and the prompts, contracts, and local visual assets they need. Every uploaded file must be Git-visible (tracked or new, not ignored). Payloads must fit within 10 MB and 10,000 files; safe in-repo symlinks send their final Git-visible regular target bytes. Secret names, out-of-repo or broken links, loops, and non-regular targets are refused. Unrelated source files are never uploaded.
+Hosted `pdd test` and `pdd .` authenticate with `gh auth status` and upload only the selected Stories, authored tests, and the prompts, contracts, and local visual assets they need. Every uploaded file must be Git-visible (tracked or new, not ignored). Payloads must fit within 10 MB and 10,000 files; safe in-repo symlinks send their final Git-visible regular target bytes. Secret names, out-of-repo or broken links, loops, and non-regular targets are refused. Unrelated source files are never uploaded.
 
 The upload closure follows each test's entry prompts and their call targets, test `context` files, and relative links in each prompt's `## Dependencies` (slicing `#section` anchors to keep every prompt within the 64 KiB contract cap). Local `.ui.svg` mockups and `.css` files linked from prompts are uploaded; deterministic `<stem>.prompt.svg` cards (and `*.arch.svg`) are excluded from runtime uploads so card XML never inflates prompts. If the interpreter reports missing eligible files, PDD adds them in one replacement request; a refusal after that replacement ends the attempt.
 
@@ -269,7 +269,7 @@ pdd lint && pdd test --files STORY && pdd test STORY
 
 After the summary table, `pdd test` prints one `Prompt tests` line per Story suitable for PR descriptions, for example `Prompt tests (place-order): ✓ 4 of 4 criteria · 11/11 checks · 2 AI calls`.
 
-- **Call limits:** A new Prompt Interpreter session defaults to 400 calls. Both `pdd test --max-calls N` and `pdd run ... --max-calls N` accept `1` through `1000`. When `--max-calls` is omitted on `pdd test`, default call caps are owned by the interpreter service. Use `--max-total-calls N` (`1..999999`) to bound total calls across a batch.
+- **Call limits:** A new Prompt Interpreter session defaults to 400 calls. Both `pdd test --max-calls N` and `pdd <STORY> --max-calls N` accept `1` through `1000`. When `--max-calls` is omitted on `pdd test`, default call caps are owned by the interpreter service. Use `--max-total-calls N` (`1..999999`) to bound total calls across a batch.
 - **Waits and timeouts:** `pdd test` and `pdd test --read BATCH` wait until every Story finishes unless bounded by `--timeout MIN` (per-Story wait), `--batch-timeout MIN` (whole-batch wait), or `--maintenance-timeout SEC` (`--fail-fast` stops immediately on announced maintenance). On interruption (exit `3`), run the printed `pdd test --read` recovery command once — never poll in a tight loop or resend blindly.
 - **Local concurrency & upload caps:** Set `PDD_MAX_JOBS` to a positive integer to enforce a machine-wide local slot cap across repositories and worktrees. Source uploads default to at most 8 concurrent unanswered POSTs (`PDD_MAX_UPLOADS` overrides this local laptop connection limit).
 - **Capacity, restarts, and retries:** Before submitting, PDD checks capacity and announced maintenance windows and queues cleanly within the caller wait budget. If a service restart interrupts a check, PDD performs at most one automatic replacement attempt (opt out with `--no-restart-replacement`, which still preserves proven-zero-work capacity recovery). For bounded single-scenario diagnostics that must stop after at most one check submission on the first terminal capacity refusal, pass `--single-request`. `pdd test --retry BATCH` retries only confirmed unstarted checks from a saved batch; `pdd test --reconcile` / `--reconcile-stale` settle prior reservations read-only without replaying checks.
@@ -329,20 +329,20 @@ Run `pdd lint --remote STORY --max-calls 25` to inspect a selected call cap with
 
 ## Run a prompt or Story interactively
 
-`pdd run <PROMPT.md|STORY|.>` (shorthand: `pdd <PROMPT.md|STORY|.>`) opens the right interactive mode automatically on the Prompt Interpreter:
+`pdd <PROMPT.md|STORY|.>` opens the right interactive mode automatically on the Prompt Interpreter:
 
 - **UI screen:** opens the Prompt Interpreter Screen page rendered from prose and `views/*.ui.svg`.
 - **CLI tool:** opens a shell with your prompt command on `PATH` (or prints the `PATH` line with `--cli`).
 - **HTTP API:** serves declared routes on `127.0.0.1:8080` (`--serve [PORT]`, port `0..65535`; `0` picks an ephemeral port).
 - **Typed logic:** opens the browser Form tab (`--tab call`) or runs directly when positional arguments follow `<PROMPT.md>`.
 
-Sessions expire after 24 hours or when stopped with `pdd run --stop [STORY|PROMPT.md]`. Sessions auto-refresh when prompts change. While `pdd run` waits in an interactive terminal, cases saved in the Prompt Interpreter append directly to the Story's test file. Use `--no-open` to print the link without launching a browser, `--no-wait` to skip waiting for saved cases in interactive terminals, `--new` to force a separate session, and `--fresh` to bypass saved answer caches. Never commit or paste Prompt Interpreter links (`.../s/...`) into PRs, issues, or files.
+Sessions expire after 24 hours or when stopped with `pdd <STORY|PROMPT.md> --stop`. Sessions auto-refresh when prompts change. While `pdd .` waits in an interactive terminal, cases saved in the Prompt Interpreter append directly to the Story's test file. Use `--no-open` to print the link without launching a browser, `--no-wait` to skip waiting for saved cases in interactive terminals, `--new` to force a separate session, and `--fresh` to bypass saved answer caches. Never commit or paste Prompt Interpreter links (`.../s/...`) into PRs, issues, or files.
 
 ## Use your program for real
 
-Run a CLI prompt directly (`pdd run prompts/tipjar.prompt.md split 100 --people 3 --tip 18`) or start an interactive shell (`pdd run <story> --shell`). Piped UTF-8 stdin forwards when the prompt accepts `stdin`; program stdout, stderr, and exit codes pass through (wrapper errors start with `pdd:` and reserve exit `125`). Run `pdd run --save-last [STORY]` to append the last command and observed reply to the Story test file (always review observed output before treating it as an expected value).
+Run a CLI prompt directly (`pdd prompts/tipjar.prompt.md split 100 --people 3 --tip 18`) or start an interactive shell (`pdd <story> --shell`). Piped UTF-8 stdin forwards when the prompt accepts `stdin`; program stdout, stderr, and exit codes pass through (wrapper errors start with `pdd:` and reserve exit `125`). Run `pdd --save-last [STORY]` to append the last command and observed reply to the Story test file (always review observed output before treating it as an expected value).
 
-For HTTP prompts, run `pdd run <story> --serve 8080` and test with `curl`. Listeners bind to `127.0.0.1` by default; opt-in `--allow-origins CSV`, `--trust-proxy`, and `--serve-token TOKEN` (with optional `--serve-header NAME`) support cross-origin, local tunnel, or token-gated testing. Unknown routes return `404`.
+For HTTP prompts, run `pdd <story> --serve 8080` and test with `curl`. Listeners bind to `127.0.0.1` by default; opt-in `--allow-origins CSV`, `--trust-proxy`, and `--serve-token TOKEN` (with optional `--serve-header NAME`) support cross-origin, local tunnel, or token-gated testing. Unknown routes return `404`.
 
 ## Named agent launchers
 
@@ -363,7 +363,7 @@ Select a named launcher with `pdd lint --ai --provider "Codex (account-b)"`. `co
 
 ## Sessions, serving and waiting
 
-Session setup, `pdd test`, and `pdd lint --remote` share the same `PDD_MAX_JOBS` local slot cap and capacity waiting behavior. Direct `pdd run <PROMPT.md|STORY|.>` execution uses a five-minute setup allowance. Saved setups are reconciled by their original request UUID (`GET /v1/runs/<UUID>`) before starting any new setup; start a replacement deliberately with `--new` after reconciling an unknown setup.
+Session setup, `pdd test`, and `pdd lint --remote` share the same `PDD_MAX_JOBS` local slot cap and capacity waiting behavior. Direct `pdd <PROMPT.md|STORY|.>` execution uses a five-minute setup allowance. Saved setups are reconciled by their original request UUID (`GET /v1/runs/<UUID>`) before starting any new setup; start a replacement deliberately with `--new` after reconciling an unknown setup.
 
 Virtual CLI and HTTP sessions report session AI call usage on stderr and in HTTP response headers (`x-pdd-ai-calls`, `x-pdd-try-used`, `x-pdd-try-remaining`, `x-pdd-try-cap`, `x-pdd-usage-source`), leaving program stdout, bodies, and exit/status codes intact. `pdd test --read CALL_ID` inspects an authenticated owner call receipt by UUID without re-executing the operation.
 
@@ -381,7 +381,7 @@ Verify cross-part product journeys across decoupled parts with:
 pdd test --journeys [JOURNEY] [--max-calls N] [--fresh] [--batch-timeout MIN]
 ```
 
-Cross-part journey Stories live under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` chaining participating part prompts via per-step `"entry_path"` and shared starting state from `contracts/seed-world.json` (`{"$seed": "contracts/seed-world.json", "set": {...}}`). Journey names match exact IDs (`J1` does not match `J10`). Run `pdd run .` to open the project interactively on the Prompt Interpreter, and run `pdd prove --base origin/main` with an unmocked cross-part `verify.checks` recipe to verify the built implementation.
+Cross-part journey Stories live under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` chaining participating part prompts via per-step `"entry_path"` and shared starting state from `contracts/seed-world.json` (`{"$seed": "contracts/seed-world.json", "set": {...}}`). Journey names match exact IDs (`J1` does not match `J10`). Run `pdd .` to open the project interactively on the Prompt Interpreter, and run `pdd prove --base origin/main` with an unmocked cross-part `verify.checks` recipe to verify the built implementation.
 
 <a id="try-tools-for-your-agent"></a>
 ## Prompt Interpreter MCP tools

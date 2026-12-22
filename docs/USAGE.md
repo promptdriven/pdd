@@ -17,7 +17,7 @@ For offline authoring and checks, start with steps 1 and 3. To run live previews
 
 ## 1. Install
 
-PDD is tested on macOS and Linux. Use [Node.js](https://nodejs.org) **22.16.0 or later** to install PDD via npm, run hosted Prompt Interpreter commands (`pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp`), or use Client JIT (`pdd test --jit`).
+PDD is tested on macOS and Linux. Use [Node.js](https://nodejs.org) **22.16.0 or later** to install PDD via npm, run hosted Prompt Interpreter commands (`pdd test`, `pdd .`, `pdd lint --remote`, `pdd mcp`), or use Client JIT (`pdd test --jit`).
 
 Do this one time on each machine. Paste this line into **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity**:
 
@@ -68,7 +68,7 @@ pdd doctor
 
 Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
 
-The **Prompt Interpreter** requires GitHub sign-in and approved PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp`.
+The **Prompt Interpreter** requires GitHub sign-in and approved PDD Cloud access for live runs (`pdd .`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp`.
 
 1. Run `gh auth login` (install the [GitHub CLI](https://cli.github.com) first if needed).
 2. Apply for PDD Cloud access with `pdd request-access`, and check your approval status with `pdd request-access --status` (or sign in at [promptdriven.ai/login](https://promptdriven.ai/login) with the same GitHub account):
@@ -121,18 +121,18 @@ Before writing code, your agent runs `pdd draw`, `pdd lint`, and `pdd test`, the
 Run the whole project:
 
 ```sh
-pdd run .
+pdd .
 ```
 
-Or run one prompt or Story directly (shorthand `pdd prompts/game.prompt.md` and `pdd .` also work):
+Or run one prompt or Story directly:
 
 ```sh
-pdd run prompts/game.prompt.md
+pdd prompts/game.prompt.md
 ```
 
 What opens depends on what your prompt builds:
 
-| Prompt type | What `pdd run` opens |
+| Prompt type | What `pdd .` opens |
 |---|---|
 | **UI screen** | A clickable browser preview rendered from prose and `views/*.ui.svg` |
 | **CLI tool** | A terminal shell where you can run your real commands |
@@ -203,7 +203,7 @@ Zero network, zero AI, native compiled Rust:
 | `pdd setup` | Checks prerequisites and PDD Cloud access, installs skills, pre-stages `@promptdriven/runtime-client`, and registers MCP tools. |
 | `pdd update` | Updates `pdd` through npm, Volta, uv tool, or pipx and refreshes skills. |
 | `pdd request-access` | Applies for PDD Cloud access (`--status` checks approval status). |
-| `pdd run .` | Opens a live preview of the project on the Prompt Interpreter. |
+| `pdd .` | Opens a live preview of the project on the Prompt Interpreter. |
 | `pdd test` | Checks Stories against prompts on the Prompt Interpreter. |
 | `pdd lint --remote` | Runs hosted cross-prompt lint diagnostics on the Prompt Interpreter. |
 | `pdd mcp` | Serves the repository's Prompt Interpreter run tools over stdio MCP. |
@@ -273,3 +273,28 @@ Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md) (includin
 - [CLI reference](cli.md) — Everyday cheat sheet and every `pdd` command.
 - [Autopilot](AUTOPILOT.md) — Work through GitHub issues with `/autopilot`, optional `pdd install herdr`, and `pdd metrics`.
 - [Build a whole product](build-a-whole-product.md) — Plan and build a product with several parts.
+
+### Try approved local code
+
+For a local CLI, declare a target in `pdd.json`. Tag its source with the owning prompt and include build scripts, lockfiles and other dependencies in `inputs`.
+
+```json
+{
+  "entry": "prompts/game.prompt.md",
+  "code": {
+    "targets": {
+      "prompts/game.prompt.md": {
+        "kind": "cli",
+        "build": ["rustc", "game.rs", "-o", "game"],
+        "start": ["./game"],
+        "inputs": [],
+        "env": []
+      }
+    }
+  }
+}
+```
+
+Review the commands and source before running `pdd test --approve-workspace`. Approval covers this checkout and its current configuration. A passing local Story run saves a receipt outside Git. Try starts the program in a scratch directory. It only forwards ambient variables named in the target's `env` array. Trusted programs still have your operating system's file permissions.
+
+Run `pdd . --cli --shell` to use the terminal. After a code edit, `pdd . --dev` permits an explicitly unverified run. A simultaneous prompt edit blocks execution. Local Story checks print `local code` and never prove a prompt. Use `--no-jit` or `--interpreter-only` for the Interpreter. Stale code fails `pdd test --ci`, including when `CI=true` or `CI=1` enables that policy automatically.

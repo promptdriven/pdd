@@ -17,7 +17,7 @@ Still stuck? Find your message in the tables below.
 | `command not found: pdd` | Install `pdd`: `npm install -g @promptdriven/pdd && pdd setup` (requires Node.js >= 22.16.0) or `uv tool install pdd-cli && pdd setup`, then open a new terminal. |
 | `pdd` says `@promptdriven/pdd-<platform>` is missing | npm skipped the platform package holding the native Rust binary. Run the reinstall command `pdd` prints, for example `npm install -g @promptdriven/pdd@latest --include=optional`. |
 | `pdd --version` prints `pdd, version 0.0.` and a number | The old Python `pdd` (0.0.x) comes first on your `PATH`, shadowing the current Rust `pdd-cli` package. See [Two pdd commands on one machine](#two-pdd-commands-on-one-machine). |
-| Node.js version warning or Client JIT / hosted interpreter error | Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) run without Node. Hosted `pdd test`, `pdd run`, `pdd lint --remote`, `pdd mcp` (via `@promptdriven/runtime-client`), Client JIT (`pdd test --jit`), and npm installs require **Node.js >= 22.16.0**. Upgrade Node with Volta, nvm, or fnm. |
+| Node.js version warning or Client JIT / hosted interpreter error | Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and native Rust Cloud & network commands (`pdd setup`, `pdd update`, `pdd request-access`, `pdd accounts`, `pdd codex`/`pdd claude`/`pdd agy`, `pdd install herdr`, `pdd metrics`) run without Node. Hosted `pdd test`, `pdd .`, `pdd lint --remote`, `pdd mcp` (via `@promptdriven/runtime-client`), Client JIT (`pdd test --jit`), and npm installs require **Node.js >= 22.16.0**. Upgrade Node with Volta, nvm, or fnm. |
 | `npm error code EEXIST` on `bin/pdd` | The unrelated unscoped npm package `pdd` owns `bin/pdd`. Run `npm uninstall -g pdd && npm install -g @promptdriven/pdd`. Do not use `--force`. |
 | `npm error code EACCES` | Your global npm folder is owned by root. Use a Node version manager (Volta, nvm, or fnm). Do not use `sudo`. |
 | `npm outdated -g` shows `pdd` with an unknown version | That is the unrelated unscoped package. Update with `pdd update`. |
@@ -47,7 +47,7 @@ Still stuck? Find your message in the tables below.
 
 ## Live preview and `pdd test`
 
-Live runs (`pdd run`), `pdd test`, `pdd lint --remote`, and `pdd mcp` run on the **Prompt Interpreter** (via `@promptdriven/runtime-client` and Node.js >= 22.16.0) and require GitHub sign-in plus an approved PDD Cloud account. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and no account.
+Live runs (`pdd .`), `pdd test`, `pdd lint --remote`, and `pdd mcp` run on the **Prompt Interpreter** (via `@promptdriven/runtime-client` and Node.js >= 22.16.0) and require GitHub sign-in plus an approved PDD Cloud account. Offline Rust commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) work locally with zero network calls and no account.
 
 | `pdd` prints | Do this |
 |---|---|

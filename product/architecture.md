@@ -82,7 +82,7 @@ sequenceDiagram
 
     Dev->>CLI: pdd lint && pdd draw --check
     CLI->>Check: verify links, contract anchors, boundaries, SVG cards
-    Dev->>CLI: pdd run <STORY> (or MCP try_open/try_run)
+    Dev->>CLI: pdd <STORY> (or MCP try_open/try_run)
     CLI->>Runtime: bind workspace & open live Run session
     Runtime->>Interp: HTTPS Run / Check with gh token (or local --jit)
     Interp-->>Runtime: preview URL, step results & compile hints
@@ -92,7 +92,7 @@ sequenceDiagram
 ```
 
 - Prompt Space starts offline: `pdd lint` checks prompts, contract `#section` anchors, boundaries, and Story scenarios with zero AI calls, while `pdd draw` renders deterministic `<stem>.prompt.svg` cards.
-- `pdd run` and `pdd mcp` preview prompts live on the Prompt Interpreter; `pdd test` checks Story scenarios against the interpreter, declared code (`--target code`/`both`), fresh blind builds, or local Client JIT artifacts (`--jit [--offline]`).
+- `pdd .` and `pdd mcp` preview prompts live on the Prompt Interpreter; `pdd test` checks Story scenarios against the interpreter, declared code (`--target code`/`both`), fresh blind builds, or local Client JIT artifacts (`--jit [--offline]`).
 - After human approval and Code Space edits, `pdd prove` runs diff-scoped offline lint, matched `pdd.json` verification recipes, and isolated base-vs-head bug-contrast proofs returning a `pdd.prove.v2` receipt.
 
 ### J3 — Cloud account leasing and isolated agent wrappers (Built)
@@ -147,7 +147,7 @@ sequenceDiagram
 - **Prompts are the source:** Every production module belongs to one owning `.prompt.md` via top-of-file `// Prompt:` headers; shared data shapes live once in `contracts/<topic>.md` under 64 KiB total referenced closure per prompt.
 - **Single writer per world key:** Every persisted state key in [contracts/world.md](../contracts/world.md) has exactly one writing prompt; sibling parts cross only through declared boundaries in [product/plan.md](plan.md).
 - **Offline tools stay offline:** `pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd autopilot`, `pdd prove`, and `pdd test --jit --offline` never contact the network or an AI model.
-- **One remote origin, zero embedded credentials:** Only `pdd test`, `pdd lint --remote`, `pdd run`, `pdd -VV`, and `pdd mcp` call `PDD_RUNTIME_URL` using the caller's `gh` token; the package embeds zero credentials.
+- **One remote origin, zero embedded credentials:** Only `pdd test`, `pdd lint --remote`, `pdd .`, `pdd -VV`, and `pdd mcp` call `PDD_RUNTIME_URL` using the caller's `gh` token; the package embeds zero credentials.
 - **User profiles stay untouched:** `pdd setup`, `pdd update`, `pdd install herdr`, `pdd uninstall`, and Cloud account wrappers never mutate personal `~/.codex`, `~/.claude`, Antigravity data, non-PDD skills, or developer git checkout symlinks.
 - **Skills-only Autopilot with base-ref trust:** `/autopilot` runs inside the coding agent (native subagents by default, auto-upgrading to Herdr Mission-Control when `herdr` is installed), reads repo policy strictly from `origin/<base>`, keeps untrusted issue/PR text as data, and requires dual `mode: auto` plus cross-family `SHIP` on the exact head SHA to merge.
 - **Isolated Client JIT host:** Client JIT runs only the packaged `runtime-jit/` host (or explicit `PDD_JIT_BRIDGE_PATH`) on `Node.js >= 22.16.0` + `python3`, never target-repo code, and retains only artifacts validated against approved cases.

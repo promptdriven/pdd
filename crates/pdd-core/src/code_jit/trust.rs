@@ -58,6 +58,9 @@ impl Receipt {
     pub fn matches(&self, s: &Snapshot) -> bool {
         self.0.passed && self.0.prompt_hash == s.prompt_hash && self.0.proof_hash == s.proof_hash
     }
+    pub fn failed(&self, snapshot: &Snapshot) -> bool {
+        !self.0.passed && self.0.baseline == *snapshot
+    }
     pub fn baseline(&self) -> &Snapshot {
         &self.0.baseline
     }
@@ -261,7 +264,7 @@ impl Workspace {
         }
         let receipt = load::<Record>(&self.path(stem))?
             .filter(|r| {
-                r.passed
+                (r.passed || r.baseline == *now)
                     && r.workspace == self.id
                     && r.stem == stem
                     && r.commands == self.commands
@@ -271,7 +274,9 @@ impl Workspace {
         let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if ready {
+            route: if receipt.as_ref().is_some_and(|r| r.failed(now)) {
+                Route::Blocked
+            } else if ready {
                 Route::Local
             } else {
                 Route::LocalStories
@@ -281,6 +286,21 @@ impl Workspace {
     }
     /// Host callback after a passing build or local Stories, never a development turn.
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
+        self.record_result(stem, pinned, origin, true)
+    }
+
+    /// Keep the failed contract pinned to these exact bytes and local grant.
+    pub fn record_failure(&self, stem: &str, pinned: &Snapshot) -> io::Result<()> {
+        self.record_result(stem, pinned, Origin::LocalStoryRun, false)
+    }
+
+    fn record_result(
+        &self,
+        stem: &str,
+        pinned: &Snapshot,
+        origin: Origin,
+        passed: bool,
+    ) -> io::Result<()> {
         self.binding(stem)?;
         let _lock = self.lock()?;
         if !pinned.current(&self.root) {
@@ -306,7 +326,7 @@ impl Workspace {
                     .duration_since(UNIX_EPOCH)
                     .map_err(io::Error::other)?
                     .as_secs(),
-                passed: true,
+                passed,
                 origin,
                 baseline: pinned.clone(),
             },

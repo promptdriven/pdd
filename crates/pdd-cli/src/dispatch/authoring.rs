@@ -824,6 +824,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             );
             return 2;
         }
+        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+            return code;
+        }
         if has_flag(&plan.options, "--affected") {
             let Some(root) = git_root(opts.cwd) else {
                 write_stderr_safe(
@@ -871,6 +874,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 AffectedCiMode::CodeAffected => real_root.as_path(),
                 AffectedCiMode::PromptOnly | AffectedCiMode::CodeFull => opts.cwd,
             };
+            eprintln!("local code");
             return run_compiled_test_with_options(
                 run_cwd,
                 &words,
@@ -879,6 +883,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 &code_opts,
                 opts.env,
             );
+        }
+        if git_root(opts.cwd).is_some() {
+            eprintln!("local code");
         }
         return run_compiled_test_with_verbose(
             opts.cwd,
@@ -909,6 +916,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             );
             return 2;
         }
+        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+            return code;
+        }
         let tb_opts = TargetBothOptions {
             json: has_flag(&plan.options, "--json"),
             verbose: has_flag(&plan.options, "--verbose"),
@@ -917,6 +927,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             max_calls: opt_u64(&plan.options, "--max-calls"),
             timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
         };
+        eprintln!("local code + Interpreter");
         return run_target_both(opts.cwd, &plan.operands, &tb_opts, opts.env);
     }
 
@@ -1074,7 +1085,8 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         skip_auto_reconcile: false,
         suppress_stdout: false,
     };
-    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    super::code_jit::dispatch(plan, opts, None)
+        .unwrap_or_else(|| run_check_ext(opts.cwd, &plan.operands, &ext, opts.env))
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
@@ -1420,6 +1432,12 @@ const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
 ];
 
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if (plan.command_id == "door.check" || plan.options.contains_key("--door-check"))
+        && !plan.options.contains_key("--call")
+    {
+        write_stderr_safe("Door checks require --call OP.\n");
+        return 2;
+    }
     if plan.options.contains_key("--call") {
         return dispatch_try_call(plan, opts);
     }
@@ -1449,7 +1467,8 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         },
         live_local,
     };
-    run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    super::code_jit::dispatch(plan, opts, None)
+        .unwrap_or_else(|| run_try_ext(opts.cwd, &plan.operands, &ext, opts.env))
 }
 
 fn emit_call_input_error(json: bool, code: &str, message: &str) -> i32 {
@@ -1610,7 +1629,8 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         quiet,
         no_repo_metadata: has_flag(&plan.options, "--no-repo-metadata"),
     };
-    run_call(opts.cwd, &req, opts.env)
+    super::code_jit::dispatch(plan, opts, Some(&req))
+        .unwrap_or_else(|| run_call(opts.cwd, &req, opts.env))
 }
 
 pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {

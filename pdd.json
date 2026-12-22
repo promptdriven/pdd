@@ -3,6 +3,31 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "code-space-jit-router",
+        "name": "Session policy, local Stories and interactive Hanoi",
+        "when": [
+          "AGENTS.md",
+          "docs/**",
+          "product/**",
+          "python/README.md",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/**",
+          "crates/pdd-cli/src/parser.rs",
+          "crates/pdd-cli/tests/code_jit_router.rs",
+          "crates/pdd-core/src/verification_records.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/code_jit/**",
+          "crates/pdd-runtime/src/compiled_test.rs",
+          "crates/pdd-runtime/tests/code_jit_router.rs",
+          "runtime-jit/**",
+          "prompts/cli/code-space-jit-router.prompt.md",
+          "user_stories/code-space-jit-routing.md",
+          "test/runtime/code-space-jit-routing*.json"
+        ],
+        "needs": ["cargo", "git", "python3"],
+        "run": "cargo test --locked -p pdd-cli -p pdd-runtime --test code_jit_router && cargo test --locked -p pdd-cli --test docs"
+      },
+      {
         "id": "code-space-jit",
         "name": "Local execution, freshness and reverse sync",
         "when": [

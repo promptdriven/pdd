@@ -527,7 +527,7 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+pub(crate) fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)

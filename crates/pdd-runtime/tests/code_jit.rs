@@ -609,3 +609,59 @@ fn duplicate_id_and_undeclared_action_are_refused() {
         );
     }
 }
+
+#[test]
+fn lost_sql_reply_halts_the_pool_at_the_last_committed_revision() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-c",
+            r#"
+import json,sys
+for line in sys.stdin:
+    req=json.loads(line)
+    i=req["id"]
+    if req["call"]["op"]=="read":
+        print(json.dumps(dict(id=i,result=7)),flush=True)
+        continue
+    print(json.dumps(dict(id=i,port={"op":"sql.execute","args":{"statement":"insert","params":{"amount":4}}})),flush=True)
+    input()
+    break
+"#,
+        ],
+    ));
+    project.pass();
+    let mut doors = pool();
+    doors.bind("cart".into(), project.exec()).unwrap();
+    assert_eq!(
+        doors
+            .run_at(call("read", Value::Null), false, 0)
+            .unwrap()
+            .result,
+        7
+    );
+    assert_eq!(doors.revision(), 1);
+    assert_eq!(
+        doors
+            .run_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "revision-mismatch"
+    );
+    assert_eq!(
+        doors
+            .run_at(call("save", Value::Null), false, 1)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(
+        doors
+            .run(call("read", Value::Null), false)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(doors.revision(), 1);
+}

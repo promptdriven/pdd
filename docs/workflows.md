@@ -38,7 +38,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - For `small-change` (non-product files only with zero owned/product files touched), edit directly without prompts or Stories.
 4. **Draw, lint, test, and run:**
    - Run offline `pdd draw` (generating `<stem>.prompt.svg` cards) and `pdd lint` (0 AI, 0 network) to catch structural, SVG, contract-cap, and scenario issues immediately. Add `pdd lint --ai` for advisory read-only semantic review.
-   - Run `pdd test --jit [STORY...]` (Node.js >= 22.16.0; falls back to plain `pdd test [STORY...]` on exit `2`/`5`) to verify Stories on the Prompt Interpreter, and run live previews with `pdd run <PROMPT.md|STORY|.>` (or shorthand `pdd <PROMPT.md|STORY|.>`).
+   - Run `pdd test --jit [STORY...]` (Node.js >= 22.16.0; falls back to plain `pdd test [STORY...]` on exit `2`/`5`) to verify Stories on the Prompt Interpreter, and run live previews with `pdd <PROMPT.md|STORY|.>`.
 5. **Review and approve prompts:**
    - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.
 6. **Build, prove, and review:**

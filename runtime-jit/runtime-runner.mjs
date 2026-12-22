@@ -2091,6 +2091,10 @@ async function main() {
     repoMetadata: payload.repo_metadata ?? null,
   });
 
+  if (payload.interpreter_only === true) {
+    ports.clientJit = { enabled: false, interpreterOnly: true };
+  }
+
   if (command === 'check') {
     const { '--base': affectedBase, '--no-open': _noOpen, ...options } = payload.options ?? {};
     if (Object.hasOwn(options, '--single-request') && !runtimeSupportsSingleRequest(mod)) {

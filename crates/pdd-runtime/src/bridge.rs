@@ -725,7 +725,13 @@ fn spawn_runner(
     suppress_stdout: bool,
     inherit_all_stdio: bool,
 ) -> i32 {
-    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    // The Rust router has already selected hosted execution. The separate
+    // opt-in Client JIT bridge is the only caller that may install a compiler.
+    let mut payload = payload.clone();
+    if matches!(subcommand, "check" | "try" | "call" | "mcp") {
+        payload["interpreter_only"] = Value::Bool(true);
+    }
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);
     cmd.arg(&bridge.runner)
         .arg(subcommand)

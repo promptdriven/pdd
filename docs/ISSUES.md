@@ -1,6 +1,6 @@
 # Report a problem with pdd
 
-Use this guide to report a problem with `pdd` itself: the Rust `pdd` CLI, `pdd draw`, `pdd lint`, `pdd prove`, the `/pdd` and `/autopilot` skills, `pdd install herdr`, `pdd metrics`, `pdd accounts`, the Prompt Interpreter (`pdd test`, `pdd run`, `pdd lint --remote`, and the Prompt Interpreter MCP tools in `pdd mcp`), or these docs. Most issues are filed by coding agents alongside their users, so each step is written as an instruction an agent can follow.
+Use this guide to report a problem with `pdd` itself: the Rust `pdd` CLI, `pdd draw`, `pdd lint`, `pdd prove`, the `/pdd` and `/autopilot` skills, `pdd install herdr`, `pdd metrics`, `pdd accounts`, the Prompt Interpreter (`pdd test`, `pdd .`, `pdd lint --remote`, and the Prompt Interpreter MCP tools in `pdd mcp`), or these docs. Most issues are filed by coding agents alongside their users, so each step is written as an instruction an agent can follow.
 
 For a bug in your own project, use `/pdd` (`$pdd` in Codex). For Prompt Interpreter access, see [Access](../README.md#access).
 
@@ -144,7 +144,7 @@ Share the issue URL `gh` prints. Without `gh`, use the [issue form](https://gith
 
 This example illustrates a clear report (not a live issue).
 
-Title: `pdd run --serve answers 404 for a GET route declared in my prompt`
+Title: `pdd . --serve answers 404 for a GET route declared in my prompt`
 
 ~~~markdown
 ### pdd version
@@ -154,7 +154,7 @@ PDD interpreter: a1b2c3d4
 ### What you did
 I ran my HTTP API prompt locally and requested the route declared in its Interface table.
 ```sh
-pdd run my-story --serve 8091
+pdd my-story --serve 8091
 curl -i http://127.0.0.1:8091/api/items
 ```
 

@@ -1,6 +1,9 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
-use super::executor::{error, Executor, Wire};
+use super::{
+    executor::{error, Executor, Wire},
+    router::{advance_session_turn, Outcome, Transition},
+};
 use rusqlite::{
     types::{Value as Sql, ValueRef},
     Connection,
@@ -46,6 +49,8 @@ pub struct DoorPool {
     config: DoorConfig,
     doors: BTreeMap<String, Wire>,
     sequence: u64,
+    revision: u64,
+    uncertain: bool,
     state: State,
 }
 #[derive(Default, Clone)]
@@ -63,6 +68,8 @@ impl DoorPool {
             config,
             doors: BTreeMap::new(),
             sequence: 0,
+            revision: 0,
+            uncertain: false,
             state: State::default(),
         })
     }
@@ -74,6 +81,23 @@ impl DoorPool {
         self.run(call, true)
     }
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+        self.run_at(call, comparison_only, self.revision)
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn run_at(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+    ) -> io::Result<Check> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        if self.revision != expected_world_revision || self.revision == u64::MAX {
+            return Err(error("revision-mismatch"));
+        }
         let tx = self.db.transaction().map_err(io::Error::other)?;
         let mut staged = self.state.clone();
         let mut turn = Turn {
@@ -87,9 +111,39 @@ impl DoorPool {
             failed: None,
             report: Check::default(),
         };
-        let result = turn.invoke(call)?.map_err(|code| error(&code))?;
+        let reply = turn.invoke(call);
+        let side_effect_started = turn.report.actions.iter().any(|a| {
+            !matches!(
+                a.as_str(),
+                "key-value.get" | "clock.now" | "collection.list"
+            )
+        });
+        let outcome = match &reply {
+            Err(_) => Outcome::Unknown,
+            Ok(Err(_)) => Outcome::DomainError,
+            Ok(Ok(_)) if turn.failed.is_some() || comparison_only => Outcome::DomainError,
+            Ok(Ok(_)) => Outcome::Returned,
+        };
+        // The staged SQLite transaction and port state remain private until the
+        // revision guard accepts the reply. A lost effect poisons this session.
+        let advance = advance_session_turn(Transition {
+            world: Value::Null,
+            world_revision: self.revision,
+            expected_world_revision,
+            outcome,
+            side_effect_started,
+            next_world: None,
+        });
+        if advance.error_code == Some("uncertain-effect") {
+            self.uncertain = true;
+            return Err(error("uncertain-effect"));
+        }
+        let result = reply?.map_err(|code| error(&code))?;
         if let Some(code) = turn.failed {
             return Err(error(&code));
+        }
+        if let Some(code) = advance.error_code {
+            return Err(error(code));
         }
         let mut report = turn.report;
         report.result = result;
@@ -99,6 +153,7 @@ impl DoorPool {
         } else {
             tx.commit().map_err(io::Error::other)?;
             self.state = staged;
+            self.revision = advance.world_revision;
             report.transaction = "retain"
         }
         Ok(report)
@@ -244,10 +299,9 @@ impl Turn<'_> {
         if !route.actions.contains(op) {
             return Err(error("door-action-denied"));
         }
-        self.report.actions.push(op.into());
         let value = &args["value"];
         let state = &mut self.state;
-        Ok(match op {
+        let result = match op {
             "key-value.get" => state.values.get(key).cloned().unwrap_or_default(),
             "key-value.set" => {
                 state.values.insert(key.into(), value.clone());
@@ -306,7 +360,9 @@ impl Turn<'_> {
                 execute(self.db, sql, params)?
             }
             _ => return Err(invalid()),
-        })
+        };
+        self.report.actions.push(op.into());
+        Ok(result)
     }
 }
 fn invalid() -> io::Error {

@@ -176,7 +176,7 @@ pub struct VerificationRun {
     exclude_fixture_projects: bool,
 }
 
-fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
+pub fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
     let mut prompts = BTreeSet::new();
     if let Some(doc) = test.doc() {
         for step in doc["steps"].as_array().into_iter().flatten() {
