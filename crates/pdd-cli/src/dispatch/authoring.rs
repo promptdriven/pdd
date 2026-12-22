@@ -221,8 +221,10 @@ fn opt_minutes_to_secs(options: &BTreeMap<String, OptionValue>, key: &str) -> Op
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
+        details: has_flag(&plan.options, "--details"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -246,6 +248,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
 
     CheckOptions {
         lint_only: false,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: false,
         affected: has_flag(&plan.options, "--affected"),
@@ -381,7 +384,88 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     run_prove_with_options(&req, &prove_opts).exit_code
 }
 
+pub(crate) fn validate_scenario_only(
+    plan: &ParsedPlan,
+    cwd: &Path,
+    lint: bool,
+) -> Result<(), String> {
+    if !has_flag(&plan.options, "--scenario-only") {
+        return Ok(());
+    }
+    if lint && !has_flag(&plan.options, "--remote") {
+        return Err("--scenario-only requires pdd lint --remote.".into());
+    }
+    const COMMON_CONFLICTS: &[&str] = &[
+        "--affected",
+        "--full",
+        "--dry-run",
+        "--files",
+        "--read",
+        "--retry",
+        "--reconcile",
+        "--reconcile-stale",
+        "--request",
+        "--explain-bindings",
+        "--local",
+        "--lf",
+        "--step",
+        "--journeys",
+        "--journey",
+        "--parts",
+        "--samples",
+        "--screen",
+        "--drawing",
+        "--look",
+        "--live",
+        "--live-local",
+        "--target",
+    ];
+    let route_conflicts = if lint {
+        &[
+            "--ai",
+            "--graph",
+            "--diff",
+            "--base",
+            "--no-git",
+            "--fix",
+            "--fail-on-warning",
+            "--max-warnings",
+        ][..]
+    } else {
+        &["--offline", "--blind-build", "--jit", "--retry-unresolved"][..]
+    };
+    if let Some(flag) = COMMON_CONFLICTS
+        .iter()
+        .chain(route_conflicts)
+        .find(|flag| plan.options.contains_key(**flag))
+    {
+        return Err(format!("--scenario-only cannot be combined with {flag}."));
+    }
+    if plan.operands.is_empty() {
+        return Err("--scenario-only requires explicit Story or scenario targets.".into());
+    }
+    let root = git_root(cwd);
+    if plan.operands.iter().any(|operand| {
+        let target = operand.trim();
+        matches!(target, "" | "." | "..")
+            || target.ends_with(['/', '\\'])
+            || cwd.join(target).is_dir()
+            || root.as_ref().is_some_and(|root| root.join(target).is_dir())
+    }) {
+        return Err("--scenario-only requires Story or scenario targets. Directory operands are unsupported.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if let Err(message) = validate_scenario_only(plan, opts.cwd, true) {
+        write_stderr_safe(&format!("{message}\n"));
+        return 2;
+    }
+    if has_flag(&plan.options, "--details") && !has_flag(&plan.options, "--scenario-only") {
+        write_stderr_safe("Use --details with pdd lint --remote --scenario-only.\n");
+        return 2;
+    }
     if LINT_FORBIDDEN_TEST_FLAGS
         .iter()
         .any(|f| plan.options.contains_key(*f))
