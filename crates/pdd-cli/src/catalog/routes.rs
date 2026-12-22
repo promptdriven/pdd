@@ -640,7 +640,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         implies: &[],
         passthrough: false,
         topics: &[],
-        operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
+        operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: true, repeat: false }],
         options: &[
             OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS),
             OptionSpec::value("--extra-credits", ON_OFF_CHOICES),
@@ -648,9 +648,11 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
             OptionSpec::value("--reset-credits", RESET_CREDITS_MODES),
             OptionSpec::text("--daily-cap"),
             OptionSpec::text("--balance-floor"),
+            OptionSpec::text("--free-credits-until"),
+            OptionSpec::flag("--all"),
             OptionSpec::flag("--json"),
         ],
-        forms: &[HelpForm { form: "pdd accounts policy LABEL [--provider codex|claude|agy] [--extra-credits on|off] [--shared-extra-credits on|off] [--reset-credits auto|expiring|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--json]", description: "View or update extra-credits and reset-credits policy for LABEL." }],
+        forms: &[HelpForm { form: "pdd accounts policy LABEL [--provider codex|claude|agy] [--extra-credits on|off] [--shared-extra-credits on|off] [--reset-credits auto|expiring|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--free-credits-until WHEN] [--json]", description: "View or update extra-credits and reset-credits policy for LABEL." }, HelpForm { form: "pdd accounts policy --all --reset-credits auto|expiring|manual [--json]", description: "Set the saved-reset mode once for every Codex account that you own." }],
         hidden_forms: &[],
     },
     RouteSpec {

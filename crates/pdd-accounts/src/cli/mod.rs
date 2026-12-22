@@ -10,6 +10,7 @@ pub mod format;
 pub mod import_auth;
 mod listing;
 pub mod policy;
+mod policy_all;
 pub mod pty_rotate;
 pub mod reset;
 pub mod reset_advisory;
@@ -1242,12 +1243,14 @@ fn dispatch_accounts_inner(
         "policy" => {
             let (code, msg) = run_policy_command(&PolicyCommandInput {
                 label: input.operands.first().map(String::as_str),
+                all: opt_flag(input.options, "--all"),
                 provider: opt_str(input.options, "--provider"),
                 extra_credits: opt_str(input.options, "--extra-credits"),
                 shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
                 reset_credits: opt_str(input.options, "--reset-credits"),
                 daily_cap: opt_str(input.options, "--daily-cap"),
                 balance_floor: opt_str(input.options, "--balance-floor"),
+                free_credits_until: opt_str(input.options, "--free-credits-until"),
                 json: opt_flag(input.options, "--json"),
                 cwd: input.cwd,
                 env: input.env,
