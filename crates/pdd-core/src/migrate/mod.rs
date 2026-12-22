@@ -5,12 +5,14 @@
 //! is given, makes no AI or network calls, and writes nothing.
 
 pub mod js;
+pub mod tsconfig;
 
 use crate::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use js::{is_source_path, join_relative, resolution_candidates, scan_module, ExportEntry};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use tsconfig::{Alias, TsConfigs};
 
 pub const MIGRATION_PLAN_SCHEMA: &str = "pdd.migration-plan.v1";
 
@@ -114,8 +116,8 @@ pub struct PlannedEdge {
     pub line: usize,
     pub specifier: String,
     pub names: Vec<String>,
-    /// The file the specifier resolved to, used to check imported names against that file.
-    #[serde(skip)]
+    /// The file the specifier resolved to. A host loads this file for the import, so names
+    /// without an extension and path aliases resolve one way only.
     pub target: String,
 }
 
@@ -236,6 +238,7 @@ fn diag(
 /// Plans migration batches for the selected modules.
 pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let file_set: BTreeSet<&str> = req.files.iter().map(String::as_str).collect();
+    let ts = TsConfigs::new(&file_set, req.read);
     // Module of each source file: explicit mapping first, else the file itself.
     let mut module_of: BTreeMap<String, String> = BTreeMap::new();
     let mut module_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -326,7 +329,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         match module {
             Some(m) => {
                 if let Some(op) = operation {
-                    let md = read_module(&m, &module_files[&m], req, &file_set, &module_of);
+                    let md = read_module(&m, &module_files[&m], req, &file_set, &module_of, &ts);
                     let ops: Vec<String> = operation_names(&md.exports).collect();
                     if !ops.iter().any(|o| o == op) {
                         diagnostics.push(PlanDiagnostic {
@@ -371,7 +374,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             truncated = true;
             break;
         }
-        let mut md = read_module(&id, &module_files[&id], req, &file_set, &module_of);
+        let mut md = read_module(&id, &module_files[&id], req, &file_set, &module_of, &ts);
         if let Some(errors) = mapping_errors.get(&id) {
             md.errors.extend(errors.iter().cloned());
         }
@@ -489,6 +492,27 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         }
     }
 
+    // Missing contracts: a module imports a name the file it imports does not export, directly
+    // or through `export * from`. This is checked for every module that runs as code or is
+    // selected, at any depth, so a broken import behind a code dependency blocks its consumers.
+    // Prompt modules are skipped: their code does not run.
+    let contract_errors: Vec<(String, Vec<PlanDiagnostic>)> = {
+        let file_info: BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)> = data
+            .values()
+            .flat_map(|md| md.file_exports.iter().map(|(p, v)| (p.as_str(), v)))
+            .collect();
+        data.iter()
+            .filter(|(id, _)| !is_prompt(id))
+            .map(|(id, md)| (id.clone(), missing_contracts(id, md, &file_info)))
+            .filter(|(_, errors)| !errors.is_empty())
+            .collect()
+    };
+    for (id, errors) in contract_errors {
+        if let Some(md) = data.get_mut(&id) {
+            md.errors.extend(errors);
+        }
+    }
+
     // Errors in selected modules block them. A plan cut short by the read limit blocks all.
     let mut blocked: BTreeSet<String> = if truncated {
         selected.clone()
@@ -567,62 +591,6 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             d.specifier = Some(edge.specifier.clone());
             diagnostics.push(d);
             blocked.insert(id.clone());
-        }
-    }
-
-    // Missing contracts: a selected module imports a name the file it imports does not export,
-    // directly or through `export * from`. This covers code, prompt, selected and same-cycle
-    // dependencies alike.
-    let file_info: BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)> = data
-        .values()
-        .flat_map(|md| md.file_exports.iter().map(|(p, v)| (p.as_str(), v)))
-        .collect();
-    for id in &selected {
-        for edge in data[id].edges.iter().filter(|e| e.required) {
-            let Some(info) = file_info.get(edge.target.as_str()) else {
-                continue;
-            };
-            for name in &edge.names {
-                if name == "*"
-                    || file_exports_name(&file_info, &edge.target, name, &mut BTreeSet::new())
-                {
-                    continue;
-                }
-                let mut d = diag(
-                    "missing-contract",
-                    "error",
-                    id,
-                    format!(
-                        "{id} imports {name} from {}, but {} has no export named {name}.",
-                        edge.target, edge.target
-                    ),
-                );
-                d.path = Some(edge.path.clone());
-                d.line = Some(edge.line);
-                d.specifier = Some(edge.specifier.clone());
-                d.options = vec![format!(
-                    "Add an explicit module mapping or export {name} from {}.",
-                    edge.target
-                )];
-                diagnostics.push(d);
-                blocked.insert(id.clone());
-            }
-            if info.0.is_empty() && info.1.is_empty() && edge.names.iter().any(|n| n == "*") {
-                let mut d = diag(
-                    "missing-contract",
-                    "error",
-                    id,
-                    format!(
-                        "{} exports nothing the planner can read, so {id} has no contract to call.",
-                        edge.target
-                    ),
-                );
-                d.path = Some(edge.path.clone());
-                d.line = Some(edge.line);
-                d.specifier = Some(edge.specifier.clone());
-                diagnostics.push(d);
-                blocked.insert(id.clone());
-            }
         }
     }
 
@@ -866,34 +834,66 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             }
         })
         .collect();
-    let mut edges: Vec<PlannedEdge> = selected
+    // Code that runs: the selected modules and every code module they reach through required
+    // imports, stopping at prompts. A host loads these files, so the plan lists their imports
+    // as resolved here (names without an extension, path aliases) and their build inputs.
+    let mut runs: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = selected.iter().map(String::as_str).collect();
+    while let Some(id) = stack.pop() {
+        if !runs.insert(id) {
+            continue;
+        }
+        for e in data[id].edges.iter().filter(|e| e.required) {
+            if data.contains_key(&e.to) && !is_prompt(&e.to) && !runs.contains(e.to.as_str()) {
+                stack.push(e.to.as_str());
+            }
+        }
+    }
+    let mut edges: Vec<PlannedEdge> = runs
         .iter()
-        .flat_map(|id| data[id].edges.iter().cloned())
+        .flat_map(|id| data[*id].edges.iter().cloned())
         .collect();
-    edges.sort_by(|a, b| (&a.from, &a.to, a.kind, a.line).cmp(&(&b.from, &b.to, b.kind, b.line)));
+    edges.sort_by(|a, b| {
+        (&a.from, &a.to, a.kind, a.line, &a.specifier).cmp(&(
+            &b.from,
+            &b.to,
+            b.kind,
+            b.line,
+            &b.specifier,
+        ))
+    });
 
-    // Build inputs: the nearest package.json and tsconfig.json of each selected file.
+    // Build inputs: the nearest package.json and tsconfig.json of each file that runs, and the
+    // tsconfig files it extends.
     let mut build_inputs: BTreeMap<String, String> = BTreeMap::new();
-    for id in &selected {
-        for f in &data[id].files {
-            for name in ["package.json", "tsconfig.json"] {
-                let mut dir: Vec<&str> = f.path.split('/').collect();
-                dir.pop();
-                loop {
-                    let candidate = if dir.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{}/{name}", dir.join("/"))
-                    };
-                    if file_set.contains(candidate.as_str()) {
-                        if let Some(text) = (req.read)(&candidate) {
-                            build_inputs.insert(candidate, sha256_hex(text.as_bytes()));
-                        }
-                        break;
-                    }
-                    if dir.pop().is_none() {
-                        break;
-                    }
+    let mut add_input = |path: &str| {
+        if !build_inputs.contains_key(path) {
+            if let Some(text) = (req.read)(path) {
+                build_inputs.insert(path.to_string(), sha256_hex(text.as_bytes()));
+            }
+        }
+    };
+    for id in &runs {
+        for f in &data[*id].files {
+            if let Some(config) = ts.for_file(&f.path) {
+                for path in &config.files {
+                    add_input(path);
+                }
+            }
+            let mut dir: Vec<&str> = f.path.split('/').collect();
+            dir.pop();
+            loop {
+                let candidate = if dir.is_empty() {
+                    "package.json".to_string()
+                } else {
+                    format!("{}/package.json", dir.join("/"))
+                };
+                if file_set.contains(candidate.as_str()) {
+                    add_input(&candidate);
+                    break;
+                }
+                if dir.pop().is_none() {
+                    break;
                 }
             }
         }
@@ -940,6 +940,59 @@ fn operation_names(exports: &[ExportEntry]) -> impl Iterator<Item = String> + '_
         .iter()
         .filter(|x| matches!(x.kind, "function" | "class") || x.name == "default")
         .map(|x| x.name.clone())
+}
+
+/// `missing-contract` errors for the required imports of one module.
+fn missing_contracts(
+    id: &str,
+    md: &ModuleData,
+    file_info: &BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)>,
+) -> Vec<PlanDiagnostic> {
+    let mut out = Vec::new();
+    for edge in md.edges.iter().filter(|e| e.required) {
+        let Some(info) = file_info.get(edge.target.as_str()) else {
+            continue;
+        };
+        for name in &edge.names {
+            if name == "*" || file_exports_name(file_info, &edge.target, name, &mut BTreeSet::new())
+            {
+                continue;
+            }
+            let mut d = diag(
+                "missing-contract",
+                "error",
+                id,
+                format!(
+                    "{id} imports {name} from {}, but {} has no export named {name}.",
+                    edge.target, edge.target
+                ),
+            );
+            d.path = Some(edge.path.clone());
+            d.line = Some(edge.line);
+            d.specifier = Some(edge.specifier.clone());
+            d.options = vec![format!(
+                "Add an explicit module mapping or export {name} from {}.",
+                edge.target
+            )];
+            out.push(d);
+        }
+        if info.0.is_empty() && info.1.is_empty() && edge.names.iter().any(|n| n == "*") {
+            let mut d = diag(
+                "missing-contract",
+                "error",
+                id,
+                format!(
+                    "{} exports nothing the planner can read, so {id} has no contract to call.",
+                    edge.target
+                ),
+            );
+            d.path = Some(edge.path.clone());
+            d.line = Some(edge.line);
+            d.specifier = Some(edge.specifier.clone());
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// Whether `file` exports `name`, itself or through `export * from`. A star re-export the
@@ -1012,6 +1065,7 @@ fn read_module(
     req: &PlanRequest<'_>,
     file_set: &BTreeSet<&str>,
     module_of: &BTreeMap<String, String>,
+    ts: &TsConfigs<'_>,
 ) -> ModuleData {
     let mut md = ModuleData {
         files: Vec::new(),
@@ -1065,6 +1119,29 @@ fn read_module(
                 md.exports.push(x);
             }
         }
+        // Node runs TypeScript by stripping types. Code that needs a compiler cannot run.
+        let jsx = [".tsx", ".jsx"].iter().any(|ext| path.ends_with(ext));
+        if jsx {
+            let mut d = diag(
+                "node-cannot-load",
+                "error",
+                id,
+                format!("{path} is a JSX file, which Node cannot run without a build step. Move the logic the batch needs into a .ts or .js file."),
+            );
+            d.path = Some(path.clone());
+            md.errors.push(d);
+        }
+        for issue in &facts.unloadable {
+            let mut d = diag(
+                issue.code,
+                "error",
+                id,
+                format!("{path}:{} uses {}, which Node's type stripping cannot run. Rewrite it as plain TypeScript (for an enum, a const object and a union type).", issue.line, issue.text),
+            );
+            d.path = Some(path.clone());
+            d.line = Some(issue.line);
+            md.errors.push(d);
+        }
         for issue in facts.issues {
             // `require(expr)` runs at load time, so it blocks; `import(expr)` is optional.
             let severity = if issue.code == "dynamic-import" {
@@ -1085,6 +1162,8 @@ fn read_module(
         for import in facts.imports {
             let spec = import.specifier.clone();
             let mapped = req.import_map.get(&spec).cloned();
+            // Set when a tsconfig.json `paths` pattern matched but named no file.
+            let mut alias_miss: Option<Vec<String>> = None;
             let target_file = if let Some(m) = mapped {
                 if file_set.contains(m.as_str()) {
                     Ok(Some(m))
@@ -1094,27 +1173,62 @@ fn read_module(
             } else if spec.starts_with('.') || spec.starts_with('/') {
                 match join_relative(path, &spec) {
                     None => Err(Vec::new()),
-                    Some(base) => {
-                        let hits: Vec<String> = resolution_candidates(&base)
-                            .into_iter()
-                            .filter(|c| file_set.contains(c.as_str()))
-                            .collect();
-                        if hits.is_empty() {
-                            Err(Vec::new())
-                        } else if hits[0] == base || hits.len() == 1 {
-                            Ok(Some(hits[0].clone()))
-                        } else {
-                            let mut hits = hits;
-                            hits.sort();
-                            Err(hits)
+                    Some(base) => resolve_base(&base, file_set).map(Some),
+                }
+            } else {
+                let config = ts.for_file(path);
+                if let Some(error) = config.as_ref().and_then(|c| c.error.clone()) {
+                    let mut d = diag(
+                        "unreadable-tsconfig",
+                        "warning",
+                        id,
+                        format!("{error} Path aliases from it are not used."),
+                    );
+                    d.path = config.as_ref().and_then(|c| c.files.first().cloned());
+                    md.errors.push(d);
+                }
+                match config.map(|c| c.resolve(&spec)) {
+                    Some(Alias::Paths(bases))
+                        if !bases
+                            .iter()
+                            .all(|b| b.split('/').any(|s| s == "node_modules")) =>
+                    {
+                        let mut found = Err(Vec::new());
+                        for base in &bases {
+                            match resolve_base(base, file_set) {
+                                Err(hits) if hits.is_empty() => continue,
+                                other => {
+                                    found = other.map(Some);
+                                    break;
+                                }
+                            }
                         }
+                        if matches!(&found, Err(hits) if hits.is_empty()) {
+                            alias_miss = Some(bases);
+                        }
+                        found
+                    }
+                    Some(Alias::BaseUrl(base)) if resolve_base(&base, file_set).is_ok() => {
+                        resolve_base(&base, file_set).map(Some)
+                    }
+                    _ if spec.starts_with('#') => Err(Vec::new()),
+                    _ => {
+                        if looks_like_alias(&spec) {
+                            let mut d = diag(
+                                "unresolved-alias",
+                                "warning",
+                                id,
+                                format!("{path}:{} imports {spec}, which looks like a path alias, but no tsconfig.json paths entry matches it, so it is treated as an outside package. Add it to tsconfig.json paths or to import_map.", import.line),
+                            );
+                            d.path = Some(path.clone());
+                            d.line = Some(import.line);
+                            d.specifier = Some(spec.clone());
+                            md.errors.push(d);
+                        }
+                        md.externals.insert(package_name(&spec));
+                        Ok(None)
                     }
                 }
-            } else if spec.starts_with('#') {
-                Err(Vec::new())
-            } else {
-                md.externals.insert(package_name(&spec));
-                Ok(None)
             };
             let is_star = import.kind == js::ImportKind::Reexport && import.names == ["*"];
             if is_star {
@@ -1148,7 +1262,9 @@ fn read_module(
                     });
                 }
                 Err(candidates) => {
-                    let (code, message) = if candidates.len() > 1 {
+                    let (code, message) = if let Some(bases) = &alias_miss {
+                        ("unresolved-import", format!("{path}:{} imports {spec}, which tsconfig.json paths map to {}, but no file matches.", import.line, bases.join(" or ")))
+                    } else if candidates.len() > 1 {
                         ("ambiguous-import", format!("{path}:{} imports {spec}, which matches {}. Add an explicit mapping.", import.line, candidates.join(" and ")))
                     } else if candidates.len() == 1 {
                         (
@@ -1185,6 +1301,28 @@ fn read_module(
     md.edges
         .sort_by(|a, b| (&a.to, a.kind, a.line).cmp(&(&b.to, b.kind, b.line)));
     md
+}
+
+/// The file a base path names: the exact path, its TypeScript source, an extension, or an
+/// `index` file. Several matches are ambiguous and returned sorted; none is an empty list.
+fn resolve_base(base: &str, file_set: &BTreeSet<&str>) -> Result<String, Vec<String>> {
+    let mut hits: Vec<String> = resolution_candidates(base)
+        .into_iter()
+        .filter(|c| file_set.contains(c.as_str()))
+        .collect();
+    if hits.is_empty() {
+        Err(Vec::new())
+    } else if hits[0] == base || hits.len() == 1 {
+        Ok(hits.swap_remove(0))
+    } else {
+        hits.sort();
+        Err(hits)
+    }
+}
+
+/// A bare name that cannot be an npm package, such as `@/lib/x` or `~/x`, is a path alias.
+fn looks_like_alias(spec: &str) -> bool {
+    spec.starts_with("@/") || spec.starts_with('~')
 }
 
 fn package_name(spec: &str) -> String {
