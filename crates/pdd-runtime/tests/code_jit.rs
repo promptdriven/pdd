@@ -17,6 +17,14 @@ fn binding(kind: &str, args: &[&str]) -> Binding {
         env: vec![],
     }
 }
+fn app_unit(inputs: &[&str]) -> Unit {
+    Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        words(inputs).into_iter().collect(),
+    )
+}
 struct Project {
     root: TempDir,
     _state: TempDir,
@@ -41,12 +49,7 @@ impl Project {
             BTreeMap::from([("cart".into(), binding)]),
         )
         .unwrap();
-        let unit = Unit {
-            owner: Some("app.prompt.md".into()),
-            owned: ["source".into()].into(),
-            inputs: ["pdd.json".into()].into(),
-            ..Default::default()
-        };
+        let unit = app_unit(&["pdd.json"]);
         let snapshot = unit.capture(root.path()).unwrap();
         let required = Required {
             stem: "cart".into(),
@@ -529,8 +532,7 @@ fn running_development_session_loses_permission_on_regression() {
         )
         .unwrap();
     assert_eq!(rejected.reason, "intent-required");
-    let mut wider = p.required.snapshot.unit().clone();
-    wider.inputs.insert("helper".to_owned());
+    let wider = app_unit(&["pdd.json", "helper"]);
     fs::write(p.root.path().join("helper"), "changed").unwrap();
     let after = wider.capture(p.root.path()).unwrap();
     assert_ne!(after.proof_hash, p.required.snapshot.proof_hash);

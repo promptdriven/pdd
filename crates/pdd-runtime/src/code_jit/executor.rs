@@ -223,8 +223,8 @@ impl Executor {
                 Use::Verified => decision.state == State::Ready && trust.route == Route::Local,
                 Use::Unowned => decision.state == State::DeclaredUnowned,
                 Use::Stories | Use::Development => {
-                    now.unit().owner.is_some()
-                        && !now.unit().owned.is_empty()
+                    now.unit().has_owner()
+                        && !now.unit().owned().is_empty()
                         && !unit.policy.interpret_only
                         && !unit.policy.private_newer
                         && !matches!(decision.state, State::Stale | State::Conflict)

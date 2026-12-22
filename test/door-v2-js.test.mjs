@@ -3,15 +3,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { pythonDoorRunnerSource } from '../node_modules/@promptdriven/runtime-client/src/runtime/door-v2.mjs';
 
+const pythonDoor = new URL('../node_modules/@promptdriven/runtime-client/src/runtime/door-v2.mjs', import.meta.url);
 const host = fileURLToPath(new URL('../runtime-jit/door-v2-js.mjs', import.meta.url));
 const call = (id, op = 'render') => ({ v: 'pdd.door.v2', id, call: { prompt: 'app.prompt.md', op, input: 9 } });
-function run(t, frames, python = false) {
+function run(t, frames, pythonSource) {
   const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(join(cwd, 'app.mjs'), `
@@ -35,8 +35,8 @@ def dispatch(prompt, op, value, ports):
     price = ports.invoke("tax.prompt.md", "price", value)
     return ports.call("sql.execute", {"statement":"save","params":[price]})
   `);
-  const result = spawnSync(python ? 'python3' : process.execPath,
-    python ? ['-c', pythonDoorRunnerSource(), 'app'] : [host, 'app.mjs'], {
+  const result = spawnSync(pythonSource !== undefined ? 'python3' : process.execPath,
+    pythonSource !== undefined ? ['-c', pythonSource, 'app'] : [host, 'app.mjs'], {
       cwd, encoding: 'utf8', timeout: 5000, input: frames.map(x => JSON.stringify(x) + '\n').join(''),
     });
   assert.ifError(result.error);
@@ -44,9 +44,12 @@ def dispatch(prompt, op, value, ports):
 }
 
 for (const python of [false, true]) {
-  test(`${python ? 'Python' : 'JS'} persists and forwards nested calls and parameterized actions`, t => {
+  test(`${python ? 'Python' : 'JS'} persists and forwards nested calls and parameterized actions`, async t => {
+    if (python && !existsSync(pythonDoor)) return t.skip('runtime-client is not installed');
+    const source = python ? (await import(pythonDoor)).pythonDoorRunnerSource() : undefined;
+    if (python) assert.equal(typeof source, 'string');
     const result = run(t, [call(1), call(2), call(3, 'handle_event'),
-      { id: 3, invoke_result: 1000 }, { id: 3, reply: 'stored' }], python);
+      { id: 3, invoke_result: 1000 }, { id: 3, reply: 'stored' }], source);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /noise/);
     assert.deepEqual(result.stdout.trim().split('\n').map(x => JSON.parse(x)), [
