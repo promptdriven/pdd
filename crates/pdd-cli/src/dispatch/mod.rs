@@ -20,7 +20,7 @@ pub use crate::dispatch::authoring::{
 };
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
-    dispatch_try, dispatch_vector_export,
+    dispatch_try, dispatch_vector_export, validate_scenario_only,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 use crate::dispatch::ecosystem::{
@@ -779,15 +779,20 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
-        // Only the opt-in --jit flag starts Node; --no-jit is the ordinary Check.
-        "runtime-check" if plan.options.get("--jit").is_some_and(OptionValue::is_flag) => {
-            dispatch_jit(&plan, opts)
+        "runtime-check" => {
+            if let Err(message) = validate_scenario_only(&plan, opts.cwd, false) {
+                write_stderr_safe(&format!("{message}\n"));
+                2
+            } else if plan.options.get("--jit").is_some_and(OptionValue::is_flag) {
+                dispatch_jit(&plan, opts)
+            } else {
+                refuse_offline_without_jit(&plan).unwrap_or_else(|| {
+                    let mut plain = plan.clone();
+                    plain.options.remove("--no-jit");
+                    dispatch_test(&plain, opts)
+                })
+            }
         }
-        "runtime-check" => refuse_offline_without_jit(&plan).unwrap_or_else(|| {
-            let mut plain = plan.clone();
-            plain.options.remove("--no-jit");
-            dispatch_test(&plain, opts)
-        }),
         "jit" if promotion::handles(&plan, opts) => promotion::dispatch(&plan, opts),
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
