@@ -13,10 +13,11 @@
           "crates/pdd-lint/**",
           "crates/pdd-prove/src/runner.rs",
           "crates/pdd-cli/src/dispatch/authoring.rs",
-          "crates/pdd-cli/tests/sparse_checkout.rs"
+          "crates/pdd-cli/tests/js_port_lint_cli/main.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/sparse_checkout.rs"
         ],
         "needs": ["cargo", "git"],
-        "run": "cargo test --locked -p pdd-cli --test sparse_checkout"
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli sparse_checkout::"
       },
       {
         "id": "cli-auto-update",
