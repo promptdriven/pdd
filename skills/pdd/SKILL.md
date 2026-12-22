@@ -28,16 +28,14 @@ Read the core guides below. Author `prompts/*.prompt.md`, card SVGs, applicable 
 
 ## 2. Coordinate related artifacts
 
-Set up directories and lock the shared contract first. Use `contracts/` and `product/plan.md` for multi-part work and `product/design.md` for 2+ screens. Agree on paths, routes, operations, ports, errors, `Tag#id` and `state.*` names, exact rules, values, labels, and named criteria.
+Lock shared contracts first (`contracts/`, `product/{map,plan,design}.md`) for routes, operations, ports, errors, `Tag#id`, `state.*`, rules, and criteria. For a whole PRD: map 100% across every real runtime tier (never collapse servers/daemons into stubs), freeze Stage 0 in turn 1, then run parallel slice workers (3–4 at once) with exclusive paths and guides. Before reporting done, prove every standalone part from its real entry (hard rules, limits, security/masking, negative cases, cross-part Journeys) and report gaps as `Not proved:`. [Product](references/product.md) · [Stories](references/stories.md)
 
-For new UI or multi-artifact work, end the contract turn and start one parallel wave next turn. Give workers exclusive paths, the contract, and guides to read. Start Story workers first (one per Story and scenario pair, using the contract without mockup coordinates). Start UI workers in that wave (one per screen or group in `prompts[/<part>]/views/`) while you draft prompts. For a single file or unavailable workers, draft prompts, mockups, then cases as applicable.
-
-Wait after drafting without polling, mid-run chat, or early lint. On failure or timeout, confirm the worker stopped or is isolated, then inspect its edits before recovery. Otherwise stop and report. Preserve unrelated edits, checks, and mockups. Reconcile the contract and escalate conflicts.
+Wait after launching workers without polling or early lint. On timeout/failure, confirm stopped, inspect edits, preserve unrelated work, and reconcile conflicts. Draft directly for single-file edits.
 
 ## 3. Prove and review in Prompt Space
 
 1. Run `pdd lint --fix` after integration. It syncs cards and lints. Reuse a clean result while files are unchanged. Advisory `pdd lint --ai` is available. If needed, chain `pdd lint --fix && pdd draw --check`.
-2. Run `pdd test --jit [STORY...]` with Node 22.16+. On exit `2` or `5`, use `pdd test [STORY...]`. Read reports with `pdd test --read --details`. Repair exit `1`. After two service failures (exit `5`, server `4`, or unresolved `3`), stop and report the command, exit, and sanitized error under `Not proved:`.
+2. Run `pdd test --jit [STORY...]` (or plain `pdd test --no-open` for non-interactive batches; do not combine `--jit` with `--no-open` or `--journeys`). Read details with `pdd test --read --details`. Repair exit `1` and re-run until green. After two service failures (exit `5`, server `4`, or unresolved `3`), stop and report under `Not proved:`.
 3. Run the surface on the Interpreter with `pdd <PROMPT.md|STORY|.>`: `--cli`, `--serve [PORT]`, trailing `[ARGS...]` or `--page --tab call` for typed operations, and `--page` for UI. Keep session URLs private.
 4. Do the [reader review](references/review.md) and premise challenge where applicable. Share the diff, cases, and real results in one screen. Follow the [approval and merge rules](references/prompting.md#5-expected-values-approvals-and-merges).
 
