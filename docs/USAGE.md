@@ -229,7 +229,7 @@ See the [CLI reference](cli.md) for every command and flag.
 
 ## Autopilot
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`. Use `--no-herdr` or `runner: subagents` to select native subagents. It opens one verified, reviewed pull request per issue in an isolated Git worktree, enforces three offline safety gates (`pdd autopilot check-policy`, `verify-receipt`, `ship-check`), and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents by default and automatically selects Herdr Mission-Control when the caller is attached to a live Herdr session. Use `--no-herdr` or `runner: subagents` to select native subagents. It opens one verified, reviewed pull request per issue in an isolated Git worktree, enforces three offline safety gates (`pdd autopilot check-policy`, `verify-receipt`, `ship-check`), and waits for you to merge by default (`observe` mode). Run `pdd autopilot` for a quick offline guide and `pdd metrics` for your PR scorecard. See the [Autopilot guide](AUTOPILOT.md).
 
 <a id="update-and-uninstall"></a>
 

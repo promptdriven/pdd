@@ -241,7 +241,7 @@ fn refuse(as_json: bool, code: &str, reason: &str, exit: i32) -> i32 {
         let report = json!({ "ok": false, "code": code, "message": reason });
         let _ = write_stdout_epipe_safe(&format!("{report}\n"));
     } else {
-        let _ = write_stderr_safe(&format!("Autopilot preflight: {reason}\n"));
+        write_stderr_safe(&format!("Autopilot preflight: {reason}\n"));
     }
     exit
 }
@@ -306,7 +306,7 @@ pub(super) fn run_preflight(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         payload["env"] = json!(env);
         let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
     } else if !report.ok {
-        let _ = write_stderr_safe(&format!(
+        write_stderr_safe(&format!(
             "Autopilot preflight: {}. Worker launch paused.\n",
             report.code
         ));
@@ -318,8 +318,7 @@ pub(super) fn run_preflight(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         ));
     }
     if report.concurrency_limit.is_some() && (!as_json || child.is_some()) {
-        let _ =
-            write_stderr_safe("Autopilot preflight: high load. Limit concurrency to one worker.\n");
+        write_stderr_safe("Autopilot preflight: high load. Limit concurrency to one worker.\n");
     }
     if !report.ok {
         return 1;

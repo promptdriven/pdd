@@ -20,9 +20,9 @@ Honor-system workflow rules fail silently when a pull request edits its own poli
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `check_policy` | `{ base_ref: text, diff_ref: text, workflow_md?: text, triage_md?: text, product_plan_md?: text, diff_product_plan_md?: text, changed_files: text[] }` | `{ ok: bool, mode: text, base_ref: text, diff_ref: text, protected_paths: text[], product_plan_max_tokens: int, env: object, product_plan_tokens?: int, violations: { code: text, message: text, path?: text }[] }` | — | — |
+| `check_policy` | `{ base_ref: text, diff_ref: text, workflow_md?: text, triage_md?: text, product_plan_md?: text, diff_product_plan_md?: text, changed_files: text[] }` | `{ ok: bool, mode: text, base_ref: text, diff_ref: text, protected_paths: text[], product_plan_max_tokens: int, env: object, product_plan_tokens?: int, violations: { code: text, message: text, path?: text }[], warnings?: { code: text, message: text, path?: text }[] }` | — | — |
 | `verify_receipt` | `{ receipt: object, head_sha: text }` | `{ ok: bool, head_sha: text, violations: { code: text, message: text, path?: text }[], summary?: { issue?: text, pr?: text, title?: text, builder_family?: text, reviewer_family?: text, reviewed_sha?: text } }` | — | — |
-| `ship_check` | `{ policy_result: object, receipt_result: object, ci_green: bool }` | `{ ok: bool, decision: text, code: text, mode: text, violations: { code: text, message: text, path?: text }[], inbox_card?: text }` | — | — |
+| `ship_check` | `{ policy_result: object, receipt_result: object, ci_green: bool, profile_mode?: text }` | `{ ok: bool, decision: text, code: text, mode: text, violations: { code: text, message: text, path?: text }[], inbox_card?: text }` | — | — |
 
 </details>
 
@@ -36,15 +36,15 @@ Elena finishes a bug fix at commit `abc1234` and runs the three Autopilot safety
 
 All policy settings (`workflow_md`, `triage_md`, and base `product_plan_md`) come exclusively from `base_ref` (via `git show <base>:<path>` in the CLI), never from the working tree. When `product/plan.md` is modified in `<base>...<diff_ref>`, the CLI also reads `<diff_ref>:product/plan.md` as `diff_product_plan_md` and enforces the base `product_plan_max_tokens` budget on it before merge. In CLI invocations, missing Git repository or unresolvable refs/files fail closed with `not_git_repo`, `invalid_base_ref`, `invalid_diff_ref`, `git_read_failed`, or `git_diff_failed`.
 
-- An optional base `env` mapping provides environment variables for worker commands. Keys are portable environment names and scalar values are literal strings as read from YAML. A missing map returns `{}`. Reject invalid keys, duplicate keys, embedded NULs, and non-scalar values with `invalid_env`. Values are never interpolated or evaluated by a shell.
+- An optional base `env` mapping provides environment variables for worker commands. Keys are portable environment names and scalar values are literal strings as read from YAML. A missing map returns `{}`. Reject invalid keys, duplicate keys, embedded NULs, and non-scalar values with `invalid_env`. The reserved names `PDD_AUTOPILOT_PROFILE` and `PDD_AUTOPILOT_LOCAL_ONLY` also cause `invalid_env`, regardless of letter case. Values are never interpolated or evaluated by a shell.
 - When `workflow_md` is missing (`null` or omitted), `mode` defaults to `"observe"`, `product_plan_max_tokens` defaults to `6000`, and the effective `protected_paths` list starts with `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, and `.github/actions/**`.
 - When `workflow_md` is present, it must begin with YAML frontmatter delimited by `---` on the first line and a closing `---` (or `...`) line. Missing or unclosed frontmatter adds violation `invalid_workflow_frontmatter`.
 - `mode` in frontmatter defaults to `"observe"` when omitted. Only `"observe"` and `"auto"` are valid; any other value adds violation `invalid_mode`.
 - `product_plan_max_tokens` in frontmatter defaults to `6000` when omitted. It must be an unsigned positive integer (`>= 1`, ASCII digits only); `0`, signed values (such as `+5` or `-1`), or non-integers add violation `invalid_product_plan_budget`.
-- `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Leading `/` or `./` prefixes are stripped, and entries ending in `/` (such as `.github/`) normalize to `<dir>/**` so all files under that directory are protected. Empty items, non-list values, invalid globs, or unsupported glob syntax (`{`, `}`, `[`, `]`, or leading `!`) add violation `invalid_protected_paths`.
+- `protected_paths` in frontmatter, when present, accepts an inline YAML list or a block YAML list (both indented and column-0 `- item` entries). Leading `/` or `./` prefixes are stripped, and entries ending in `/` (such as `.github/`) normalize to `<dir>/**` so all files under that directory are protected. An ASCII letter in both cases inside brackets, such as `[sS]` or `[Ss]`, matches either case of that letter. For example, `reports/[aA]*.txt` protects `reports/Archive.txt`, while elsewhere the pattern is case-sensitive. Empty items, non-list values, invalid globs, other bracket expressions, braces, or a leading `!` add violation `invalid_protected_paths`.
 - Even when `workflow_md` defines custom `protected_paths` or an empty list, `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, and `.github/actions/**` are always merged into `protected_paths` so a branch can never self-modify Autopilot policy or CI workflows without human merge.
 - The mandatory protected paths also cover security, authentication, authorization, cryptography, billing, payments, money, Stripe, migrations, Terraform, production AWS infrastructure, and policy files. The five mandatory globs match case-insensitively. For example, `workflow.md` and `.GitHub/Workflows/ci.yml` both produce `protected_path_modified`. Custom globs match case-sensitively unless they are also mandatory. Ordinary docs such as `docs/workflows.md` are eligible unless covered by a separately configured protected path. Match the named categories in directory components and file stems, including case variants and category names delimited by hyphens, underscores, or dots. Treat `.tf` and `.tfvars` files as protected. Examples include `src/auth/session.js`, `src/stripe_client.js`, `db/migrations/001.sql`, `infra/network.tf`, `infra/aws/prod/network.yml`, and `.github/workflows/release.yml`. These protections apply even without `WORKFLOW.md` and cannot be removed by an empty custom list. Repositories may extend protection to other names through the base policy.
-- When `triage_md` is present and contains the retired label token `needs-beef` (case-insensitive whole word, not inside a longer identifier), `check_policy` adds violation `retired_triage_label` with `path: ".pdd/autopilot/triage.md"`.
+- When `triage_md` contains the retired label token `needs-beef` (case-insensitive whole word outside longer identifiers), `check_policy` reports `retired_triage_label` with `path: ".pdd/autopilot/triage.md"`. It goes in `warnings` for base `mode: "observe"` and in `violations` otherwise. A warning alone lets an observer continue. Omit `warnings` when empty.
 - For `product_plan_md` (from base) and, when provided, `diff_product_plan_md` (from diff ref):
   - Estimated token count is `ceil(chars / 4)` (i.e. `(chars + 3) / 4`, where `chars` is Unicode scalar count). `product_plan_tokens` reports the checked estimated token count (using `diff_product_plan_md` when provided, otherwise `product_plan_md`).
   - If a provided product plan is blank after trimming whitespace, `check_policy` adds violation `empty_product_plan` with `path: "product/plan.md"`.
@@ -86,13 +86,13 @@ For example: a receipt with `head_sha: "abc1234"`, `live_after.mocked_only: fals
 
 ### `ship_check`
 
-**Combines policy verification, exact-SHA receipt verification, CI status, and base-branch mode into one fail-closed merge decision.**
+**Combines policy and receipt verification, CI status, and both mode settings into one fail-closed merge decision.**
 
 ```mermaid
 flowchart TD
   A["Receive policy, receipt, CI, and mode"] --> B{"Policy and receipt valid?"}
   B -- No --> N1["Refuse merge with violations"]
-  B -- Yes --> C{"Base mode is auto?"}
+  B -- Yes --> C{"Both modes are auto?"}
   C -- No --> N2["Refuse auto-merge and emit inbox card"]
   C -- Yes --> D{"CI checks green?"}
   D -- No --> N3["Refuse merge for CI"]
@@ -103,11 +103,13 @@ In CLI invocations, `pdd autopilot verify-receipt` and `pdd autopilot ship-check
 
 In CLI invocations, `ship-check` also fails closed before approving merge if `--base` does not resolve to the remote default branch (`refs/remotes/origin/HEAD`, or `origin/main`/`origin/master` when `origin/HEAD` is unset, failing with `untrusted_base_ref`), if `--base` resolves to the same commit as `--diff-ref` (`same_base_and_diff`), or if an explicit `--head-sha` differs from the resolved `40`-character `--diff-ref` commit (`head_sha_diff_mismatch`).
 
+The CLI reads `profile_mode` from the same resolved operator profile as `pdd autopilot --json`. An unreadable or invalid profile adds `invalid_profile` and blocks shipping. A missing `profile_mode` means `observe`. Only `observe` and `auto` are valid. The returned `mode` is `auto` only if both the base and the operator choose `auto`. The CLI uses `observe` when the operator sets `PDD_AUTOPILOT_LOCAL_ONLY=1`.
+
 It evaluates the inputs in this order:
 
 1. Collects all `violations` from `policy_result` and `receipt_result`. When either result is unsuccessful, or the collected violations include `protected_path_modified`, it returns `ok: false`, `decision: "blocked"`, `code: "gate_failed"`, and omits `inbox_card`. A protected path always blocks automated merge and deployment, including in dual-opt-in auto mode with green CI and a valid receipt.
-2. When `policy_result.mode` is `"observe"`, it always refuses auto-merge with `ok: false`, `decision: "inbox_only"`, `code: "observe_mode_inbox_only"`, and sets `inbox_card` to a `[SHIP]` Founder Inbox card of at most `10` lines built from sanitized single-line `receipt_result.summary` fields (collapsing control characters and newlines and capping lengths), naming the issue/PR or title, exact `head_sha`, `mode: observe`, proof/review summary, and CI status (`green` when `ci_green` is `true`, `pending` otherwise).
-3. When `policy_result.mode` is `"auto"` and `ci_green` is `false`, it adds violation `ci_not_green` and returns `ok: false`, `decision: "blocked"`, `code: "gate_failed"`.
-4. Only when `policy_result.mode` is `"auto"`, `policy_result.ok` is `true`, `receipt_result.ok` is `true`, and `ci_green` is `true`, does it return `ok: true`, `decision: "ship"`, `code: "ship_approved"`, and empty `violations`.
+2. When either mode is `"observe"`, it refuses auto-merge with `ok: false`, `decision: "inbox_only"`, `code: "observe_mode_inbox_only"`, and sets `inbox_card` to a `[SHIP]` Founder Inbox card of at most `10` lines built from sanitized single-line `receipt_result.summary` fields (collapsing control characters and newlines and capping lengths), naming the issue/PR or title, exact `head_sha`, `mode: observe`, proof/review summary, and CI status (`green` when `ci_green` is `true`, `pending` otherwise).
+3. When both modes are `"auto"` and `ci_green` is `false`, it adds violation `ci_not_green` and returns `ok: false`, `decision: "blocked"`, `code: "gate_failed"`.
+4. Only when both modes are `"auto"`, `policy_result.ok` is `true`, `receipt_result.ok` is `true`, and `ci_green` is `true`, does it return `ok: true`, `decision: "ship"`, `code: "ship_approved"`, and empty `violations`.
 
-For example: in `mode: auto`, passing clean `policy_result`, clean `receipt_result`, and `ci_green: true` returns `{ ok: true, decision: "ship", code: "ship_approved" }`, while flipping `ci_green` to `false` returns `{ ok: false, decision: "blocked", code: "gate_failed" }` with `ci_not_green`.
+For example, a base and profile both set to `auto` with passing policy, receipt, and CI return `{ ok: true, decision: "ship", code: "ship_approved" }`. An operator who keeps `profile_mode: "observe"` receives a `[SHIP]` card for the same commit.

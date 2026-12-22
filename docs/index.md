@@ -11,7 +11,7 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 ## Do more
 
 - [CLI reference](cli.md): the everyday cheat sheet and every `pdd` command.
-- [Autopilot](AUTOPILOT.md): turn GitHub issues into verified PRs with `/autopilot`, offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`), automatic Herdr Mission-Control selection when installed (`pdd install herdr`), and `pdd metrics`.
+- [Autopilot](AUTOPILOT.md): turn GitHub issues into verified PRs with `/autopilot`, offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`), Herdr Mission-Control in a live Herdr session, and `pdd metrics`.
 - [Build a whole product](build-a-whole-product.md): multi-part maps, plans, topic contracts, and cross-part journeys.
 - [Workflows in depth](workflows.md): the four modes of `/pdd`, `pdd prove`, and Autopilot.
 - [Report a problem](ISSUES.md): how you or your agent files a clear issue about `pdd`.

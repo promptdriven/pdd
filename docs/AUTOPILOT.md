@@ -23,20 +23,20 @@ Run `pdd autopilot` in your terminal anytime for an offline guide and safety-gat
 
 ## Autopilot runners
 
-Autopilot defaults to native subagents and automatically selects Herdr Mission-Control when installed.
+Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
 
 | Runner | When it runs | Best for |
 |---|---|---|
-| **Native subagents / `exec`** | Native subagents run when Herdr is absent or opted out with `--no-herdr` or `runner: subagents`. Select `runner: exec` for headless execution. Workers write JSON exit records | Fast, reliable unattended runs with zero TUI polling |
-| **Herdr Mission-Control** | Selected when installed and no headless runner is requested. Also requested by `--cockpit` or `runner: herdr`. Runs inside `--session pdd-autopilot-<repo>` with `--no-focus` | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
+| **Native subagents / `exec`** | Native subagents are the default when the caller has no live Herdr attachment. Use `--no-herdr` or `runner: subagents` to select them explicitly. Use `runner: exec` for headless execution. Workers write JSON exit records. | Unattended runs without terminal polling |
+| **Herdr Mission-Control** | Selected when Herdr is installed and the calling pane belongs to a reachable local Herdr session. Uses that session with `--no-focus`. | Watching parallel workers live, mixing CLI families (`pdd agy`, `pdd codex`, `pdd claude`), and steering directly |
 
-Install Herdr Mission-Control with `pdd install herdr`. Autopilot selects it automatically when `herdr` is on `PATH`.
+Install Herdr Mission-Control with `pdd install herdr`. Run `pdd autopilot --json` inside a Herdr pane to check `herdr_session_active` and `active_runner`.
 
 ```sh
 pdd install herdr
 ```
 
-With Herdr Mission-Control, Autopilot creates isolated worktrees with `herdr --session pdd-autopilot-<repo> worktree create --no-focus`, dispatches prompts with `herdr --session pdd-autopilot-<repo> agent prompt`, inspects or waits with `herdr --session pdd-autopilot-<repo> agent list` / `agent get` / `agent wait`, and verifies completion from the worker's structured JSON exit record on disk rather than TUI idle heuristics.
+With Herdr Mission-Control, Autopilot opens isolated Git worktrees with `herdr worktree open --path <worktree> --no-focus`, dispatches prompts with `herdr agent prompt`, and inspects or waits with `herdr agent get` and `herdr agent wait`. The worker's JSON exit record and process exit confirm completion.
 
 ## Product Brain, Token-Budgeted Product Plan & 5-Minute Founder Inbox
 
@@ -71,7 +71,7 @@ pdd autopilot ship-check --receipt <path> [--base origin/main] [--diff-ref HEAD]
 
 1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `--base` (never from the working tree), validates schema consistency and enforces `product_plan_max_tokens` (on both base and modified `--diff-ref:product/plan.md`), and fails closed when any protected path changes, including a deletion or either side of a rename.
 2. **`pdd autopilot verify-receipt`:** Verifies a `pdd.autopilot.receipt.v1` JSON receipt tied to the exact `<head_sha>`: `repro_before`, passing real-surface `live_after` commands (refusing mocked-only proof), and a separate cross-family blind `SHIP` review with `0` P0 and `0` P1 findings (`reviewer_session != builder_session` and `reviewer_family != builder_family`).
-3. **`pdd autopilot ship-check`:** Combines `check-policy`, `verify-receipt`, `--ci-green`, and base-branch `mode`:
+3. **`pdd autopilot ship-check`:** Combines `check-policy`, `verify-receipt`, `--ci-green`, and the effective mode from both the base and the operator profile.
    - In **`mode: observe`**, passing policy and receipt checks return `observe_mode_inbox_only` (exit `1`) with a `[SHIP]` Founder Inbox card.
    - In **`mode: auto`**: exits `0` (`ship_approved`) only when policy, exact-SHA receipt, and `--ci-green` all pass.
 
@@ -91,6 +91,8 @@ An optional `env:` block in trusted `WORKFLOW.md` provides literal environment v
 
 ## Two modes: `observe` vs `auto`
 
+`PDD_AUTOPILOT_PROFILE` selects the operator profile, with relative paths resolved from the invocation directory. The default is `~/.config/pdd-autopilot/profile.md`. Run `pdd autopilot --json` to see the resolved mode, reviewer, runner, and state directory. Set `PDD_AUTOPILOT_LOCAL_ONLY=1` to keep proposals, proof, and Founder Inbox cards local.
+
 | Mode | What happens to the pull request | How to turn it on |
 |---|---|---|
 | **`observe`** *(default)* | Autopilot opens a verified, reviewed PR and posts a `[SHIP]` inbox card. **You merge.** | Default on every repo. Start here. |
@@ -109,7 +111,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
-| `env` | Literal environment values inherited by worker commands | Empty |
+| `env` | Literal environment values inherited by worker commands. The operator reserves `PDD_AUTOPILOT_PROFILE` and `PDD_AUTOPILOT_LOCAL_ONLY`. | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `max_concurrent` | `auto` (continuous rolling launches paced by host load, with a separate emergency free-space check before each worker) or an explicit integer `1–16` | `auto` |
 | `base` | Target branch for pull requests | `main` |
@@ -118,7 +120,9 @@ Autopilot works without any config file. To customize settings for a repository,
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `stage_approvers` | Owner-designated human GitHub logins who can approve Stage 1 for an organization repository | Empty |
-| `protected_paths` | File globs that always require human merge | `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**` |
+| `protected_paths` | File globs that always require human merge. A pair such as `[aA]` matches either case of that letter. | `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**` |
+
+A trusted triage file that still uses `needs-beef` produces a `retired_triage_label` warning in observe mode. It remains a policy violation in auto mode.
 
 ## Measure outcomes (`pdd metrics`)
 

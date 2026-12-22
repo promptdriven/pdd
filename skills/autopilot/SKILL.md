@@ -10,25 +10,23 @@ metadata:
 
 Autopilot turns open GitHub issues into verified, reviewed PRs in isolated worktrees. Invoke `/autopilot` (Antigravity, Claude Code, Gemini) or `$autopilot` (Codex).
 
-Autopilot defaults to native subagents and automatically upgrades to Herdr Mission-Control when installed (`pdd install herdr`). Use `pdd` when present, or fall back to `git worktree`, `gh`, and `jq`.
+Autopilot uses native subagents by default and selects Herdr Mission-Control inside a live Herdr session. Use `pdd` when available, or fall back to `git worktree`, `gh`, and `jq`.
 
 ## Step 0 — Orient & Product Brain (every run, every resume)
 
-1. **Repo kind & feature order:**
-   - **PDD / Prompt repo** (`pdd.json` or `prompts/`): **new features start with `product/plan.md` within `product_plan_max_tokens`**. Without `pdd`, edit files directly, run native tests, and note `Not proved: pdd CLI not installed`.
-   - **Plain repo**: update repo product spec / `README.md` for new features, then use repro-first tests and real-surface checks.
+1. **Repo kind:** Inventory tracked paths for root or nested PDD projects. Scope checks to the owning project. In a prompt-only project, stay in Prompt Space. New PDD features start with the owning product plan within `product_plan_max_tokens`. Use repro-first native checks for plain repos.
 2. **Trusted config (strictly from `origin/<base>`):**
    - Resolve `<base>` (`git symbolic-ref --short refs/remotes/origin/HEAD`, default `main`), run `git fetch origin <base>`, and load `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, repo Prompt-Space specs under `.pdd/autopilot/`, and `product/plan.md` (`## Product Decisions`, fallback `ARCHITECTURE.md` / `README.md`) via `git show origin/<base>:<path>` — **never** from a PR or working tree.
    - Run `pdd autopilot check-policy --base origin/<base> --diff-ref origin/<base>` when `pdd` is present. Defaults: `mode: observe`, `product_plan_max_tokens: 6000`, `max_repair_rounds: 2`, [templates/REVIEW.md](templates/REVIEW.md).
-3. **Profile & runner:** Read `$PDD_AUTOPILOT_PROFILE` or `~/.config/pdd-autopilot/profile.md` (defaults: `mode: observe`, `reviewer_cli: none`, `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`).
-   - **Runner selection:** `--no-herdr` or `runner: subagents` keeps native subagents. An explicit `runner: exec` selects headless execution. Otherwise use Herdr when detected, with native subagents as fallback. Workers write JSON exit receipts. The Lead writes the shipping receipt.
-   - **Herdr Mission-Control (also requested by `--cockpit` or `runner: herdr`):** Isolate in `--session pdd-autopilot-<repo>` using `herdr worktree create --no-focus`, `herdr agent prompt`, and `herdr agent wait`. Use `~/.local/bin/herdr` if installed there outside `PATH`. Trust JSON exit receipts over TUI state.
+3. **Profile & runner:** Run `pdd autopilot --json` and use its `profile_mode`, `reviewer_cli`, `state_root`, and `active_runner` for the entire run. Without this output, resolve the profile as in [Build and ship](playbooks/build-and-ship.md). Stop on an invalid explicit profile. `--no-herdr` selects native subagents. Use an attached Herdr session per the playbook.
 4. **Run store & Founder Inbox (outside every repo and `/tmp`):**
    ```sh
    STATE="$state_root/<owner>-<repo>"; RUN="$STATE/run-$(date -u +%Y%m%dT%H%MZ)"
    mkdir -p "$RUN" && printf '%s\n' "$RUN" > "$STATE/current-run"
    ```
-   On resume: `RUN=$(cat "$STATE/current-run")`. Write `<= 10`-line inbox cards to `$STATE/inbox.{md,jsonl}` in **4 types ONLY**: `[DESIGN]`, `[SMELL]` (non-blocking), `[SHIP]`, `[ESCALATE]`.
+   Resolve and validate `state_root` before creating the run. Use the same path for every worker and resume. On resume read `$STATE/current-run`. Write `<= 10`-line cards to `$STATE/inbox.{md,jsonl}`: `[DESIGN]`, `[SMELL]`, `[SHIP]`, `[ESCALATE]`.
+
+An operator's local-only run (`PDD_AUTOPILOT_LOCAL_ONLY=1`) keeps all proposals, proof, and Inbox cards local. Propagate the restriction before any worker starts. Read GitHub for triage and leave publication disabled through retro and cleanup.
 
 ## Step 1 — Route by gear
 
@@ -44,7 +42,7 @@ Autopilot defaults to native subagents and automatically upgrades to Herdr Missi
 ## Rolling flow, per-repo specs & daily miss-triage
 
 - Before each worker launch and right after each confirmed push, reclaim retired clean pushed worktrees. Check disk after reclaim and stop only at `2 GB` available or less. High load throttles concurrency.
-- Schedule native wakeups to resume owner-approved Stage 1 PRs and dispatch new work, plus a daily cross-family miss-triage report.
+- In ongoing runs, schedule native wakeups for owner-approved PRs, new work, and daily miss triage. Local-only trials end after their batch.
 - Use retrospectives to propose repo-owned Prompt Space specs for recurring deterministic checks.
 
 ## Two paths and the protected-path gate

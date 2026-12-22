@@ -848,7 +848,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         options: &[OptionSpec::flag("--json")],
         forms: &[HelpForm {
             form: "pdd autopilot [--json]",
-            description: "Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, setup, and metrics pointers. Autopilot auto-upgrades to Herdr Mission-Control when herdr is installed on PATH.",
+            description: "Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, setup, and metrics pointers. Autopilot selects Herdr Mission-Control inside a live Herdr session.",
         }],
         hidden_forms: &[],
     },

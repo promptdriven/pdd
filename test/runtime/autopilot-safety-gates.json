@@ -71,6 +71,58 @@
       }
     },
     {
+      "id": "policy-observe-with-legacy-triage",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: observe\n---\n",
+        "triage_md": "# Triage\nClassify needs-beef before building.\n",
+        "changed_files": ["docs/workflows.md"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", true],
+          ["result", "/violations", "count", 0],
+          ["result", "/warnings/0/code", "=", "retired_triage_label"]
+        ]
+      }
+    },
+    {
+      "id": "policy-ascii-case-pair",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: auto\nprotected_paths:\n  - 'reports/[aA]*.txt'\n---\n",
+        "changed_files": ["reports/Archive.txt", "Reports/Archive.txt", "reports/Budget.txt"]
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations", "count", 1],
+          ["result", "/violations/0/code", "=", "protected_path_modified"],
+          ["result", "/violations/0/path", "=", "reports/Archive.txt"]
+        ]
+      }
+    },
+    {
+      "id": "policy-malformed-case-pair",
+      "op": "check_policy",
+      "input": {
+        "base_ref": "origin/main",
+        "diff_ref": "HEAD",
+        "workflow_md": "---\nmode: observe\nprotected_paths:\n  - 'reports/[ab]*.txt'\n---\n",
+        "changed_files": []
+      },
+      "checks": {
+        "policy-clean-and-drift": [
+          ["result", "/ok", "=", false],
+          ["result", "/violations/0/code", "=", "invalid_protected_paths"]
+        ]
+      }
+    },
+    {
       "id": "receipt-valid",
       "op": "verify_receipt",
       "input": {
@@ -206,6 +258,7 @@
       "id": "ship-observe-refused",
       "op": "ship_check",
       "input": {
+        "profile_mode": "auto",
         "policy_result": {
           "ok": true,
           "mode": "observe",
@@ -243,9 +296,39 @@
       }
     },
     {
+      "id": "ship-profile-observe-refused",
+      "op": "ship_check",
+      "input": {
+        "profile_mode": "observe",
+        "policy_result": {
+          "ok": true,
+          "mode": "auto",
+          "base_ref": "origin/main",
+          "diff_ref": "HEAD",
+          "protected_paths": [
+            "WORKFLOW.md"
+          ],
+          "product_plan_max_tokens": 6000,
+          "violations": []
+        },
+        "receipt_result": {"$step": "receipt-valid#"},
+        "ci_green": true
+      },
+      "checks": {
+        "ship-refuses-observe-mode": [
+          ["result", "/ok", "=", false],
+          ["result", "/decision", "=", "inbox_only"],
+          ["result", "/code", "=", "observe_mode_inbox_only"],
+          ["result", "/inbox_card", "contains", "[SHIP]"],
+          ["result", "/inbox_card", "contains", "abc1234"]
+        ]
+      }
+    },
+    {
       "id": "ship-auto-ci-not-green",
       "op": "ship_check",
       "input": {
+        "profile_mode": "auto",
         "policy_result": {
           "ok": true,
           "mode": "auto",
@@ -277,6 +360,7 @@
       "id": "ship-auto-approved",
       "op": "ship_check",
       "input": {
+        "profile_mode": "auto",
         "policy_result": {
           "ok": true,
           "mode": "auto",
@@ -346,6 +430,7 @@
       "id": "ship-protected-refused",
       "op": "ship_check",
       "input": {
+        "profile_mode": "auto",
         "policy_result": {
           "$step": "policy-mandatory-risk-paths#"
         },

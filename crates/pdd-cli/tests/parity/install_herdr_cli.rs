@@ -332,6 +332,8 @@ mod autopilot_gates_tests {
             .env("HOME", home)
             .env("PDD_STATE_DIR", home.join("state"))
             .env("PDD_NO_UPDATE_CHECK", "1")
+            .env_remove("PDD_AUTOPILOT_PROFILE")
+            .env_remove("PDD_AUTOPILOT_LOCAL_ONLY")
             .output()
             .expect("pdd");
         (
@@ -522,23 +524,23 @@ mod autopilot_gates_tests {
         assert!(paths.contains(&"WORKFLOW.md"), "violations={v2}");
         assert!(paths.contains(&".github/ci.yml"), "violations={v2}");
 
-        let (drift_repo, drift_home) = setup_repo(
-            "observe",
-            "# Triage\n## Belongs here (`ready` or `needs-beef`)\n",
-            "  - WORKFLOW.md\n",
-        );
-        let (code3, stdout3, _) = run_pdd(
-            drift_repo.path(),
-            drift_home.path(),
-            &["autopilot", "check-policy", "--json"],
-        );
-        assert_eq!(code3, 1);
-        let v3: Value = serde_json::from_str(&stdout3).unwrap();
-        assert!(v3["violations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["code"] == "retired_triage_label"));
+        for (mode, expected_exit, diagnostic_field) in
+            [("observe", 0, "warnings"), ("auto", 1, "violations")]
+        {
+            let (drift_repo, drift_home) = setup_repo(
+                mode,
+                "# Triage\n## Belongs here (`ready` or `needs-beef`)\n",
+                "  - WORKFLOW.md\n",
+            );
+            let (exit, stdout, _) = run_pdd(
+                drift_repo.path(),
+                drift_home.path(),
+                &["autopilot", "check-policy", "--json"],
+            );
+            assert_eq!(exit, expected_exit, "{mode}: {stdout}");
+            let result: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(result[diagnostic_field][0]["code"], "retired_triage_label");
+        }
     }
 
     #[test]
@@ -662,6 +664,31 @@ mod autopilot_gates_tests {
         let auto_sha = git(auto_repo.path(), &["rev-parse", "HEAD"]);
         let auto_receipt = auto_home.path().join("auto-receipt.json");
         write_receipt(&auto_receipt, &auto_sha);
+        let default_args = [
+            "autopilot",
+            "ship-check",
+            "--receipt",
+            auto_receipt.to_str().unwrap(),
+            "--ci-green",
+            "--json",
+        ];
+        let (default_code, default_out, _) =
+            run_pdd(auto_repo.path(), auto_home.path(), &default_args);
+        assert_eq!(default_code, 1);
+        let default_result: Value = serde_json::from_str(&default_out).unwrap();
+        assert_eq!(default_result["mode"], "observe");
+        assert_eq!(default_result["code"], "observe_mode_inbox_only");
+
+        let profile = auto_home.path().join(".config/pdd-autopilot/profile.md");
+        fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        fs::write(&profile, "mode: auto\nmode: observe\n").unwrap();
+        let (invalid_code, invalid_out, _) =
+            run_pdd(auto_repo.path(), auto_home.path(), &default_args);
+        assert_eq!(invalid_code, 1);
+        let invalid_result: Value = serde_json::from_str(&invalid_out).unwrap();
+        assert_eq!(invalid_result["code"], "gate_failed");
+        assert_eq!(invalid_result["violations"][0]["code"], "invalid_profile");
+        fs::write(&profile, "mode: auto\n").unwrap();
 
         let (no_ci_code, no_ci_out, _) = run_pdd(
             auto_repo.path(),
@@ -700,6 +727,21 @@ mod autopilot_gates_tests {
         assert_eq!(okj["ok"], true);
         assert_eq!(okj["decision"], "ship");
         assert_eq!(okj["code"], "ship_approved");
+
+        let local = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .current_dir(auto_repo.path())
+            .env("HOME", auto_home.path())
+            .env("PDD_STATE_DIR", auto_home.path().join("state"))
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env_remove("PDD_AUTOPILOT_PROFILE")
+            .env("PDD_AUTOPILOT_LOCAL_ONLY", "1")
+            .args(default_args)
+            .output()
+            .unwrap();
+        assert_eq!(local.status.code(), Some(1));
+        let local_result: Value = serde_json::from_slice(&local.stdout).unwrap();
+        assert_eq!(local_result["decision"], "inbox_only");
+        assert_eq!(local_result["mode"], "observe");
 
         // P0 regression: --head-sha override mismatching resolved --diff-ref commit must fail closed.
         let stale_auto = auto_home.path().join("stale-auto.json");

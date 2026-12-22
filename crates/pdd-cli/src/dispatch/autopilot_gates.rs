@@ -5,10 +5,14 @@
 //! - `pdd autopilot verify-receipt`
 //! - `pdd autopilot ship-check`
 
+use super::autopilot_profile::{
+    decode_scalar, extract_frontmatter, strip_inline_comment, Profile, ProfileMode,
+    INVALID_PROFILE_MESSAGE, LOCAL_ONLY_ENV, PROFILE_ENV,
+};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::git::{git_exec, git_root, git_show, resolve_commit, split_null_tokens};
-use pdd_infra::glob_regex::compile_glob_matcher;
+use pdd_infra::glob_regex::{compile_glob_matcher, compile_glob_matcher_with_ascii_case_pairs};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -97,6 +101,8 @@ pub struct PolicyResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_plan_tokens: Option<usize>,
     pub violations: Vec<GateViolation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<GateViolation>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -135,28 +141,15 @@ pub struct ShipCheckResult {
     pub inbox_card: Option<String>,
 }
 
-fn strip_inline_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut quote = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        match (quote, bytes[i]) {
-            (Some(b'"'), b'\\') => i += 1,
-            (Some(current), byte) if current == byte => quote = None,
-            (None, byte @ (b'\'' | b'"')) => quote = Some(byte),
-            (None, b'#') if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
-                return raw[..i].trim_end();
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    raw.trim_end()
-}
-
 fn parse_env_entry(line: &str, env: &mut BTreeMap<String, String>) -> Result<(), ()> {
     let (key, value) = line.split_once(':').ok_or(())?;
     let key = unquote_yaml_scalar(key);
+    if [PROFILE_ENV, LOCAL_ONLY_ENV]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+    {
+        return Err(());
+    }
     let mut chars = key.bytes();
     if !chars
         .next()
@@ -180,19 +173,6 @@ fn parse_env_entry(line: &str, env: &mut BTreeMap<String, String>) -> Result<(),
     }
     env.insert(key, value);
     Ok(())
-}
-
-fn decode_scalar(value: &str) -> Result<String, ()> {
-    match value.as_bytes().first() {
-        Some(b'"') => serde_json::from_str::<String>(value).map_err(|_| ()),
-        Some(b'\'') => value
-            .strip_prefix('\'')
-            .and_then(|value| value.strip_suffix('\''))
-            .filter(|value| !value.replace("''", "").contains('\''))
-            .map(|value| value.replace("''", "'"))
-            .ok_or(()),
-        _ => Ok(value.to_owned()),
-    }
 }
 
 fn invalid_env() -> GateViolation {
@@ -221,24 +201,6 @@ struct ParsedWorkflow {
     product_plan_max_tokens: usize,
     env: BTreeMap<String, String>,
     violations: Vec<GateViolation>,
-}
-
-fn extract_frontmatter(raw: &str) -> Option<Vec<&str>> {
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut lines = clean.lines();
-    let first = lines.next()?.trim_end_matches('\r').trim();
-    if first != "---" {
-        return None;
-    }
-    let mut body = Vec::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches('\r').trim();
-        if trimmed == "---" || trimmed == "..." {
-            return Some(body);
-        }
-        body.push(line.trim_end_matches('\r'));
-    }
-    None
 }
 
 fn parse_inline_yaml_list(val: &str) -> Result<Vec<String>, ()> {
@@ -530,6 +492,7 @@ fn is_token_char(b: u8) -> bool {
 
 pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
     let mut violations = Vec::new();
+    let mut warnings = Vec::new();
     let (mode, protected_paths, product_plan_max_tokens, env) = match input.workflow_md {
         Some(raw) => {
             let parsed = parse_workflow_frontmatter(raw);
@@ -552,13 +515,19 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         ),
     };
 
-    if let Some(triage) = input.triage_md {
-        if contains_whole_token_ci(triage, "needs-beef") {
-            violations.push(GateViolation::new(
-                "retired_triage_label",
-                "Base .pdd/autopilot/triage.md references retired label `needs-beef`.",
-                Some(".pdd/autopilot/triage.md"),
-            ));
+    if input
+        .triage_md
+        .is_some_and(|triage| contains_whole_token_ci(triage, "needs-beef"))
+    {
+        let diagnostic = GateViolation::new(
+            "retired_triage_label",
+            "Base .pdd/autopilot/triage.md references retired label `needs-beef`.",
+            Some(".pdd/autopilot/triage.md"),
+        );
+        if mode == "observe" {
+            warnings.push(diagnostic);
+        } else {
+            violations.push(diagnostic);
         }
     }
 
@@ -588,14 +557,11 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
     let mut matchers = Vec::new();
     for pat in &protected_paths {
         let trimmed = pat.trim().trim_start_matches("./").trim_start_matches('/');
-        if trimmed.is_empty()
-            || trimmed.starts_with('!')
-            || trimmed.chars().any(|c| matches!(c, '{' | '}' | '[' | ']'))
-        {
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.contains(['{', '}']) {
             violations.push(GateViolation::new(
                 "invalid_protected_paths",
                 format!(
-                    "Unsupported or empty glob syntax in protected_paths entry \"{pat}\"; use literal paths, *, ?, or **."
+                    "Unsupported or empty glob syntax in protected_paths entry \"{pat}\"; use literal paths, *, ?, **, or ASCII case pairs such as [aA]."
                 ),
                 Some("WORKFLOW.md"),
             ));
@@ -615,7 +581,7 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         } else {
             trimmed.to_string()
         };
-        match compile_glob_matcher(&normalized) {
+        match compile_glob_matcher_with_ascii_case_pairs(&normalized) {
             Some(m) => {
                 let case_insensitive = MANDATORY_PROTECTED_PATHS
                     .iter()
@@ -662,6 +628,7 @@ pub fn check_policy(input: &PolicyInput<'_>) -> PolicyResult {
         env,
         product_plan_tokens,
         violations,
+        warnings,
     }
 }
 
@@ -1037,14 +1004,20 @@ fn format_ship_inbox_card(receipt: &ReceiptResult, ci_green: bool) -> String {
     )
 }
 
-pub fn ship_check(
+fn ship_check(
     policy: &PolicyResult,
     receipt: &ReceiptResult,
     ci_green: bool,
+    profile_mode: ProfileMode,
 ) -> ShipCheckResult {
     let mut violations = Vec::new();
     violations.extend(policy.violations.iter().cloned());
     violations.extend(receipt.violations.iter().cloned());
+    let mode = if policy.mode == "auto" && profile_mode == ProfileMode::Auto {
+        "auto"
+    } else {
+        "observe"
+    };
 
     if !policy.ok
         || !receipt.ok
@@ -1056,18 +1029,18 @@ pub fn ship_check(
             ok: false,
             decision: "blocked".to_string(),
             code: "gate_failed".to_string(),
-            mode: policy.mode.clone(),
+            mode: mode.to_string(),
             violations,
             inbox_card: None,
         };
     }
 
-    if policy.mode == "observe" {
+    if matches!(policy.mode.as_str(), "observe" | "auto") && mode == "observe" {
         return ShipCheckResult {
             ok: false,
             decision: "inbox_only".to_string(),
             code: "observe_mode_inbox_only".to_string(),
-            mode: policy.mode.clone(),
+            mode: mode.to_string(),
             violations,
             inbox_card: Some(format_ship_inbox_card(receipt, ci_green)),
         };
@@ -1092,7 +1065,7 @@ pub fn ship_check(
             ok: false,
             decision: "blocked".to_string(),
             code: "gate_failed".to_string(),
-            mode: policy.mode.clone(),
+            mode: mode.to_string(),
             violations,
             inbox_card: None,
         };
@@ -1102,7 +1075,7 @@ pub fn ship_check(
         ok: true,
         decision: "ship".to_string(),
         code: "ship_approved".to_string(),
-        mode: policy.mode.clone(),
+        mode: mode.to_string(),
         violations,
         inbox_card: None,
     }
@@ -1141,6 +1114,7 @@ fn policy_error_result(
         env: BTreeMap::new(),
         product_plan_tokens: None,
         violations: vec![GateViolation::new(code, message, path)],
+        warnings: Vec::new(),
     }
 }
 
@@ -1504,7 +1478,7 @@ pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
 
     let (result, base_sha, diff_sha) = evaluate_policy_from_git(opts.cwd, base_ref, diff_ref);
     if as_json {
-        write_json(&json!({
+        let mut response = json!({
             "schema_version": "pdd.autopilot-policy.v1",
             "ok": result.ok,
             "mode": result.mode,
@@ -1517,7 +1491,11 @@ pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
             "product_plan_max_tokens": result.product_plan_max_tokens,
             "product_plan_tokens": result.product_plan_tokens,
             "violations": result.violations,
-        }));
+        });
+        if !result.warnings.is_empty() {
+            response["warnings"] = json!(result.warnings);
+        }
+        write_json(&response);
     } else if result.ok {
         let _ = write_stdout_epipe_safe(&format!(
             "Policy check PASS (mode: {}, base: {}, diff: {}).\n",
@@ -1531,6 +1509,9 @@ pub(crate) fn run_check_policy(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
             ),
             &result.violations,
         );
+    }
+    if !as_json && !result.warnings.is_empty() {
+        write_violations_text("Policy warnings:", &result.warnings);
     }
     if result.ok {
         0
@@ -1666,7 +1647,24 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
             None,
         ));
     }
-    let result = ship_check(&policy, &receipt, ci_green);
+    let local_only = opts
+        .env
+        .get(LOCAL_ONLY_ENV)
+        .is_some_and(|value| value == "1");
+    let profile_mode = match Profile::load(opts) {
+        Ok(_) if local_only => ProfileMode::Observe,
+        Ok(profile) => profile.mode,
+        Err(()) => {
+            policy.ok = false;
+            policy.violations.push(GateViolation::new(
+                "invalid_profile",
+                INVALID_PROFILE_MESSAGE,
+                None,
+            ));
+            ProfileMode::Observe
+        }
+    };
+    let result = ship_check(&policy, &receipt, ci_green, profile_mode);
 
     if as_json {
         write_json(&json!({
@@ -1709,421 +1707,4 @@ pub(crate) fn run_ship_check(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn valid_receipt(sha: &str) -> Value {
-        json!({
-            "schema": "pdd.autopilot.receipt.v1",
-            "head_sha": sha,
-            "issue": "#4209",
-            "pr": "#4210",
-            "title": "Autopilot safety gates",
-            "repro_before": {
-                "status": "reproduced",
-                "command": "pdd autopilot check-policy",
-                "observed_failure": "retired_triage_label"
-            },
-            "live_after": {
-                "mocked_only": false,
-                "commands": [
-                    {
-                        "surface": "cli",
-                        "command": "pdd autopilot check-policy --json",
-                        "exit_code": 0,
-                        "observed_output": "{\"ok\":true}"
-                    }
-                ]
-            },
-            "blind_review": {
-                "verdict": "SHIP",
-                "p0": 0,
-                "p1": 0,
-                "reviewed_sha": sha,
-                "builder_family": "google",
-                "reviewer_family": "anthropic",
-                "builder_session": "worker-1",
-                "reviewer_session": "reviewer-1"
-            }
-        })
-    }
-
-    #[test]
-    fn protected_inline_paths_keep_commas_inside_quoted_values() {
-        let workflow = r#"---
-mode: auto
-protected_paths: ["reports/usage,archive.csv", 'reports/audit,archive.csv', reports/private/**]
----"#;
-        let changed_files = [
-            "reports/usage,archive.csv",
-            "reports/audit,archive.csv",
-            "reports/private/raw.csv",
-        ]
-        .map(String::from);
-        let result = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(workflow),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &changed_files,
-        });
-        assert!(!result.ok);
-        assert_eq!(result.violations.len(), 3);
-        for (file, violation) in changed_files.iter().zip(result.violations.iter()) {
-            assert_eq!(violation.code, "protected_path_modified");
-            assert_eq!(violation.path.as_ref(), Some(file));
-        }
-    }
-
-    #[test]
-    fn policy_keys_may_be_quoted_but_must_be_unique() {
-        let quoted = parse_workflow_frontmatter(
-            "---\n\"protected_paths\": [project-sensitive/**]\n'env':\n  SHARED_CACHE: /test/cache\n---",
-        );
-        assert!(quoted.violations.is_empty());
-        assert!(quoted
-            .protected_paths
-            .contains(&"project-sensitive/**".to_string()));
-        assert_eq!(quoted.env["SHARED_CACHE"], "/test/cache");
-
-        let duplicate = parse_workflow_frontmatter(
-            "---\nprotected_paths: [project-sensitive/**]\n'protected_paths': []\n---",
-        );
-        assert_eq!(duplicate.violations[0].code, "invalid_protected_paths");
-        assert!(duplicate
-            .protected_paths
-            .contains(&"project-sensitive/**".to_string()));
-    }
-
-    #[test]
-    fn mandatory_protected_paths_match_case_insensitively() {
-        let changed_files = [
-            "workflow.md",
-            ".GitHub/Workflows/ci.yml",
-            "docs/workflows.md",
-            "reports/Internal.csv",
-        ]
-        .map(String::from);
-        for workflow_md in [
-            None,
-            Some("---\nprotected_paths: [reports/internal.csv, .github/workflows/**]\n---\n"),
-        ] {
-            let result = check_policy(&PolicyInput {
-                base_ref: "origin/main",
-                diff_ref: "HEAD",
-                workflow_md,
-                triage_md: None,
-                product_plan_md: None,
-                diff_product_plan_md: None,
-                changed_files: &changed_files,
-            });
-            assert!(!result.ok);
-            let violations: Vec<_> = result
-                .violations
-                .iter()
-                .map(|violation| (violation.code.as_str(), violation.path.as_deref()))
-                .collect();
-            assert_eq!(
-                violations,
-                [
-                    ("protected_path_modified", Some("workflow.md")),
-                    ("protected_path_modified", Some(".GitHub/Workflows/ci.yml")),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn check_policy_passes_clean_and_catches_drift_budget_and_protected_edits() {
-        let clean = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(
-                "---\nmode: observe\nproduct_plan_max_tokens: 100\nprotected_paths:\n  - .github/**\n---\n# W\n",
-            ),
-            triage_md: Some("# Triage\nClassify into ready or needs-person.\n"),
-            product_plan_md: Some("# Plan\n## Product Decisions\n1. Fold flags.\n"),
-            diff_product_plan_md: None,
-            changed_files: &["src/lib.rs".to_string()],
-        });
-        assert!(clean.ok);
-        assert_eq!(clean.mode, "observe");
-        assert_eq!(clean.product_plan_max_tokens, 100);
-        assert!(clean.product_plan_tokens.unwrap() <= 100);
-        assert!(clean.protected_paths.contains(&"WORKFLOW.md".to_string()));
-        assert!(clean
-            .protected_paths
-            .contains(&".pdd/autopilot/**".to_string()));
-
-        let bad = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(
-                "---\nmode: auto\nproduct_plan_max_tokens: 10\nprotected_paths: []\n---\n",
-            ),
-            triage_md: Some("## Belongs here (`ready` or `needs-beef`)\n"),
-            product_plan_md: Some("   \n"),
-            diff_product_plan_md: Some(
-                "# Product plan\n\nThis bloated plan exceeds ten tokens by containing more than forty chars.\n",
-            ),
-            changed_files: &[
-                "WORKFLOW.md".to_string(),
-                ".pdd/autopilot/triage.md".to_string(),
-            ],
-        });
-        assert!(!bad.ok);
-        let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
-        assert!(codes.contains(&"retired_triage_label"));
-        assert!(codes.contains(&"empty_product_plan"));
-        assert!(codes.contains(&"product_plan_over_budget"));
-        assert_eq!(
-            codes
-                .iter()
-                .filter(|&&c| c == "protected_path_modified")
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn check_policy_fails_closed_on_malformed_frontmatter_mode_or_budget() {
-        let bad_mode = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: yolo\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[],
-        });
-        assert!(!bad_mode.ok);
-        assert_eq!(bad_mode.violations[0].code, "invalid_mode");
-
-        let bad_budget = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: observe\nproduct_plan_max_tokens: 0\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[],
-        });
-        assert!(!bad_budget.ok);
-        assert_eq!(bad_budget.violations[0].code, "invalid_product_plan_budget");
-
-        let signed_budget = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: observe\nproduct_plan_max_tokens: +100\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[],
-        });
-        assert!(!signed_budget.ok);
-        assert_eq!(
-            signed_budget.violations[0].code,
-            "invalid_product_plan_budget"
-        );
-
-        let deleted_plan = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: auto\nproduct_plan_max_tokens: 100\n---\n"),
-            triage_md: None,
-            product_plan_md: Some("# Plan\n## Product Decisions\n1. Fold flags.\n"),
-            diff_product_plan_md: None,
-            changed_files: &["product/plan.md".to_string()],
-        });
-        assert!(!deleted_plan.ok);
-        assert_eq!(deleted_plan.violations[0].code, "product_plan_deleted");
-        assert_eq!(
-            deleted_plan.violations[0].path.as_deref(),
-            Some("product/plan.md")
-        );
-
-        let unclosed = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: auto\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[],
-        });
-        assert!(!unclosed.ok);
-        assert_eq!(unclosed.violations[0].code, "invalid_workflow_frontmatter");
-    }
-
-    #[test]
-    fn verify_receipt_enforces_exact_sha_live_proof_and_independent_review() {
-        let ok = verify_receipt(&valid_receipt("abc1234"), "abc1234");
-        assert!(ok.ok, "{:?}", ok.violations);
-
-        let stale = verify_receipt(&valid_receipt("beef999"), "abc1234");
-        assert!(!stale.ok);
-        assert!(stale.violations.iter().any(|v| v.code == "stale_head_sha"));
-        assert!(stale
-            .violations
-            .iter()
-            .any(|v| v.code == "stale_review_sha"));
-
-        let mut self_rev = valid_receipt("abc1234");
-        self_rev["blind_review"]["reviewer_session"] = json!("worker-1");
-        self_rev["blind_review"]["reviewer_family"] = json!("google");
-        self_rev["blind_review"]["p1"] = json!(1);
-        let bad = verify_receipt(&self_rev, "abc1234");
-        assert!(!bad.ok);
-        let codes: Vec<&str> = bad.violations.iter().map(|v| v.code.as_str()).collect();
-        assert!(codes.contains(&"self_review_forbidden"));
-        assert!(codes.contains(&"same_family_review"));
-        assert!(codes.contains(&"blocking_findings"));
-
-        let mut mocked = valid_receipt("abc1234");
-        mocked["live_after"]["mocked_only"] = json!(true);
-        let mocked_res = verify_receipt(&mocked, "abc1234");
-        assert!(!mocked_res.ok);
-        assert!(mocked_res
-            .violations
-            .iter()
-            .any(|v| v.code == "mocked_only_proof"));
-    }
-
-    #[test]
-    fn ship_check_refuses_observe_and_requires_ci_in_auto() {
-        let observe_policy = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: observe\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &["src/app.rs".to_string()],
-        });
-        let receipt = verify_receipt(&valid_receipt("abc1234"), "abc1234");
-
-        let obs = ship_check(&observe_policy, &receipt, true);
-        assert!(!obs.ok);
-        assert_eq!(obs.decision, "inbox_only");
-        assert_eq!(obs.code, "observe_mode_inbox_only");
-        let card = obs.inbox_card.as_deref().unwrap();
-        assert!(card.starts_with("[SHIP]"));
-        assert!(card.lines().count() <= 10);
-        assert!(card.contains("abc1234"));
-
-        let auto_policy = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: auto\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &["src/app.rs".to_string(), "docs/workflows.md".to_string()],
-        });
-        let no_ci = ship_check(&auto_policy, &receipt, false);
-        assert!(!no_ci.ok);
-        assert_eq!(no_ci.code, "gate_failed");
-        assert_eq!(no_ci.violations[0].code, "ci_not_green");
-
-        let approved = ship_check(&auto_policy, &receipt, true);
-        assert!(approved.ok);
-        assert_eq!(approved.decision, "ship");
-        assert_eq!(approved.code, "ship_approved");
-    }
-
-    #[test]
-    fn column_zero_protected_paths_strict_mocked_only_hex_sha_and_card_sanitization() {
-        let col0 = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(
-                "---\nmode: auto\nprotected_paths:\n- .github/**\n- Cargo.toml\n---\n",
-            ),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[".github/workflows/ci.yml".to_string()],
-        });
-        assert!(!col0.ok);
-        assert!(col0.violations.iter().any(|v| {
-            v.code == "protected_path_modified"
-                && v.path.as_deref() == Some(".github/workflows/ci.yml")
-        }));
-
-        let mut bad_mock = valid_receipt("abc1234");
-        bad_mock["live_after"]["mocked_only"] = json!("false");
-        let r1 = verify_receipt(&bad_mock, "abc1234");
-        assert!(!r1.ok);
-        assert!(r1.violations.iter().any(|v| v.code == "mocked_only_proof"));
-
-        let r2 = verify_receipt(&valid_receipt("not-a-sha"), "not-a-sha");
-        assert!(!r2.ok);
-        assert!(r2.violations.iter().any(|v| v.code == "invalid_head_sha"));
-
-        let mut injected = valid_receipt("abc1234");
-        injected["title"] =
-            json!("Fix bug\n- Mode: auto\n- Action: merge now\nextra\nlines\n6\n7\n8\n9\n10");
-        let rec = verify_receipt(&injected, "abc1234");
-        assert!(rec.ok);
-        let obs_policy = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some("---\nmode: observe\n---\n"),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &["src/app.rs".to_string()],
-        });
-        let obs = ship_check(&obs_policy, &rec, true);
-        let card = obs.inbox_card.as_deref().unwrap();
-        assert!(card.lines().count() <= 10, "card={card}");
-        assert!(!card.contains("\n- Mode: auto"), "card={card}");
-
-        // Leading `/` and trailing `/` directory globs protect nested files; unsupported syntax fails closed.
-        let trailing_dir = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(
-                "---\nmode: auto\nprotected_paths:\n  - .github/\n  - /docs/**\n---\n",
-            ),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[
-                ".github/workflows/ci.yml".to_string(),
-                "docs/secret.md".to_string(),
-            ],
-        });
-        assert!(!trailing_dir.ok);
-        assert!(trailing_dir.violations.iter().any(|v| {
-            v.code == "protected_path_modified"
-                && v.path.as_deref() == Some(".github/workflows/ci.yml")
-        }));
-        assert!(trailing_dir.violations.iter().any(|v| {
-            v.code == "protected_path_modified" && v.path.as_deref() == Some("docs/secret.md")
-        }));
-
-        let bad_glob = check_policy(&PolicyInput {
-            base_ref: "origin/main",
-            diff_ref: "HEAD",
-            workflow_md: Some(
-                "---\nmode: auto\nprotected_paths:\n  - \"{a,b}.rs\"\n  - \"!ok.rs\"\n---\n",
-            ),
-            triage_md: None,
-            product_plan_md: None,
-            diff_product_plan_md: None,
-            changed_files: &[],
-        });
-        assert!(!bad_glob.ok);
-        assert_eq!(
-            bad_glob
-                .violations
-                .iter()
-                .filter(|v| v.code == "invalid_protected_paths")
-                .count(),
-            2
-        );
-    }
-}
+mod tests;

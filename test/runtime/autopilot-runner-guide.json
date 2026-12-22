@@ -1,13 +1,108 @@
 {
   "entry_path": "prompts/cli/pdd-cli.prompt.md",
-  "initial_world": {"herdrChecks": 0},
+  "initial_world": {
+    "herdrChecks": 0,
+    "profileReads": 0
+  },
   "simulation": {
     "agents.detectHerdr": {
       "action": "fixture.lookup",
       "world_pointer": "/herdrChecks",
       "cases": [
-        {"args": {}, "call_index": 1, "result": true},
-        {"args": {}, "call_index": 2, "result": false}
+        {
+          "args": {},
+          "call_index": 1,
+          "result": {
+            "installed": true,
+            "attached": true
+          }
+        },
+        {
+          "args": {},
+          "call_index": 2,
+          "result": {
+            "installed": false,
+            "attached": false
+          }
+        },
+        {
+          "args": {},
+          "call_index": 3,
+          "result": {
+            "installed": true,
+            "attached": false
+          }
+        },
+        {
+          "args": {},
+          "call_index": 4,
+          "result": {
+            "installed": true,
+            "attached": true
+          }
+        }
+      ]
+    },
+    "agents.autopilotProfile": {
+      "action": "fixture.lookup",
+      "world_pointer": "/profileReads",
+      "cases": [
+        {
+          "args": {},
+          "call_index": 1,
+          "result": {
+            "ok": true,
+            "mode": "observe",
+            "reviewer_cli": "none",
+            "state_root": "/var/local/default/pdd-autopilot",
+            "runner": "auto"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 2,
+          "result": {
+            "ok": true,
+            "mode": "observe",
+            "reviewer_cli": "none",
+            "state_root": "/var/local/default/pdd-autopilot",
+            "runner": "auto"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 3,
+          "result": {
+            "ok": true,
+            "mode": "observe",
+            "reviewer_cli": "none",
+            "state_root": "/var/local/default/pdd-autopilot",
+            "runner": "auto"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 4,
+          "result": {
+            "ok": true,
+            "mode": "observe",
+            "reviewer_cli": "claude",
+            "state_root": "/var/local/autopilot-runs",
+            "runner": "exec"
+          }
+        },
+        {
+          "args": {},
+          "call_index": 5,
+          "result": {
+            "ok": false,
+            "mode": "observe",
+            "reviewer_cli": "none",
+            "state_root": "",
+            "runner": "auto",
+            "error": "invalid_profile"
+          }
+        }
       ]
     }
   },
@@ -15,12 +110,18 @@
     {
       "id": "herdr-installed",
       "op": "runPdd",
-      "input": {"argv": ["autopilot", "--json"]},
+      "input": {
+        "argv": [
+          "autopilot",
+          "--json"
+        ]
+      },
       "checks": {
         "herdr-selected": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stderr", "=", ""],
           ["result", "/stdout#json:/herdr_detected", "=", true],
+          ["result", "/stdout#json:/herdr_session_active", "=", true],
           ["result", "/stdout#json:/active_runner", "=", "herdr"]
         ]
       }
@@ -28,13 +129,74 @@
     {
       "id": "herdr-unavailable",
       "op": "runPdd",
-      "input": {"argv": ["autopilot", "--json"]},
+      "input": {
+        "argv": [
+          "autopilot",
+          "--json"
+        ]
+      },
       "checks": {
         "subagents-selected": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stderr", "=", ""],
           ["result", "/stdout#json:/herdr_detected", "=", false],
           ["result", "/stdout#json:/active_runner", "=", "subagents"]
+        ]
+      }
+    },
+    {
+      "id": "headless",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "autopilot",
+          "--json"
+        ]
+      },
+      "checks": {
+        "headless-fallback": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/herdr_detected", "=", true],
+          ["result", "/stdout#json:/herdr_session_active", "=", false],
+          ["result", "/stdout#json:/active_runner", "=", "subagents"]
+        ]
+      }
+    },
+    {
+      "id": "operator-profile",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "autopilot",
+          "--json"
+        ]
+      },
+      "checks": {
+        "explicit-profile": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/profile_mode", "=", "observe"],
+          ["result", "/stdout#json:/reviewer_cli", "=", "claude"],
+          ["result", "/stdout#json:/state_root", "=", "/var/local/autopilot-runs"],
+          ["result", "/stdout#json:/active_runner", "=", "exec"]
+        ]
+      }
+    },
+    {
+      "id": "invalid-profile",
+      "op": "runPdd",
+      "input": {
+        "argv": [
+          "autopilot",
+          "--json"
+        ]
+      },
+      "checks": {
+        "invalid-profile": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stdout#json:/code", "=", "invalid_profile"],
+          ["calls", "agents.detectHerdr", "=", 0]
         ]
       }
     }
