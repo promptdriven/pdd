@@ -3,13 +3,15 @@
 //! `pdd accounts policy <LABEL>` — inspect or update extra-credits and
 //! reset-credits policy for a PDD Cloud account.
 
+mod all;
+
 use super::format::{extract_reset_credits_mode, format_credit_amount, sanitize_status_text};
-use super::policy_all::run_policy_all;
 use super::share::resolve_account;
 use crate::cloud::client::update_cloud_account_policy;
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
+use all::run_policy_all;
 use chrono::{NaiveDate, NaiveDateTime};
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Map, Value};

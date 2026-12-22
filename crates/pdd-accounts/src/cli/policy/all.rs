@@ -3,7 +3,7 @@
 //! `pdd accounts policy --all --reset-credits MODE` — one saved-reset choice for every
 //! Codex account that the person owns. It only saves the choice.
 
-use super::share::{fetch_accounts_list, is_owned_account};
+use crate::cli::share::{fetch_accounts_list, is_owned_account};
 use crate::cloud::client::update_cloud_account_policy;
 use crate::core::types::{sanitize_inline_text, CloudAccountsError};
 use pdd_infra::redact::{redact_json_value, redact_secrets};

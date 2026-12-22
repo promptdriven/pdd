@@ -10,7 +10,6 @@ pub mod format;
 pub mod import_auth;
 mod listing;
 pub mod policy;
-mod policy_all;
 pub mod pty_rotate;
 pub mod reset;
 pub mod reset_advisory;
