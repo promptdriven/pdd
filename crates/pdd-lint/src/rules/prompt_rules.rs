@@ -10,11 +10,37 @@ use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
-use pdd_infra::path::decode_uri_component_lossy;
+use pdd_infra::path::{decode_uri_component_lossy, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(crate) fn relative_posix_path(from_file: &str, to_file: &str) -> String {
+    let from_dir = posix_dirname(from_file);
+    let from_parts: Vec<&str> = if from_dir == "." || from_dir.is_empty() {
+        Vec::new()
+    } else {
+        from_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let to_parts: Vec<&str> = to_file.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = vec![".."; from_parts.len() - common];
+    for part in &to_parts[common..] {
+        out.push(part);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
 
 fn is_markdown_doc_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();

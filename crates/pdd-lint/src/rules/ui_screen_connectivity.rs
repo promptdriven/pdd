@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/ui-screen-connectivity.prompt.md
 
-use crate::autofix::relative_posix_path;
+use crate::rules::prompt_rules::relative_posix_path;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::{parse_prompt_frontmatter, ui_svg_appearance_line};
 use pdd_core::graph::facts::is_fixture_dir;

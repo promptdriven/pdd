@@ -589,3 +589,5 @@ fn boundary_unlinked_prompts_works_without_map_md_and_ignores_native_only_caller
         "expected boundary-unlinked-prompts even without product/map.md: {doc}"
     );
 }
+
+mod ui_fresh_open_lint;
