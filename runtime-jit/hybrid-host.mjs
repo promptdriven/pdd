@@ -7,8 +7,9 @@
 // - createCodeExecutor: runs a declared code dependency in an offline child Node process, after its
 //   pinned files, build inputs and resources match. Declared adapter modules (such as `src/db.js`)
 //   are swapped for a stub that sends each call to a resource the host owns.
-// - createHybridDispatcher: routes each nested call to local JIT or pinned code and records the route.
-// The Runtime Client still chooses eligible routes and owns the validation decision.
+// The executor is the JavaScript and TypeScript worker for local code. Routing stays in the Runtime
+// Client dispatcher (pdd.door.v2): it chooses each route and owns the validation decision. The local
+// dispatcher used by the tests lives in test/helpers/hybrid-dispatcher.mjs.
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -131,8 +132,21 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   if (!batch) {
     return { schema: HYBRID_SCHEMA, ok: false, plan_id: plan.plan_id, operations: [], routes: {}, resources: [], diagnostics: [diag('unknown-batch', `${batchId} is not a batch of this plan.`)] };
   }
+  // A blocked batch has nothing callable: the planner already said it cannot be generated as is.
+  if (isBlocked(plan, batch)) {
+    const reasons = [...new Set((plan.diagnostics ?? []).filter(item => item.severity === 'error' && batch.modules.includes(item.module))
+      .map(item => item.code))].sort(byString);
+    return {
+      schema: HYBRID_SCHEMA, ok: false, plan_id: plan.plan_id, batch: batch.id, root_candidates: [], operations: [], routes: {}, links: {},
+      resources: [], build_inputs: plan.build_inputs ?? [],
+      diagnostics: [diag('batch-blocked', `${batch.id} is blocked in the plan${reasons.length ? ` (${reasons.join(', ')})` : ''}, so none of its operations can run.`, { reasons })],
+    };
+  }
   const modules = new Map((plan.modules ?? []).map(module => [module.id, module]));
   const promptPath = id => modules.get(id)?.owner_prompt ?? targetPrompt(id);
+  // Where each import goes, as the planner resolved it, so the executor never resolves it a second way.
+  const links = {};
+  for (const edge of plan.edges ?? []) (links[edge.path] ??= {})[edge.specifier] = edge.to;
 
   // Resources: public metadata, adapters by file, and per-resource problems.
   const publicByName = {};
@@ -154,9 +168,11 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
     }
   }
 
-  // Code routes: one per (module, name) the batch calls as code.
+  // Code routes: one per (module, name) the batch calls as code, including prerequisite modules
+  // whose own batch is not published yet.
+  const refs = [...(batch.contract_refs ?? []), ...prerequisiteRefs(plan, batch, modules)];
   const routes = {};
-  for (const ref of batch.contract_refs ?? []) {
+  for (const ref of refs) {
     if (ref.route !== 'code') continue;
     const module = modules.get(ref.module);
     const pins = ref.pins?.length ? ref.pins : module?.files ?? [];
@@ -164,6 +180,10 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
     const used = [...new Set(Object.values(adapters))].sort();
     const blocked = [];
     for (const name of used) if (resourceProblems.has(name)) blocked.push(resourceProblems.get(name));
+    if (ref.pending) {
+      blocked.push('prerequisite-pending');
+      diagnostics.push(diag('prerequisite-pending', `${ref.module} is in ${ref.prerequisite}, which is not published and cannot run as pinned code. Its consumers wait for it.`, { module: ref.module, batch: ref.prerequisite }));
+    }
     // Outside effects need a declared adapter. Pinned code never reaches them on its own.
     if ((ref.effects ?? []).length && !used.length) {
       blocked.push('undeclared-effect');
@@ -183,6 +203,7 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
         route: 'code', module: ref.module, operation: name, file: module?.files?.[0]?.path ?? ref.module,
         params: paramNames(exported?.signature), domain_errors: [...(module?.domain_errors ?? [])].sort(),
         contract_digest: ref.contract_digest, pins, adapters, resources: used, evidence_key,
+        ...(ref.prerequisite ? { prerequisite: ref.prerequisite } : {}),
         ...(undefined_result ? { undefined_result } : {}),
         ...(blocked.length ? { blocked: [...new Set(blocked)].sort() } : {}),
       };
@@ -211,7 +232,7 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
           const peer = modules.get(edge.to);
           dependencies[`${promptPath(edge.to)}#${name}`] = { route: 'prompt', module: edge.to, operation: name, candidate: true, contract_digest: peer?.contract_digest };
         } else {
-          const ref = (batch.contract_refs ?? []).find(item => item.module === edge.to);
+          const ref = refs.find(item => item.module === edge.to);
           if (!ref) continue;
           if (ref.route === 'prompt') {
             dependencies[`${promptPath(edge.to)}#${name}`] = { route: 'prompt', module: edge.to, operation: name, contract_digest: ref.contract_digest };
@@ -248,15 +269,78 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   }
   return {
     schema: HYBRID_SCHEMA, ok: !diagnostics.length, plan_id: plan.plan_id, batch: batch.id, root_candidates: operations.map(op => `${op.path}#${op.operation}`),
-    operations, routes, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
+    operations, routes, links, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
   };
 }
 
-/** Plain parameter names of a signature, or null when one is destructured, defaulted or rest. */
+function isBlocked(plan, batch) {
+  const listed = new Set(plan.blocked ?? []);
+  return batch.blocked === true || listed.has(batch.id) || batch.modules.some(id => listed.has(id));
+}
+
+// A module this batch imports from one of its prerequisite batches is still the original code until
+// that batch is published, so it is called as pinned code: its batch's files plus the code those
+// files call. When that cannot be pinned (a blocked batch, a prompt route, a missing batch), the ref
+// is pending and its consumers wait.
+function prerequisiteRefs(plan, batch, modules) {
+  const batches = new Map((plan.batches ?? []).map(item => [item.id, item]));
+  const owner = new Map();
+  for (const item of plan.batches ?? []) for (const id of item.modules) owner.set(id, item.id);
+  const closure = [];
+  const seen = new Set();
+  const visit = id => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    closure.push(id);
+    for (const next of batches.get(id)?.prerequisites ?? []) visit(next);
+  };
+  for (const id of batch.prerequisites ?? []) visit(id);
+  if (!closure.length) return [];
+  let pending = null;
+  const pins = new Map();
+  for (const id of closure) {
+    const item = batches.get(id);
+    if (!item || isBlocked(plan, item) || (item.contract_refs ?? []).some(ref => ref.route !== 'code')) { pending ??= id; continue; }
+    for (const module of item.modules) for (const file of modules.get(module)?.files ?? []) pins.set(file.path, file);
+    for (const ref of item.contract_refs ?? []) for (const pin of ref.pins ?? modules.get(ref.module)?.files ?? []) pins.set(pin.path, pin);
+  }
+  const pinned = [...pins.values()].sort((a, b) => byString(a.path, b.path));
+  const direct = new Set(batch.contract_refs?.map(ref => ref.module) ?? []);
+  const names = new Map();
+  for (const edge of plan.edges ?? []) {
+    if (!edge.required || !batch.modules.includes(edge.from) || batch.modules.includes(edge.to) || direct.has(edge.to)) continue;
+    if (!seen.has(owner.get(edge.to))) continue;
+    if (!names.has(edge.to)) names.set(edge.to, new Set());
+    for (const name of edge.names ?? []) names.get(edge.to).add(name);
+  }
+  return [...names].sort(([a], [b]) => byString(a, b)).map(([id, set]) => ({
+    module: id, route: 'code', names: [...set].sort(byString), contract_digest: modules.get(id)?.contract_digest,
+    pins: pinned, prerequisite: owner.get(id), ...(pending ? { pending: true } : {}),
+  }));
+}
+
+/** Input names of a signature's top-level parameters, ignoring types and defaults. Destructured ones are named by
+ * position (arg0, arg1). Null for a rest parameter, duplicate names or unbalanced brackets. */
 export function paramNames(signature) {
   if (typeof signature !== 'string') return null;
-  const names = signature.split(',').map(item => item.trim()).filter(Boolean);
-  return names.every(name => /^[A-Za-z_$][\w$]*$/.test(name)) ? names : null;
+  const parts = []; let depth = 0, start = 0, quote = '';
+  for (let i = 0; i < signature.length; i++) {
+    const c = signature[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"' || c === '`') quote = c;
+    else if ('([{<'.includes(c)) depth++;
+    else if (c === '>' && signature[i - 1] === '=') continue;           // the arrow in a function type
+    else if (')]}>'.includes(c)) depth--;
+    else if (c === ',' && depth === 0) { parts.push(signature.slice(start, i)); start = i + 1; }
+  }
+  if (depth !== 0 || quote) return null;
+  parts.push(signature.slice(start));
+  const names = parts.map(p => p.trim()).filter(Boolean).map((p, i) => {
+    if (p.startsWith('...')) return null;                                // rest parameters need an explicit rule
+    if (/^[{[]/.test(p)) return `arg${i}`;
+    return /^([A-Za-z_$][\w$]*)\s*\??\s*(?=[:=]|$)/.exec(p)?.[1] ?? null;
+  });
+  return names.every(Boolean) && new Set(names).size === names.length ? names : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -304,11 +388,13 @@ process.on('message', async message => {
     else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
     return;
   }
-  const { url, name, args, adapters, pins, root, domain, undefinedResult } = message.start;
+  const { url, name, args, adapters, pins, links, root, domain, undefinedResult } = message.start;
   Object.defineProperty(globalThis, '__pddEffect', { value: effect });
   registerHooks({
     resolve(specifier, context, next) {
-      const found = next(specifier, context);
+      // The plan already resolved this import, including names without an extension and mapped aliases.
+      const linked = links[context.parentURL]?.[specifier];
+      const found = linked ? { url: linked, shortCircuit: true } : next(specifier, context);
       if (Object.hasOwn(adapters, found.url)) return { url: 'pdd-adapter:' + encodeURIComponent(found.url), shortCircuit: true };
       return found;
     },
@@ -374,6 +460,8 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
   const rootDir = realpathSync(resolve(root));
   const rootUrl = pathToFileURL(rootDir + '/').href;
   const isolation = isolationLevel();
+  const links = Object.fromEntries(Object.entries(hybrid.links ?? {}).map(([file, names]) => [pathToFileURL(join(rootDir, file)).href,
+    Object.fromEntries(Object.entries(names).map(([name, to]) => [name, pathToFileURL(join(rootDir, to)).href]))]));
 
   function check(route) {
     if (!isolation) return fault('refused', 'isolation-unavailable', 'This Node cannot run code with the permission model, so the code route is off.');
@@ -421,7 +509,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const run = await runChild({
           start: {
             url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args: route.params.map(name => input[name]),
-            adapters, pins, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
+            adapters, pins, links, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
           },
         }, { route, open, receipts, call_id, signal });
         return finish(run);
@@ -516,92 +604,6 @@ function adapterExports(root, file) {
   const text = readBytes(root, file)?.toString('utf8') ?? '';
   const names = [...text.matchAll(/export\s+(?:async\s+)?(?:function\s*\*?\s*|const\s+|let\s+)([A-Za-z_$][\w$]*)/g)].map(match => match[1]);
   return [...new Set(names)].sort();
-}
-
-// ---------------------------------------------------------------------------
-// createHybridDispatcher
-// ---------------------------------------------------------------------------
-
-/**
- * Routes calls in one scenario. The root must be a migrated candidate and runs as a prompt only: an
- * unavailable candidate never falls back to the original code. Nested calls must be declared by
- * their caller. `prompts.run({ path, operation, input, capabilities, signal })` runs a local JIT
- * artifact; the dispatcher gives it `invokePrompt` and `invokeEffect` for its own calls.
- */
-export function createHybridDispatcher({ hybrid, scenario, prompts, limits: given = {} }) {
-  const limits = { ...DEFAULT_LIMITS, ...given };
-  const candidates = new Map(hybrid.operations.map(op => [`${op.path}#${op.operation}`, op]));
-  const log = [];
-  let next = 0;
-
-  async function runPrompt(key, path, operation, input, depth, parent, signal, candidate) {
-    const call_id = 'call-' + (++next);
-    const entry = { call_id, parent, depth, path, operation, route: 'local-jit', ...(candidate ? { candidate: true } : {}) };
-    log.push(entry);
-    const op = candidates.get(key);
-    if (op?.blocked) return done(entry, fault('refused', op.blocked[0], `${key} is blocked: ${op.blocked.join(', ')}.`));
-    if (!prompts?.has(path, operation)) {
-      return done(entry, fault(candidate ? 'refused' : 'unavailable', candidate ? 'candidate-unavailable' : 'prompt-unavailable',
-        `${key} has no local artifact. ${candidate ? 'A migrated candidate never falls back to its original code.' : ''}`.trim()));
-    }
-    const declared = op?.dependencies ?? {};
-    entry.grants = Object.values(op?.declared_resources ?? {}).map(item => ({ resource: item.resource, grants: item.grants }));
-    const capabilities = {
-      invokePrompt: (childPath, childOperation, args) => invoke(childPath, childOperation, args, { declared, depth: depth + 1, parent: call_id, signal }),
-      invokeEffect: async () => fault('refused', 'undeclared-effect', 'Prompt operations reach resources only through declared code routes here.'),
-    };
-    const outcome = await prompts.run({ path, operation, input, capabilities, signal });
-    return done(entry, outcome);
-  }
-
-  function done(entry, outcome) {
-    entry.status = outcome.status;
-    if (outcome.error?.code) entry.code = outcome.error.code;
-    return outcome;
-  }
-
-  async function invoke(path, operation, input, { declared, depth, parent, signal }) {
-    const key = `${path}#${operation}`;
-    if (depth > limits.maxDepth) return logged(path, operation, depth, parent, fault('refused', 'depth-limit', 'The call is nested too deeply.'));
-    const dep = declared[key];
-    if (!dep) return logged(path, operation, depth, parent, fault('refused', 'undeclared-call', `${key} is not a declared dependency of its caller.`));
-    if (dep.route === 'prompt') return runPrompt(key, path, operation, input, depth, parent, signal, Boolean(dep.candidate));
-    // The original code of a module being migrated never answers for its own replacement.
-    if (hybrid.operations.some(op => op.module === path)) {
-      return logged(path, operation, depth, parent, fault('refused', 'self-validation', `${path} is being migrated, so its original code cannot stand in.`));
-    }
-    const { outcome, evidence } = await scenario.call({ path, operation, input, call_id: 'call-' + (++next), depth, signal });
-    const route = hybrid.routes[key];
-    log.push({ call_id: evidence.call_id, parent, depth, path, operation, route: 'code', status: outcome.status,
-      ...(outcome.error?.code ? { code: outcome.error.code } : {}), evidence_key: evidence.evidence_key, isolation: evidence.isolation,
-      grants: (route?.resources ?? []).map(name => ({ resource: name, grants: hybrid.resources.find(item => item.resource === name)?.grants ?? [] })) });
-    return outcome;
-  }
-
-  function logged(path, operation, depth, parent, outcome) {
-    log.push({ call_id: 'call-' + (++next), parent, depth, path, operation, route: 'none', status: outcome.status, code: outcome.error.code });
-    return outcome;
-  }
-
-  return {
-    log,
-    // Run one root step: a migrated candidate, as a prompt.
-    async run({ path, operation, input, signal }) {
-      const key = `${path}#${operation}`;
-      if (!candidates.has(key)) return logged(path, operation, 0, null, fault('refused', 'not-a-candidate', `${key} is not migrated in this batch.`));
-      return runPrompt(key, path, operation, input, 0, null, signal, true);
-    },
-  };
-}
-
-/** Prompts backed by local sim-ast artifacts, run with the PDD module host. */
-export function artifactPrompts({ moduleHost, artifacts, limits }) {
-  return {
-    has: (path, operation) => Object.hasOwn(artifacts, `${path}#${operation}`),
-    run: ({ path, operation, input, capabilities, signal }) => moduleHost.execute({
-      bytes: artifacts[`${path}#${operation}`], target: { path, operation }, input, capabilities, limits, signal,
-    }),
-  };
 }
 
 /** Read a hybrid resources file: `{ "<name>": { kind, adapter, grants?, seed? | database? | url? } }`. */

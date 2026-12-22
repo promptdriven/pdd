@@ -7,9 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import {
-  artifactPrompts, createCodeExecutor, createHybridDispatcher, resolveHybrid,
-} from '../runtime-jit/hybrid-host.mjs';
+import { createCodeExecutor, resolveHybrid } from '../runtime-jit/hybrid-host.mjs';
+import { artifactPrompts, createHybridDispatcher } from './helpers/hybrid-dispatcher.mjs';
 import { createPddModuleHost, findExecutable, SIM_AST_ABI } from '../runtime-jit/module-host.mjs';
 import { discoverOperations } from '../runtime-jit/operations.mjs';
 
@@ -348,4 +347,70 @@ test('undefined becomes null only when the operation declares it', async t => {
     assert.deepEqual(bad.diagnostics.map(d => d.code), ['result-rule-invalid']);
     assert.equal(bad.ok, false);
   }
+});
+
+test('a blocked batch is never offered as ready', t => {
+  const record = plan('expected-checkout-blocked.json');
+  const hybrid = resolveHybrid({ root: repo(t), plan: record, batch: CHECKOUT, resources: simulation() });
+  assert.equal(hybrid.ok, false, 'blocked checkout declared ready');
+  assert.deepEqual(hybrid.diagnostics.map(d => [d.code, d.reasons]), [['batch-blocked', ['component-over-budget']]]);
+  assert.deepEqual([hybrid.operations, hybrid.routes, hybrid.root_candidates], [[], {}, []], 'nothing callable');
+  // The plan's own blocked list is enough, even without the flag on the batch.
+  const listed = structuredClone(record);
+  listed.batches[0].blocked = false;
+  assert.equal(resolveHybrid({ root: repo(t), plan: listed, batch: CHECKOUT, resources: simulation() }).ok, false);
+});
+
+test('a pricing prerequisite selected with checkout is pinned or held', async t => {
+  const root = repo(t);
+  const record = plan('expected-checkout-with-pricing.json');
+  const resources = simulation();
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  const op = hybrid.operations.find(item => item.operation === 'checkout');
+  assert.ok(!hybrid.ok || op?.blocked || Object.values(op.dependencies).some(d =>
+    d.module === 'src/pricing.js' && d.operation === 'quote'), 'runnable checkout lost pricing');
+  // Until its own batch is published, pricing is still the original code, pinned to the plan.
+  assert.deepEqual(hybrid.diagnostics, []);
+  assert.equal(op.dependencies['src/pricing.js#quote'].route, 'code');
+  const route = hybrid.routes['src/pricing.js#quote'];
+  assert.equal(route.prerequisite, 'batch:src/pricing.js');
+  assert.deepEqual(route.pins.map(pin => pin.path), ['src/pricing.js']);
+  const scenario = await createCodeExecutor({ root, hybrid, resources }).openScenario();
+  t.after(() => scenario.close());
+  assert.deepEqual((await scenario.call({ path: 'src/pricing.js', operation: 'quote', input: { lines: CART.lines } })).outcome,
+    { status: 'returned', result: 6 });
+  // A prerequisite that cannot be pinned holds checkout back.
+  const held = structuredClone(record);
+  held.batches[0].blocked = true;
+  const waiting = resolveHybrid({ root, plan: held, batch: CHECKOUT, resources });
+  assert.equal(waiting.ok, false);
+  assert.deepEqual(waiting.operations.find(item => item.operation === 'checkout').blocked, ['prerequisite-pending']);
+  assert.deepEqual(waiting.diagnostics.map(d => d.code), ['prerequisite-pending']);
+});
+
+test('typed, default and destructured parameters map to input names', t => {
+  const record = plan('expected-checkout.json');
+  const reserve = record.modules.find(module => module.id === 'src/inventory.js').exports.find(item => item.name === 'reserve');
+  const params = signature => {
+    reserve.signature = signature;
+    return resolveHybrid({ root: repo(t), plan: record, batch: CHECKOUT, resources: simulation() }).routes['src/inventory.js#reserve'].params;
+  };
+  assert.deepEqual(params('sku, qty'), ['sku', 'qty']);
+  assert.deepEqual(params('sku: string, qty: number = 1'), ['sku', 'qty']);
+  assert.deepEqual(params('{ sku, qty }: Line, log?: (line: string, at: number) => void'), ['arg0', 'log']);
+  assert.deepEqual(params('counts: Map<string, number>, mark = ", "'), ['counts', 'mark']);
+  assert.equal(params('...lines: Line[]'), null);
+});
+
+test('pinned code loads an import the way the plan resolved it', async t => {
+  const root = repo(t);
+  const text = readFileSync(join(root, 'src/inventory.js'), 'utf8').replace("'./db.js'", "'./db'");
+  const record = edit(root, plan('expected-checkout.json'), 'src/inventory.js', text);
+  record.edges.push({ from: 'src/inventory.js', to: 'src/db.js', kind: 'import', required: true, path: 'src/inventory.js', line: 1, specifier: './db', names: ['query'] });
+  const resources = simulation();
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: RESERVE_NULL });
+  const scenario = await createCodeExecutor({ root, hybrid, resources }).openScenario();
+  const { outcome } = await scenario.call({ path: 'src/inventory.js', operation: 'reserve', input: { sku: 'tea', qty: 2 }, call_id: 'c1' });
+  scenario.close();
+  assert.deepEqual(outcome, { status: 'returned', result: null });
 });
