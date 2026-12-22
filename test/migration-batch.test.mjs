@@ -6,7 +6,8 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CASES_SCHEMA, generatePromptBatch, inventoryId, stagedSources, targetPrompt } from '../runtime-jit/migration-batch.mjs';
 import { discoverOperations } from '../runtime-jit/operations.mjs';
@@ -171,8 +172,10 @@ test('checkout is staged from its frozen cases, and its code dependencies stay u
   assert.deepEqual(scenario.steps, [{
     step_id: 'run', entry_path: 'prompts/checkout.prompt.md', operation: 'checkout', input: cart(tea(2, 7)),
     checks: [{ criterion_id: 'buy-two-of-one', target: 'error', path: '/code', op: 'equals', value: 'OUT_OF_STOCK' }],
-    effects: reads(1, 0),
-  }], 'the expected error and the observed effects come from the frozen case');
+  }], 'the expected error comes from the frozen case');
+  assert.deepEqual(scenario.criteria, [{ id: 'buy-two-of-one', text: '**buy-two-of-one** With only one tea, buying two fails with OUT_OF_STOCK and writes nothing.' }]);
+  const local = JSON.parse(readFileSync(join(root, out.stage_dir, '.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json'), 'utf8'));
+  assert.deepEqual(local.steps, [{ step_id: 'run', effects: reads(1, 0) }], 'the observed effects are kept in the local comparison record');
   const manifest = JSON.parse(readFileSync(join(root, out.stage_dir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.inventory_id, CHECKOUT_FROZEN.inventory_id);
   assert.deepEqual(manifest.contracts.map(c => [c.module, c.route]), [['src/inventory.js', 'code'], ['src/pricing.js', 'code']]);
@@ -234,7 +237,7 @@ test('a conflict, a cancel, an incomplete cycle or a source edit stages nothing'
   const conflict = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', provider: never, cases: PRICING_FROZEN });
   assert.deepEqual([conflict.status, conflict.provider_calls], ['blocked', 0]);
   assert.deepEqual(conflict.diagnostics.map(d => d.code), ['expectation-conflict']);
-  assert.deepEqual(conflict.diagnostics[0].evidence.map(e => [e.source, e.expected]), [['existing-test', 1], ['case', 0]]);
+  assert.deepEqual(conflict.diagnostics[0].evidence.map(e => [e.source, e.value]), [['existing-test', 1], ['case', 0]]);
   assert(!existsSync(stageRoot));
   rmSync(join(root, 'tests'), { recursive: true });
 
@@ -301,4 +304,119 @@ test('a blocked or unknown batch and an existing prompt are refused before any p
   cpSync(join(root, 'src/checkout.js'), join(root, 'prompts/checkout.prompt.md'), { recursive: true });
   const exists = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: never, cases: CHECKOUT_FROZEN });
   assert.deepEqual([exists.status, exists.diagnostics[0].code, exists.provider_calls], ['blocked', 'target-exists', 0]);
+});
+
+// The Rust pdd binary, found the way other Node tests find it (never the old `pdd` on PATH).
+const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url));
+const PDD_BIN = [process.env.PDD_TEST_NATIVE_DIR, resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR ?? 'target', 'debug')]
+  .filter(Boolean).map(dir => join(dir, 'pdd')).find(path => existsSync(path)) ?? null;
+
+test('the staged checkout passes pdd lint, with effects kept in a local comparison record', { skip: PDD_BIN ? false : 'no Rust pdd binary: run cargo build -p pdd-cli or set PDD_TEST_NATIVE_DIR' }, async t => {
+  const root = repo(t);
+  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', cases: CHECKOUT_FROZEN, provider: fakeProvider().provider });
+  assert.equal(out.status, 'staged', JSON.stringify(out.diagnostics));
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-stage-lint-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  cpSync(join(root, out.stage_dir), cwd, { recursive: true });
+  const run = spawnSync(PDD_BIN, ['lint'], { cwd, encoding: 'utf8' });
+  if (run.error) throw run.error;
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+
+  const local = JSON.parse(readFileSync(join(cwd, '.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json'), 'utf8'));
+  assert.deepEqual(local, {
+    schema: 'pdd.local-comparison.v1', test_path: 'tests/runtime/checkout.buy-two-of-one.json', case_id: 'buy-two-of-one',
+    resources: seed(1), steps: [{ step_id: 'run', effects: reads(1, 0) }],
+  });
+});
+
+test('a staged prompt edited while the provider runs is kept, and the new draft is kept beside it', async t => {
+  const root = repo(t);
+  const opts = { root, plan: PRICING, batch: 'batch:src/pricing.js', cases: PRICING_FROZEN };
+  const first = await generatePromptBatch({ ...opts, provider: fakeProvider().provider });
+  assert.equal(first.status, 'staged');
+  const path = join(root, first.stage_dir, 'prompts/pricing.prompt.md');
+  const revised = refreeze(PRICING_FROZEN, record => { record.cases[0].summary = 'New summary.'; });
+  const { provider } = fakeProvider({ onCall() { writeFileSync(path, 'My edit during generation.'); } });
+  const second = await generatePromptBatch({ ...opts, cases: revised, provider });
+  assert.equal(readFileSync(path, 'utf8'), 'My edit during generation.');
+  assert.deepEqual([second.status, second.diagnostics.map(d => d.code)], ['blocked', ['staged-edited']]);
+  const draft = second.diagnostics[0].draft_dir;
+  assert(draft && draft !== first.stage_dir, 'the new draft has its own folder');
+  assert.match(readFileSync(join(root, draft, 'user_stories/pricing.md'), 'utf8'), /New summary\./);
+});
+
+test('an approved check on one field that disagrees with a frozen case stops before any provider call', async t => {
+  const root = repo(t);
+  mkdirSync(join(root, 'tests/runtime'), { recursive: true });
+  writeFileSync(join(root, 'tests/runtime/approved.json'), JSON.stringify({
+    schema_version: 'prompt-runtime.program-scenario.v1', story_path: 'user_stories/approved.md',
+    criteria: [{ id: 'AC1', text: 'The total is 17.' }], initial_world: {}, context: [],
+    steps: [{ step_id: 'run', entry_path: 'prompts/checkout.prompt.md', operation: 'checkout',
+      input: cart(tea(1, 7), tea(1, 7)),
+      checks: [{ criterion_id: 'AC1', target: 'result', path: '/total', op: 'equals', value: 17 }] }],
+  }));
+  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', cases: CHECKOUT_FROZEN, provider: never });
+  assert.deepEqual([out.status, out.provider_calls, out.diagnostics.map(d => d.code)], ['blocked', 0, ['expectation-conflict']]);
+  assert.equal(out.diagnostics[0].case, 'two-single-lines');
+  assert.deepEqual(out.diagnostics[0].evidence.map(e => [e.source, e.path, e.value]), [['existing-test', '/total', 17], ['case', '/total', 14]]);
+
+  // The same field check with the captured value agrees, and generation goes on.
+  writeFileSync(join(root, 'tests/runtime/approved.json'), readFileSync(join(root, 'tests/runtime/approved.json'), 'utf8').replace('"value":17', '"value":14'));
+  const agreed = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', cases: CHECKOUT_FROZEN, provider: fakeProvider().provider });
+  assert.equal(agreed.status, 'staged', JSON.stringify(agreed.diagnostics));
+});
+
+test('cases may carry an ordered trace and final resources, which go to the local comparison record', async t => {
+  const root = repo(t);
+  const trace = [{ resource: 'inventory-db', access: 'read', args: ['tea'], result: 3 }, { resource: 'inventory-db', access: 'write', args: ['tea', 1] }];
+  const finalStock = [{ resource: 'inventory-db', mode: 'simulation', digest: 'seed:1-teas' }];
+  const rich = refreeze(CHECKOUT_FROZEN, r => { r.cases[0].steps[0].trace = trace; r.cases[0].final_resources = finalStock; });
+  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', cases: rich, provider: fakeProvider().provider });
+  assert.equal(out.status, 'staged', JSON.stringify(out.diagnostics));
+  const local = JSON.parse(readFileSync(join(root, out.stage_dir, '.pdd/local-comparison/tests/runtime/checkout.buy-two-of-three.json'), 'utf8'));
+  assert.deepEqual(local, {
+    schema: 'pdd.local-comparison.v1', test_path: 'tests/runtime/checkout.buy-two-of-three.json', case_id: 'buy-two-of-three',
+    resources: seed(3), final_resources: finalStock, steps: [{ step_id: 'run', effects: reads(1, 1), trace }],
+  });
+  const scenario = JSON.parse(readFileSync(join(root, out.stage_dir, 'tests/runtime/checkout.buy-two-of-three.json'), 'utf8'));
+  assert.deepEqual(Object.keys(scenario.steps[0]), ['step_id', 'entry_path', 'operation', 'input', 'checks']);
+
+  for (const bad of [
+    r => { r.cases[0].steps[0].trace = [{ resource: 'inventory-db', access: 'delete', args: [] }]; },
+    r => { r.cases[0].steps[0].trace = [{ resource: 'inventory-db', access: 'read', args: 'tea' }]; },
+    r => { r.cases[0].steps[0].trace = [{ resource: 'inventory-db', access: 'read', args: [], extra: 1 }]; },
+    r => { r.cases[0].final_resources = [{ mode: 'simulation' }]; },
+  ]) {
+    const refused = await generatePromptBatch({ root: repo(t), plan: CHECKOUT, batch: 'batch:src/checkout.js', cases: refreeze(CHECKOUT_FROZEN, bad), provider: never });
+    assert.deepEqual([refused.status, refused.diagnostics.map(d => d.code)], ['blocked', ['cases-invalid']]);
+  }
+});
+
+test('regeneration keeps the previous staged revision', async t => {
+  const root = repo(t);
+  const opts = { root, plan: PRICING, batch: 'batch:src/pricing.js' };
+  const first = await generatePromptBatch({ ...opts, cases: PRICING_FROZEN, provider: fakeProvider().provider });
+  const revised = refreeze(PRICING_FROZEN, record => { record.cases[0].summary = 'New summary.'; });
+  const second = await generatePromptBatch({ ...opts, cases: revised, provider: fakeProvider().provider });
+  assert.equal(second.status, 'staged', JSON.stringify(second.diagnostics));
+  assert.match(readFileSync(join(root, second.stage_dir, 'user_stories/pricing.md'), 'utf8'), /New summary\./);
+  assert(second.previous_dir?.startsWith('.pdd/migrate/revisions/src-pricing.js/'));
+  assert.equal(JSON.parse(readFileSync(join(root, second.previous_dir, 'manifest.json'), 'utf8')).request_key, first.request_key);
+});
+
+test('an approved test whose starting state cannot be resolved stops before any provider call', async t => {
+  const root = repo(t);
+  mkdirSync(join(root, 'tests/runtime'), { recursive: true });
+  writeFileSync(join(root, 'tests/runtime/approved.json'), JSON.stringify({
+    entry_path: 'prompts/pricing.prompt.md', initial_world: { $seed: 'contracts/missing-world.json' },
+    steps: [{ id: 's', op: 'quote', input: { lines: [] }, checks: { free: [['result', '', '=', 0]] } }],
+  }));
+  const out = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', cases: PRICING_FROZEN, provider: never });
+  assert.deepEqual([out.status, out.provider_calls, out.diagnostics.map(d => d.code)], ['blocked', 0, ['unresolved-approved-test']]);
+
+  // A shared world that exists on disk resolves, and an agreeing test does not block.
+  mkdirSync(join(root, 'contracts'), { recursive: true });
+  writeFileSync(join(root, 'contracts/missing-world.json'), '{}');
+  const resolved = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', cases: PRICING_FROZEN, provider: fakeProvider().provider });
+  assert.equal(resolved.status, 'staged', JSON.stringify(resolved.diagnostics));
 });

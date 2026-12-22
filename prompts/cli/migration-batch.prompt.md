@@ -12,7 +12,7 @@ A model that writes both the prompt and its tests can agree with itself and stil
 **In short**
 - Starts when a host calls `generatePromptBatch` with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID and a frozen [CaseInventory](../../contracts/lint-and-prove.md#caseinventory) for that batch. There is no CLI command.
 - Limits: 2 provider attempts by default. Each operation needs cases from 2 different starting states or inputs, and the batch needs 1 held-out challenge case.
-- When it says no: nothing is staged and approved files stay as they are. A problem with the plan, the cases or the targets is found before any provider call. The result has `status` `blocked` or `cancelled` and named diagnostics.
+- When it says no: approved files and a person's staged edits stay as they are. A problem with the plan, the cases, the targets or an approved test is found before any provider call. The result has `status` `blocked` or `cancelled` and named diagnostics.
 
 ![Inputs, outputs and dependencies of cli/migration-batch](../../.pdd/cards/cli/migration-batch.prompt.svg)
 
@@ -23,7 +23,9 @@ A model that writes both the prompt and its tests can agree with itself and stil
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `generatePromptBatch` | `{ root, plan: MigrationPlan, batch, cases: CaseInventory, provider, signal?, limits? }` | `{ schema: "pdd.migration-batch.v1", status, ok, plan_id, batch, inventory_id, stage_dir, staged, operations, diagnostics, provider_calls }` | — | `provider.generate`, `fs.read`, `fs.write` |
+| `generatePromptBatch` | `{ root, plan: MigrationPlan, batch, cases: CaseInventory, provider, signal?, limits? }` | `{ schema: "pdd.migration-batch.v1", status, ok, plan_id, batch, inventory_id, stage_dir, staged, operations, diagnostics, provider_calls, previous_dir? }` | — | `provider.generate`, `fs.read`, `fs.write` |
+| `checkOutcome` | `{ check, outcome }` | `{ agree, observed } \| null` | — | — |
+| `localComparisonPath` | `test_path` | `text` | — | — |
 | `checkCaseInventory` | `{ record: CaseInventory, plan, batch }` | `diagnostic[]` | — | — |
 | `inventoryId` | `CaseInventory` | `text` | — | — |
 | `stagedSources` | `{ root, stage_dir }` | `{ path, bytes }[]` | — | `fs.read` |
@@ -40,6 +42,7 @@ A model that writes both the prompt and its tests can agree with itself and stil
 - [Client JIT host](client-jit-host.prompt.md)
 - [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan)
 - [CaseInventory](../../contracts/lint-and-prove.md#caseinventory)
+- [LocalComparison](../../contracts/lint-and-prove.md#localcomparison)
 
 </details>
 
@@ -47,7 +50,7 @@ A model that writes both the prompt and its tests can agree with itself and stil
 
 Mina has a plan whose batch `batch:src/checkout.js` holds `src/checkout.js`. It calls `pricing.js#quote` and `inventory.js#reserve` as code. Her frozen cases say: with three teas, buying two at $7 gives `{"total": 14}`, reads once and writes once. With one tea, the same order fails with `OUT_OF_STOCK` and writes nothing. A third case, two lines of one tea each, is a held-out challenge.
 
-The provider gets the checkout code, its exports and the contracts it calls. It writes the prompt and a Story title and role line. PDD writes the Story's criteria and one test per case from the frozen cases. The result is `staged`, with `prompts/checkout.prompt.md`, `user_stories/checkout.md` and three tests, such as `tests/runtime/checkout.buy-two-of-one.json`, under `.pdd/migrate/staged/src-checkout.js/`. `src/` and the repository's `prompts/` are unchanged.
+The provider gets the checkout code, its exports and the contracts it calls. It writes the prompt and a Story title and role line. PDD writes the Story's criteria and one test per case from the frozen cases. The result is `staged`, with `prompts/checkout.prompt.md`, `user_stories/checkout.md` and three tests, such as `tests/runtime/checkout.buy-two-of-one.json`, under `.pdd/migrate/staged/src-checkout.js/`. The reads and writes each case saw go beside them, in `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. `pdd lint` passes on that folder. `src/` and the repository's `prompts/` are unchanged.
 
 ## Frozen cases come first
 
@@ -60,11 +63,14 @@ It says no, before any provider call, when:
 - the cases were frozen for another plan, batch or batch key → `cases-stale`
 - a case ran fewer than 2 times from a clean state → `unconfirmed-case`
 - a case that uses a resource has a step with no observed reads and writes → `missing-effect-observation`
+- a step's `trace` or a case's `final_resources` is malformed → `cases-invalid`
 - an operation of the batch has no case → `missing-case`
 - an operation has cases from only one starting state and input → `thin-coverage`
 - the batch has no held-out challenge case → `missing-challenge`
 
 A step with only a partial check, such as `/total` alone, is malformed. A partial check cannot tell a right prompt from a wrong one.
+
+Two fields are optional, for richer capture (#4268). A step may have `trace`: each resource call in order, as `{ resource, access: "read" | "write", args: [JSON], result?: JSON }` and no other keys. A case may have `final_resources`: the resources after the case, in the same `{ resource, ... }` shape as `resources`. Neither is required. The count form of `effects` stays valid.
 
 For example: a suite whose only cases are two empty carts from the same seed gives `thin-coverage`, because nothing in it buys anything.
 
@@ -78,21 +84,50 @@ PDD retries an invalid reply or a provider error up to `max_attempts` times. It 
 
 ## Tests and Story criteria
 
-Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion is the case's `summary`, its starting world is the case's `initial_world`, and each step gets one `equals` check: the whole result, or the error code at `/code`. A step's observed `effects` stay on the step.
+Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
 
-The Story lists every case of the module as a numbered criterion, `**<case_id>** <summary>`, in inventory order. Held-out cases are in the tests and the Story. They are only kept from the provider.
+The Story lists every case of the module as a numbered criterion, `**<case_id>** <summary>`, in inventory order. That is the same text as the test's criterion, which `pdd lint` requires. Held-out cases are in the tests and the Story. They are only kept from the provider.
 
-**An approved test that disagrees with a frozen case is never overruled.** When an approved scenario step for the same target prompt, operation and input has a whole outcome that differs, the batch is blocked with `expectation-conflict` before any provider call. The diagnostic lists both sources and their values.
+## Local comparison records
 
-For example: an approved test says `quote` of no lines is `1`, and the frozen case says `0`. The batch is blocked, listing `existing-test 1` and `case 0`.
+**What a case saw beyond its outcome goes in a local comparison record beside its test, never in the test.** For test `<test path>`, the [LocalComparison](../../contracts/lint-and-prove.md#localcomparison) record is `.pdd/local-comparison/<test path>`, such as `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. A later step (#4268) reads it during discovery. Its keys, in this order:
+
+| Key | Value |
+|---|---|
+| `schema` | `pdd.local-comparison.v1` |
+| `test_path` | the test's path |
+| `case_id` | the case |
+| `resources` | the case's `resources`: the starting state |
+| `final_resources` | the case's `final_resources`, left out when the case has none |
+| `steps` | per step in order: `step_id`, then `effects` and `trace` when the step has them |
+
+Every test gets a record, even one with no resources. `.pdd/local-comparison/.gitignore` holds `*`, so the records stay out of Git and out of `pdd lint`'s file list, even in a project with no `.pdd/.gitignore`. The manifest lists them under `local_comparisons`, each with its `sha256`.
+
+## Approved tests
+
+**An approved test that disagrees with a frozen case is never overruled.** PDD reads every approved scenario in `test/runtime/`, `tests/runtime/` and `tests/`, resolving named inputs and shared `$seed` worlds from the repository. For a step with the same target prompt, operation, input and starting world as a case step, it checks each of the step's checks against the captured outcome:
+
+- target `result` at any JSON pointer, such as `/total`, or the whole result at `""`
+- target `error` at `/code`
+- operators `equals`, `not_equals`, `one_of`, `at_least`, `at_most`, `lt` and `gt`, or their short forms such as `=`
+
+A check on a result when the case failed, or on an error when it returned, disagrees. Other targets, such as `world` or `calls`, and other operators are not compared, because the case did not capture them. A disagreement blocks the batch with `expectation-conflict` before any provider call. The diagnostic's `evidence` lists the approved check (`target`, `path`, `op`, `value`) and what the case saw at that place.
+
+For example: an approved test says `checkout` of two single lines has `/total` `17`, and the frozen case says `{"total": 14}`. The batch is blocked, listing `existing-test /total 17` and `case /total 14`.
+
+**An approved test that cannot be compared also stops spending.** If an approved test names a target prompt but cannot be expanded, such as a `$seed` world file that is missing, or a step for a batch operation takes its input or world from something only known while it runs, such as `{"$step": ...}`, the batch is blocked with `unresolved-approved-test` before any provider call.
 
 ## Staging
 
-**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree. PDD writes into a fresh folder and swaps it in only at the end, so a failure leaves the earlier staged set as it was.
+**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree.
+
+**Every draft has its own revision folder, and no revision is deleted.** PDD writes each new draft to `.pdd/migrate/revisions/<batch>/<id>/`. To switch, it moves the current staged folder to its own revision folder, then checks it against the manifest it read before the provider call: the same manifest, and every staged file and record still matching its `sha256`. Only then does the draft become `.pdd/migrate/staged/<batch>/`. The result's `previous_dir` names where the earlier staged folder went.
+
+If a person edited a staged file while the provider ran, PDD puts the staged folder back as it was, keeps the draft in its revision folder, and returns `blocked` with `staged-edited`. If the staged folder changed in another way, such as another run staging it, the code is `stage-changed`. Either diagnostic has `draft_dir`, the new draft's folder, so the person can compare the two.
 
 Targets are `prompts/` plus the module path without its extension and without a leading `src/`. The Story is `user_stories/<slug>.md`. If a target prompt, Story or test already exists in the repository, the batch is refused with `target-exists`.
 
-The manifest records the plan ID, batch key, `inventory_id`, a `request_key`, the pinned source files, the contract digests, each staged file's `sha256`, and per operation its test paths, cases and held-out cases.
+The manifest records the plan ID, batch key, `inventory_id`, a `request_key`, the pinned source files, the contract digests, each staged file's and local comparison record's `sha256`, and per operation its test paths, cases and held-out cases. `stagedSources` returns only the staged prompt, Story and tests, not the records.
 
 A cycle is staged together or not at all.
 
@@ -106,7 +141,10 @@ It also says no when:
 - the batch is not in the plan → `unknown-batch`
 - the plan marks the batch blocked → `batch-blocked`
 - a target exists, or two modules share one → `target-exists`, `target-collision`
-- a staged file was edited → `staged-edited`
+- a staged file was edited, before or during generation → `staged-edited`
+- the staged folder changed during generation → `stage-changed`
+- an approved test disagrees with a case → `expectation-conflict`
+- an approved test cannot be compared → `unresolved-approved-test`
 - the reply leaves out a module → `incomplete-cycle`, `incomplete-batch`
 - the reply is malformed → `reply-invalid`
 - the provider keeps failing → `provider-failed`
