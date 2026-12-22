@@ -8,6 +8,7 @@ mod authoring;
 mod autopilot;
 mod ecosystem;
 mod jit;
+mod promotion;
 pub mod readonly_agent;
 mod request_access;
 mod telemetry;
@@ -787,6 +788,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             plain.options.remove("--no-jit");
             dispatch_test(&plain, opts)
         }),
+        "jit" if promotion::handles(&plan, opts) => promotion::dispatch(&plan, opts),
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
@@ -808,6 +810,9 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     };
 
+    if code == 0 && matches!(plan.local.as_str(), "runtime-try" | "runtime-check") {
+        promotion::background(&plan, opts);
+    }
     let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
     let quiet_direct = plan.local == "runtime-try"
         && (call_mode

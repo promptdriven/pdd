@@ -959,7 +959,7 @@ fn render_text_report(report: &ExactValue) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
+pub(crate) fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
     let key = repo_state_key(real_root);
     let path = state_dir.join("repos").join(format!("{key}.json"));
     let raw = fs::read_to_string(&path).ok()?;

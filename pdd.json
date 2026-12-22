@@ -3,6 +3,26 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "code-space-jit-promote",
+        "name": "Live-copy code promotion, frequency, concurrency and patch review",
+        "when": [
+          "pdd.json",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/src/dispatch/promotion.rs",
+          "crates/pdd-cli/tests/code_jit_promote.rs",
+          "crates/pdd-core/src/code_jit/**",
+          "crates/pdd-core/src/verification_records.rs",
+          "crates/pdd-runtime/src/code_jit/**",
+          "crates/pdd-runtime/tests/code_jit_promote.rs",
+          "prompts/cli/code-space-jit-promote.prompt.md",
+          "test/runtime/code-space-jit-promote*.json",
+          "docs/cli.md"
+        ],
+        "needs": ["cargo", "python3"],
+        "run": "cargo test --locked -p pdd-runtime -p pdd-cli --test code_jit_promote"
+      },
+      {
         "id": "code-space-jit",
         "name": "Local execution, freshness and reverse sync",
         "when": [

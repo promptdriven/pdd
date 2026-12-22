@@ -185,8 +185,9 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 |---|---|
 | `pdd vector export [INPUT] [--out PATH] [--story PATH] [--entry PATH] [--op OP] [--criterion ID] [--max-steps N] [--split] [--write] [--json]` | Convert formal test specs (pdd.formal-vectors.v1) or Quint ITF traces into pdd lint-clean Short JSON companion vectors offline (dry-run by default; pass --write with --out PATH to write files). |
 | `pdd jobs` | List active and waiting local Prompt Interpreter jobs on this machine without contacting the remote service. |
-| `pdd jit status [--json]` | Show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
-| `pdd jit compile [PROMPT] [--operation OP] [--force] [--provider NAME] [--json]` | Compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
+| `pdd jit status [PROMPT] [--json]` | With PROMPT, show Code Space freshness and the saved diff path. Otherwise show the Client JIT thermometer for this repository: percent of prompt operations compiled, cached artifacts, invalidated artifacts and AI calls saved. Needs Node.js 22+. |
+| `pdd jit compile [PROMPT] [--fresh] [--model M] [--effort E] [--trust-workspace] [--operation OP] [--force] [--provider NAME] [--json]` | Generate project code now and verify in a private copy. --fresh starts from the prompt, --trust-workspace approves local Story commands. With Client JIT flags compile prompt operations (all, one PROMPT, or one --operation) into local Client JIT artifacts and keep only artifacts that pass the approved cases. --force recompiles cached artifacts; --provider picks the compiler agent (codex, claude, pdd-codex or pdd-claude). Needs Node.js 22+. |
+| `pdd jit apply PROMPT [--json]` | Accept the verified patch after rechecking the live workspace. |
 | `pdd jit invalidate [PROMPT] [--all] [--json]` | Drop the cached Client JIT artifacts of one PROMPT, or of every prompt with --all (name exactly one). Needs Node.js 22+. |
 | `pdd completion bash\|zsh` | Print local shell completion. |
 | `pdd` | Launch root pdd.json "entry" when configured, or show local commands. |
@@ -202,6 +203,18 @@ More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-co
 To turn on tab completion, add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 
 More detail: [Version details](cli-internals.md#version-details), [Formal-to-vector export](cli-internals.md#formal-to-vector-export).
+
+### Code Space JIT
+
+Run `pdd jit compile prompts/add.prompt.md` to generate project code immediately. Use `--model M` and `--effort E` to select generation settings. For an edit, the builder receives the existing files and a unified prompt diff. Use `--fresh` to start from the prompt.
+
+Successful interactive runs can start a background build after three distinct uses and 30 seconds without an edit. Set `jit.auto_generate` to `false` in `pdd.json` to disable automatic generation. The optional integer `jit.spend_cap` limits reserved build attempts per workspace, including explicit requests. CI, swarm agents and noninteractive sessions consume cached builds unless you set `PDD_JIT_OPT_IN=1`. A failed revision waits for an edit or an explicit request.
+
+PDD copies live project files into private state, verifies all Stories with `pdd test --target both`, and publishes new source files at their project paths. Run `pdd jit status prompts/add.prompt.md` to find the saved diff for existing files, including `pdd.json`. Review the diff, then use `pdd jit apply prompts/add.prompt.md` to accept it. PDD checks for concurrent edits again before applying.
+
+For committed code, inspect project commands before using `pdd jit compile PROMPT --trust-workspace`. This grants local command execution and runs the local Stories once to obtain a receipt. Run counts, failures, verified candidates and receipts stay under `$XDG_STATE_HOME/pdd/code-jit` or `~/.local/state/pdd/code-jit`.
+
+Generation uses Codex in read-only mode by default. To supply a trusted local compiler, set `PDD_JIT_BUILDER` to its absolute executable path. It reads one JSON request on stdin with `owner`, `prompt`, `existing`, `prompt_diff`, `model`, `effort` and `packages_approved`. It returns JSON with `files` mapping relative paths to full text, a `binding` with `kind`, `build`, `start` and `env`, and an optional `needs_package` flag. An explicit invocation can pass package approval with `PDD_JIT_APPROVE_PACKAGES=1`. Only use a compiler you trust. A temporary directory does not sandbox a process.
 
 ### Client JIT (opt-in)
 

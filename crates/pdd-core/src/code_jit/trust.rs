@@ -51,6 +51,8 @@ struct Record {
     origin: Origin,
     passed: bool,
     baseline: Snapshot,
+    #[serde(default)]
+    prompt_text: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Receipt(Record);
@@ -60,6 +62,10 @@ impl Receipt {
     }
     pub fn baseline(&self) -> &Snapshot {
         &self.0.baseline
+    }
+    /// Exact local bytes used for incremental promotion, including line endings.
+    pub fn prompt_text(&self) -> Option<&str> {
+        self.0.prompt_text.as_deref()
     }
     pub fn origin(&self) -> Origin {
         self.0.origin
@@ -148,6 +154,19 @@ impl Workspace {
     }
     fn fingerprint(root: &Path, bindings: &BTreeMap<String, Binding>) -> io::Result<String> {
         Ok(digest(serde_json::to_vec(&(bindings, config(root)?))?))
+    }
+    pub fn state_dir(&self) -> &Path {
+        &self.dir
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    /// Recompute command trust after installing a reviewed configuration.
+    pub fn rebound(&self, stem: &str, binding: Binding) -> io::Result<Self> {
+        let mut next = self.clone();
+        next.bindings.insert(stem.to_owned(), binding);
+        next.commands = Self::fingerprint(&next.root, &next.bindings)?;
+        Ok(next)
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -283,6 +302,12 @@ impl Workspace {
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
         self.binding(stem)?;
         let _lock = self.lock()?;
+        let prompt_text = pinned
+            .unit()
+            .owner
+            .as_ref()
+            .and_then(|path| read(&self.root, path))
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         if !pinned.current(&self.root) {
             return Err(io::Error::other("obsolete"));
         }
@@ -309,6 +334,7 @@ impl Workspace {
                 passed: true,
                 origin,
                 baseline: pinned.clone(),
+                prompt_text,
             },
         )
     }

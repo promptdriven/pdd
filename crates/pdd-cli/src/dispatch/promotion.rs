@@ -1,0 +1,236 @@
+// Prompt: prompts/cli/code-space-jit-promote.prompt.md
+
+use super::{find_local_project_root, RunCliOptions};
+use crate::parser::{OptionValue, ParsedPlan};
+use pdd_core::{code_jit::*, discovery::discover_project};
+use pdd_runtime::code_jit::{
+    builder::{build_trust, promote, verify_local},
+    frequency::{advisory, consumer, status, Options},
+    patch_store::{accept_pending_patch, patch_dir},
+    process::{interpret_only, parse_binding, targets, ProcessAdapter},
+};
+use serde_json::{json, Value};
+use std::{
+    fs, io,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
+    match plan.command_id.as_str() {
+        "jit.status" => !plan.operands.is_empty(),
+        "jit.apply" => true,
+        "jit.compile" => {
+            (opts.env.contains_key("PDD_JIT_RUN_ID")
+                || !opts.env.contains_key("PDD_JIT_BRIDGE_PATH"))
+                && !["--operation", "--force", "--provider"]
+                    .iter()
+                    .any(|k| plan.options.contains_key(*k))
+        }
+        _ => false,
+    }
+}
+fn committed(root: &Path, pin: &Snapshot) -> bool {
+    let unit = pin.unit();
+    unit.owner
+        .iter()
+        .chain(&unit.owned)
+        .chain(&unit.contracts)
+        .chain(&unit.inputs)
+        .all(|path| {
+            Command::new("git")
+                .current_dir(root)
+                .args(["show", &format!("HEAD:{path}")])
+                .output()
+                .is_ok_and(|o| {
+                    o.status.success()
+                        && fs::read(root.join(path)).is_ok_and(|bytes| bytes == o.stdout)
+                })
+        })
+}
+fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>> {
+    let root = find_local_project_root(opts.cwd).ok_or_else(|| io::Error::other("no project"))?;
+    let found =
+        discover_project(&root, true).map_err(|e| io::Error::other(e.message().to_owned()))?;
+    let config = if root.join("pdd.json").exists() {
+        serde_json::from_slice::<Value>(&fs::read(root.join("pdd.json"))?)?
+    } else {
+        Value::Null
+    };
+    let jit = &config["jit"];
+    let text = |key: &str| {
+        plan.options
+            .get(key)
+            .and_then(OptionValue::as_str)
+            .map(String::from)
+    };
+    let run_id = opts.env.get("PDD_JIT_RUN_ID").cloned();
+    let mut options = Options {
+        explicit: run_id.is_none(),
+        packages_approved: run_id.is_none()
+            && opts
+                .env
+                .get("PDD_JIT_APPROVE_PACKAGES")
+                .is_some_and(|v| v == "1"),
+        run_id,
+        consumer: consumer(
+            opts.env,
+            opts.stdin_is_tty || opts.env.contains_key("PDD_JIT_INTERACTIVE"),
+        ),
+        disabled: jit["auto_generate"] == false,
+        cap: jit["spend_cap"].as_u64(),
+        model: text("--model"),
+        effort: text("--effort"),
+        fresh: plan.options.contains_key("--fresh"),
+        ..Default::default()
+    };
+    let adapter = ProcessAdapter {
+        builder: opts.env.get("PDD_JIT_BUILDER").map(Into::into),
+        pdd: std::env::current_exe()?,
+    };
+    let mut results = vec![];
+    for owner in found.visible().iter().filter(|p| {
+        p.ends_with(".prompt.md") && (plan.operands.is_empty() || plan.operands.contains(p))
+    }) {
+        let targets = targets(&root)?;
+        let target = targets.get(owner).unwrap_or(&Value::Null);
+        let unbound = target.is_null();
+        let bindings = targets
+            .iter()
+            .filter(|(_, v)| !interpret_only(v))
+            .map(|(name, v)| Ok((name.clone(), parse_binding(v)?)))
+            .collect::<io::Result<_>>()?;
+        let ws = Workspace::open(&root, bindings)?;
+        if plan.command_id == "jit.apply" {
+            results.push(serde_json::to_value(accept_pending_patch(&ws, owner)?)?);
+            continue;
+        }
+        let inputs = target["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(String::from));
+        let unit = Unit::discover(
+            &found,
+            owner,
+            inputs,
+            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+        );
+        let pin = unit
+            .capture(&root)
+            .map_err(|d| io::Error::other(d.reason))?;
+        if plan.options.contains_key("--trust-workspace") {
+            ws.approve()?;
+        }
+        let trust = build_trust(&ws, owner, &pin)?;
+        let decision = classify_code_unit_freshness(
+            trust.receipt.as_ref().map(Receipt::baseline),
+            Ok(&pin),
+            trust.receipt.as_ref(),
+            Policy {
+                new_prompt: unbound,
+                ..Default::default()
+            },
+        );
+        options.excluded = interpret_only(target)
+            || target["unowned"] == true
+            || fs::read_to_string(root.join(owner))?.lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    "interpret-only" | "jit: interpret-only" | "<!-- interpret-only -->"
+                )
+            });
+        if plan.command_id == "jit.status" {
+            let dir = patch_dir(&ws, owner)?;
+            results.push(json!({"owner":owner,"decision":decision,"frequency":status(&ws,&pin)?,"patch":dir.join("candidate.json").exists().then(||dir.join("verified.diff"))}));
+            continue;
+        }
+        options.compile_hints = advisory(&root, opts.env, &pin);
+        let info = if !options.excluded
+            && !unbound
+            && !pin.unit().owned.is_empty()
+            && trust.receipt.is_none()
+            && watchable(&ws, owner)?
+            && committed(&root, &pin)
+        {
+            verify_local(&ws, &pin, &adapter)?
+        } else {
+            if !unbound && pin.unit().owned.is_empty() {
+                options.excluded = true;
+            }
+            promote(&ws, &pin, &options, &adapter)?
+        };
+        results.push(json!({"owner":owner,"result":info}));
+    }
+    if results.is_empty() {
+        return Err(io::Error::other("no matching prompt"));
+    }
+    Ok(results)
+}
+fn watchable(ws: &Workspace, owner: &str) -> io::Result<bool> {
+    Ok(ws.history(owner)?.is_none() && !patch_dir(ws, owner)?.join("candidate.json").exists())
+}
+pub(super) fn dispatch(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    match execute(plan, opts) {
+        Ok(rows) => {
+            println!("{}", Value::Array(rows));
+            0
+        }
+        Err(error) => {
+            eprintln!("Code Space JIT failed: {error}");
+            1
+        }
+    }
+}
+pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
+    if opts.env.contains_key("PDD_JIT_VERIFY")
+        || plan.options.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "--no-jit"
+                    | "--interpreter-only"
+                    | "--offline"
+                    | "--target"
+                    | "--read"
+                    | "--retry"
+                    | "--files"
+                    | "--step"
+                    | "--blind-build"
+                    | "--jit"
+            )
+        })
+    {
+        return;
+    }
+    let Some(bin) = opts.current_bin else { return };
+    let Some(root) = find_local_project_root(opts.cwd) else {
+        return;
+    };
+    let mut owners = std::collections::BTreeSet::new();
+    for operand in &plan.operands {
+        if operand.ends_with(".prompt.md") {
+            owners.insert(operand.clone());
+        }
+    }
+    if owners.is_empty() {
+        if let Ok(found) = discover_project(&root, true) {
+            let selection = pdd_core::discovery::select_tests(&found, &plan.operands);
+            for case in selection.selected() {
+                owners.extend(pdd_core::verification_records::scenario_prompts(case));
+            }
+        }
+    }
+    for owner in owners {
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&root)
+            .args(["jit", "compile", &owner])
+            .env("PDD_JIT_RUN_ID", pdd_runtime::code_jit::frequency::run_id())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if opts.stdin_is_tty {
+            cmd.env("PDD_JIT_INTERACTIVE", "1");
+        }
+        let _ = cmd.spawn();
+    }
+}
