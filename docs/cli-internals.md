@@ -48,6 +48,8 @@ Only `pdd test`, `pdd lint --remote`, `pdd run <PROMPT.md|STORY|.>` (and shortha
 
 `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
 
+The bundle includes the [ports and native code guide](../skills/pdd/references/ports-and-native.md) and the [Story harness guide](../skills/pdd/references/story-harnesses.md) under `pdd/references/`. CI caps `skills/pdd/SKILL.md` at 6,144 bytes, the prompting and Story guides at 8,192 bytes each, and other PDD references at 15,360 bytes each.
+
 Normal setup applies the machine-wide Prompt Space block for detected agents with terminal confirmation or `--yes`, at any access status. For dotfile symlinks, setup preserves the link and updates the regular file it points to when you own that file. A failure reports the affected path and its fix while setup continues with the other agents. The access status check retries connection errors up to three attempts and leaves `pdd request-access --status` under Next if it still cannot connect.
 
 `pdd setup`, `pdd update`, and the once-per-version automatic sync on normal CLI commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired split skills, and unlinking dangling retired symlinks or retired symlinks pointing into another user agent skill directory. Do not hand-edit PDD-managed folders; unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, and symlinks pointing into developer git checkouts are never touched.
@@ -279,6 +281,8 @@ After the summary table, `pdd test` prints one `Prompt tests` line per Story sui
 ### Lint rules and screen checks
 
 Offline `pdd lint` checks repository files with zero AI or network calls.
+
+In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the selected scope and the number of tracked paths that Git left unmaterialized. They include unignored local files. Lint reports missing required dependencies with instructions to include them. Run the checks in a full checkout to verify the entire repository. `pdd lint --fix` syncs prompt cards in the selected scope and reports the lint result from the same run.
 
 - Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
 - All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.
