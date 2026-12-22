@@ -1,0 +1,35 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "new-module",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"prompt-only","path":"billing/tax.ts","prompt_path":"prompts/tax.prompt.md","boundary":"door"},
+      "checks": {"edit-copy":[["result","/workspace","=","live-copy"],["result","/directory","=","~/.local/state/pdd/jit-work/"],["result","/path","=","billing/tax.ts"],["result","/header","=","// Prompt: prompts/tax.prompt.md"],["result","/strategy","=","fresh"],["result","/boundary","=","door"],["result","/action","=","verify"]]}
+    },
+    {
+      "id": "change-existing",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"stale","path":"billing/tax.py","prompt_path":"prompts/tax.prompt.md","prompt_diff":"-Round down\n+Round up","boundary":"cli","retry":true},
+      "checks": {"edit-copy":[["result","/strategy","=","incremental"],["result","/path","=","billing/tax.py"],["result","/header","=","# Prompt: prompts/tax.prompt.md"],["result","/diff","=","-Round down\n+Round up"],["result","/boundary","=","cli"],["result","/interpreter_calls","=",0]]}
+    },
+    {
+      "id": "ask-before-install",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"stale","path":"billing/tax.go","prompt_path":"prompts/tax.prompt.md","prompt_diff":"+Use decimal amounts","boundary":"http","needs_package":true},
+      "checks": {"edit-copy":[["result","/action","=","ask"],["result","/install","=",false],["result","/boundary","=","http"]]}
+    },
+    {
+      "id": "approved-install",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"stale","path":"billing/tax.go","prompt_path":"prompts/tax.prompt.md","prompt_diff":"+Use decimal amounts","boundary":"http","needs_package":true,"approved":true},
+      "checks": {"edit-copy":[["result","/action","=","verify"],["result","/install","=",true]]}
+    },
+    {
+      "id": "explicit-fresh",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"stale","path":"billing/tax.rs","prompt_path":"prompts/tax.prompt.md","fresh":true,"boundary":"mcp"},
+      "checks": {"edit-copy":[["result","/strategy","=","fresh"],["result","/diff","=",null],["result","/boundary","=","mcp"],["result","/path","=","billing/tax.rs"]]}
+    }
+  ]
+}
