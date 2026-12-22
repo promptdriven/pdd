@@ -15,8 +15,11 @@ import { expandScenario } from './operations.mjs';
 export const BATCH_SCHEMA = 'pdd.migration-batch.v1';
 export const PLAN_SCHEMA = 'pdd.migration-plan.v1';
 export const SCENARIO_SCHEMA = 'prompt-runtime.program-scenario.v1';
-export const GENERATOR_VERSION = 'migration-batch/1';
+export const GENERATOR_VERSION = 'migration-batch/2';
 export const STAGE_ROOT = '.pdd/migrate/staged';
+export const REVISION_ROOT = '.pdd/migrate/revisions';
+export const LOCAL_COMPARISON_ROOT = '.pdd/local-comparison';
+export const LOCAL_COMPARISON_SCHEMA = 'pdd.local-comparison.v1';
 
 export const CASES_SCHEMA = 'pdd.case-inventory.v1';
 export const CASE_ORIGINS = Object.freeze(['existing-test', 'contract', 'request', 'reviewed', 'challenge']);
@@ -77,10 +80,27 @@ function paramNames(signature) {
   return names;
 }
 
-/** Steps of approved scenarios in the repo, keyed by `entry_path#operation`. */
+// Repository files read on demand, so an approved test can resolve a shared `$seed` world.
+class RepoFiles extends Map {
+  constructor(root) { super(); this.root = root; }
+  load(path) {
+    if (typeof path !== 'string' || super.has(path) || path.startsWith('/') || path.split('/').includes('..')) return;
+    const text = readText(this.root, path);
+    if (text != null) super.set(path, Buffer.from(text));
+  }
+  has(path) { this.load(path); return super.has(path); }
+  get(path) { this.load(path); return super.get(path); }
+}
+
+/**
+ * Steps of approved scenarios in the repo, keyed by `entry_path#operation`, each with its
+ * scenario's starting world. `unresolved` lists files that could not be expanded.
+ */
 function approvedSteps(root) {
   const out = new Map();
+  const unresolved = [];
   const seen = new Set();
+  const files = new RepoFiles(root);
   const walk = dir => {
     let entries;
     try { entries = readdirSync(join(root, dir), { withFileTypes: true }); } catch { return; }
@@ -89,19 +109,74 @@ function approvedSteps(root) {
       if (entry.isDirectory() && !entry.name.startsWith('.')) walk(path);
       else if (entry.isFile() && path.endsWith('.json') && !path.includes('/client-jit/') && !seen.has(path)) {
         seen.add(path);
+        const text = readText(root, path) ?? '';
         let scenario = null;
-        try { scenario = expandScenario(parseJson(readFileSync(join(root, path), 'utf8')), path, new Map()); } catch { continue; }
+        try { scenario = expandScenario(parseJson(text), path, files); } catch (error) {
+          unresolved.push({ path, text, reason: error?.message ?? String(error) });
+          continue;
+        }
         for (const step of scenario?.steps ?? []) {
           if (!plainObject(step) || typeof step.entry_path !== 'string' || typeof step.operation !== 'string') continue;
           const key = `${step.entry_path}#${step.operation}`;
           if (!out.has(key)) out.set(key, []);
-          out.get(key).push({ path, step });
+          out.get(key).push({ path, step, world: scenario.initial_world });
         }
       }
     }
   };
   for (const dir of SCENARIO_DIRS) walk(dir);
-  return out;
+  return { steps: out, unresolved };
+}
+
+// One JSON pointer into a value. `''` and `'/'` mean the whole value.
+function pointer(value, path) {
+  if (path === '' || path === '/') return { found: true, value };
+  if (typeof path !== 'string' || !path.startsWith('/')) return { found: false };
+  let current = value;
+  for (const raw of path.slice(1).split('/')) {
+    const key = raw.replaceAll('~1', '/').replaceAll('~0', '~');
+    const ok = Array.isArray(current) ? /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < current.length
+      : plainObject(current) && Object.hasOwn(current, key);
+    if (!ok) return { found: false };
+    current = current[key];
+  }
+  return { found: true, value: current };
+}
+
+const OPERATOR_NAMES = { '=': 'equals', '==': 'equals', '!=': 'not_equals', '>=': 'at_least', '<=': 'at_most', '<': 'lt', '>': 'gt' };
+const numbers = (a, b) => typeof a === 'number' && typeof b === 'number';
+const COMPARE = {
+  equals: (a, b) => isDeepStrictEqual(a, b),
+  not_equals: (a, b) => !isDeepStrictEqual(a, b),
+  one_of: (a, b) => Array.isArray(b) && b.some(item => isDeepStrictEqual(a, item)),
+  at_least: (a, b) => numbers(a, b) && a >= b,
+  at_most: (a, b) => numbers(a, b) && a <= b,
+  lt: (a, b) => numbers(a, b) && a < b,
+  gt: (a, b) => numbers(a, b) && a > b,
+};
+
+/**
+ * Evaluates one approved check against a captured outcome. Returns null when the check is about
+ * something the case did not capture (world, calls, other operators), else whether they agree and
+ * what the case saw at that place.
+ */
+export function checkOutcome(check, outcome) {
+  if (!plainObject(check)) return null;
+  const op = OPERATOR_NAMES[check.op] ?? check.op;
+  const compare = Object.hasOwn(COMPARE, op) ? COMPARE[op] : null;
+  if (!compare) return null;
+  const error = outcome.status === 'domain-error';
+  if (check.target === 'result' && typeof check.path === 'string') {
+    if (error) return { agree: false, observed: { target: 'error', path: '/code', value: outcome.error.code } };
+    const got = pointer(outcome.result, check.path);
+    return got.found ? { agree: compare(got.value, check.value), observed: { target: 'result', path: check.path, value: got.value } }
+      : { agree: op === 'not_equals', observed: { target: 'result', path: check.path, missing: true } };
+  }
+  if (check.target === 'error' && check.path === '/code') {
+    if (!error) return { agree: false, observed: { target: 'result', path: '', value: outcome.result } };
+    return { agree: compare(outcome.error.code, check.value), observed: { target: 'error', path: '/code', value: outcome.error.code } };
+  }
+  return null;
 }
 
 /** The outcome a list of `equals` checks fixes, or null when it is not complete. */
@@ -125,10 +200,6 @@ function outcomeChecks(outcome, criterion) {
   return [{ criterion_id: criterion, target: 'result', path: '', op: 'equals', value: outcome.result }];
 }
 
-// The same outcome in the shape completeOutcome gives for approved checks.
-const asExpectation = outcome => outcome.status === 'domain-error'
-  ? { expected_error: { code: outcome.error.code } } : { expected: outcome.result };
-
 const validOutcome = outcome => plainObject(outcome) && (
   (outcome.status === 'returned' && Object.keys(outcome).length === 2 && Object.hasOwn(outcome, 'result')) ||
   (outcome.status === 'domain-error' && Object.keys(outcome).length === 2 && plainObject(outcome.error) &&
@@ -136,6 +207,16 @@ const validOutcome = outcome => plainObject(outcome) && (
 
 const validEffects = effects => Array.isArray(effects) && effects.every(e => plainObject(e) &&
   typeof e.resource === 'string' && ['read', 'write'].includes(e.access) && Number.isInteger(e.count) && e.count >= 0);
+
+// Optional richer evidence (#4268): each resource call in order, and the resources after the case.
+const isJson = value => value === null || ['string', 'boolean'].includes(typeof value) ||
+  (typeof value === 'number' && Number.isFinite(value)) || typeof value === 'bigint' ||
+  (Array.isArray(value) && value.every(isJson)) || (plainObject(value) && Object.values(value).every(isJson));
+const validTrace = trace => Array.isArray(trace) && trace.every(e => plainObject(e) &&
+  Object.keys(e).every(key => ['resource', 'access', 'args', 'result'].includes(key)) &&
+  typeof e.resource === 'string' && ['read', 'write'].includes(e.access) && Array.isArray(e.args) && isJson(e.args) &&
+  (!Object.hasOwn(e, 'result') || isJson(e.result)));
+const validResources = resources => Array.isArray(resources) && resources.every(r => plainObject(r) && typeof r.resource === 'string' && isJson(r));
 
 /** The ID of a frozen case inventory: the sha256 of the record without `inventory_id`. */
 export function inventoryId(record) {
@@ -174,6 +255,9 @@ export function checkCaseInventory(record, { plan, batch }) {
       bad(`Case ${c.case_id} needs an origin, ref, summary, held_out flag, initial_world and resources list.`, where);
       continue;
     }
+    if (c.final_resources !== undefined && !validResources(c.final_resources)) {
+      bad(`Case ${c.case_id} has malformed final_resources. Use the same { resource, ... } shape as resources.`, where);
+    }
     if (!Number.isInteger(c.runs) || c.runs < 2) {
       out.push(diag('unconfirmed-case', `Case ${c.case_id} ran ${c.runs ?? 0} time(s). It needs two identical runs from a clean state.`, where));
     }
@@ -194,6 +278,9 @@ export function checkCaseInventory(record, { plan, batch }) {
         bad(`Step ${step.step_id} of case ${c.case_id} needs a whole outcome: a returned result or a domain error code. Partial checks cannot ground a migration.`, where);
       }
       if (step.effects !== undefined && !validEffects(step.effects)) bad(`Step ${step.step_id} of case ${c.case_id} has malformed effects.`, where);
+      if (step.trace !== undefined && !validTrace(step.trace)) {
+        bad(`Step ${step.step_id} of case ${c.case_id} has a malformed trace. Each entry needs resource, access read or write, args as a JSON array, and an optional JSON result.`, where);
+      }
       if (c.resources.length && step.effects === undefined) {
         out.push(diag('missing-effect-observation', `Case ${c.case_id} uses ${c.resources.map(r => r?.resource).join(', ')}, but step ${step.step_id} records no reads or writes.`, where));
       }
@@ -218,7 +305,7 @@ export function checkCaseInventory(record, { plan, batch }) {
 
 function stageDirFor(root, batchId) {
   const slug = batchId.replace(/^batch:/, '').replace(/[^A-Za-z0-9._-]+/g, '-');
-  return { rel: `${STAGE_ROOT}/${slug}`, abs: join(root, STAGE_ROOT, slug) };
+  return { slug, rel: `${STAGE_ROOT}/${slug}`, abs: join(root, STAGE_ROOT, slug) };
 }
 
 function readManifest(dir) {
@@ -228,7 +315,7 @@ function readManifest(dir) {
 // Staged files whose bytes no longer match the manifest: the person edited them.
 function editedFiles(dir, manifest) {
   if (!manifest || !Array.isArray(manifest.staged)) return [];
-  return manifest.staged.filter(file => {
+  return [...manifest.staged, ...(Array.isArray(manifest.local_comparisons) ? manifest.local_comparisons : [])].filter(file => {
     try { return sha256(readFileSync(join(dir, file.target))) !== file.sha256; } catch { return true; }
   }).map(file => file.target);
 }
@@ -304,7 +391,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
   const diagnostics = [];
   const seenTargets = new Set();
   for (const t of targets) {
-    for (const path of [t.entry_path, t.story_path, ...t.tests.map(x => x.path)]) {
+    for (const path of [t.entry_path, t.story_path, ...t.tests.flatMap(x => [x.path, localComparisonPath(x.path)])]) {
       if (seenTargets.has(path)) diagnostics.push(diag('target-collision', `Two modules in ${batchId} move to ${path}.`, { path }));
       seenTargets.add(path);
       if (existsSync(join(root, path))) {
@@ -314,18 +401,36 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
   }
   if (diagnostics.length) return result(base, 'blocked', { diagnostics });
 
-  // An approved test that disagrees with a frozen case is never overruled silently.
-  const existing = approvedSteps(root);
+  // An approved test that disagrees with a frozen case is never overruled silently. Every check
+  // it makes on the result or the error code is compared, down to a single field such as /total.
+  const approved = approvedSteps(root);
+  const unresolvedSeen = new Set();
   for (const t of targets) {
+    for (const { path, text, reason } of approved.unresolved) {
+      if (!text.includes(JSON.stringify(t.entry_path))) continue;
+      diagnostics.push(diag('unresolved-approved-test', `The approved test ${path} names ${t.entry_path}, but its starting state or input cannot be resolved (${reason}), so it cannot be compared with the frozen cases. Fix it before generating.`,
+        { module: t.module.id, path }));
+    }
     for (const c of t.cases) {
       for (const step of c.steps) {
-        const captured = asExpectation(step.outcome);
-        for (const { path, step: approved } of existing.get(`${t.entry_path}#${step.operation}`) ?? []) {
-          const outcome = completeOutcome(approved.checks);
-          if (outcome && isDeepStrictEqual(approved.input, step.input) && !isDeepStrictEqual(outcome, captured)) {
-            diagnostics.push(diag('expectation-conflict', `${t.module.id}#${step.operation} case ${c.case_id} disagrees with the approved test ${path}. Review them before generating.`,
+        for (const { path, step: other, world } of approved.steps.get(`${t.entry_path}#${step.operation}`) ?? []) {
+          if (hasReference(other.input) || hasReference(world)) {
+            const key = `${path}#${other.step_id}`;
+            if (unresolvedSeen.has(key)) continue;
+            unresolvedSeen.add(key);
+            diagnostics.push(diag('unresolved-approved-test', `Step ${other.step_id} of the approved test ${path} calls ${t.entry_path}#${step.operation} from a starting state or input that is only known while it runs, so it cannot be compared with case ${c.case_id}. Review it before generating.`,
+              { module: t.module.id, operation: step.operation, path, step_id: other.step_id }));
+            continue;
+          }
+          if (!isDeepStrictEqual(other.input, step.input) || !isDeepStrictEqual(world ?? {}, c.initial_world)) continue;
+          for (const check of Array.isArray(other.checks) ? other.checks : []) {
+            const compared = checkOutcome(check, step.outcome);
+            if (!compared || compared.agree) continue;
+            diagnostics.push(diag('expectation-conflict', `${t.module.id}#${step.operation} case ${c.case_id} disagrees with the approved test ${path} at ${check.target} ${check.path === '' ? '(whole)' : check.path}. Review them before generating.`,
               { module: t.module.id, operation: step.operation, case: c.case_id,
-                evidence: [{ source: 'existing-test', ref: path, ...outcome }, { source: 'case', ref: c.case_id, ...captured }] }));
+                evidence: [{ source: 'existing-test', ref: path, step_id: other.step_id, target: check.target, path: check.path, op: check.op, value: check.value },
+                  { source: 'case', ref: c.case_id, step_id: step.step_id, ...compared.observed }] }));
+            break;
           }
         }
       }
@@ -387,17 +492,20 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
   // Stories and tests come from the frozen cases, never from the provider.
   const operations = [];
   const files = [];
+  const locals = [];
   for (const t of targets) {
     const answer = reply.modules.find(m => m.module === t.module.id);
-    const criteria = t.cases.map(c => ({ id: c.case_id, text: c.summary }));
+    // The Story item and the test criterion carry the same text, as pdd lint requires.
+    const criteria = t.cases.map(c => ({ id: c.case_id, text: criterionText(c) }));
     for (const { case: c, path } of t.tests) {
       const scenario = {
-        schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria: [{ id: c.case_id, text: c.summary }],
+        schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria: [{ id: c.case_id, text: criterionText(c) }],
         initial_world: c.initial_world, context: [],
         steps: c.steps.map(step => ({ step_id: step.step_id, entry_path: t.entry_path, operation: step.operation, input: step.input,
-          checks: outcomeChecks(step.outcome, c.case_id), ...(step.effects ? { effects: step.effects } : {}) })),
+          checks: outcomeChecks(step.outcome, c.case_id) })),
       };
       files.push({ target: path, text: stringifyJson(scenario, 2) + '\n' });
+      locals.push({ target: localComparisonPath(path), text: stringifyJson(localComparison(path, c), 2) + '\n' });
     }
     for (const operation of t.module.operations.map(op => op.split('#').pop())) {
       const used = t.cases.filter(c => c.steps.some(step => step.operation === operation));
@@ -406,20 +514,23 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
         cases: used.map(c => c.case_id), held_out: used.filter(c => c.held_out).map(c => c.case_id) });
     }
     const story = [`# ${answer.story.title}`, '', answer.story.role, '', '## Acceptance criteria', '',
-      ...criteria.map((c, i) => `${i + 1}. **${c.id}** ${c.text}`), ''].join('\n');
+      ...criteria.map((c, i) => `${i + 1}. ${c.text}`), ''].join('\n');
     files.push({ target: t.entry_path, text: answer.prompt.endsWith('\n') ? answer.prompt : answer.prompt + '\n' });
     files.push({ target: t.story_path, text: story });
   }
 
-  // Stage into a fresh folder, check the code again, then swap it in.
+  // Check the code again, write the draft into its own revision folder, then switch to it.
   if (signal?.aborted) return result(base, 'cancelled', { diagnostics: [diag('cancelled', 'Generation was cancelled. Nothing was staged.')] });
   const changed = [...new Set([...pinCheck(root, plan, [...batch.modules, ...depIds]), ...sourceCheck(root, cases.sources)])].sort(byString);
   if (changed.length) {
     return result(base, 'blocked', { diagnostics: changed.map(path => diag('source-changed', `${path} changed during generation. Nothing was staged.`, { path })) });
   }
-  const tmp = `${stage.abs}.tmp-${randomBytes(6).toString('hex')}`;
-  const staged = files.map(f => ({ target: f.target, path: `${stage.rel}/${f.target}`, sha256: sha256(Buffer.from(f.text)) }))
+  // The records are local: their own .gitignore keeps them out of Git and out of pdd lint's file
+  // list, even where the project has no .pdd/.gitignore.
+  if (locals.length) locals.push({ target: `${LOCAL_COMPARISON_ROOT}/.gitignore`, text: '*\n' });
+  const record = list => list.map(f => ({ target: f.target, path: `${stage.rel}/${f.target}`, sha256: sha256(Buffer.from(f.text)) }))
     .sort((a, b) => byString(a.target, b.target));
+  const staged = record(files);
   const manifest = {
     schema: BATCH_SCHEMA,
     generator: GENERATOR_VERSION,
@@ -432,22 +543,83 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
     sources: modules.flatMap(m => m.files.map(f => ({ path: f.path, sha256: f.sha256 }))),
     contracts: batch.contract_refs.map(ref => ({ module: ref.module, route: ref.route, contract_digest: ref.contract_digest, implementation_digest: ref.implementation_digest })),
     staged,
+    local_comparisons: record(locals),
     operations,
     diagnostics,
   };
+
+  // Every draft gets its own revision folder, which is never deleted. The current staged folder
+  // is moved aside first, checked against what was read before the provider call, and only then
+  // replaced. A person's edit made in the meantime blocks the switch and stays where it is.
+  const draft = revisionDir(root, stage, request_key);
   try {
-    for (const f of files) {
-      mkdirSync(dirname(join(tmp, f.target)), { recursive: true });
-      writeFileSync(join(tmp, f.target), f.text);
+    for (const f of [...files, ...locals]) {
+      mkdirSync(dirname(join(draft.abs, f.target)), { recursive: true });
+      writeFileSync(join(draft.abs, f.target), f.text);
     }
-    writeFileSync(join(tmp, 'manifest.json'), stringifyJson(manifest, 2) + '\n');
-    rmSync(stage.abs, { recursive: true, force: true });
-    mkdirSync(dirname(stage.abs), { recursive: true });
-    renameSync(tmp, stage.abs);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    writeFileSync(join(draft.abs, 'manifest.json'), stringifyJson(manifest, 2) + '\n');
+  } catch (error) {
+    rmSync(draft.abs, { recursive: true, force: true });
+    throw error;
   }
-  return result({ ...base, staged, operations, diagnostics }, 'staged', { request_key });
+  const kept = { draft_dir: draft.rel };
+  const conflict = switchProblem(root, stage, previous);
+  if (conflict) return result(base, 'blocked', { diagnostics: conflict.map(d => ({ ...d, ...kept })) });
+  let retired = null;
+  if (existsSync(stage.abs)) {
+    retired = revisionDir(root, stage, previous?.request_key ?? 'unknown', false);
+    renameSync(stage.abs, retired.abs);
+    const late = switchProblem(root, { ...stage, abs: retired.abs }, previous);
+    if (late) {
+      if (!existsSync(stage.abs)) renameSync(retired.abs, stage.abs);
+      return result(base, 'blocked', { diagnostics: late.map(d => ({ ...d, ...kept })) });
+    }
+  }
+  mkdirSync(dirname(stage.abs), { recursive: true });
+  renameSync(draft.abs, stage.abs);
+  return result({ ...base, staged, operations, diagnostics }, 'staged', { request_key, ...(retired ? { previous_dir: retired.rel } : {}) });
+}
+
+// The criterion text shared by the Story item and the test: `**<case_id>** <summary>`.
+const criterionText = c => `**${c.case_id}** ${c.summary.trim()}`;
+
+/** Where the local comparison record of a staged test lives: `.pdd/local-comparison/<test path>`. */
+export const localComparisonPath = testPath => `${LOCAL_COMPARISON_ROOT}/${testPath}`;
+
+// What the original code did beyond its outcome, for a local comparison (#4268). Scenario steps
+// accept no such keys, so it lives beside the test rather than in it.
+function localComparison(testPath, c) {
+  return {
+    schema: LOCAL_COMPARISON_SCHEMA,
+    test_path: testPath,
+    case_id: c.case_id,
+    resources: c.resources,
+    ...(c.final_resources !== undefined ? { final_resources: c.final_resources } : {}),
+    steps: c.steps.map(step => ({ step_id: step.step_id,
+      ...(step.effects !== undefined ? { effects: step.effects } : {}),
+      ...(step.trace !== undefined ? { trace: step.trace } : {}) })),
+  };
+}
+
+// A new revision folder under .pdd/migrate/revisions/<batch>/. Created when `create` is true.
+function revisionDir(root, stage, key, create = true) {
+  const name = `${String(key).slice(0, 12)}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+  const rel = `${REVISION_ROOT}/${stage.slug}/${name}`;
+  const abs = join(root, rel);
+  mkdirSync(create ? abs : dirname(abs), { recursive: true });
+  return { rel, abs };
+}
+
+// Why the staged folder may not be replaced now: it changed since it was read, or a person edited it.
+function switchProblem(root, stage, previous) {
+  const current = readManifest(stage.abs);
+  if (stringifyJson(current) !== stringifyJson(previous)) {
+    return [diag('stage-changed', `${stage.rel} changed while the provider ran. It was kept as it is, and the new draft was kept beside it.`)];
+  }
+  const edited = editedFiles(stage.abs, current);
+  if (!edited.length) return null;
+  return edited.map(path => diag('staged-edited',
+    `The staged ${path} was edited while the provider ran. Your edit was kept, and the new draft was kept beside it. Compare them, then keep or remove the edit before generating again.`, { path }));
 }
 
 // Files the cases were captured from whose bytes no longer match.
