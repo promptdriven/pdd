@@ -146,7 +146,7 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   const promptPath = id => modules.get(id)?.owner_prompt ?? targetPrompt(id);
   // Where each import goes, as the planner resolved it, so the executor never resolves it a second way.
   const links = {};
-  for (const edge of plan.edges ?? []) (links[edge.path] ??= {})[edge.specifier] = edge.to;
+  for (const edge of plan.edges ?? []) (links[edge.path] ??= {})[edge.specifier] = edge.target ?? edge.to;
 
   // Resources: public metadata, adapters by file, and per-resource problems.
   const publicByName = {};
