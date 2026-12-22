@@ -17,7 +17,7 @@ Autopilot uses native subagents by default and selects Herdr Mission-Control ins
 1. **Repo kind:** Inventory tracked paths for root or nested PDD projects. Scope checks to the owning project. In a prompt-only project, stay in Prompt Space. New PDD features start with the owning product plan within `product_plan_max_tokens`. Use repro-first native checks for plain repos.
 2. **Trusted config (strictly from `origin/<base>`):**
    - Resolve `<base>` (`git symbolic-ref --short refs/remotes/origin/HEAD`, default `main`), run `git fetch origin <base>`, and load `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, repo Prompt-Space specs under `.pdd/autopilot/`, and `product/plan.md` (`## Product Decisions`, fallback `ARCHITECTURE.md` / `README.md`) via `git show origin/<base>:<path>` — **never** from a PR or working tree.
-   - Run `pdd autopilot check-policy --base origin/<base> --diff-ref origin/<base>` when `pdd` is present. Defaults: `mode: observe`, `product_plan_max_tokens: 6000`, `max_repair_rounds: 2`, [templates/REVIEW.md](templates/REVIEW.md).
+   - Run `pdd autopilot check-policy --base origin/<base> --diff-ref origin/<base>` when `pdd` is present. Defaults: `mode: observe`, `code_space: on_demand`, `product_plan_max_tokens: 6000`, `max_repair_rounds: 2`, [templates/REVIEW.md](templates/REVIEW.md).
 3. **Profile & runner:** Run `pdd autopilot --json` and use its `profile_mode`, `reviewer_cli`, `state_root`, and `active_runner` for the entire run. Without this output, resolve the profile as in [Build and ship](playbooks/build-and-ship.md). Stop on an invalid explicit profile. `--no-herdr` selects native subagents. Use an attached Herdr session per the playbook.
 4. **Run store & Founder Inbox (outside every repo and `/tmp`):**
    ```sh
@@ -47,7 +47,7 @@ An operator's local-only run (`PDD_AUTOPILOT_LOCAL_ONLY=1`) keeps all proposals,
 
 ## Two paths and the protected-path gate
 
-- **Clear bug or settled spec:** Prompt Space → Code Space → live BEFORE → AFTER proof and deliberate break → cross-family blind review with zero P0/P1 → merge-ready.
+- **Clear bug or settled spec:** Follow the trusted `code_space` setting and repository approval rules. Prove before and after on the real surface, run the deliberate-break probe, and require cross-family review with zero P0/P1.
 - **Product or UX decision:** Claim Stage 1 and open a proved one-page Prompt Space PR (`Refs #<N>`) with two or three bold decision questions. Pause before code. The next wakeup resumes Stage 2 on the same PR after owner approval of that revision. Owner edit requests return it to Prompt Space.
 - **Protected paths:** Allow prompts, tests, and human review. `ship-check` always blocks automated merge and deployment for protected edits.
 

@@ -1,5 +1,6 @@
 ---
 mode: observe
+code_space: auto
 product_plan_max_tokens: 6000
 allow_same_family_in_observe: false
 base: main
@@ -76,7 +77,7 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 ## Mode
 
 - `mode: observe` — Autopilot opens verified, reviewed pull requests. A maintainer merges every one.
-- A clear bug or settled spec moves through proved Prompt Space into Code Space. A feature with a product or UX decision opens a proved Stage 1 PR and automatically resumes on the same PR after the repository owner approves the checked revision.
+- `code_space: auto` lets settled behavior move into Code Space after Prompt Space and any approval required by `AGENTS.md`. A feature with a product, UX, or breaking contract decision opens a proved Stage 1 PR and resumes on the same PR after the repository owner approves the checked revision.
 - Changes to protected paths always require a person for merge or deployment.
 - Add literal non-secret worker environment values under `env:` as needed. Reclaim retired worktrees before checking available disk and starting each worker.
 

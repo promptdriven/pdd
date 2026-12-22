@@ -2,7 +2,7 @@
 
 ## System overview
 
-PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd doctor`, `pdd autopilot`) run offline with zero AI calls, while live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, Gemini, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`.
+PDD pairs a headless 10-crate Rust CLI workspace (`crates/pdd-*`) and thin npm/PyPI launchers (`bin/`) with an opt-in local Client JIT host (`runtime-jit/` on `Node.js >= 22.16.0` + Python) and bundled skills (`skills/pdd/`, `skills/autopilot/`). Local checks (`pdd lint`, `pdd draw`, `pdd prove`, `pdd status`, `pdd doctor`, `pdd autopilot`) run offline with zero AI calls, while live previews, Checks, remote lint, and Cloud seat leases call the hosted Prompt Interpreter and PDD Cloud over HTTPS with the caller's `gh` token. Coding agents (Codex, Claude Code, Gemini, and Antigravity) read installed `/pdd` and `/autopilot` skills, call `pdd mcp` over stdio, and launch in isolated seat homes via `pdd codex`, `pdd claude`, and `pdd agy`. Autopilot defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session.
 
 ```mermaid
 flowchart LR
@@ -43,7 +43,7 @@ flowchart LR
 
 - **cli** (`crates/pdd-cli`, `crates/pdd-infra`, `crates/pdd-core`, `crates/pdd-draw`, `crates/pdd-lint`, `crates/pdd-setup`, `crates/pdd-prove`, `crates/pdd-runtime`, `crates/pdd-accounts`, `crates/pdd-metrics`, `bin/`) — headless 10-crate Rust CLI, offline verifiers, setup/doctor/`pdd install herdr`, Cloud account wrappers, lean `pdd autopilot` guide, throughput metrics, and Prompt Interpreter/MCP bridge; owns [prompts/cli/](../prompts/cli/) and contracts [cli.md](../contracts/cli.md), [accounts.md](../contracts/accounts.md), [setup.md](../contracts/setup.md), [lint-and-prove.md](../contracts/lint-and-prove.md).
 - **jit-host** (`runtime-jit/`) — headless local `Node.js >= 22.16.0` + Python `sim-ast` sandbox executing validated prompt artifacts with SQLite caching; specified by [client-jit-host.prompt.md](../prompts/cli/client-jit-host.prompt.md) and [cli.md](../contracts/cli.md#runtimebinding).
-- **skills** (`skills/pdd/`, `skills/autopilot/`) — bundled `/pdd` workflow reference guides and `/autopilot` issue-to-PR playbooks (native subagents with automatic Herdr Mission-Control selection when `herdr` is on `PATH`) embedded into `crates/pdd-setup`; governed by [skills-install.prompt.md](../prompts/cli/skills-install.prompt.md) and [setup.md](../contracts/setup.md#skillroot).
+- **skills** (`skills/pdd/`, `skills/autopilot/`) — bundled `/pdd` workflow reference guides and `/autopilot` issue-to-PR playbooks (native subagents with automatic Herdr Mission-Control selection inside a live Herdr session) embedded into `crates/pdd-setup`; governed by [skills-install.prompt.md](../prompts/cli/skills-install.prompt.md) and [setup.md](../contracts/setup.md#skillroot).
 
 ## Journeys
 
@@ -138,7 +138,7 @@ sequenceDiagram
     CLI-->>Ops: daily/weekly throughput & merge conversion report
 ```
 
-- `/autopilot` (`$autopilot` in Codex) runs directly inside the coding agent with zero extra daemon. It uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`. It uses offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`).
+- `/autopilot` (`$autopilot` in Codex) runs directly inside the coding agent with zero extra daemon. It defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session. It uses offline safety gates (`pdd autopilot check-policy|verify-receipt|ship-check`).
 - `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` exclusively from `origin/<base>`, fences one issue per isolated worktree, runs `pdd lint` and `pdd prove`, and merges only when both trusted repo config and personal profile permit `mode: auto` with a cross-family `SHIP` verdict on the exact head SHA.
 - `pdd autopilot` prints an offline guide and routes the three stateless safety gates (`check-policy`, `verify-receipt`, `ship-check`) alongside `pdd install herdr` and `pdd metrics`; `pdd metrics` (`crates/pdd-metrics`) aggregates local ledgers and GitHub PR/issue/revert history across daily or weekly windows.
 
@@ -149,5 +149,5 @@ sequenceDiagram
 - **Offline tools stay offline:** `pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd autopilot`, `pdd prove`, and `pdd test --jit --offline` never contact the network or an AI model.
 - **One remote origin, zero embedded credentials:** Only `pdd test`, `pdd lint --remote`, `pdd run`, `pdd -VV`, and `pdd mcp` call `PDD_RUNTIME_URL` using the caller's `gh` token; the package embeds zero credentials.
 - **User profiles stay untouched:** `pdd setup`, `pdd update`, `pdd install herdr`, `pdd uninstall`, and Cloud account wrappers never mutate personal `~/.codex`, `~/.claude`, Antigravity data, non-PDD skills, or developer git checkout symlinks.
-- **Autopilot with base-ref trust and stateless safety gates:** `/autopilot` runs inside the coding agent (selecting Herdr Mission-Control automatically when `herdr` is on `PATH`), reads repo policy strictly from `origin/<base>`, keeps untrusted issue/PR text as data, and enforces `pdd autopilot check-policy`, `verify-receipt`, and `ship-check` so `mode: observe` stays Founder-Inbox-only and `mode: auto` requires policy, exact-SHA receipt, cross-family `SHIP`, and green CI.
+- **Autopilot with base-ref trust and stateless safety gates:** `/autopilot` runs inside the coding agent (selecting Herdr Mission-Control automatically inside a live Herdr session), reads repo policy strictly from `origin/<base>`, keeps untrusted issue/PR text as data, and enforces `pdd autopilot check-policy`, `verify-receipt`, and `ship-check` so `mode: observe` stays Founder-Inbox-only and `mode: auto` requires policy, exact-SHA receipt, cross-family `SHIP`, and green CI.
 - **Isolated Client JIT host:** Client JIT runs only the packaged `runtime-jit/` host (or explicit `PDD_JIT_BRIDGE_PATH`) on `Node.js >= 22.16.0` + `python3`, never target-repo code, and retains only artifacts validated against approved cases.

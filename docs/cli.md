@@ -155,7 +155,7 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It uses native subagents when Herdr is unavailable and automatically selects Herdr Mission-Control when `herdr` is on `PATH`. Use `--no-herdr` or `runner: subagents` to select native subagents. Read the [Autopilot guide](AUTOPILOT.md) first.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session. Use the skill argument `--no-herdr` or the profile setting `runner: subagents` to select native subagents. Read the [Autopilot guide](AUTOPILOT.md) for setup.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |

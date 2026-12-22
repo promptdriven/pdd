@@ -77,7 +77,7 @@ pdd autopilot ship-check --receipt <path> [--base origin/main] [--diff-ref HEAD]
 
 ## Stage gates
 
-Clear bugs and explicitly settled specifications move from proved Prompt Space to Code Space regardless of the number of files. The owner reproduces the issue on the base, proves the fix on the real surface, verifies that deliberately breaking it fails the regression check, and obtains an independent cross-family blind review with zero P0 or P1 findings.
+For prompt and behavior changes, `code_space: on_demand` waits for a person's approval after Prompt Space checks. Trusted `code_space: auto` allows settled work to proceed after those checks and any approval required by the repository. Pure code bugs with an unchanged contract follow the repository's bug workflow. The owner reproduces the issue on the base, proves the fix on the real surface, runs the deliberate-break probe, and obtains an independent cross-family review with zero P0 or P1 findings.
 
 For a feature that needs a product or UX decision, Stage 1 opens a one-page Prompt Space PR with `Refs #<N>` and two or three bold decision questions at the top. Autopilot pauses before code after `pdd draw`, `pdd lint`, and hosted `pdd test` pass. The repository owner can approve that exact revision in a GitHub review or reply `approve <full-head-sha>`. A request for edits sends the PR back through Prompt Space checks. A scheduled coordinator wakeup checks the owner's GitHub identity and current PR head, then starts Stage 2 on the same branch and PR after approval. A new commit invalidates the approval. Stage 2 runs the real proof, break probe, and independent blind review.
 
@@ -91,7 +91,7 @@ An optional `env:` block in trusted `WORKFLOW.md` provides literal environment v
 
 ## Two modes: `observe` vs `auto`
 
-`PDD_AUTOPILOT_PROFILE` selects the operator profile, with relative paths resolved from the invocation directory. The default is `~/.config/pdd-autopilot/profile.md`. Run `pdd autopilot --json` to see the resolved mode, reviewer, runner, and state directory. Set `PDD_AUTOPILOT_LOCAL_ONLY=1` to keep proposals, proof, and Founder Inbox cards local.
+`PDD_AUTOPILOT_PROFILE` selects the operator profile, with relative paths resolved from the invocation directory. The default is `~/.config/pdd-autopilot/profile.md`. Set `reviewer_cli` to an executable name such as `claude` or `pdd-claude`, or use `none`. Use an absolute `state_root` path or start it with `~/`. Run `pdd autopilot --json` to see these resolved settings. Set `PDD_AUTOPILOT_LOCAL_ONLY=1` to keep proposals, proof, and Founder Inbox cards local.
 
 | Mode | What happens to the pull request | How to turn it on |
 |---|---|---|
@@ -111,6 +111,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
+| `code_space` | `on_demand` waits for approval. `auto` advances proved, settled work where repository rules allow. | `on_demand` |
 | `env` | Literal environment values inherited by worker commands. The operator reserves `PDD_AUTOPILOT_PROFILE` and `PDD_AUTOPILOT_LOCAL_ONLY`. | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `max_concurrent` | `auto` (continuous rolling launches paced by host load, with a separate emergency free-space check before each worker) or an explicit integer `1–16` | `auto` |
@@ -120,7 +121,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | `metrics` | `pdd metrics` defaults: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | Local timezone, `00:00`, 7 days |
 | `trusted_users` | Extra GitHub logins whose comments Autopilot reads | Owner and write collaborators |
 | `stage_approvers` | Owner-designated human GitHub logins who can approve Stage 1 for an organization repository | Empty |
-| `protected_paths` | File globs that always require human merge. A pair such as `[aA]` matches either case of that letter. | `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**` |
+| `protected_paths` | File globs that always require human merge. A pair such as `[aA]` matches either case of that letter. | `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, `.github/actions/**` |
 
 A trusted triage file that still uses `needs-beef` produces a `retired_triage_label` warning in observe mode. It remains a policy violation in auto mode.
 

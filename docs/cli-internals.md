@@ -168,6 +168,7 @@ The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`tri
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
 | `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass, requiring both `origin/<base>:WORKFLOW.md` and personal profile set to `mode: auto`) | `observe` |
+| `code_space` | `on_demand` waits for human approval of proved prompt or behavior changes. `auto` advances proved, settled work where repository rules allow. | `on_demand` |
 | `env` | Literal environment values for worker commands | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
@@ -177,7 +178,7 @@ The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`tri
 | `max_repair_rounds` | Maximum repair rounds between review passes (`2` = at most 3 review rounds) | `2` |
 | `trusted_users` | Extra explicitly trusted GitHub logins (empty trusts repo owner and write collaborators) | `[]` |
 | `stage_approvers` | Owner-designated human GitHub logins who can approve Stage 1 for an organization repository | Empty |
-| `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, plus custom globs) | immutable policy list |
+| `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, `.github/actions/**`, plus custom globs) | immutable policy list |
 | `live_proof_cmd`, `live_proof_repos` | Optional command and sample repositories for BEFORE/AFTER live proof (empty discovers the user surface from the diff) | empty |
 | `metrics` | Default window settings for `pdd metrics`: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | system timezone, `00:00`, `7d` |
 
@@ -195,7 +196,7 @@ Each `/autopilot` run follows three playbook gears under strict trust boundaries
 <a id="post-merge-circuit-breaker-and-local-state"></a>
 ### Local state and personal profile
 
-Personal Autopilot preferences live outside every repository in `$PDD_AUTOPILOT_PROFILE` (default `~/.config/pdd-autopilot/profile.md`), defaulting safely to `mode: observe`, current agent CLI, `runner: subagents` (Herdr is opt-in), `reviewer_cli: none` (`same-family`, never auto-merges), and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`. Per-run ledgers, `preferences.md`, `known-pitfalls.md`, and BEFORE/AFTER live-proof receipts live under `$state_root/<owner>-<repo>/run-<timestamp>/` (tracked by `$state_root/<owner>-<repo>/current-run`) — always outside every Git checkout and `/tmp`.
+Personal Autopilot preferences live in the file named by `$PDD_AUTOPILOT_PROFILE` or in `~/.config/pdd-autopilot/profile.md`. The default settings are `mode: observe`, `runner: auto`, `reviewer_cli: none`, and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`. Automatic runner selection uses Herdr inside a live session and native subagents otherwise. Per-run ledgers and proof receipts are stored outside Git under `$state_root/<owner>-<repo>/run-<timestamp>/`. The path in `$state_root/<owner>-<repo>/current-run` points to the active run.
 
 Run `pdd metrics` (`crates/pdd-metrics`) to inspect issue pool, taken rate, PR merge conversion, in-review backlog, and regressions from GitHub PR bodies and optional local state across any timezone and day boundary.
 

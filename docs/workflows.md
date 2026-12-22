@@ -5,6 +5,8 @@ PDD provides two bundled skills installed globally by `pdd setup`:
 - **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by core and on-demand guides in `skills/pdd/references/`.
 - **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
 
+Automatic Herdr selection requires the caller to be in a live Herdr session. Detached shells use native subagents by default.
+
 ## The four modes inside `/pdd`
 
 | Mode | Use it for |
