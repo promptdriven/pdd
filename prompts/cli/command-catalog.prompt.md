@@ -52,6 +52,8 @@ The catalog groups commands for the lean 10-crate CLI:
 - Account verification is a list option. The forms are `pdd accounts [--verify] [--json]` and `pdd accounts list [--verify] [--json]`. Account help explains that `--verify` requests a live quota and sign-in check. Only the two list forms accept it.
 - Quiet aliases: `-V` parses identically to `--version` and `upgrade` parses identically to `update`, while staying omitted from shell completion.
 
+Autopilot help describes native subagents by default and Herdr Mission-Control inside a live Herdr session. `pdd autopilot` accepts `--json` and routes the `check-policy`, `verify-receipt`, `ship-check`, and `preflight` commands.
+
 Help for `pdd draw` names `.pdd/cards/` as the default card destination and explains that write mode updates the prompt's image link. Help for `pdd init` names the generated-card attributes for `.pdd/cards/**` and `*.prompt.svg`.
 
 `pdd update --dry-run` previews CLI and managed runtime-client releases. The `--json` flag selects the same read-only check with JSON output and can appear with or without `--dry-run`. The parser rejects `pdd update --check` and `pdd upgrade --check` with exit `2`.

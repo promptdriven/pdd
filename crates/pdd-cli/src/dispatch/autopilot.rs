@@ -2,12 +2,53 @@
 
 //! Dispatch handlers for `pdd autopilot` (skill-first guide) and `pdd metrics ...`.
 
+use super::autopilot_profile::{Profile, INVALID_PROFILE_MESSAGE};
+use crate::dispatch::autopilot_gates::{run_check_policy, run_ship_check, run_verify_receipt};
 use crate::dispatch::RunCliOptions;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_metrics::metrics::universal::run_universal_metrics;
 use pdd_setup::install::tool::find_herdr_binary;
 use serde_json::json;
+
+#[cfg(unix)]
+fn attached_herdr(opts: &RunCliOptions<'_>) -> bool {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn probe(opts: &RunCliOptions<'_>) -> Option<bool> {
+        let pane = opts.env.get("HERDR_PANE_ID").filter(|id| !id.is_empty())?;
+        let socket = Path::new(opts.env.get("HERDR_SOCKET_PATH")?);
+        if opts.env.get("HERDR_ENV").map(String::as_str) != Some("1") || !socket.is_absolute() {
+            return None;
+        }
+        let mut stream = UnixStream::connect(socket).ok()?;
+        let timeout = Some(Duration::from_millis(500));
+        stream.set_read_timeout(timeout).ok()?;
+        stream.set_write_timeout(timeout).ok()?;
+        let request = json!({"id":"pdd-autopilot", "method":"pane.get", "params":{"pane_id":pane}});
+        writeln!(stream, "{request}").ok()?;
+        let mut line = String::new();
+        BufReader::new(stream.take(64 * 1024))
+            .read_line(&mut line)
+            .ok()?;
+        let reply: serde_json::Value = serde_json::from_str(&line).ok()?;
+        Some(
+            reply["id"] == "pdd-autopilot"
+                && reply["result"]["type"] == "pane_info"
+                && reply["result"]["pane"]["pane_id"] == pane.as_str(),
+        )
+    }
+
+    probe(opts).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn attached_herdr(_: &RunCliOptions<'_>) -> bool {
+    false
+}
 
 pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let mut args = Vec::new();
@@ -41,8 +82,32 @@ pub(crate) fn dispatch_metrics(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i
 }
 
 pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    match plan.command_id.as_str() {
+        "autopilot.check-policy" => return run_check_policy(plan, opts),
+        "autopilot.verify-receipt" => return run_verify_receipt(plan, opts),
+        "autopilot.ship-check" => return run_ship_check(plan, opts),
+        "autopilot.preflight" => return super::autopilot_worker_host::run_preflight(plan, opts),
+        _ => {}
+    }
+
     let as_json = plan.options.get("--json").is_some_and(OptionValue::is_flag);
+    let Ok(profile) = Profile::load(opts) else {
+        if as_json {
+            let payload = json!({"code": "invalid_profile", "message": INVALID_PROFILE_MESSAGE});
+            let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+        } else {
+            write_stderr_safe(&format!("{INVALID_PROFILE_MESSAGE}\n"));
+        }
+        return 1;
+    };
     let herdr_detected = find_herdr_binary(opts.env).is_some();
+    let herdr_session_active = herdr_detected && attached_herdr(opts);
+    let active_runner = match profile.runner.as_str() {
+        "exec" => "exec",
+        "subagents" => "subagents",
+        _ if herdr_session_active => "herdr",
+        _ => "subagents",
+    };
 
     if as_json {
         let payload = json!({
@@ -54,11 +119,19 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
             "default_runner": "subagents",
             "mission_control_runner": "herdr",
             "herdr_detected": herdr_detected,
-            "active_runner": if herdr_detected { "herdr" } else { "subagents" },
+            "herdr_session_active": herdr_session_active,
+            "active_runner": active_runner,
+            "profile_mode": profile.mode.as_str(),
+            "state_root": profile.state_root.to_string_lossy(),
+            "reviewer_cli": profile.reviewer_cli,
             "commands": {
                 "setup": "pdd setup",
                 "install_herdr": "pdd install herdr",
-                "metrics": "pdd metrics --window 24h"
+                "metrics": "pdd metrics --window 24h",
+                "check_policy": "pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]",
+                "verify_receipt": "pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]",
+                "ship_check": "pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--json]",
+                "preflight": "pdd autopilot preflight --worktree-dir PATH [--reclaim RECORD]... [--dry-run] [--json]"
             },
             "docs": "docs/AUTOPILOT.md"
         });
@@ -67,10 +140,10 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
         return 0;
     }
 
-    let herdr_status = if herdr_detected {
-        "detected (Mission-Control auto-enabled)"
-    } else {
-        "not installed (optional upgrade: pdd install herdr)"
+    let herdr_status = match (herdr_detected, herdr_session_active) {
+        (_, true) => "attached",
+        (true, false) => "installed (no live attachment)",
+        _ => "not installed (pdd install herdr)",
     };
     let guide = format!(
         "Autopilot runs as the /autopilot skill inside your coding agent.\n\
@@ -80,12 +153,20 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
          \x20 • Codex:                             $autopilot\n\
          \n\
          Runners:\n\
-         \x20 • Default: native subagents (zero extra setup)\n\
+         Active runner: {active_runner}\n\
+         \x20 • Native subagents: default when Herdr is unavailable\n\
          \x20 • Herdr Mission-Control: {herdr_status}\n\
+         \n\
+         Offline safety gates:\n\
+         \x20 • Base policy & protected paths:  pdd autopilot check-policy\n\
+         \x20 • Exact-SHA proof & review:       pdd autopilot verify-receipt --receipt PATH\n\
+         \x20 • Fail-closed ship decision:      pdd autopilot ship-check --receipt PATH\n\
+         \n\
+         Worker preflight: pdd autopilot preflight --worktree-dir PATH\n\
          \n\
          Setup & live scorecard:\n\
          \x20 • Install or refresh skills:  pdd setup\n\
-         \x20 • Optional Mission-Control:   pdd install herdr\n\
+         \x20 • Install Herdr Mission-Control: pdd install herdr\n\
          \x20 • Live PR metrics scorecard:  pdd metrics --window 24h\n"
     );
     let _ = write_stdout_epipe_safe(&guide);

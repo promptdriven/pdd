@@ -6,6 +6,10 @@
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod autopilot_gates;
+mod autopilot_preflight;
+mod autopilot_profile;
+mod autopilot_worker_host;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;

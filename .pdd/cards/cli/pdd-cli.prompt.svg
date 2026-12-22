@@ -65,33 +65,37 @@
 <rect x="744" y="432" width="33" height="16" rx="4" class="fe sf"/>
 <rect x="619" y="320" width="168" height="134" rx="7" fill="none" class="s1b"/>
 <rect x="20" y="494" width="880" height="228" rx="10" class="f1g s1b"/>
-<rect x="182.83" y="506" width="228.39" height="26" rx="13" class="f2 s3"/>
-<circle cx="196.83" cy="519" r="8" class="f1"/>
-<rect x="419.22" y="506" width="228.39" height="26" rx="13" class="f2 s3"/>
-<circle cx="433.22" cy="519" r="8" class="f1"/>
-<rect x="655.61" y="506" width="228.39" height="26" rx="13" class="f2 s3"/>
-<circle cx="669.61" cy="519" r="8" class="f1"/>
-<line x1="20" y1="544" x2="900" y2="544" class="s1a"/>
-<rect x="182.83" y="556" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="196.83" cy="569" r="8" class="f7"/>
-<rect x="537.41" y="556" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="551.41" cy="569" r="8" class="f7"/>
-<rect x="182.83" y="588" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="196.83" cy="601" r="8" class="f7"/>
-<rect x="537.41" y="588" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="551.41" cy="601" r="8" class="f7"/>
-<rect x="182.83" y="620" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="196.83" cy="633" r="8" class="f7"/>
-<rect x="537.41" y="620" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="551.41" cy="633" r="8" class="f7"/>
-<rect x="182.83" y="652" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="196.83" cy="665" r="8" class="f7"/>
-<rect x="537.41" y="652" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="551.41" cy="665" r="8" class="f7"/>
-<rect x="182.83" y="684" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="196.83" cy="697" r="8" class="f7"/>
-<rect x="537.41" y="684" width="346.59" height="26" rx="13" class="f8 s9"/>
-<circle cx="551.41" cy="697" r="8" class="f7"/>
+<rect x="36" y="522" width="277.33" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="535" r="8" class="f1"/>
+<rect x="321.33" y="522" width="277.33" height="26" rx="13" class="f2 s3"/>
+<circle cx="335.33" cy="535" r="8" class="f1"/>
+<rect x="606.67" y="522" width="277.33" height="26" rx="13" class="f2 s3"/>
+<circle cx="620.67" cy="535" r="8" class="f1"/>
+<line x1="20" y1="560" x2="900" y2="560" class="s1a"/>
+<rect x="36" y="588" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="50" cy="601" r="8" class="f7"/>
+<rect x="321.33" y="588" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="335.33" cy="601" r="8" class="f7"/>
+<rect x="606.67" y="588" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="620.67" cy="601" r="8" class="f7"/>
+<rect x="36" y="620" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="50" cy="633" r="8" class="f7"/>
+<rect x="321.33" y="620" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="335.33" cy="633" r="8" class="f7"/>
+<rect x="606.67" y="620" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="620.67" cy="633" r="8" class="f7"/>
+<rect x="36" y="652" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="50" cy="665" r="8" class="f7"/>
+<rect x="321.33" y="652" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="335.33" cy="665" r="8" class="f7"/>
+<rect x="606.67" y="652" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="620.67" cy="665" r="8" class="f7"/>
+<rect x="36" y="684" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="50" cy="697" r="8" class="f7"/>
+<rect x="321.33" y="684" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="335.33" cy="697" r="8" class="f7"/>
+<rect x="606.67" y="684" width="277.33" height="26" rx="13" class="f8 s9"/>
+<circle cx="620.67" cy="697" r="8" class="f7"/>
 <g fill="none" stroke-width="1.5">
 <path d="M303 106H333M581 106H611" class="s0"/>
 <path d="M303 233H333M303 387H333M581 233H611M581 387H611M461 464V486" class="s1d"/>
@@ -111,22 +115,22 @@
 <g font-size="11" font-weight="700" class="f15"><text x="355" y="75.5">1</text><text x="355" y="224.5">2</text><text x="355" y="391.5">3</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="133" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="619" y="43">OUTPUTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="147" y="109.5">C</text><text x="633" y="109.5">C</text><text x="196.83" y="522.5">C</text><text x="433.22" y="522.5">C</text><text x="669.61" y="522.5">C</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="147" y="109.5">C</text><text x="633" y="109.5">C</text><text x="50" y="538.5">C</text><text x="335.33" y="538.5">C</text><text x="620.67" y="538.5">C</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="293" y="181.5">4 opt</text><text x="293" y="357.5">2 opt</text><text x="777" y="224">1 req</text><text x="777" y="335.5">2 req · 2 opt</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="144" y="202.8">OPTIONAL (4)</text><text x="144" y="378.8">OPTIONAL (2)</text><text x="630" y="400.8">OPTIONAL (2)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="523">CONTRACTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="36" y="573">EXTERNAL PORTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="196.83" y="572.5">E</text><text x="551.41" y="572.5">E</text><text x="196.83" y="604.5">E</text><text x="551.41" y="604.5">E</text><text x="196.83" y="636.5">E</text><text x="551.41" y="636.5">E</text><text x="196.83" y="668.5">E</text><text x="551.41" y="668.5">E</text><text x="196.83" y="700.5">E</text><text x="551.41" y="700.5">E</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="513">CONTRACTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="36" y="579">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="50" y="604.5">E</text><text x="335.33" y="604.5">E</text><text x="620.67" y="604.5">E</text><text x="50" y="636.5">E</text><text x="335.33" y="636.5">E</text><text x="620.67" y="636.5">E</text><text x="50" y="668.5">E</text><text x="335.33" y="668.5">E</text><text x="620.67" y="668.5">E</text><text x="50" y="700.5">E</text><text x="335.33" y="700.5">E</text><text x="620.67" y="700.5">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="357" y="43">cli/pdd-cli</text></g>
 <g font-size="10" class="fh"><text x="398" y="96">argument-parser</text><text x="398" y="118">command-catalog</text><text x="398" y="140">interpreter-version</text><text x="398" y="245">command-catalog</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="377" y="75.5">runPdd</text><text x="377" y="224.5">renderHelp</text><text x="377" y="391.5">resolveProjectEntry</text></g>
-<g font-size="11.5" class="f5"><text x="161" y="110">CliInvocation</text><text x="647" y="110">CliOutput</text><text x="210.83" y="523">CliConfig</text><text x="447.22" y="523">HelpTopic</text><text x="683.61" y="523">InterpreterVersionInfo</text></g>
+<g font-size="11.5" class="f5"><text x="161" y="110">CliInvocation</text><text x="647" y="110">CliOutput</text><text x="64" y="539">CliConfig</text><text x="349.33" y="539">HelpTopic</text><text x="634.67" y="539">InterpreterVersionInfo</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="270.5" y="223.7">str[]</text><text x="276.5" y="245.7">str</text><text x="276.5" y="267.7">str</text><text x="276.5" y="399.7">str</text><text x="270.5" y="421.7">str[]</text><text x="760.5" y="247.2">str</text><text x="760.5" y="421.7">str</text><text x="760.5" y="443.7">str</text></g>
 <g font-size="10.3" class="f1c"><text x="144" y="224">prefix</text><text x="144" y="246">packageRoot</text><text x="144" y="268">topic</text><text x="144" y="290">showAll</text><text x="144" y="400">pdd_json_text</text><text x="144" y="422">existing_paths</text><text x="630" y="422">entry</text><text x="630" y="444">error</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="273.5" y="289.7">bool</text><text x="757.5" y="358.7">bool</text><text x="757.5" y="380.7">bool</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="630" y="247.5">text</text><text x="630" y="359">present</text><text x="630" y="381">valid</text></g>
-<g font-size="11.5" class="fb"><text x="210.83" y="573">package.readVersion</text><text x="565.41" y="573">skills.findSkills</text><text x="210.83" y="605">diagnostics.pathDiagnostic</text><text x="565.41" y="605">setup.setupSkills</text><text x="210.83" y="637">setup.setupProject</text><text x="565.41" y="637">setup.setupAgentMcp</text><text x="210.83" y="669">dispatch.prove</text><text x="565.41" y="669">dispatch.startRun</text><text x="210.83" y="701">dispatch.requestUptake</text><text x="565.41" y="701">agents.checkWorkflowAgents</text></g>
+<g font-size="11.5" class="fb"><text x="64" y="605">package.readVersion</text><text x="349.33" y="605">skills.findSkills</text><text x="634.67" y="605">diagnostics.pathDiagnostic</text><text x="64" y="637">setup.setupSkills</text><text x="349.33" y="637">setup.setupProject</text><text x="634.67" y="637">setup.setupAgentMcp</text><text x="64" y="669">dispatch.prove</text><text x="349.33" y="669">dispatch.startRun</text><text x="634.67" y="669">dispatch.requestUptake</text><text x="64" y="701">agents.checkWorkflowAgents</text><text x="349.33" y="701">agents.detectHerdr</text><text x="634.67" y="701">agents.autopilotProfile</text></g>
 </g>
 </svg>
