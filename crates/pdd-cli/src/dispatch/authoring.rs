@@ -874,7 +874,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 AffectedCiMode::CodeAffected => real_root.as_path(),
                 AffectedCiMode::PromptOnly | AffectedCiMode::CodeFull => opts.cwd,
             };
-            eprintln!("local code");
             return run_compiled_test_with_options(
                 run_cwd,
                 &words,
@@ -883,9 +882,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 &code_opts,
                 opts.env,
             );
-        }
-        if git_root(opts.cwd).is_some() {
-            eprintln!("local code");
         }
         return run_compiled_test_with_verbose(
             opts.cwd,
@@ -927,7 +923,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             max_calls: opt_u64(&plan.options, "--max-calls"),
             timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
         };
-        eprintln!("local code + Interpreter");
         return run_target_both(opts.cwd, &plan.operands, &tb_opts, opts.env);
     }
 

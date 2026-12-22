@@ -1,6 +1,9 @@
 // Prompt: prompts/cli/code-space-jit-router.prompt.md
 #![cfg(unix)]
 
+#[path = "parity/mock_lint.rs"]
+mod mock_lint;
+
 use serde_json::json;
 use std::{
     fs,
@@ -108,6 +111,29 @@ fn hanoi_ten_live_terminal_moves_and_freshness() {
         cmd
     };
     let run = |args: &[&str]| process(BIN).args(args).output().unwrap();
+    let runner = home.path().join("mcp.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] !== 'mcp' || !payload.interpreter_only) process.exit(1);
+console.log('Interpreter MCP');
+"#,
+    )
+    .unwrap();
+    let check_mcp = || {
+        let out = process(BIN)
+            .arg("mcp")
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .output()
+            .unwrap();
+        passed(&out);
+        assert_eq!(out.stdout, b"Interpreter MCP\n");
+        assert!(!stderr(&out).contains("local code"));
+    };
+    check_mcp();
     let cold = run(&["."]);
     assert!(
         stderr(&cold).contains("approval-required"),
@@ -117,6 +143,7 @@ fn hanoi_ten_live_terminal_moves_and_freshness() {
     assert!(!repo.join("builds").exists());
     let approve = run(&["test", "--approve-workspace"]);
     passed(&approve);
+    check_mcp();
     assert!(stderr(&approve).contains("local code"));
     let shell = process("python3")
         .args([
@@ -242,7 +269,13 @@ fn approved_door_and_mcp_use_real_processes() {
         .unwrap();
         let scenario = json!({"entry_path":owner,"steps":[{"id":"one","op":"add","input":{"n":2},"checks":{"increment":[["result","/n","=",3]]}}]});
         fs::write(repo.join("tests/add.json"), scenario.to_string()).unwrap();
-        fs::write(repo.join("pdd.json"),json!({"entry":owner,"code":{"targets":{(owner):{"kind":kind,"start":["python3","add.py",kind]}}}}).to_string()).unwrap();
+        let mut project = json!({"entry":owner,"code":{"targets":{(owner):{"kind":kind,"start":["python3","add.py",kind]}}}});
+        if kind == "mcp" {
+            // The approval covers the entire binding map, even for an MCP-only turn.
+            project["code"]["targets"][OWNER] = json!({"kind":"cli","start":["echo"]});
+            fs::write(repo.join(OWNER), "# Hanoi\n").unwrap();
+        }
+        fs::write(repo.join("pdd.json"), project.to_string()).unwrap();
         fs::write(repo.join("add.py"),r#"# Prompt: prompts/add.prompt.md
 import sys,json,os
 from http.server import BaseHTTPRequestHandler,HTTPServer
@@ -265,6 +298,7 @@ for line in sys.stdin:
  else:
   reply['jsonrpc']='2.0'
   reply['result']={'structuredContent':add(req['params']['arguments'])} if req['method']=='tools/call' else {}
+  if req['method']=='tools/call' and req['params']['arguments']['n']==-1: reply['result']={'isError':True}
  print(json.dumps(reply),flush=True)
 "#).unwrap();
         let run = |args: &[&str]| {
@@ -329,6 +363,23 @@ for line in sys.stdin:
                 let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
                 assert_eq!(v["id"], "caller-9");
                 assert_eq!(v["result"]["structuredContent"]["n"], 5);
+                passed(&run(&["test", "add"]).output().unwrap());
+
+                let mut tool_error = scenario.clone();
+                tool_error["steps"][0]["input"]["n"] = json!(-1);
+                fs::write(repo.join("tests/add.json"), tool_error.to_string()).unwrap();
+                project["code"]["targets"][owner]["env"] = json!(["LANG"]);
+                fs::write(repo.join("pdd.json"), project.to_string()).unwrap();
+                let failed = run(&["test", "--approve-workspace"]).output().unwrap();
+                let log = stderr(&failed);
+                assert!(
+                    !failed.status.success() && log.contains("tool-error"),
+                    "{log}"
+                );
+                assert!(
+                    log.contains("local code") && !log.contains("blocked"),
+                    "{log}"
+                );
             }
             _ => {
                 use std::io::{BufRead, BufReader, Read};
@@ -366,13 +417,18 @@ for line in sys.stdin:
         fs::write(file, config.to_string()).unwrap();
         let failed = run(&["test", "--approve-workspace"]).output().unwrap();
         assert!(
-            stderr(&failed).contains("failed-contract"),
+            !failed.status.success()
+                && stderr(&failed).contains("failed-contract")
+                && stderr(&failed).contains("local code")
+                && !stderr(&failed).contains("blocked"),
             "{}",
             stderr(&failed)
         );
         let blocked = run(&["test", "--no-jit"]).output().unwrap();
         assert!(
-            stderr(&blocked).contains("failed-contract")
+            stderr(&blocked).contains("blocked:")
+                && stderr(&blocked).contains("failed-contract")
+                && !stderr(&blocked).contains("local code")
                 && !stderr(&blocked).contains("Interpreter"),
             "{}",
             stderr(&blocked)
@@ -458,4 +514,122 @@ for line in sys.stdin:
     fs::write(repo.join(read), "# Changed\n").unwrap();
     let stale = run(&["test", "--ci"]);
     assert!(stderr(&stale).contains("ci-stale"), "{}", stderr(&stale));
+
+    // A fresh workspace executes both owners before the second check fails.
+    let scenario = repo.join("tests/moves.json");
+    let mut bad: serde_json::Value = serde_json::from_slice(&fs::read(&scenario).unwrap()).unwrap();
+    bad["steps"][1]["checks"]["moves"][0][3] = json!([{"disk": 99}]);
+    fs::write(scenario, bad.to_string()).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let failed = Command::new(BIN)
+        .args(["test", "--approve-workspace"])
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", fresh.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+        .output()
+        .unwrap();
+    let log = stderr(&failed);
+    assert!(
+        !failed.status.success() && log.contains("failed-contract"),
+        "{log}"
+    );
+    assert!(!log.contains("blocked"), "{log}");
+    for owner in [save, read] {
+        assert!(log.contains(&format!("{owner}: local code")), "{log}");
+    }
+}
+
+#[test]
+fn compiled_labels_follow_executed_cases() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    for dir in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    let git = |args: &[&str]| {
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join(OWNER), "# Hanoi\n").unwrap();
+    fs::write(
+        repo.join("user_stories/hanoi.md"),
+        "# Hanoi\n\n## Acceptance criteria\n\n1. **move** Move a disk.\n",
+    )
+    .unwrap();
+    fs::write(repo.join("tests/hanoi.json"),json!({"entry_path":OWNER,"steps":[{"id":"play","op":"main","input":{"argv":["AC"],"stdin":""},"checks":{"move":[["result","/stdout","=","AC\n"]]}}]}).to_string()).unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code":{"commands":{(OWNER):"echo"}}}).to_string(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+    let runner = home.path().join("check.mjs");
+    fs::write(&runner,r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+if (process.argv[2] !== 'check' || !payload.interpreter_only) process.exit(5);
+console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks:{passed:1,failed:0},passed_checks:[{step_id:'play',criterion_id:'move',target:'result',path:'/stdout',actual:'AC\n'}]}]}));
+"#).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(["test", "--target"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for target in ["code", "both"] {
+        let refused = run(&[target, "missing"]);
+        assert!(
+            !refused.status.success() && !stderr(&refused).contains("local code"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    fs::write(repo.join(OWNER), "# Hanoi changed\n").unwrap();
+    let skipped = run(&["code", "--affected", "--base", "HEAD"]);
+    passed(&skipped);
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("0 code scenarios run"));
+    assert!(!stderr(&skipped).contains("local code"));
+    let code = run(&["code"]);
+    passed(&code);
+    assert!(stderr(&code).lines().any(|l| l == "local code"));
+    let both = run(&["both"]);
+    passed(&both);
+    assert!(
+        stderr(&both).contains("local code + Interpreter"),
+        "{}",
+        stderr(&both)
+    );
+    fs::remove_file(&runner).unwrap();
+    let partial = run(&["both"]);
+    assert!(!partial.status.success());
+    assert!(
+        stderr(&partial).lines().any(|l| l == "local code"),
+        "{}",
+        stderr(&partial)
+    );
+    assert!(!stderr(&partial).contains("local code + Interpreter"));
 }

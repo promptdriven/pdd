@@ -121,6 +121,10 @@ fn route(
     let mut targets = config.commands;
     targets.extend(config.entries);
     targets.extend(config.targets);
+    // Keep the complete binding map for the workspace approval fingerprint.
+    if surface == "mcp" && !targets.values().any(|target| target["kind"] == "mcp") {
+        return Ok(None);
+    }
     let requested = plan.options.get("--target").and_then(|t| t.as_str());
     if requested.is_some() || has("--jit") {
         // Explicit compiled-test commands keep their own legacy manifest,
@@ -188,6 +192,13 @@ fn route(
             }
         }
         let owner = word.strip_prefix("./").unwrap_or(&word);
+        if surface == "mcp"
+            && !targets
+                .get(owner)
+                .is_some_and(|target| target["kind"] == "mcp")
+        {
+            return Ok(None);
+        }
         if targets.contains_key(owner) {
             groups.entry(owner.into()).or_default();
         } else {
@@ -425,20 +436,9 @@ fn route(
     }) {
         return Err(io::Error::other("mixed-session-unavailable"));
     }
-    for owner in local.keys() {
-        let reason = if cold.contains(owner) {
-            "verifying Stories"
-        } else if dev_outcome.is_some() {
-            "unverified"
-        } else if local[owner].policy.declared_unowned {
-            "declared-unowned"
-        } else {
-            "ready"
-        };
-        eprintln!("{owner}: local code ({reason}, 0 AI calls)");
-    }
     if !cases.is_empty() {
         let tests: Vec<_> = cases.values().copied().collect();
+        let mut executed = BTreeSet::new();
         let result = run_local_stories(
             &found,
             &tests,
@@ -457,6 +457,9 @@ fn route(
                 }
             },
             |owner| {
+                executed.insert(owner.to_owned());
+            },
+            |owner| {
                 let failed = &local[owner];
                 if !failed.policy.declared_unowned {
                     workspace.record_failure(owner, &failed.snapshot)?;
@@ -464,10 +467,31 @@ fn route(
                 Ok(())
             },
         );
-        completed = result?;
-        for owner in cold {
-            workspace.record_pass(&owner, &local[&owner].snapshot, Origin::LocalStoryRun)?;
+        completed = match result {
+            Err(err) if !executed.is_empty() => {
+                for owner in executed {
+                    eprintln!("{owner}: local code (0 AI calls)");
+                }
+                eprintln!("Story failed: {err}");
+                return Ok(Some(1));
+            }
+            other => other?,
+        };
+        for owner in &cold {
+            workspace.record_pass(owner, &local[owner].snapshot, Origin::LocalStoryRun)?;
         }
+    }
+    for owner in local.keys() {
+        let reason = if cold.contains(owner) {
+            "verified Stories"
+        } else if dev_outcome.is_some() {
+            "unverified"
+        } else if local[owner].policy.declared_unowned {
+            "declared-unowned"
+        } else {
+            "ready"
+        };
+        eprintln!("{owner}: local code ({reason}, 0 AI calls)");
     }
     if !test {
         let required = local

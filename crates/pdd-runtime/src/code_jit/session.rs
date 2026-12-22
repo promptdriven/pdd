@@ -107,7 +107,13 @@ enum Session {
     Door(DoorPool),
 }
 impl Session {
-    fn invoke(&mut self, owner: &str, op: &str, input: Value) -> io::Result<Value> {
+    fn invoke(
+        &mut self,
+        owner: &str,
+        op: &str,
+        input: Value,
+        observed: impl FnOnce(),
+    ) -> io::Result<Value> {
         match self {
             Self::Cli(host) => {
                 let args: Vec<String> =
@@ -134,6 +140,8 @@ impl Session {
             Self::Mcp(client) => {
                 let reply = client.request("tools/call", json!({"name":op,"arguments":input}))?;
                 if reply.get("error").is_some() || reply["result"]["isError"] == true {
+                    // An error reply still confirms that the tool ran.
+                    observed();
                     return Err(error("tool-error"));
                 }
                 Ok(reply["result"]
@@ -142,7 +150,7 @@ impl Session {
                     .clone())
             }
             Self::Http(server) => server.request(&format!("/{op}"), Some(&input)),
-        }
+        }.inspect(|_| observed())
     }
 }
 
@@ -153,6 +161,7 @@ pub fn run_local_stories(
     tests: &[&MatchedTest],
     targets: &serde_json::Map<String, Value>,
     mut open: impl FnMut(&str) -> io::Result<Executor>,
+    mut observed: impl FnMut(&str),
     mut failed: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<usize> {
     if tests.is_empty() {
@@ -267,7 +276,10 @@ pub fn run_local_stories(
                 .get_mut(owner)
                 .or(door.as_mut())
                 .ok_or_else(|| error("missing-session"))?;
-            let result = ExactValue::from_serde(&session.invoke(owner, op, input.to_serde())?);
+            let result =
+                ExactValue::from_serde(
+                    &session.invoke(owner, op, input.to_serde(), || observed(owner))?,
+                );
             let grade = grade_step_checks(
                 step,
                 &StepObservation {
