@@ -637,6 +637,8 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_executable::write_executable;
     use serde_json::Value;
     use std::fs;
     use std::io::Cursor;
@@ -645,11 +647,8 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_herdr(dir: &Path, version_output: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        fs::create_dir_all(dir).unwrap();
         let bin = dir.join("herdr");
-        fs::write(&bin, format!("#!/bin/sh\necho '{version_output}'\n")).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&bin, format!("#!/bin/sh\necho '{version_output}'\n"), 0o755);
         bin
     }
 
@@ -853,8 +852,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dry_run_never_spawns_existing_herdr_on_path_or_local_bin() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempdir().unwrap();
         let sentinel_path = tmp.path().join("herdr-spawned.sentinel");
         let spy_script = format!(
@@ -864,10 +861,8 @@ mod tests {
 
         // 1. Existing herdr on PATH: --dry-run must NOT spawn it.
         let path_dir = tmp.path().join("path-bin");
-        fs::create_dir_all(&path_dir).unwrap();
         let path_herdr = path_dir.join("herdr");
-        fs::write(&path_herdr, &spy_script).unwrap();
-        fs::set_permissions(&path_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path_herdr, &spy_script, 0o755);
 
         let env_path = base_env(tmp.path(), &path_dir);
         let mut out1 = Vec::new();
@@ -905,17 +900,15 @@ mod tests {
         let home2 = tempdir().unwrap();
         let sentinel2 = tmp.path().join("herdr-local-spawned.sentinel");
         let local_bin = home2.path().join(".local/bin");
-        fs::create_dir_all(&local_bin).unwrap();
         let local_herdr = local_bin.join("herdr");
-        fs::write(
+        write_executable(
             &local_herdr,
             format!(
                 "#!/bin/sh\necho spawned > '{}'\necho 'herdr 9.9.9'\n",
                 sentinel2.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let env_local = base_env(home2.path(), &home2.path().join("empty-bin"));
         let mut out2 = Vec::new();
@@ -949,20 +942,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failing_curl_is_never_masked_by_sh_exit_zero() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempdir().unwrap();
         let fake_bin = tmp.path().join("fake-bin");
-        fs::create_dir_all(&fake_bin).unwrap();
 
         // Fake `curl` that fails with HTTP error 22 and writes nothing to `-o <tmp>`.
         let fake_curl = fake_bin.join("curl");
-        fs::write(
+        write_executable(
             &fake_curl,
             "#!/bin/sh\necho 'curl: (22) The requested URL returned error: 500' >&2\nexit 22\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         // Put fake_bin ahead of /usr/bin:/bin so `sh`, `mktemp`, `rm` work while `curl` hits our stub.
         let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
