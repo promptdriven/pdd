@@ -16,6 +16,9 @@ mod wrapper_flag_ordering_hint;
 #[path = "parity/accounts/accounts_verify.rs"]
 mod accounts_verify;
 
+#[path = "parity/accounts/accounts_policy_switches.rs"]
+mod accounts_policy_switches;
+
 #[path = "parity/codex_import_scrub.rs"]
 mod codex_import_scrub;
 

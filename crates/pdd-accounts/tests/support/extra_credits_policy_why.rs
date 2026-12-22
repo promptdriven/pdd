@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tempfile::tempdir;
 
-struct RecordedReq {
-    method: String,
-    path: String,
-    body: Value,
+pub(crate) struct RecordedReq {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: Value,
 }
 
-fn spawn_mock_cloud(
+pub(crate) fn spawn_mock_cloud(
     handler: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<RecordedReq>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -93,7 +93,7 @@ fn spawn_mock_cloud(
     (format!("http://127.0.0.1:{}", addr.port()), recorded)
 }
 
-fn base_env(home: &Path, url: &str) -> BTreeMap<String, String> {
+pub(crate) fn base_env(home: &Path, url: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert(

@@ -1,0 +1,205 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": { "clock_reads": [], "local_calls": [], "side_effects": [], "state": {"version": 1, "enrolled": true, "providers": ["codex"], "active": {}, "reauth": {}} },
+  "simulation": {
+    "clock.now": {"action": "port.write", "world_pointer": "/clock_reads", "result_template": {"now_ms": 1797249600000}},
+    "credentials.read_bundle": "port.write(/side_effects)",
+    "agy.sign_in": "port.write(/side_effects)",
+    "accounts_cloud.upload": "port.write(/side_effects)",
+    "accounts_cloud.list": "port.write(/side_effects)",
+    "process.spawn": "port.write(/side_effects)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": "port.write(/local_calls)",
+    "fs.clear_reauth": "port.write(/local_calls)",
+    "accounts_state.read": "world.read(/state, result=/state)",
+    "accounts_state.write": "world.write(/state, value=/state, result=/state)",
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/all-ok"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual"},
+            {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "state": "cooling", "is_owner": true, "reset_credits_mode": "manual"},
+            {"account_id": "acc_team", "label": "team-seat", "provider": "codex", "state": "ready", "is_owner": false, "owner_login": "owner-b", "reset_credits_mode": "manual"},
+            {"account_id": "acc_claude", "label": "maya-claude", "provider": "claude", "state": "ready", "is_owner": true}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"reset_credits_mode": "auto"}, "env": {"PDD_STATE_DIR": "/state/all-ok"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "auto"}}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_home/policy", "body": {"reset_credits_mode": "auto"}, "env": {"PDD_STATE_DIR": "/state/all-ok"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "reset_credits_mode": "auto"}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/one-fails"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_home", "label": "maya-home", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual"},
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual"}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_home/policy", "body": {"reset_credits_mode": "auto"}, "env": {"PDD_STATE_DIR": "/state/one-fails"}},
+          "result": {"status": 500, "data": {"error": "internal_error", "message": "Internal error"}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"reset_credits_mode": "auto"}, "env": {"PDD_STATE_DIR": "/state/one-fails"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "auto"}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": null}}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": "2027-01-01T12:00:00.000Z"}}, "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": "2027-01-01T12:00:00Z"}}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/credits-off"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": "2027-01-01T12:00:00Z"}}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": null}}, "env": {"PDD_STATE_DIR": "/state/credits-off"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25, "free_until": null}}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25}}
+          ], "pending_invites": []}}
+        },
+        {
+          "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": "2027-01-01T12:00:00.000Z"}}, "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
+          "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25}}}}
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "all-ok",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": [], "options": {"--all": true, "--reset-credits": "auto"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/all-ok"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Set 2 of 2 owned Codex accounts to auto. Skipped 1 shared account."],
+          ["calls", "http.accounts_request", "=", 3]
+        ],
+        "borrowed-seat": [
+          ["result", "/message", "contains", "\"team-seat\": skipped, owned by owner-b"],
+          ["result", "/message", "not_contains", "maya-claude"],
+          ["calls", "process.spawn", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "one-fails",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": [], "options": {"--all": true, "--reset-credits": "auto", "--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/one-fails"}},
+      "checks": {
+        "partial-failure": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message#json:/set", "=", 1],
+          ["result", "/message#json:/failed", "=", 1],
+          ["result", "/message#json:/accounts/0/label", "=", "maya-home"],
+          ["result", "/message#json:/accounts/0/result", "=", "failed"],
+          ["result", "/message#json:/accounts/1/result", "=", "set"],
+          ["calls", "http.accounts_request", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "one-fails-text",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": [], "options": {"--all": true, "--reset-credits": "auto"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/one-fails"}},
+      "checks": {
+        "partial-failure": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "\"maya-home\": failed, "],
+          ["result", "/message", "contains", "Set 1 of 2 owned Codex accounts to auto. 1 failed."]
+        ]
+      }
+    },
+    {
+      "id": "all-with-label",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--all": true, "--reset-credits": "auto"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/all-ok"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "credits-on",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--free-credits-until": "18d"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+      "checks": {
+        "free-credits-end": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Free credits end:"],
+          ["result", "/message", "contains", "2027-01-01 12:00 UTC"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "credits-off",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--free-credits-until": "off"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-off"}},
+      "checks": {
+        "free-credits-end": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Free credits end"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "past-date",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--free-credits-until": "2026-12-01"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+      "checks": {
+        "bad-time": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "the time must be in the future."],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "unreadable",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--free-credits-until": "soon"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/credits-on"}},
+      "checks": {
+        "bad-time": [
+          ["result", "/exit_code", "=", 2],
+          ["result", "/message", "contains", "use a time such as 18d, 36h, 2mo or 1d6h, an ISO date, or off."],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "older-cloud",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-work"], "options": {"--free-credits-until": "18d"}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
+      "checks": {
+        "older-cloud": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "This PDD Cloud does not support --free-credits-until yet. The free credits end was not saved."],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    }
+  ]
+}

@@ -954,7 +954,7 @@ pub(crate) fn dispatch_accounts(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> 
     });
     let msg = res.message().trim_end_matches('\n');
     if !msg.is_empty() {
-        if res.exit_code() == 0 {
+        if res.goes_to_stdout() {
             let _ = write_stdout_epipe_safe(&format!("{msg}\n"));
         } else {
             write_stderr_safe(&format!("{msg}\n"));
