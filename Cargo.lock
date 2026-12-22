@@ -955,6 +955,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -963,6 +964,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "toml_edit",
  "url",
  "uuid",
 ]

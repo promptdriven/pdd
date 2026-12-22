@@ -1804,8 +1804,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn empty_simulation_overrides_array_and_object_are_accepted_while_nonempty_is_rejected() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         assert!(Command::new("git")
@@ -1821,8 +1819,7 @@ mod tests {
         fs::create_dir_all(root.join("bin")).unwrap();
 
         let cli_bin = root.join("bin/echo-ok");
-        fs::write(&cli_bin, "#!/bin/sh\nprintf 'ok'\n").unwrap();
-        fs::set_permissions(&cli_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&cli_bin, "#!/bin/sh\nprintf 'ok'\n", 0o755);
 
         fs::write(
             root.join("pdd.json"),

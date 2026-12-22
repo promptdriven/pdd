@@ -49,6 +49,23 @@
         "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && node --test test/door-v2-js.test.mjs"
       },
       {
+        "id": "sparse-checkout-cli",
+        "name": "Lint, draw, and status in a Git sparse checkout",
+        "when": [
+          "crates/pdd-infra/src/git.rs",
+          "crates/pdd-core/src/discovery/mod.rs",
+          "crates/pdd-core/src/status.rs",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "crates/pdd-prove/src/runner.rs",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/main.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/sparse_checkout.rs"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli sparse_checkout::"
+      },
+      {
         "id": "cli-auto-update",
         "name": "Background CLI updates and safe activation",
         "when": [
@@ -116,7 +133,7 @@
         "name": "pdd-accounts wrapper and formal integration tests",
         "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
         "needs": ["cargo"],
-        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness"
+        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness --test codex_limits_and_lifecycle"
       },
       {
         "id": "client-jit-host",

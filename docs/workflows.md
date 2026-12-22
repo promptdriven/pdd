@@ -2,7 +2,7 @@
 
 PDD provides two bundled skills installed globally by `pdd setup`:
 
-- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by six on-demand references in `skills/pdd/references/`.
+- **[`/pdd`](../skills/pdd/SKILL.md)** (`$pdd` in Codex; `/pdd` in Claude Code, Gemini CLI, and Antigravity) — interactive prompt-driven development backed by core and on-demand guides in `skills/pdd/references/`.
 - **[`/autopilot`](../skills/autopilot/SKILL.md)** (`$autopilot` in Codex; `/autopilot` in Claude Code, Gemini CLI, and Antigravity) — skills-only autonomous GitHub issue-to-PR workflow defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`), paired with the offline `pdd autopilot` guide and `pdd metrics`.
 
 ## The four modes inside `/pdd`
@@ -26,8 +26,10 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
 
 1. **Orient offline:** The agent runs `pdd status --json` (and `pdd owner <file...>` for planned files) to inspect prompts, Stories, tests, ownership headers, and `pdd.json` `verify.checks`.
 2. **Load only the needed references on demand:**
-   - [`skills/pdd/references/prompting.md`](../skills/pdd/references/prompting.md): module ownership, `<details>` spine, `// Prompt:` headers, ports/CLI, and `kind: native-only`.
-   - [`skills/pdd/references/stories.md`](../skills/pdd/references/stories.md): Stories (`user_stories/*.md`), compact scenario JSON (`tests/*.json`), simulation bindings, and `--live-local`.
+   - Module ownership, prompt layout, and `// Prompt:` headers. [Prompting guide](../skills/pdd/references/prompting.md)
+   - Acceptance criteria and compact scenario JSON. [Story guide](../skills/pdd/references/stories.md)
+   - External ports, CLI boundaries, `kind: native-only`, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
+   - Shared worlds, simulation bindings, faults, and `--live-local`. [Story harnesses](../skills/pdd/references/story-harnesses.md)
    - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): UI screens in plain prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and live runs.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, topic contracts, and `product/architecture.md`.
    - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, Deliberate-Break Probe, and `pdd prove`.
@@ -37,7 +39,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - For a `feature` or prompt-level `bug`, author or update `prompts/*.prompt.md`, `.ui.svg` mockups (for UI screens), `user_stories/*.md`, and `tests/*.json` before changing product code. Expected values come from the person and Stories, never from code output.
    - For `small-change` (non-product files only with zero owned/product files touched), edit directly without prompts or Stories.
 4. **Draw, lint, test, and run:**
-   - Run offline `pdd draw` (generating `<stem>.prompt.svg` cards) and `pdd lint` (0 AI, 0 network) to catch structural, SVG, contract-cap, and scenario issues immediately. Add `pdd lint --ai` for advisory read-only semantic review.
+   - Run offline `pdd lint --fix` to sync `<stem>.prompt.svg` cards and lint (0 AI, 0 network) to catch structural, SVG, contract-cap, and scenario issues immediately. Add `pdd lint --ai` for advisory read-only semantic review.
    - Run `pdd test --jit [STORY...]` (Node.js >= 22.16.0; falls back to plain `pdd test [STORY...]` on exit `2`/`5`) to verify Stories on the Prompt Interpreter, and run live previews with `pdd <PROMPT.md|STORY|.>`.
 5. **Review and approve prompts:**
    - Share the 1-screen Story/cases summary and real check/live results in chat or GitHub PR review, then wait for the person's approval before Code Space. Never invent a person's decision.

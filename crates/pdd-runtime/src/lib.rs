@@ -12,6 +12,10 @@ pub mod manager;
 pub mod runners;
 pub mod telemetry;
 
+#[cfg(all(test, unix))]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 pub use bridge::{
     capture_source_summary, classify_plain_ui_serve, exit_for, is_valid_uuid,
     normalize_remote_to_repo_slug, plan_headless_call, read_saved_story_evidence,

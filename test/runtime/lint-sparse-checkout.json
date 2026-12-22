@@ -1,0 +1,399 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "files": {
+      "/full/prompts/catalog.prompt.md": {
+        "kind": "file",
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+      },
+      "/full/user_stories/catalog.md": {
+        "kind": "file",
+        "content": "# Read the catalog label\n\nAs a developer, I want to read the catalog label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Catalog\".\n"
+      },
+      "/full/test/catalog.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/catalog.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Catalog\"]]}}]}"
+      },
+      "/full/.gitignore": {
+        "kind": "file",
+        "content": ""
+      },
+      "/new-local/prompts/game.prompt.md": {
+        "kind": "file",
+        "content": "# Game\n\nReturns the label for the game project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Game`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Game` as the name.\n"
+      },
+      "/new-local/user_stories/game.md": {
+        "kind": "file",
+        "content": "# Read the game label\n\nAs a developer, I want to read the game label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Game\".\n"
+      },
+      "/new-local/test/game.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/game.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Game\"]]}}]}"
+      },
+      "/new-local/.gitignore": {
+        "kind": "file",
+        "content": ""
+      },
+      "/mixed/prompts/catalog.prompt.md": {
+        "kind": "file",
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+      },
+      "/mixed/user_stories/catalog.md": {
+        "kind": "file",
+        "content": "# Read the catalog label\n\nAs a developer, I want to read the catalog label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Catalog\".\n"
+      },
+      "/mixed/test/catalog.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/catalog.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Catalog\"]]}}]}"
+      },
+      "/mixed/.gitignore": {
+        "kind": "file",
+        "content": ""
+      },
+      "/deleted/user_stories/catalog.md": {
+        "kind": "file",
+        "content": "# Read the catalog label\n\nAs a developer, I want to read the catalog label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Catalog\".\n"
+      },
+      "/deleted/test/catalog.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/catalog.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Catalog\"]]}}]}"
+      },
+      "/deleted/.gitignore": {
+        "kind": "file",
+        "content": ""
+      },
+      "/broken/prompts/catalog.prompt.md": {
+        "kind": "file",
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n## Dependencies\n\n- [Rules](../contracts/missing.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+      },
+      "/broken/user_stories/catalog.md": {
+        "kind": "file",
+        "content": "# Read the catalog label\n\nAs a developer, I want to read the catalog label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Catalog\".\n"
+      },
+      "/broken/test/catalog.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/catalog.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Catalog\"]]}}]}"
+      },
+      "/broken/.gitignore": {
+        "kind": "file",
+        "content": ""
+      },
+      "/outside/prompts/catalog.prompt.md": {
+        "kind": "file",
+        "content": "# Catalog\n\nReturns the label for the catalog project.\n\nThe label identifies the project in a shared workspace.\n\n**In short**\n- Starts when a developer requests the label.\n- Returns one label.\n- The label is always `Catalog`.\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `label` | `{}` | `{ name: text }` | — | — |\n\n## Dependencies\n\n- [Rules](../contracts/rules.md#rules)\n\n</details>\n\n## Project label\n\n### `label`\n\nReturn `Catalog` as the name.\n"
+      },
+      "/outside/user_stories/catalog.md": {
+        "kind": "file",
+        "content": "# Read the catalog label\n\nAs a developer, I want to read the catalog label, so that I can identify it.\n\n## Acceptance criteria\n\n1. **show-label** The label says \"Catalog\".\n"
+      },
+      "/outside/test/catalog.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/catalog.prompt.md\",\"steps\":[{\"id\":\"read-label\",\"op\":\"label\",\"input\":{},\"checks\":{\"show-label\":[[\"result\",\"/name\",\"=\",\"Catalog\"]]}}]}"
+      },
+      "/outside/.gitignore": {
+        "kind": "file",
+        "content": ""
+      }
+    },
+    "unexpected_calls": []
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "git.exec": "port.write(/unexpected_calls)",
+    "lint_files.walk": "port.write(/unexpected_calls)",
+    "git_files.list": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "root": "/full"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ],
+            "sparse_exclusions": []
+          }
+        },
+        {
+          "args": {
+            "root": "/new-local"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/game.prompt.md",
+              "test/game.json",
+              "user_stories/game.md"
+            ],
+            "sparse_exclusions": [
+              ".pdd/cards/catalog.prompt.svg",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "root": "/mixed"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ],
+            "sparse_exclusions": [
+              ".pdd/cards/game.prompt.svg",
+              "prompts/game.prompt.md",
+              "test/game.json",
+              "user_stories/game.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "root": "/deleted"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ],
+            "sparse_exclusions": [
+              ".pdd/cards/game.prompt.svg",
+              "prompts/game.prompt.md",
+              "test/game.json",
+              "user_stories/game.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "root": "/broken"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ],
+            "sparse_exclusions": [
+              ".pdd/cards/game.prompt.svg",
+              "prompts/game.prompt.md",
+              "test/game.json",
+              "user_stories/game.md"
+            ]
+          }
+        },
+        {
+          "args": {
+            "root": "/outside"
+          },
+          "result": {
+            "files": [
+              ".gitignore",
+              "prompts/catalog.prompt.md",
+              "test/catalog.json",
+              "user_stories/catalog.md"
+            ],
+            "sparse_exclusions": [
+              ".pdd/cards/game.prompt.svg",
+              "contracts/rules.md",
+              "prompts/game.prompt.md",
+              "test/game.json",
+              "user_stories/game.md"
+            ]
+          }
+        }
+      ]
+    },
+    "prompt-draw.draw_paths_in": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "cwd": "/new-local",
+            "paths": [
+              "prompts/game.prompt.md"
+            ],
+            "check": false,
+            "theme": "auto"
+          },
+          "result": {
+            "ok": true,
+            "written": 1,
+            "unchanged": 0,
+            "fresh": 0,
+            "stale": 0,
+            "missing": 0,
+            "orphan": 0,
+            "failed": 0,
+            "sparse_excluded_paths": 4,
+            "cards": [
+              {
+                "prompt_path": "/new-local/prompts/game.prompt.md",
+                "svg_path": "/new-local/.pdd/cards/game.prompt.svg",
+                "status": "written",
+                "problems": []
+              }
+            ],
+            "skipped": [],
+            "warnings": []
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "lint-full",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/full",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "full-checkout": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/counts/prompts", "=", 1],
+          ["result", "/counts/stories", "=", 1],
+          ["result", "/counts/tests", "=", 1],
+          ["result", "/summary_line", "contains", "0 errors"]
+        ]
+      }
+    },
+    {
+      "id": "lint-new-local",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/new-local",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "new-local-project": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/counts/prompts", "=", 1],
+          ["result", "/counts/stories", "=", 1],
+          ["result", "/counts/tests", "=", 1],
+          ["result", "/summary_line", "contains", "0 errors"],
+          ["result", "/notes/0", "contains", "Sparse checkout"],
+          ["result", "/notes/0", "contains", "4"]
+        ]
+      }
+    },
+    {
+      "id": "fix-new-local",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/new-local",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false,
+        "fix": true
+      },
+      "checks": {
+        "new-local-project": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/counts/prompts", "=", 1],
+          ["result", "/counts/stories", "=", 1],
+          ["result", "/counts/tests", "=", 1],
+          ["result", "/summary_line", "contains", "0 errors"],
+          ["result", "/fixes_applied/0/code", "=", "prompt-card-sync"],
+          ["result", "/fixes_applied/0/path", "=", ".pdd/cards/game.prompt.svg"]
+        ]
+      }
+    },
+    {
+      "id": "lint-mixed",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/mixed",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "mixed-projects": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/counts/prompts", "=", 1],
+          ["result", "/counts/stories", "=", 1],
+          ["result", "/counts/tests", "=", 1],
+          ["result", "/summary_line", "contains", "0 errors"],
+          ["result", "/notes/0", "contains", "Sparse checkout"]
+        ]
+      }
+    },
+    {
+      "id": "lint-selected-deletion",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/deleted",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "selected-deletion": [
+          ["result", "/exit_code", "=", 1],
+        ["result", "/ok", "=", false],
+          ["result", "/problems/0", "contains", "prompts/catalog.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "lint-broken-link",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/broken",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "broken-link": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/problems/0", "contains", "contracts/missing.md"]
+        ]
+      }
+    },
+    {
+      "id": "lint-excluded-dependency",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/outside",
+        "targets": [],
+        "no_git": false,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "excluded-dependency": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/problems/0", "contains", "contracts/rules.md"],
+          ["result", "/problems/0", "contains", "sparse checkout"],
+          ["result", "/problems/0", "contains", "full checkout"]
+        ]
+      }
+    }
+  ]
+}
