@@ -39,6 +39,7 @@ Sharing Codex seats across a team must never overwrite personal sign-in files or
 ## Dependencies
 
 - [Codex active seat visibility](codex-seat-visibility.prompt.md)
+- [Codex rollout path repair](codex-rollout-repair.prompt.md)
 - [Wrapper native-parity launch and enrollment policies](wrapper-native-parity.prompt.md#resolve_codex_launch_policy)
 - [Cloud accounts and login pool](login-pool.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
@@ -160,3 +161,5 @@ It says no when:
 ## Reopen a Codex conversation in Herdr
 
 **A Codex pane started through PDD offers Herdr the command to resume its conversation through PDD.** With a Herdr pane environment, an explicit `resume` with an ID supplies the conversation at launch. A new or changed conversation supplies its ID through a `SessionStart` hook scoped to the runtime Codex configuration. Codex applies its normal hook trust rules. Preserve personal hook files and entries. The report uses the [Herdr resume socket](herdr-resume-socket.prompt.md#a-pane-is-ready-to-restore).
+
+Before starting Codex, including for `pdd codex resume --all`, check the shared history index and recover rows that still point through vanished temporary homes. After Codex exits normally or after a handled termination signal, stop any pane app-server and check history again before disposing of the temporary home. A failed or skipped repair does not block the Codex command. Keep an orphaned pane when any database could not be checked or updated, or when an index still points into it. Record the launcher PID, Codex child PID, injected hook group, and selected SQLite home in private pane bookkeeping. Keep panes whose launcher or Codex child may still be running. Honor a termination signal received during the history check before starting Codex. On writeback remove only the approval for the injected Herdr hook. Follow [Codex rollout path repair](codex-rollout-repair.prompt.md#repair_codex_rollout_paths) for the index and cleanup rules.

@@ -26,8 +26,8 @@ use pdd_core::verify_paths::{
 };
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
-    git_exec, git_files, git_root, merge_base, resolve_commit, resolve_default_base_ref,
-    split_null_tokens,
+    git_exec, git_root, git_workspace_files, merge_base, resolve_commit, resolve_default_base_ref,
+    split_null_tokens, GitWorkspaceFiles,
 };
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::{cause_text, format_teaching_detail, scrub_child_env};
@@ -628,11 +628,14 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
 
     // 1. Unified diff-scoped offline lint gate (identical to `pdd lint`: structural rules +
     // Story coverage `unchecked-criteria` + runtime preflight refusals).
-    let repo_files = git_files(&root).unwrap_or_else(|_| collected.touched_files.clone());
+    let listing = git_workspace_files(&root).unwrap_or_else(|_| GitWorkspaceFiles {
+        files: collected.touched_files.clone(),
+        ..Default::default()
+    });
     let mut lint_scope = resolve_lint_scope(&LintScopeRequest {
         root: &root,
         cwd: req.cwd,
-        files: &repo_files,
+        files: &listing.files,
         words: &[],
         diff_base_sha: Some(&base_sha),
         touched_files: Some(&collected.touched_files),
@@ -640,6 +643,7 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         extra_deleted_paths: Some(&collected.deleted_paths),
         workspace_policy: None,
     });
+    lint_scope.set_sparse_exclusions(listing.sparse_exclusions);
     let (lint_ok, lint_errors, lint_warnings, untrusted_lint_overrides) =
         match run_offline_lint_gate(
             &root,
