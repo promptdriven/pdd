@@ -78,7 +78,7 @@ The npm package depends on `@promptdriven/runtime-client@^2.6.0`. The repository
 
 If Maya's managed and bundled clients are both `2.6.0`, the bridge chooses `bundled`.
 
-Explicit `pdd update` refreshes the compatible package synchronously and stays green when offline.
+Explicit `pdd update` installs the exact managed release selected by the same rules as its dry-run preview. A compatible version hint takes precedence over the highest compatible stable release. A staged package for a different version reports `Downloaded client differs from the requested release.` and leaves the current managed client intact. The refresh stays fail-open when offline.
 
 ### `plan_background_refresh`
 
