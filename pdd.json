@@ -3,6 +3,23 @@
     "test": "cargo test --locked --workspace",
     "checks": [
       {
+        "id": "sparse-checkout-cli",
+        "name": "Lint, draw, and status in a Git sparse checkout",
+        "when": [
+          "crates/pdd-infra/src/git.rs",
+          "crates/pdd-core/src/discovery/mod.rs",
+          "crates/pdd-core/src/status.rs",
+          "crates/pdd-draw/**",
+          "crates/pdd-lint/**",
+          "crates/pdd-prove/src/runner.rs",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/main.rs",
+          "crates/pdd-cli/tests/js_port_lint_cli/sparse_checkout.rs"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli sparse_checkout::"
+      },
+      {
         "id": "cli-auto-update",
         "name": "Background CLI updates and safe activation",
         "when": [
@@ -12,13 +29,36 @@
           "crates/pdd-setup/src/project/global_file.rs",
           "crates/pdd-cli/src/main.rs",
           "crates/pdd-cli/src/dispatch/mod.rs",
-          "crates/pdd-cli/tests/auto_update.rs",
+          "crates/pdd-cli/tests/auto_update/**",
           "prompts/cli/cli-update.prompt.md",
           "user_stories/cli-auto-update.md",
           "test/runtime/cli-auto-update*.json"
         ],
         "needs": ["cargo", "python3"],
         "run": "cargo test --locked -p pdd-setup --lib -- --test-threads=1 && cargo test --locked -p pdd-cli --test auto_update"
+      },
+      {
+        "id": "cli-update-preview",
+        "name": "Read-only CLI and managed runtime-client update preview",
+        "when": [
+          "Cargo.lock",
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/ecosystem.rs",
+          "crates/pdd-cli/tests/cli_dispatch.rs",
+          "crates/pdd-cli/tests/auto_update/**",
+          "crates/pdd-runtime/Cargo.toml",
+          "crates/pdd-runtime/src/manager.rs",
+          "crates/pdd-runtime/tests/manager_and_bridge.rs",
+          "crates/pdd-setup/Cargo.toml",
+          "crates/pdd-setup/src/install/update.rs",
+          "crates/pdd-setup/src/install/update/**",
+          "docs/cli.md",
+          "prompts/cli/cli-update.prompt.md",
+          "user_stories/update-dry-run-runtime-client.md",
+          "test/runtime/update-dry-run-runtime-client.json"
+        ],
+        "needs": ["cargo"],
+        "run": "cargo test --locked -p pdd-runtime --test manager_and_bridge && cargo test --locked -p pdd-setup --lib install::update::preview && cargo test --locked -p pdd-cli --test docs --test cli_dispatch --test auto_update"
       },
       {
         "id": "verification-records",
@@ -66,11 +106,31 @@
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
       },
       {
+        "id": "scenario-only-cli",
+        "name": "Scenario-only hosted CLI validation and split Story results",
+        "when": [
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/main.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/scenario_only.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/bridge/verification.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "prompts/cli/scenario-only-check.prompt.md",
+          "test/runtime/scenario-only-split-story*.json",
+          "test/runtime-runner.test.mjs",
+          "user_stories/scenario-only-split-story.md"
+        ],
+        "needs": ["cargo", "node", "npm"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 scenario_only:: && node --test --test-name-pattern=scenario-only test/runtime-runner.test.mjs"
+      },
+      {
         "id": "pdd-accounts-wrappers",
         "name": "pdd-accounts wrapper and formal integration tests",
         "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
         "needs": ["cargo"],
-        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness"
+        "run": "cargo test --locked -p pdd-accounts --test agy_wrapper --test agy_formal --test wrappers_and_pty_harness --test codex_limits_and_lifecycle"
       },
       {
         "id": "client-jit-host",
@@ -103,6 +163,19 @@
         ],
         "needs": ["node", "npm"],
         "run": "npm run test:tooling"
+      },
+      {
+        "id": "ui-lint",
+        "name": "UI navigation, fresh-open and product boundary lint",
+        "when": [
+          "crates/pdd-lint/src/rules/**",
+          "crates/pdd-core/src/discovery/**",
+          "crates/pdd-cli/tests/js_port_lint_cli/ui_*.rs",
+          "prompts/cli/ui-screen-connectivity.prompt.md",
+          "prompts/cli/repo-hygiene-lint.prompt.md"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
       },
       {
         "id": "prompt-cards-and-lint",

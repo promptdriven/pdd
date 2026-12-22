@@ -10,6 +10,7 @@ dirs.workspace = true
 pdd-accounts = { path = "../pdd-accounts" }
 pdd-core = { path = "../pdd-core" }
 pdd-infra = { path = "../pdd-infra" }
+pdd-runtime = { path = "../pdd-runtime" }
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
