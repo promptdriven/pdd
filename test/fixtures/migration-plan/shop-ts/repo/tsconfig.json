@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  /* Node runs these files with type stripping, so nothing is emitted. */
+  "compilerOptions": {
+    "module": "nodenext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true
+  }
+}

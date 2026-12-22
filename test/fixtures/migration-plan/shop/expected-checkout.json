@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.migration-plan.v1",
-  "plan_id": "plan:1d4527eedaf4b8c29b5520f5c570aa8441034ea2a135bd9c5446fc408f40f2e5",
+  "plan_id": "plan:b248ae9c779f30d0708664f940e5497fe00fbda2862475bb73d1dda79eb0fb9a",
   "language": "javascript",
   "limits": {
     "max_batch_files": 8,
@@ -95,7 +95,8 @@
       "specifier": "./inventory.js",
       "names": [
         "reserve"
-      ]
+      ],
+      "target": "src/inventory.js"
     },
     {
       "from": "src/checkout.js",
@@ -107,7 +108,21 @@
       "specifier": "./pricing.js",
       "names": [
         "quote"
-      ]
+      ],
+      "target": "src/pricing.js"
+    },
+    {
+      "from": "src/inventory.js",
+      "to": "src/db.js",
+      "kind": "import",
+      "required": true,
+      "path": "src/inventory.js",
+      "line": 1,
+      "specifier": "./db.js",
+      "names": [
+        "query"
+      ],
+      "target": "src/db.js"
     }
   ],
   "batches": [

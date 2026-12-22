@@ -7,7 +7,7 @@ Moving a large codebase into prompts all at once costs too much. Teams want to m
 **In short**
 - Starts when a host asks for a plan with `plan_prompt_batches`. There is no CLI command yet.
 - Limits: reads at most `max_modules_read` modules (default 2,000). A batch holds at most `max_batch_files` files (default 8) and `max_batch_bytes` bytes (default 256 KiB). Skips `node_modules/`, `dist/`, `build/`, `coverage/`, `vendor/`, `.pdd/`, `.git/`, `fixtures/` and test files.
-- When it says no: a selected module with an import it cannot resolve, a non-literal `require`, a missing export, a code dependency that cannot run, or a cycle over the batch limit is listed in `blocked` with an `error` diagnostic. Modules that import it are blocked too. Other batches still plan.
+- When it says no: a selected module with an import it cannot resolve, a non-literal `require`, a missing export, TypeScript that Node cannot run (an `enum`, JSX), a code dependency that cannot run, or a cycle over the batch limit is listed in `blocked` with an `error` diagnostic. Modules that import it are blocked too. Other batches still plan.
 
 ![Inputs, outputs and dependencies of cli/migration-plan](../../.pdd/cards/cli/migration-plan.prompt.svg)
 
@@ -34,7 +34,7 @@ Moving a large codebase into prompts all at once costs too much. Teams want to m
 
 Mina's shop has `src/checkout.js`, which imports `quote` from `src/pricing.js` and `reserve` from `src/inventory.js`. `inventory.js` imports `query` from `src/db.js`. Mina selects `src/checkout.js`.
 
-The plan has one batch: `src/checkout.js` alone. It calls `pricing.js#quote` and `inventory.js#reserve` as code, each with its contract digest. `db.js` is not in the plan, because only `inventory.js` calls it. `inventory.js` lists `OUT_OF_STOCK` under `domain_errors`, because it throws that error. No model is called.
+The plan has one batch: `src/checkout.js` alone. It calls `pricing.js#quote` and `inventory.js#reserve` as code, each with its contract digest. `db.js` has no record in `modules`, because only `inventory.js` calls it. Its import from `inventory.js` is still in `edges`, because `inventory.js` runs as code. `inventory.js` lists `OUT_OF_STOCK` under `domain_errors`, because it throws that error. No model is called.
 
 ## Modules and imports
 
@@ -54,6 +54,10 @@ The scanner splits the text into tokens, so comments, strings, template literals
 
 A relative name resolves by trying the exact path, the TypeScript source for a `.js`, `.mjs` or `.cjs` name, each source extension, and then `index` files. `import_map` sets the target of a name directly. Bare names such as `react` or `node:fs` are outside packages, listed under `externals`. Node built-ins for files, network, processes and SQLite are also listed under `effects`.
 
+**Path aliases come from the nearest `tsconfig.json`.** The planner reads `compilerOptions.paths` and `compilerOptions.baseUrl`, following `extends` to other files in the repository. Comments and trailing commas are allowed. A `paths` pattern with the longest text before its `*` wins, and each of its targets is tried in order, like a relative name. A pattern that matches but names no file gives `unresolved-import`, because the config says the name is local. A name under `baseUrl` that matches no file is an outside package. A name that cannot be a package, such as `@/lib/x` or `~/x`, with no matching pattern, gives an `unresolved-alias` warning and is listed under `externals`. A config that cannot be read gives an `unreadable-tsconfig` warning.
+
+For example: `tsconfig.json` extends `tsconfig.base.json`, which maps `@/*` to `src/*`. `src/checkout.ts` imports `@/lib/pricing`. The plan calls `src/lib/pricing.ts` as code, and both config files are build inputs.
+
 **The planner never drops an edge it cannot follow.**
 
 | Case | Diagnostic |
@@ -62,6 +66,8 @@ A relative name resolves by trying the exact path, the TypeScript source for a `
 | Two files match, such as `util.js` and `util.ts` | `ambiguous-import`, with both in `options` |
 | `require(…)` or `import(…)` whose argument is not one string literal, such as `require(name)` or `import('./plugins/' + name)` | `dynamic-require` or `dynamic-import` |
 | The target is a test or non-source file | `unsupported-target` |
+| A `tsconfig.json` `paths` pattern matches but names no file | `unresolved-import` |
+| A name looks like a path alias (`@/`, `~`) and no pattern matches | `unresolved-alias` (always a warning) |
 
 These are `error` for a required edge and `warning` for an optional one.
 
@@ -69,13 +75,17 @@ For example: `src/twice.js` imports `./util`, and both `src/util.js` and `src/ut
 
 ## Contracts
 
-Each module's `exports` lists every exported name with its kind (`function`, `class`, `value`, `type`, `reexport`), its parameter list, and its TypeScript return type when written. The `contract_digest` is the full interface: these exports, the module's `domain_errors` and its `effects`. So renaming an error or importing `fs` changes it, and a body-only edit does not. The `implementation_digest` covers the bytes of every file.
+Each module's `exports` lists every exported name with its kind (`function`, `class`, `value`, `type`, `reexport`), its parameter list, and its TypeScript return type when written. The parameter list ends at its matching `)`, so a callback type such as `cb: (msg: string) => void` keeps every parameter after it, and a change to a later parameter changes the contract. Brackets, angle brackets and strings are matched the same way: `Promise<{ total: number }>` is one return type. The `contract_digest` is the full interface: these exports, the module's `domain_errors` and its `effects`. So renaming an error or importing `fs` changes it, and a body-only edit does not. The `implementation_digest` covers the bytes of every file.
 
 **An edit inside a function body changes the implementation digest but not the contract digest, so batches that call it keep the same `key`.** An edit to a parameter list, a return type or an export name changes both. A batch's `key` also covers the contract digest of each prerequisite module it calls. So when checkout and pricing are both selected, changing `quote(lines)` to `quote(lines, tax)` changes checkout's key, but a body-only edit to `quote` does not.
 
-**An imported name must come from the file the import names.** It counts if that file exports it, itself or through `export * from`. Otherwise the plan gives `missing-contract` and blocks the importer. This holds for every dependency: code, prompt, another selected module, or a module in the same cycle. In a module of several files, another file's export does not count.
+**An imported name must come from the file the import names.** It counts if that file exports it, itself or through `export * from`. Otherwise the plan gives `missing-contract` and blocks the importer. This holds for every dependency: code, prompt, another selected module, or a module in the same cycle. In a module of several files, another file's export does not count. It is checked at any depth: a code module that imports a missing name cannot load, so it cannot run, and the selected modules that need it get `broken-dependency`. Prompt modules are not checked, because their code does not run.
 
-**A code dependency that cannot run blocks the modules that need it.** A code module has an error of its own, such as an import that matches no file, or it needs such a module through other code. Then each selected module that needs it gets `broken-dependency`, and the first error is listed too. The walk stops at prompt dependencies, which are called by contract. For example: `src/db.js` imports `./driver.js`, which does not exist. Selecting checkout and report blocks checkout, which needs `inventory.js` → `db.js`. Report runs, because it only needs pricing.
+For example: `src/db.js` renames `query` to `renamedQuery`, and `src/inventory.js` still imports `query`. Selecting checkout and report gives `missing-contract` on `inventory.js` and blocks checkout with `broken-dependency`. Report still runs.
+
+**TypeScript that Node cannot run is blocked.** Node runs TypeScript by stripping types, so code that needs a compiler cannot load: an `enum` or `const enum`, a `namespace` that holds values, a constructor parameter property such as `constructor(private db: Db)`, and JSX in `.tsx` or `.jsx` files. A file with one gives `node-cannot-load`, an error on its module. A selected module with it is blocked, and so is each selected module that needs it through code. `declare` forms and `import type` are erased, so they are fine: a module that only imports an enum's type still runs.
+
+**A code dependency that cannot run blocks the modules that need it.** A code module has an error of its own, such as an import that matches no file, a missing export or an `enum`, or it needs such a module through other code. Then each selected module that needs it gets `broken-dependency`, and the first error is listed too. The walk stops at prompt dependencies, which are called by contract. For example: `src/db.js` imports `./driver.js`, which does not exist. Selecting checkout and report blocks checkout, which needs `inventory.js` → `db.js`. Report runs, because it only needs pricing.
 
 ## Cycles and batches
 
@@ -86,6 +96,8 @@ Each module's `exports` lists every exported name with its kind (`function`, `cl
 **A selected module that is already owned is skipped, with its cycle.** It gives `already-prompt`, and none of its cycle peers are planned. When a selected module's cycle holds an owned member, the cycle has no clear boundary: the code members are blocked with `mixed-cycle` until a contract boundary is added inside it.
 
 Batches come in dependency order. A batch lists the batches it imports as `prerequisites`.
+
+**`edges` lists the imports of all code that runs.** That is the selected modules and every code module they reach through required imports, stopping at prompts. Each edge has `target`, the file its name resolved to. A host loads that file for the import, so names without an extension and path aliases resolve the same way as in the plan. `build_inputs` lists the nearest `package.json` and `tsconfig.json` (with the files it extends) of each of these files. For example: selecting checkout lists `inventory.js` → `db.js`, though `db.js` has no record in `modules`.
 
 **A cycle over the batch limit is never split.** It gives `component-over-budget`, and `options` lists each import inside the cycle as a place to add a contract boundary.
 
@@ -103,7 +115,8 @@ The planner says no when:
 - the selection names an operation the module does not export → `unknown-operation`
 - the selection reaches more than `max_modules_read` modules → `read-limit`, and every selected module is blocked
 - a required import cannot be followed → `unresolved-import`, `ambiguous-import`, `dynamic-require`, `unsupported-target`
-- a called name is not exported by the file it is imported from → `missing-contract`
+- a called name is not exported by the file it is imported from, at any depth of code → `missing-contract`
+- a file uses TypeScript Node cannot strip (`enum`, a `namespace` with values, a parameter property) or JSX → `node-cannot-load`
 - a code module it needs cannot run → `broken-dependency`
 - its cycle is partly in prompt space → `mixed-cycle`
 - a cycle is over the batch limit → `component-over-budget`
@@ -113,4 +126,4 @@ The planner says no when:
 - a module lists a test, fixture or non-source file → `unsupported-module-file`
 - a file is not UTF-8 text → `unreadable-file`
 
-Warnings do not block: `already-prompt` for a selected module that is already owned by a prompt, `missing-owner-prompt` for a header that names a missing prompt, and `dynamic-import` or an optional edge that cannot be followed.
+Warnings do not block: `already-prompt` for a selected module that is already owned by a prompt, `missing-owner-prompt` for a header that names a missing prompt, `unresolved-alias` for a name that looks like an alias with no matching pattern, `unreadable-tsconfig` for a config that cannot be read, and `dynamic-import` or an optional edge that cannot be followed.

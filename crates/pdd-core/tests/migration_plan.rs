@@ -917,3 +917,255 @@ fn a_header_names_an_owner_but_only_activation_routes_to_a_prompt() {
     assert_eq!(route(&active), "prompt");
     assert_eq!(role(&active, "src/pricing.js"), Some("prompt"));
 }
+
+#[test]
+fn review_required_export_behind_inventory_blocks_checkout_only() {
+    let mut files = shop();
+    files.insert(
+        "src/db.js".into(),
+        "export function renamedQuery() {}".into(),
+    );
+    let report = plan(&files, &["src/checkout.js", "src/report.js"]);
+    let blocked = |id: &str| {
+        report
+            .batches
+            .iter()
+            .find(|b| b.modules.iter().any(|m| m == id))
+            .unwrap()
+            .blocked
+    };
+    assert!(!blocked("src/report.js"));
+    assert!(blocked("src/checkout.js"), "{:?}", report.diagnostics);
+    // The cause is named: inventory imports a name db.js no longer exports.
+    assert!(has(&report, "missing-contract", "src/inventory.js"));
+    assert!(has(&report, "broken-dependency", "src/checkout.js"));
+}
+
+#[test]
+fn edges_list_the_imports_of_every_file_that_runs_as_code() {
+    let files = shop();
+    let plan = plan(&files, &["src/checkout.js"]);
+    // inventory.js runs as code when checkout calls it, and it loads db.js.
+    let edge = plan
+        .edges
+        .iter()
+        .find(|e| e.from == "src/inventory.js" && e.to == "src/db.js")
+        .expect("inventory -> db edge");
+    assert_eq!(edge.target, "src/db.js");
+    assert_eq!(edge.specifier, "./db.js");
+    // Records stay as before: db.js is called by inventory, not by checkout.
+    assert_eq!(role(&plan, "src/db.js"), None);
+}
+
+// The TypeScript shop: a `@/` path alias from tsconfig.json (through `extends`), imports without
+// an extension, typed parameters, an enum file and a .tsx file.
+
+fn shop_ts_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/migration-plan/shop-ts")
+}
+
+fn shop_ts() -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    load(&shop_ts_root().join("repo"), "", &mut files);
+    files
+}
+
+#[test]
+fn ts_path_alias_resolves_to_the_local_file() {
+    let files = shop_ts();
+    let plan = plan(&files, &["src/checkout.ts"]);
+    assert!(plan.diagnostics.is_empty(), "{:?}", plan.diagnostics);
+    assert_eq!(role(&plan, "src/lib/pricing.ts"), Some("code"));
+    let checkout = plan
+        .modules
+        .iter()
+        .find(|m| m.id == "src/checkout.ts")
+        .expect("checkout");
+    assert!(checkout.externals.is_empty(), "{:?}", checkout.externals);
+    let refs: Vec<_> = plan.batches[0]
+        .contract_refs
+        .iter()
+        .map(|r| (r.module.as_str(), r.names.clone()))
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            ("src/inventory.ts", vec!["reserve".to_string()]),
+            ("src/lib/pricing.ts", vec!["quote".to_string()]),
+        ]
+    );
+    let alias = plan
+        .edges
+        .iter()
+        .find(|e| e.specifier == "@/lib/pricing")
+        .expect("alias edge");
+    assert_eq!(alias.target, "src/lib/pricing.ts");
+    // Both tsconfig files decide how names resolve, so both are build inputs.
+    let inputs: Vec<_> = plan.build_inputs.iter().map(|b| b.path.as_str()).collect();
+    assert_eq!(
+        inputs,
+        ["package.json", "tsconfig.base.json", "tsconfig.json"]
+    );
+}
+
+#[test]
+fn an_alias_that_matches_no_file_is_not_an_outside_package() {
+    // No tsconfig paths: `@/` cannot be a package name, so it is named, not dropped.
+    let files = repo(&[(
+        "src/a.ts",
+        "import { b } from '@/lib/b';\nexport function a() { return b(); }\n",
+    )]);
+    let plan = self::plan(&files, &["src/a.ts"]);
+    assert!(
+        has(&plan, "unresolved-alias", "src/a.ts"),
+        "{:?}",
+        plan.diagnostics
+    );
+    // A tsconfig alias that points to a missing file blocks like any unresolved import.
+    let files = repo(&[
+        (
+            "tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } } }",
+        ),
+        (
+            "src/a.ts",
+            "import { b } from '@/lib/b';\nexport function a() { return b(); }\n",
+        ),
+    ]);
+    let plan = self::plan(&files, &["src/a.ts"]);
+    assert!(
+        has(&plan, "unresolved-import", "src/a.ts"),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert_eq!(plan.blocked, ["src/a.ts"]);
+}
+
+#[test]
+fn ts_imports_without_an_extension_are_listed_for_every_file_that_runs() {
+    let files = shop_ts();
+    let plan = plan(&files, &["src/checkout.ts"]);
+    let target = |from: &str, spec: &str| {
+        plan.edges
+            .iter()
+            .find(|e| e.from == from && e.specifier == spec)
+            .map(|e| e.target.clone())
+    };
+    assert_eq!(
+        target("src/checkout.ts", "./inventory").as_deref(),
+        Some("src/inventory.ts")
+    );
+    // inventory.ts is not selected, but it runs, so its import of ./db is listed too.
+    assert_eq!(
+        target("src/inventory.ts", "./db").as_deref(),
+        Some("src/db.ts")
+    );
+}
+
+#[test]
+fn a_callback_parameter_does_not_hide_the_parameters_after_it() {
+    let files = shop_ts();
+    let digest = |files: &BTreeMap<String, String>| {
+        let plan = self::plan(files, &["src/checkout.ts"]);
+        let pricing = plan
+            .modules
+            .iter()
+            .find(|m| m.id == "src/lib/pricing.ts")
+            .expect("pricing")
+            .clone();
+        (pricing.exports[0].clone(), pricing.contract_digest)
+    };
+    let (quote, before) = digest(&files);
+    assert_eq!(
+        quote.signature.as_deref(),
+        Some("lines: Line[], onLine: (line: Line, subtotal: number) => void = () => {}, currency: string = 'USD'")
+    );
+    assert_eq!(quote.returns.as_deref(), Some("number"));
+    let mut changed = files.clone();
+    let text = changed["src/lib/pricing.ts"].replace("currency: string", "currency: number");
+    changed.insert("src/lib/pricing.ts".into(), text);
+    let (_, after) = digest(&changed);
+    assert_ne!(before, after, "a later parameter change must reach callers");
+    // A return type with braces inside generics is read whole.
+    let plan = self::plan(&files, &["src/checkout.ts"]);
+    let checkout = plan
+        .modules
+        .iter()
+        .find(|m| m.id == "src/checkout.ts")
+        .expect("checkout");
+    assert_eq!(
+        checkout.exports[0].returns.as_deref(),
+        Some("Promise<{ total: number }>")
+    );
+}
+
+#[test]
+fn enum_and_tsx_files_are_blocked_because_node_cannot_load_them() {
+    let files = shop_ts();
+    let plan = plan(
+        &files,
+        &["src/orders.ts", "src/labels.ts", "src/widget.tsx"],
+    );
+    // orders.ts runs status.ts, which declares an enum.
+    assert!(batch_of(&plan, "src/orders.ts").unwrap().blocked);
+    assert!(
+        has(&plan, "node-cannot-load", "src/status.ts"),
+        "{:?}",
+        plan.diagnostics
+    );
+    assert!(has(&plan, "broken-dependency", "src/orders.ts"));
+    // labels.ts only imports the enum's type, which is erased, so it still runs.
+    assert!(!batch_of(&plan, "src/labels.ts").unwrap().blocked);
+    // widget.tsx holds JSX.
+    assert!(batch_of(&plan, "src/widget.tsx").unwrap().blocked);
+    assert!(has(&plan, "node-cannot-load", "src/widget.tsx"));
+    // Selecting the enum file itself is blocked too.
+    let plan = self::plan(&files, &["src/status.ts"]);
+    assert_eq!(plan.blocked, ["src/status.ts"]);
+}
+
+#[test]
+fn published_typescript_checkout_plan_matches_the_fixture() {
+    let files = shop_ts();
+    let got = format_migration_plan(&plan(&files, &["src/checkout.ts"]));
+    let path = shop_ts_root().join("expected-checkout.json");
+    if std::env::var_os("PDD_WRITE_FIXTURES").is_some() {
+        fs::write(&path, &got).expect("write fixture");
+    }
+    let want = fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        got, want,
+        "run with PDD_WRITE_FIXTURES=1 to refresh the published sample"
+    );
+}
+
+#[test]
+fn a_later_parameter_change_after_a_callback_type_reaches_callers() {
+    let digest = |retries: &str| {
+        let files = repo(&[
+            (
+                "bus.ts",
+                &format!("export function on(event: string, cb: (msg: string) => void, retries: {retries}): void {{}}\n"),
+            ),
+            (
+                "app.ts",
+                "import { on } from './bus';\nexport function app() { on('x', () => {}, 1); }\n",
+            ),
+        ]);
+        let plan = self::plan(&files, &["app.ts"]);
+        let bus = plan
+            .modules
+            .iter()
+            .find(|m| m.id == "bus.ts")
+            .unwrap()
+            .clone();
+        (bus.exports[0].signature.clone(), bus.contract_digest)
+    };
+    let (sig, a) = digest("number");
+    let (_, b) = digest("string");
+    assert_eq!(
+        sig.as_deref(),
+        Some("event: string, cb: (msg: string) => void, retries: number")
+    );
+    assert_ne!(a, b);
+}
