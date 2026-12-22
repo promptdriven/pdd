@@ -1,6 +1,6 @@
 {
   "schema_version": "pdd.migration-plan.v1",
-  "plan_id": "plan:a7994261a3800d2b9e377bde5de282ed3a1888df9c2f1aa5eb31e0d6dd8108e0",
+  "plan_id": "plan:d59757df594256559c15da9eedf4d30f9879ba5271c19c61a5c6e1d5bdf4c72c",
   "language": "javascript",
   "limits": {
     "max_batch_files": 8,
@@ -94,7 +94,8 @@
       "specifier": "./place.js",
       "names": [
         "place"
-      ]
+      ],
+      "target": "src/orders/place.js"
     },
     {
       "from": "src/orders/place.js",
@@ -106,7 +107,8 @@
       "specifier": "./notify.js",
       "names": [
         "notify"
-      ]
+      ],
+      "target": "src/orders/notify.js"
     },
     {
       "from": "src/orders/place.js",
@@ -118,7 +120,8 @@
       "specifier": "../pricing.js",
       "names": [
         "quote"
-      ]
+      ],
+      "target": "src/pricing.js"
     }
   ],
   "batches": [
