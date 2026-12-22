@@ -1,0 +1,75 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-router.prompt.md",
+  "steps": [
+    {
+      "id": "workspace", "op": "route_session_turn",
+      "input": {"surface": "pdd .", "state": "ready", "boundary": "cli", "all_ready": true},
+      "checks": {"warm-path": [["result", "/route", "=", "local code"], ["result", "/fast_path", "=", true], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "prompt-path", "op": "route_session_turn",
+      "input": {"surface": "prompt", "state": "ready", "boundary": "door", "all_ready": true},
+      "checks": {"warm-path": [["result", "/route", "=", "local code"], ["result", "/fast_path", "=", true]]}
+    },
+    {
+      "id": "story-path", "op": "route_session_turn",
+      "input": {"surface": "story", "state": "ready", "boundary": "cli", "all_ready": true},
+      "checks": {"warm-path": [["result", "/route", "=", "local code"], ["result", "/fast_path", "=", true]]}
+    },
+    {
+      "id": "hanoi-shell", "op": "route_session_turn",
+      "input": {"surface": "--cli --shell", "state": "ready", "boundary": "cli", "all_ready": true},
+      "checks": {"warm-path": [["result", "/fast_path", "=", true], ["result", "/route", "=", "local code"], ["result", "/ai_calls", "=", 0], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "serve", "op": "route_session_turn",
+      "input": {"surface": "--serve", "state": "ready", "boundary": "http", "all_ready": true},
+      "checks": {"warm-path": [["result", "/fast_path", "=", true], ["result", "/route", "=", "local code"]]}
+    },
+    {
+      "id": "call", "op": "route_session_turn",
+      "input": {"surface": "--call", "state": "ready", "boundary": "door", "all_ready": true},
+      "checks": {"warm-path": [["result", "/fast_path", "=", true], ["result", "/route", "=", "local code"]]}
+    },
+    {
+      "id": "page-over-http", "op": "route_session_turn",
+      "input": {"surface": "--page", "state": "ready", "boundary": "http", "all_ready": true},
+      "checks": {"warm-path": [["result", "/fast_path", "=", true], ["result", "/route", "=", "local code"]]}
+    },
+    {
+      "id": "tool", "op": "route_session_turn",
+      "input": {"surface": "mcp", "state": "ready", "boundary": "mcp", "all_ready": true},
+      "checks": {"warm-path": [["result", "/fast_path", "=", true], ["result", "/route", "=", "local code"]]}
+    },
+    {
+      "id": "ten-warm-hanoi-turns", "op": "summarize_session_accounting",
+      "input": {"local_turns": 10, "hosted_turns": 0, "hosted_ai_calls": 0},
+      "checks": {"warm-path": [["result", "/total_turns", "=", 10], ["result", "/local_ai_calls", "=", 0], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "local-test", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "ready", "boundary": "cli", "all_ready": true},
+      "checks": {"honest-tests": [["result", "/route", "=", "local code"], ["result", "/proof_valid", "=", true], ["result", "/prompt_proven", "=", false], ["result", "/exit_code", "=", 0], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "stale-ci", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "stale", "boundary": "cli", "ci": true},
+      "checks": {"honest-tests": [["result", "/route", "=", "blocked"], ["result", "/reason", "=", "ci-stale"], ["result", "/exit_code", "=", 1], ["result", "/ai_calls", "=", 0], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "no-jit", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "ready", "boundary": "cli", "all_ready": true, "no_jit": true},
+      "checks": {"honest-tests": [["result", "/route", "=", "Interpreter"], ["result", "/reason", "=", "forced"], ["result", "/fast_path", "=", false], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "interpreter-only", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "stale", "boundary": "door", "interpreter_only": true},
+      "checks": {"honest-tests": [["result", "/route", "=", "Interpreter"], ["result", "/reason", "=", "forced"], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "never-compile", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "prompt-only", "interpret_only": true},
+      "checks": {"honest-tests": [["result", "/route", "=", "Interpreter"], ["result", "/reason", "=", "interpret-only"], ["result", "/build_eligible", "=", false]]}
+    }
+  ]
+}

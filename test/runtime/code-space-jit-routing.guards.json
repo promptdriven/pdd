@@ -1,0 +1,60 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-router.prompt.md",
+  "steps": [
+    {
+      "id": "edit-code-only", "op": "route_session_turn",
+      "input": {"surface": "--cli --shell", "state": "unverified", "boundary": "cli", "dev": true},
+      "checks": {"edit-guard": [["result", "/route", "=", "local code"], ["result", "/reason", "=", "unverified"], ["result", "/reverse_sync", "=", true], ["result", "/proof_valid", "=", false], ["result", "/prompt_proven", "=", false], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "edited-code-cannot-prove", "op": "route_session_turn",
+      "input": {"surface": "test", "state": "unverified", "boundary": "cli"},
+      "checks": {"edit-guard": [["result", "/route", "=", "blocked"], ["result", "/prompt_proven", "=", false], ["result", "/reverse_sync", "=", true], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "both-edited", "op": "route_session_turn",
+      "input": {"surface": "--cli --shell", "state": "conflict", "boundary": "cli", "dev": true},
+      "checks": {"edit-guard": [["result", "/route", "=", "blocked"], ["result", "/reason", "=", "conflict"], ["result", "/ai_calls", "=", 0], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "missing-baseline", "op": "route_session_turn",
+      "input": {"surface": "story", "state": "unknown", "boundary": "door"},
+      "checks": {"edit-guard": [["result", "/route", "=", "blocked"], ["result", "/reason", "=", "unknown"], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "failed-contract", "op": "route_session_turn",
+      "input": {"surface": "--call", "state": "unverified", "boundary": "door", "dev": true, "failed": true},
+      "checks": {"edit-guard": [["result", "/route", "=", "blocked"], ["result", "/reason", "=", "failed-contract"], ["result", "/ai_calls", "=", 0], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "unsupported-boundary", "op": "route_session_turn",
+      "input": {"surface": "--page", "state": "ready", "boundary": "page", "all_ready": true},
+      "checks": {"edit-guard": [["result", "/route", "=", "blocked"], ["result", "/reason", "=", "unsupported"], ["result", "/fast_path", "=", false], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "bound-without-adoption", "op": "route_session_turn",
+      "input": {"surface": "--call", "state": "declared-unowned", "boundary": "door"},
+      "checks": {"edit-guard": [["result", "/route", "=", "local code"], ["result", "/proof_valid", "=", false], ["result", "/reverse_sync", "=", false], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "clone-with-team-record", "op": "route_session_turn",
+      "input": {"surface": "pdd .", "state": "ready", "boundary": "cli", "all_ready": true, "trust": "new", "allow_secret": true},
+      "checks": {"workspace-trust": [["result", "/route", "=", "Interpreter"], ["result", "/reason", "=", "approval-required"], ["result", "/fast_path", "=", false], ["result", "/visible_env", "=", []], ["result", "/build_eligible", "=", false]]}
+    },
+    {
+      "id": "approved-try", "op": "route_session_turn",
+      "input": {"surface": "pdd .", "state": "ready", "boundary": "cli", "trust": "approved", "all_ready": true},
+      "checks": {"workspace-trust": [["result", "/route", "=", "local code"], ["result", "/visible_env", "=", []], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "allowlisted-try", "op": "route_session_turn",
+      "input": {"surface": "--cli --shell", "state": "ready", "boundary": "cli", "trust": "approved", "allow_secret": true},
+      "checks": {"workspace-trust": [["result", "/route", "=", "local code"], ["result", "/visible_env", "=", ["SECRET_TEST_KEY"]]]}
+    },
+    {
+      "id": "commands-changed", "op": "route_session_turn",
+      "input": {"surface": "mcp", "state": "ready", "boundary": "mcp", "trust": "changed", "all_ready": true},
+      "checks": {"workspace-trust": [["result", "/route", "=", "Interpreter"], ["result", "/reason", "=", "approval-required"], ["result", "/fast_path", "=", false], ["result", "/build_eligible", "=", false], ["result", "/visible_env", "=", []]]}
+    }
+  ]
+}

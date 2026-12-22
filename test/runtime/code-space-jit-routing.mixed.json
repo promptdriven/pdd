@@ -1,0 +1,65 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-router.prompt.md",
+  "steps": [
+    {
+      "id": "pure", "op": "route_session_turn",
+      "input": {"surface": "--call", "boundary": "door", "state": "ready", "world_revision": 0},
+      "checks": {"mixed-world": [["result", "/route", "=", "local code"], ["result", "/fast_path", "=", false], ["result", "/ai_calls", "=", 0], ["result", "/expected_world_revision", "=", 0]]}
+    },
+    {
+      "id": "read-board", "op": "advance_session_turn",
+      "input": {"route": {"$step": "pure#/route"}, "world": {"disk": "A", "db": {"moves": 0}}, "world_revision": 0, "expected_world_revision": {"$step": "pure#/expected_world_revision"}, "outcome": "returned"},
+      "checks": {"mixed-world": [["result", "/world_revision", "=", 1], ["result", "/world", "=", {"disk": "A", "db": {"moves": 0}}]]}
+    },
+    {
+      "id": "prompt-edited", "op": "route_session_turn",
+      "input": {"surface": "--call", "boundary": "door", "state": "stale", "world_revision": {"$step": "read-board#/world_revision"}},
+      "checks": {"mixed-world": [["result", "/route", "=", "Interpreter"], ["result", "/build_eligible", "=", true], ["result", "/expected_world_revision", "=", 1]]}
+    },
+    {
+      "id": "move-disk", "op": "advance_session_turn",
+      "input": {"route": {"$step": "prompt-edited#/route"}, "world": {"$step": "read-board#/world"}, "world_revision": {"$step": "read-board#/world_revision"}, "expected_world_revision": {"$step": "prompt-edited#/expected_world_revision"}, "outcome": "returned", "next_world": {"disk": "B", "db": {"moves": 0}}},
+      "checks": {"mixed-world": [["result", "/world_revision", "=", 2], ["result", "/world/disk", "=", "B"]]}
+    },
+    {
+      "id": "local-writer", "op": "route_session_turn",
+      "input": {"surface": "--call", "boundary": "door", "state": "ready", "world_revision": {"$step": "move-disk#/world_revision"}},
+      "checks": {"mixed-world": [["result", "/route", "=", "local code"], ["result", "/expected_world_revision", "=", 2], ["result", "/ai_calls", "=", 0]]}
+    },
+    {
+      "id": "commit-move", "op": "advance_session_turn",
+      "input": {"route": {"$step": "local-writer#/route"}, "world": {"$step": "move-disk#/world"}, "world_revision": {"$step": "move-disk#/world_revision"}, "expected_world_revision": {"$step": "local-writer#/expected_world_revision"}, "outcome": "returned", "side_effect_started": true, "next_world": {"disk": "B", "db": {"moves": 1}}},
+      "checks": {"mixed-world": [["result", "/accepted", "=", true], ["result", "/world_revision", "=", 3], ["result", "/world/db/moves", "=", 1]]}
+    },
+    {
+      "id": "hosted-reader", "op": "route_session_turn",
+      "input": {"surface": "--call", "state": "prompt-only", "world_revision": {"$step": "commit-move#/world_revision"}},
+      "checks": {"mixed-world": [["result", "/route", "=", "Interpreter"], ["result", "/expected_world_revision", "=", 3]]}
+    },
+    {
+      "id": "observe-commit", "op": "advance_session_turn",
+      "input": {"route": {"$step": "hosted-reader#/route"}, "world": {"$step": "commit-move#/world"}, "world_revision": {"$step": "commit-move#/world_revision"}, "expected_world_revision": {"$step": "hosted-reader#/expected_world_revision"}, "outcome": "returned"},
+      "checks": {"mixed-world": [["result", "/world_revision", "=", 4], ["result", "/world", "=", {"disk": "B", "db": {"moves": 1}}]]}
+    },
+    {
+      "id": "late-reply", "op": "advance_session_turn",
+      "input": {"route": "Interpreter", "world": {"$step": "observe-commit#/world"}, "world_revision": {"$step": "observe-commit#/world_revision"}, "expected_world_revision": 3, "outcome": "returned", "next_world": {"disk": "C", "db": {"moves": 2}}},
+      "checks": {"mixed-world": [["result", "/error_code", "=", "revision-mismatch"], ["result", "/accepted", "=", false], ["result", "/world_revision", "=", 4], ["result", "/world", "=", {"disk": "B", "db": {"moves": 1}}]]}
+    },
+    {
+      "id": "illegal-move", "op": "advance_session_turn",
+      "input": {"route": "local code", "world": {"$step": "late-reply#/world"}, "world_revision": {"$step": "late-reply#/world_revision"}, "expected_world_revision": 4, "outcome": "domain_error", "next_world": {"disk": "C", "db": {"moves": 2}}},
+      "checks": {"mixed-world": [["result", "/accepted", "=", true], ["result", "/world_revision", "=", 4], ["result", "/world", "=", {"disk": "B", "db": {"moves": 1}}]]}
+    },
+    {
+      "id": "lost-write-reply", "op": "advance_session_turn",
+      "input": {"route": "local code", "world": {"$step": "illegal-move#/world"}, "world_revision": {"$step": "illegal-move#/world_revision"}, "expected_world_revision": 4, "outcome": "unknown", "side_effect_started": true, "next_world": {"disk": "C", "db": {"moves": 2}}},
+      "checks": {"mixed-world": [["result", "/error_code", "=", "uncertain-effect"], ["result", "/accepted", "=", false], ["result", "/retry_allowed", "=", false], ["result", "/fallback_allowed", "=", false], ["result", "/world_revision", "=", 4], ["result", "/world", "=", {"disk": "B", "db": {"moves": 1}}]]}
+    },
+    {
+      "id": "count-completed-turns", "op": "summarize_session_accounting",
+      "input": {"local_turns": 2, "hosted_turns": 2, "hosted_ai_calls": 3},
+      "checks": {"mixed-world": [["result", "/total_turns", "=", 4], ["result", "/local_ai_calls", "=", 0], ["result", "/ai_calls", "=", 3]]}
+    }
+  ]
+}
