@@ -72,3 +72,7 @@ Check rendered HTML on open, screen or status changes, errors and modals, and pr
 Aim for 5–8 readable steps and use the advisory 15-step limit (`scenario-oversized`). Split a long flow into `<slug>.<variant>.json` siblings with independent starting worlds. Check coverage across siblings. A run of one variant is partial evidence. Keep Prompt Space assertions and negative and security probes even when splitting.
 
 Run offline `pdd lint` after the prompt, Story, and scenario are integrated and before [Prompt Space proof](../SKILL.md#3-prove-and-review-in-prompt-space). It checks pointers, operators, mocks, and coverage without AI or network. Read [Story harnesses](story-harnesses.md) when binding ports, reusing fixture worlds, using `--live-local`, or staging cross-space scenarios. Read [Ports and native code](ports-and-native.md) when the boundary uses a CLI or native adapter.
+
+### Full multi-part Story coverage
+
+Before reporting done on a multi-part product, list each part that runs on its own (such as an app/UI, a server/relay, or a local host/worker). For each part, list every PRD requirement, hard rule, limit, expiry, masking/security guard, and negative/error edge case it must meet, and write deterministic Story assertions starting at that part's real entry verifying an observable result for the user or the next part (reusing one part's exact output shape as the next part's input fixture so mocked boundaries never drift). Add cross-part Journeys, and report any requirement without a Story honestly under `Not proved:`.
