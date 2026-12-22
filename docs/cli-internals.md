@@ -203,7 +203,24 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 ## Cloud accounts
 
-`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD never spends or triggers usage-reset credits automatically.
+`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD uses a saved usage reset only with the owner's permission.
+
+`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
+
+| Mode | What it allows |
+|---|---|
+| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. This is the mode until the owner changes it. |
+| `expiring` | PDD Cloud may use a saved reset shortly before it expires. |
+| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. |
+
+With `--json`, the report of `--all` always goes to stdout. The exit code is `1` when an account could not be changed.
+
+`pdd accounts policy LABEL --free-credits-until WHEN` saves when the free credits of a Codex account expire. `WHEN` is one of these:
+
+- A time from now in months, days and hours, such as `2mo`, `18d`, `36h` or `1d6h`. A month is 30 days.
+- An ISO date, such as `2027-01-01`. It means 00:00 UTC at the start of that day.
+- An ISO time, such as `2027-01-01T12:00Z` or `2027-01-01T12:00+02:00`. A time without a zone is UTC.
+- `off`, to remove the time.
 
 | Command | What it does |
 |---|---|

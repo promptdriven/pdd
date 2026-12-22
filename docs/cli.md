@@ -226,7 +226,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD never spends a usage-reset credit automatically (only on explicit human `pdd accounts reset LABEL --yes`).
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD uses a saved usage reset only with the owner's permission: when a person runs `pdd accounts reset LABEL`, or when the owner has set the reset mode of that account to `expiring` or `auto`. The mode is `manual` until the owner changes it.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |
@@ -244,7 +244,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts use LABEL [--provider codex\|claude\|agy] [--pin]` | Prefer LABEL in PDD's isolated Codex/Claude home (auto-rotating if it cools) or set the default agy seat; pass --pin (or select a cooling seat) to hard-pin it. For one-off agy pinning, run pdd agy --account LABEL [AGY_ARGS...] with --account before Antigravity flags such as --conversation. |
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
-| `pdd accounts policy LABEL [--provider codex\|claude\|agy] [--extra-credits on\|off] [--shared-extra-credits on\|off] [--reset-credits auto\|expiring\|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--json]` | View or update extra-credits and reset-credits policy for LABEL. |
+| `pdd accounts policy LABEL [--provider codex\|claude\|agy] [--extra-credits on\|off] [--shared-extra-credits on\|off] [--reset-credits auto\|expiring\|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--free-credits-until WHEN] [--json]` | View or update extra-credits and reset-credits policy for LABEL. |
+| `pdd accounts policy --all --reset-credits auto\|expiring\|manual [--json]` | Set the saved-reset mode once for every Codex account that you own. |
 | `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
 | `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |

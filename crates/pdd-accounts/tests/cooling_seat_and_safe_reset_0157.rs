@@ -513,6 +513,9 @@ mod account_rotation_3998;
 #[path = "support/extra_credits_policy_why.rs"]
 mod extra_credits_policy_why;
 
+#[path = "support/policy_switches.rs"]
+mod policy_switches;
+
 #[test]
 fn explicit_and_saved_cooling_pins_reach_cloud_for_every_provider() {
     use pdd_accounts::core::types::CLOUD_PROVIDERS;
