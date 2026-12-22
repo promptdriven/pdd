@@ -133,6 +133,9 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   }
   const modules = new Map((plan.modules ?? []).map(module => [module.id, module]));
   const promptPath = id => modules.get(id)?.owner_prompt ?? targetPrompt(id);
+  // Where each import goes, as the planner resolved it, so the executor never resolves it a second way.
+  const links = {};
+  for (const edge of plan.edges ?? []) (links[edge.path] ??= {})[edge.specifier] = edge.to;
 
   // Resources: public metadata, adapters by file, and per-resource problems.
   const publicByName = {};
@@ -248,14 +251,31 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
   }
   return {
     schema: HYBRID_SCHEMA, ok: !diagnostics.length, plan_id: plan.plan_id, batch: batch.id, root_candidates: operations.map(op => `${op.path}#${op.operation}`),
-    operations, routes, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
+    operations, routes, links, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
   };
 }
 
+// Reads each top-level parameter, ignoring its type and default. Destructured ones are named by position: arg0, arg1.
 function paramNames(signature) {
   if (typeof signature !== 'string') return null;
-  const names = signature.split(',').map(item => item.trim()).filter(Boolean);
-  return names.every(name => /^[A-Za-z_$][\w$]*$/.test(name)) ? names : null;
+  const parts = []; let depth = 0, start = 0, quote = '';
+  for (let i = 0; i < signature.length; i++) {
+    const c = signature[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"' || c === '`') quote = c;
+    else if ('([{<'.includes(c)) depth++;
+    else if (c === '>' && signature[i - 1] === '=') continue;           // the arrow in a function type
+    else if (')]}>'.includes(c)) depth--;
+    else if (c === ',' && depth === 0) { parts.push(signature.slice(start, i)); start = i + 1; }
+  }
+  if (depth !== 0 || quote) return null;
+  parts.push(signature.slice(start));
+  const names = parts.map(p => p.trim()).filter(Boolean).map((p, i) => {
+    if (p.startsWith('...')) return null;                                // rest parameters need an explicit rule
+    if (/^[{[]/.test(p)) return `arg${i}`;
+    return /^([A-Za-z_$][\w$]*)\s*\??\s*(?=[:=]|$)/.exec(p)?.[1] ?? null;
+  });
+  return names.every(Boolean) && new Set(names).size === names.length ? names : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,11 +323,13 @@ process.on('message', async message => {
     else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
     return;
   }
-  const { url, name, args, adapters, pins, root, domain, undefinedResult } = message.start;
+  const { url, name, args, adapters, pins, links, root, domain, undefinedResult } = message.start;
   Object.defineProperty(globalThis, '__pddEffect', { value: effect });
   registerHooks({
     resolve(specifier, context, next) {
-      const found = next(specifier, context);
+      // The plan already resolved this import, including names without an extension and mapped aliases.
+      const linked = links[context.parentURL]?.[specifier];
+      const found = linked ? { url: linked, shortCircuit: true } : next(specifier, context);
       if (Object.hasOwn(adapters, found.url)) return { url: 'pdd-adapter:' + encodeURIComponent(found.url), shortCircuit: true };
       return found;
     },
@@ -373,6 +395,8 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
   const rootDir = realpathSync(resolve(root));
   const rootUrl = pathToFileURL(rootDir + '/').href;
   const isolation = isolationLevel();
+  const links = Object.fromEntries(Object.entries(hybrid.links ?? {}).map(([file, names]) => [pathToFileURL(join(rootDir, file)).href,
+    Object.fromEntries(Object.entries(names).map(([name, to]) => [name, pathToFileURL(join(rootDir, to)).href]))]));
 
   function check(route) {
     if (!isolation) return fault('refused', 'isolation-unavailable', 'This Node cannot run code with the permission model, so the code route is off.');
@@ -420,7 +444,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const run = await runChild({
           start: {
             url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args: route.params.map(name => input[name]),
-            adapters, pins, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
+            adapters, pins, links, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
           },
         }, { route, open, receipts, call_id, signal });
         return finish(run);

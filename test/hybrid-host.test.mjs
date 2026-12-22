@@ -349,3 +349,30 @@ test('undefined becomes null only when the operation declares it', async t => {
     assert.equal(bad.ok, false);
   }
 });
+
+test('typed, default and destructured parameters map to input names', t => {
+  const record = plan('expected-checkout.json');
+  const reserve = record.modules.find(module => module.id === 'src/inventory.js').exports.find(item => item.name === 'reserve');
+  const params = signature => {
+    reserve.signature = signature;
+    return resolveHybrid({ root: repo(t), plan: record, batch: CHECKOUT, resources: simulation() }).routes['src/inventory.js#reserve'].params;
+  };
+  assert.deepEqual(params('sku, qty'), ['sku', 'qty']);
+  assert.deepEqual(params('sku: string, qty: number = 1'), ['sku', 'qty']);
+  assert.deepEqual(params('{ sku, qty }: Line, log?: (line: string, at: number) => void'), ['arg0', 'log']);
+  assert.deepEqual(params('counts: Map<string, number>, mark = ", "'), ['counts', 'mark']);
+  assert.equal(params('...lines: Line[]'), null);
+});
+
+test('pinned code loads an import the way the plan resolved it', async t => {
+  const root = repo(t);
+  const text = readFileSync(join(root, 'src/inventory.js'), 'utf8').replace("'./db.js'", "'./db'");
+  const record = edit(root, plan('expected-checkout.json'), 'src/inventory.js', text);
+  record.edges.push({ from: 'src/inventory.js', to: 'src/db.js', kind: 'import', required: true, path: 'src/inventory.js', line: 1, specifier: './db', names: ['query'] });
+  const resources = simulation();
+  const hybrid = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources, results: RESERVE_NULL });
+  const scenario = await createCodeExecutor({ root, hybrid, resources }).openScenario();
+  const { outcome } = await scenario.call({ path: 'src/inventory.js', operation: 'reserve', input: { sku: 'tea', qty: 2 }, call_id: 'c1' });
+  scenario.close();
+  assert.deepEqual(outcome, { status: 'returned', result: null });
+});
