@@ -217,12 +217,12 @@ Taken by `generatePromptBatch` (`pdd.case-inventory.v1`) and written by the capt
 | batch_key | text | yes | The batch's `key` at capture time. A different key means the cases are stale. |
 | sources | array | yes | `{ path, sha256 }` of every file the capture ran. A changed file makes the cases stale. |
 | rules | object | yes | Reviewed comparison rules. Empty means exact comparison only. |
-| cases | array | yes | In order. Each has `case_id` (kebab-case, unique), `module` (in the batch), `origin` (`existing-test`, `contract`, `request`, `reviewed`, `challenge`), `ref`, `summary`, `held_out`, `initial_world` (object), `resources` (`{ resource, mode, digest }` it ran with), `runs` (identical runs from a clean state, at least 2) and `steps`. |
+| cases | array | yes | In order. Each has `case_id` (kebab-case, unique), `module` (in the batch), `origin` (`existing-test`, `contract`, `request`, `reviewed`, `challenge`), `ref`, `summary`, `held_out`, `initial_world` (object), `resources` (`{ resource, mode, digest }` it ran with, plus `state_digest` and, for a `simulation`, `tables` as `{ columns, rows }`: the starting state), `runs` (identical runs from a clean state, at least 2) and `steps`. |
 | cases[].steps | array | yes | At least 1. Each has `step_id` (kebab-case), `operation` (exported by the case's module), `input` (literal object keyed by parameter name), `outcome` and, when the case uses a resource, `effects`. |
 | cases[].steps[].outcome | object | yes | Whole outcome only: `{ status: "returned", result }` or `{ status: "domain-error", error: { code } }`. |
 | cases[].steps[].effects | array | when the case has resources | `{ resource, access: "read" \| "write", count }` as observed. An empty count is `0`, never left out. |
 | cases[].steps[].trace | array | no | Each resource call in order: `{ resource, access: "read" \| "write", args, result? }`. `args` is a JSON array, `result` any JSON value. No other keys. |
-| cases[].final_resources | array | no | The resources after the case, in the same `{ resource, ... }` shape as `resources`. |
+| cases[].final_resources | array | no | The resources after the case, in the same `{ resource, ... }` shape as `resources`: `resource`, `mode`, `state_digest` and, for a `simulation`, `tables`. Equal `state_digest`s mean the case left the resource unchanged. |
 
 ### LocalComparison
 
@@ -235,4 +235,4 @@ Written by `generatePromptBatch` (`pdd.local-comparison.v1`) beside each staged 
 | case_id | text | yes | The case the test came from. |
 | resources | array | yes | The case's `resources`: the starting state. |
 | final_resources | array | no | The case's `final_resources`. Left out when the case has none. |
-| steps | array | yes | Per step in order: `step_id`, then `effects` and `trace` when the step has them. |
+| steps | array | yes | Per step in order: `step_id`, then `effects` and `trace` when the step has them. Discovery also reads an optional `dependencies` object, the outcomes of nested calls keyed `path#operation`. |

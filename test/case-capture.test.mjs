@@ -7,10 +7,12 @@ import { createHash } from 'node:crypto';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { captureCases, resolveCapture } from '../runtime-jit/case-capture.mjs';
-import { generatePromptBatch, inventoryId } from '../runtime-jit/migration-batch.mjs';
+import { generatePromptBatch, inventoryId, stagedSources } from '../runtime-jit/migration-batch.mjs';
 import { isolationLevel } from '../runtime-jit/hybrid-host.mjs';
+import { discoverOperations } from '../runtime-jit/operations.mjs';
 
 const SHOP = fileURLToPath(new URL('./fixtures/migration-plan/shop/', import.meta.url));
 const plan = name => JSON.parse(readFileSync(join(SHOP, name), 'utf8'));
@@ -35,15 +37,15 @@ function edit(root, record, path, text) {
   return copy;
 }
 
-const teas = stock => ({
-  'inventory-db': {
-    kind: 'simulation', adapter: 'src/db.js', grants: ['read', 'write'],
-    seed: { tables: { items: { columns: ['sku', 'stock'], rows: [['tea', stock]] } } },
-  },
+const items = rows => ({ items: { columns: ['sku', 'stock'], rows } });
+const shop = rows => ({
+  'inventory-db': { kind: 'simulation', adapter: 'src/db.js', grants: ['read', 'write'], seed: { tables: items(rows) } },
 });
-const SETS = { 'three-teas': teas(3), 'one-tea': teas(1) };
+const teas = stock => shop([['tea', stock]]);
+const SETS = { 'three-teas': teas(3), 'one-tea': teas(1), 'tea-and-cake': shop([['tea', 3], ['cake', 2]]) };
 const cart = (...lines) => ({ cart: { lines } });
 const tea = (qty, price) => ({ sku: 'tea', qty, price });
+const cake = (qty, price) => ({ sku: 'cake', qty, price });
 const spec = (case_id, resource_set, steps, more = {}) => ({
   case_id, module: 'src/checkout.js', origin: 'request', ref: 'request: keep checkout working',
   summary: `Case ${case_id}.`, held_out: false, resource_set, steps, ...more,
@@ -53,6 +55,9 @@ const SPECS = [
   spec('buy-two-of-three', 'three-teas', [buy('buy', cart(tea(2, 7)))]),
   spec('buy-two-of-one', 'one-tea', [buy('buy', cart(tea(2, 7)))]),
   spec('two-single-lines', 'three-teas', [buy('buy', cart(tea(1, 7), tea(1, 7)))], { origin: 'challenge', ref: 'challenge: split lines', held_out: true }),
+  spec('buy-all-three', 'three-teas', [buy('buy', cart(tea(3, 7)))]),
+  spec('tea-and-cake', 'tea-and-cake', [buy('buy', cart(tea(1, 7), cake(2, 4)))]),
+  spec('unknown-product', 'three-teas', [buy('buy', cart({ sku: 'coffee', qty: 1, price: 5 }))]),
 ];
 const reads = (read, write) => [{ resource: 'inventory-db', access: 'read', count: read }, { resource: 'inventory-db', access: 'write', count: write }];
 
@@ -68,11 +73,14 @@ test('the original checkout is captured twice from a clean state and frozen', { 
     ['buy-two-of-three', 2, { status: 'returned', result: { total: 14 } }, reads(1, 1)],
     ['buy-two-of-one', 2, { status: 'domain-error', error: { code: 'OUT_OF_STOCK' } }, reads(1, 0)],
     ['two-single-lines', 2, { status: 'returned', result: { total: 14 } }, reads(2, 2)],
+    ['buy-all-three', 2, { status: 'returned', result: { total: 21 } }, reads(1, 1)],
+    ['tea-and-cake', 2, { status: 'returned', result: { total: 15 } }, reads(2, 2)],
+    ['unknown-product', 2, { status: 'domain-error', error: { code: 'OUT_OF_STOCK' } }, reads(1, 0)],
   ]);
   assert.deepEqual(inventory.cases[0].resources.map(r => [r.resource, r.mode]), [['inventory-db', 'simulation']]);
   assert.notEqual(inventory.cases[0].resources[0].digest, inventory.cases[1].resources[0].digest, 'each seed is its own binding');
   assert.deepEqual(inventory.sources.map(s => s.path), ['package.json', 'src/checkout.js', 'src/db.js', 'src/inventory.js', 'src/pricing.js']);
-  assert.equal(spawns.length, 6, 'every run of every case starts a fresh process');
+  assert.equal(spawns.length, 12, 'every run of every case starts a fresh process');
 
   // The same code and cases freeze to the same record.
   const again = await captureCases({ root, plan: record, batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
@@ -96,7 +104,7 @@ test('a multi-step case keeps state between steps and starts clean on each run',
   const cases = [...SPECS, spec('one-then-none', 'one-tea', steps)];
   const out = await captureCases({ root, plan: record, batch: CHECKOUT, cases, resourceSets: SETS });
   assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
-  const [, , , multi] = out.inventory.cases;
+  const multi = out.inventory.cases.at(-1);
   assert.deepEqual(multi.steps.map(s => [s.step_id, s.outcome, s.effects]), [
     ['first', { status: 'returned', result: { total: 7 } }, reads(1, 1)],
     ['second', { status: 'domain-error', error: { code: 'OUT_OF_STOCK' } }, reads(1, 0)],
@@ -120,13 +128,14 @@ test('time-dependent code is not frozen, and an unavailable binding blocks captu
   assert.equal(drifting.inventory, null);
   assert.deepEqual(drifting.diagnostics.map(d => [d.code, d.case]), [['unstable-case', 'quote-one'], ['unstable-case', 'quote-two']]);
 
-  // A local database file that is not there: capture is blocked, nothing stands in for it.
+  // A local database file that is not there: capture is blocked before any code runs, and nothing stands in for it.
   const record = plan('expected-checkout.json');
   const missing = { gone: { 'inventory-db': { kind: 'sqlite', adapter: 'src/db.js', database: 'data/none.db', grants: ['read', 'write'] } } };
-  const blocked = await captureCases({ root, plan: record, batch: CHECKOUT, resourceSets: missing,
+  let spawns = 0;
+  const blocked = await captureCases({ root, plan: record, batch: CHECKOUT, resourceSets: missing, onSpawn: () => { spawns += 1; },
     cases: SPECS.map(s => ({ ...s, resource_set: 'gone' })) });
   assert.equal(blocked.inventory, null);
-  assert.deepEqual([...new Set(blocked.diagnostics.map(d => `${d.code} ${d.error}`))], ['capture-failed resource-unavailable']);
+  assert.deepEqual([blocked.diagnostics.map(d => d.code), spawns], [['resource-unavailable'], 0]);
 });
 
 test('a broken implementation cannot overwrite an approved expectation', { skip }, async t => {
@@ -185,4 +194,138 @@ test('capture routes pin the batch and every file of the code it calls', t => {
   // With pricing active as a prompt, there is no whole original code to capture.
   const active = resolveCapture({ root, plan: plan('expected-checkout-active-pricing.json'), batch: CHECKOUT, resources: teas(3) });
   assert.deepEqual(active.routes['src/checkout.js#checkout'].blocked, ['prompt-dependency']);
+});
+
+// #4268 review: stronger evidence, blocked batches and the starting stock of each case.
+
+test('declining a blocked batch starts no workers', { skip }, async t => {
+  const root = repo(t);
+  let spawns = 0;
+  const onSpawn = () => { spawns += 1; };
+  const result = await captureCases({ root, plan: plan('expected-checkout-blocked.json'), batch: CHECKOUT, cases: SPECS, resourceSets: SETS, onSpawn });
+  assert.deepEqual([result.ok, spawns], [false, 0]);
+  assert.deepEqual(result.diagnostics.map(d => d.code), ['batch-blocked']);
+  // A binding that cannot be used offline stops capture the same way.
+  const remote = { live: { 'inventory-db': { kind: 'remote', adapter: 'src/db.js', url: 'postgres://shop', grants: ['read', 'write'] } } };
+  const offline = await captureCases({ root, plan: plan('expected-checkout.json'), batch: CHECKOUT, resourceSets: remote, onSpawn,
+    cases: SPECS.map(s => ({ ...s, resource_set: 'live' })) });
+  assert.deepEqual([offline.ok, offline.diagnostics.map(d => d.code), spawns], [false, ['remote-binding-offline'], 0]);
+  // So does a batch whose routes are blocked, such as one that calls an active prompt.
+  const active = await captureCases({ root, plan: plan('expected-checkout-active-pricing.json'), batch: CHECKOUT, cases: SPECS, resourceSets: SETS, onSpawn });
+  assert.deepEqual([active.ok, active.diagnostics.map(d => d.code), spawns], [false, ['capture-blocked'], 0]);
+});
+
+test('pricing selected with checkout runs as pinned original code', { skip }, async t => {
+  const root = repo(t);
+  const together = await captureCases({ root, plan: plan('expected-checkout-with-pricing.json'), batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  assert.equal(together.ok, true, JSON.stringify(together.diagnostics));
+  const alone = await captureCases({ root, plan: plan('expected-checkout.json'), batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  assert.deepEqual(together.inventory.cases.map(c => c.steps), alone.inventory.cases.map(c => c.steps));
+  assert.ok(together.inventory.sources.some(s => s.path === 'src/pricing.js'), 'pricing is pinned as original code');
+});
+
+test('the trace and final stock show what each purchase did', { skip }, async t => {
+  const out = await captureCases({ root: repo(t), plan: plan('expected-checkout.json'), batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  const byId = Object.fromEntries(out.inventory.cases.map(c => [c.case_id, c]));
+  const db = 'inventory-db';
+  const bought = byId['buy-two-of-three'];
+  assert.deepEqual(bought.steps[0].trace, [
+    { resource: db, access: 'read', args: ['tea'], result: [{ stock: 3 }] },
+    { resource: db, access: 'write', args: [2, 'tea'], result: { changes: 1 } },
+  ]);
+  assert.deepEqual(bought.resources[0].tables, items([['tea', 3]]));
+  assert.deepEqual(bought.final_resources.map(r => [r.resource, r.mode, r.tables]), [[db, 'simulation', items([['tea', 1]])]], 'one tea remains');
+  assert.notEqual(bought.final_resources[0].state_digest, bought.resources[0].state_digest);
+  const refused = byId['buy-two-of-one'];
+  assert.deepEqual(refused.steps[0].trace, [{ resource: db, access: 'read', args: ['tea'], result: [{ stock: 1 }] }]);
+  assert.deepEqual(refused.final_resources[0].tables, refused.resources[0].tables, 'a refusal leaves the stock unchanged');
+  assert.equal(refused.final_resources[0].state_digest, refused.resources[0].state_digest);
+  assert.deepEqual(byId['tea-and-cake'].final_resources[0].tables, items([['tea', 2], ['cake', 0]]));
+});
+
+test('the observations distinguish subtracting one from subtracting the requested quantity', { skip }, async t => {
+  const root = repo(t);
+  const record = plan('expected-checkout.json');
+  const capture = p => captureCases({ root, plan: p, batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  const baseline = await capture(record);
+  assert.ok(baseline.ok, JSON.stringify(baseline.diagnostics));
+  const path = 'src/inventory.js';
+  const original = readFileSync(join(root, path), 'utf8');
+  const wrong = original.replace('[qty, sku]', '[1, sku]');
+  assert.notEqual(wrong, original);
+  const changed = await capture(edit(root, record, path, wrong));
+  // Compare observations only. A file hash change does not identify the behavioral difference.
+  if (changed.ok) {
+    assert.notDeepEqual(changed.inventory.cases[0].steps, baseline.inventory.cases[0].steps,
+      'buying two from three returned 14 both times, but left different stock');
+  } else {
+    assert.ok(changed.diagnostics.length);
+  }
+});
+
+// What a reviewer compares: outcomes, resource calls and the stock left, never file hashes.
+const observations = inventory => inventory.cases.map(c => ({ case_id: c.case_id, final: c.final_resources ?? null,
+  steps: c.steps.map(({ step_id, outcome, effects, trace }) => ({ step_id, outcome, effects, trace: trace ?? null })) }));
+
+test('the cases catch six simple bugs in the shop, one at a time', { skip }, async t => {
+  const record = plan('expected-checkout.json');
+  const baseline = await captureCases({ root: repo(t), plan: record, batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  assert.ok(baseline.ok, JSON.stringify(baseline.diagnostics));
+  const bugs = [
+    ['subtract one', 'src/inventory.js', '[qty, sku]', '[1, sku]'],
+    ['refuse exactly the remaining stock', 'src/inventory.js', 'row.stock < qty', 'row.stock <= qty'],
+    ['write the wrong product', 'src/inventory.js', '[qty, sku]', "[qty, 'tea']"],
+    ['ignore the second line', 'src/checkout.js', 'of cart.lines)', 'of cart.lines.slice(0, 1))'],
+    ['no OUT_OF_STOCK for an unknown product', 'src/inventory.js', '!row || row.stock < qty', 'row && row.stock < qty'],
+    ['skip the write', 'src/inventory.js', "await query('update", "if (false) await query('update"],
+  ];
+  const missed = [];
+  for (const [name, path, from, to] of bugs) {
+    const root = repo(t);
+    const original = readFileSync(join(root, path), 'utf8');
+    const broken = original.replace(from, to);
+    assert.notEqual(broken, original, `${name}: the replacement changes ${path}`);
+    const out = await captureCases({ root, plan: edit(root, record, path, broken), batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+    assert.ok(out.ok, `${name}: ${JSON.stringify(out.diagnostics)}`);
+    if (isDeepStrictEqual(observations(out.inventory), observations(baseline.inventory))) missed.push(name);
+  }
+  assert.deepEqual(missed, [], 'every bug changes what the cases observe');
+});
+
+test('each case keeps its starting stock from capture through generation to discovery', { skip }, async t => {
+  const root = repo(t);
+  const record = plan('expected-checkout.json');
+  const out = await captureCases({ root, plan: record, batch: CHECKOUT, cases: SPECS, resourceSets: SETS });
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  const provider = async ({ request }) => ({ modules: request.modules.map(m => ({ module: m.module, prompt: '# Checkout\n',
+    story: { title: 'Check out', role: 'As a shop owner, I want checkout to work, so that I get paid.' } })) });
+  const staged = await generatePromptBatch({ root, plan: record, batch: CHECKOUT, cases: out.inventory, provider });
+  assert.equal(staged.status, 'staged', JSON.stringify(staged.diagnostics));
+  const tests = stagedSources(root, staged.stage_dir);
+  const manifest = JSON.parse(readFileSync(join(root, staged.stage_dir, 'manifest.json'), 'utf8'));
+  const records = manifest.local_comparisons.filter(f => f.target.endsWith('.json'))
+    .map(f => ({ path: f.target, bytes: readFileSync(join(root, f.path)) }));
+  const twoTeas = cart(tea(2, 7));
+  const same = row => row.vectors.filter(v => isDeepStrictEqual(v.input, twoTeas));
+
+  // Without the local records, the same cart has two outcomes and nothing tells them apart: both are declined.
+  const [bare] = discoverOperations({ sources: tests });
+  assert.deepEqual(same(bare), []);
+  assert.deepEqual(bare.declined_vectors.filter(d => d.code === 'ambiguous-starting-state').map(d => d.path).sort(), [
+    'tests/runtime/checkout.buy-two-of-one.json', 'tests/runtime/checkout.buy-two-of-three.json',
+  ]);
+
+  // With them, each vector carries its own starting stock, its resource calls and the stock left.
+  for (const row of [discoverOperations({ sources: tests, comparisons: records })[0], discoverOperations({ sources: [...tests, ...records] })[0]]) {
+    const vectors = same(row);
+    assert.deepEqual(vectors.map(v => [v.expected ?? v.expected_error, v.resources.map(r => r.tables)]), [
+      [{ code: 'OUT_OF_STOCK' }, [items([['tea', 1]])]],
+      [{ total: 14 }, [items([['tea', 3]])]],
+    ]);
+    assert.deepEqual(vectors[1].final_resources.map(r => r.tables), [items([['tea', 1]])]);
+    assert.deepEqual(vectors[1].trace.map(e => [e.access, e.args]), [['read', ['tea']], ['write', [2, 'tea']]]);
+    assert.deepEqual(vectors[1].effects, reads(1, 1));
+    assert.equal(row.vectors.length, SPECS.length);
+  }
 });

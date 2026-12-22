@@ -224,33 +224,39 @@ test('an unsupported native dependency blocks only its consumers, and plain disc
   assert.equal(run.outcome.error.code, 'isolation-refused');
 
   // Discovery without bindings gives the same rows. With them, checkout carries its calls and
-  // resources, and Story steps can give the validator-only outcomes of those calls.
+  // resources. The step's local comparison record gives the validator-only outcomes of those calls
+  // and the starting stock; a test step itself takes no such keys.
   const resources = simulation();
   const bound = resolveHybrid({ root, plan: record, batch: CHECKOUT, resources });
+  const step = { step_id: 'two-teas', entry_path: 'prompts/checkout.prompt.md', operation: 'checkout', input: CART,
+    checks: { 'two-teas': [['result', '', '=', { total: 6 }]] } };
+  const dependencies = { 'src/inventory.js#reserve': null, 'src/pricing.js#quote': 6 };
+  const start = [{ resource: 'inventory-db', mode: 'simulation', tables: resources['inventory-db'].seed.tables }];
+  const local = { schema: 'pdd.local-comparison.v1', test_path: 'tests/runtime/checkout.json', case_id: 'two-teas', resources: start,
+    steps: [{ step_id: 'two-teas', dependencies, effects: [{ resource: 'inventory-db', access: 'read', count: 2 }] }] };
   const sources = [
     { path: 'prompts/checkout.prompt.md', bytes: Buffer.from('# Checkout\n\nTotals a cart.\n') },
     { path: 'user_stories/checkout.md', bytes: Buffer.from('# Check out\n\n## Acceptance criteria\n\n1. **two-teas** Two teas total 6.\n') },
-    {
-      path: 'tests/runtime/checkout.json', bytes: Buffer.from(JSON.stringify({
-        steps: [{
-          step_id: 'two-teas', entry_path: 'prompts/checkout.prompt.md', operation: 'checkout', input: CART,
-          checks: { 'two-teas': [['result', '', '=', { total: 6 }]] },
-          dependencies: { 'src/inventory.js#reserve': null, 'src/pricing.js#quote': 6 },
-        }],
-      })),
-    },
+    { path: 'tests/runtime/checkout.json', bytes: Buffer.from(JSON.stringify({ steps: [step] })) },
   ];
+  const comparisons = [{ path: '.pdd/local-comparison/tests/runtime/checkout.json', bytes: Buffer.from(JSON.stringify(local)) }];
   const plain = discoverOperations({ sources });
   const empty = discoverOperations({ sources, hybrid: { operations: [] } });
   assert.equal(JSON.stringify(empty), JSON.stringify(plain));
   assert.deepEqual(plain[0].declaration.dependencies, {});
-  const [row] = discoverOperations({ sources, hybrid: bound });
+  const [row] = discoverOperations({ sources, hybrid: bound, comparisons });
   assert.deepEqual(Object.keys(row.declaration.dependencies), ['src/inventory.js#reserve', 'src/pricing.js#quote']);
   assert.deepEqual(row.called_interfaces['src/inventory.js#reserve'].params, ['sku', 'qty']);
   assert.deepEqual(row.called_interfaces['src/inventory.js#reserve'].domain_errors, ['OUT_OF_STOCK']);
   assert.deepEqual(Object.keys(row.declared_resources), ['inventory-db']);
   assert.ok(row.profile.includes('nested-call') && row.profile.includes('simulated-resource'));
-  assert.deepEqual(row.vectors, [{ input: CART, expected: { total: 6 }, dependencies: { 'src/inventory.js#reserve': null, 'src/pricing.js#quote': 6 } }]);
+  assert.deepEqual(row.vectors, [{ input: CART, expected: { total: 6 }, dependencies, effects: local.steps[0].effects, resources: start }]);
+  // A bound resource with no recorded starting state gives no vector, and a step that carries
+  // validator-only keys itself is refused, as pdd lint refuses it.
+  const [unknown] = discoverOperations({ sources, hybrid: bound });
+  assert.deepEqual([unknown.vectors, unknown.declined_vectors.map(d => d.code)], [[], ['starting-state-missing']]);
+  const inline = sources.with(2, { path: 'tests/runtime/checkout.json', bytes: Buffer.from(JSON.stringify({ steps: [{ ...step, dependencies }] })) });
+  assert.deepEqual(discoverOperations({ sources: inline })[0].declined_vectors.map(d => d.code), ['invalid-step']);
   assert.ok(!JSON.stringify(bound).includes('"rows"'), 'no seed data leaves the host');
 });
 

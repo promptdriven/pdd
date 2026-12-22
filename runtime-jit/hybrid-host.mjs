@@ -114,6 +114,22 @@ async function openResource(root, config) {
   return { db, close() { db.close(); } };
 }
 
+// Every table of a scenario's database as `{ columns, rows }`, the shape of a simulation seed, in
+// table and row order. Only local capture reads it; it never leaves this machine.
+function dumpTables(db) {
+  const tables = {};
+  const quote = name => '"' + String(name).replaceAll('"', '""') + '"';
+  const cell = value => (value instanceof Uint8Array ? Buffer.from(value).toString('base64') : typeof value === 'bigint' ? value.toString() : value);
+  for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
+    const columns = db.prepare(`PRAGMA table_info(${quote(name)})`).all().map(column => column.name);
+    let rows;
+    try { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY rowid`).all(); }
+    catch { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`).all(); }
+    tables[name] = { columns, rows: rows.map(row => columns.map(column => cell(row[column]))) };
+  }
+  return tables;
+}
+
 // ---------------------------------------------------------------------------
 // resolveHybrid
 // ---------------------------------------------------------------------------
@@ -454,7 +470,7 @@ process.on('message', async message => {
  * Runs declared code routes from `resolveHybrid`. `openScenario()` gives fresh resources for one
  * scenario; its `call()` never retries and never switches routes.
  */
-export function createCodeExecutor({ root, hybrid, resources = {}, limits: given = {}, onSpawn } = {}) {
+export function createCodeExecutor({ root, hybrid, resources = {}, limits: given = {}, onSpawn, trace = false } = {}) {
   const limits = { ...DEFAULT_LIMITS, ...given };
   // Node resolves modules by their real path, so pins and adapters are keyed by it too.
   const rootDir = realpathSync(resolve(root));
@@ -514,6 +530,16 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         }, { route, open, receipts, call_id, signal });
         return finish(run);
       },
+      // Local capture only (#4268): the tables of each named resource as they are now.
+      async snapshot(names) {
+        const out = {};
+        for (const name of names) {
+          if (!resources[name]) continue;
+          if (!open.has(name)) open.set(name, await openResource(rootDir, resources[name]));
+          out[name] = { tables: dumpTables(open.get(name).db) };
+        }
+        return out;
+      },
       close() {
         for (const handle of open.values()) handle.close();
         open.clear();
@@ -570,23 +596,26 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const meta = hybrid.resources.find(item => item.resource === resource);
         const [sql, params = []] = args;
         const write = !/^\s*(?:select|with)\b/i.test(sql);
-        const receipt = { call_id, binding_id: meta.binding_id, op, access: write ? 'write' : 'read', statement: sha256(sql).slice(0, 16) };
+        const list = Array.isArray(params) ? params : [params];
+        const receipt = { call_id, binding_id: meta.binding_id, op, access: write ? 'write' : 'read', statement: sha256(sql).slice(0, 16),
+          ...(trace ? { args: list } : {}) };
         if (write && !(config.grants ?? ['read']).includes('write')) {
           receipts.push({ ...receipt, ok: false, code: 'grant-denied' });
           return answer(null, 'grant-denied');
         }
         try {
           const statement = open.get(resource).db.prepare(sql);
-          const list = Array.isArray(params) ? params : [params];
           if (write) {
             const info = statement.run(...list);
             wrote = true;
-            receipts.push({ ...receipt, ok: true, changes: Number(info.changes) });
-            return answer({ changes: Number(info.changes) });
+            const value = { changes: Number(info.changes) };
+            receipts.push({ ...receipt, ok: true, changes: value.changes, ...(trace ? { result: value } : {}) });
+            return answer(value);
           }
           const rows = op === 'get' ? [statement.get(...list)].filter(Boolean) : statement.all(...list);
-          receipts.push({ ...receipt, ok: true, rows: rows.length });
-          return answer(op === 'get' ? rows[0] ?? null : rows.map(row => ({ ...row })));
+          const value = op === 'get' ? (rows[0] ? { ...rows[0] } : null) : rows.map(row => ({ ...row }));
+          receipts.push({ ...receipt, ok: true, rows: rows.length, ...(trace ? { result: value } : {}) });
+          return answer(value);
         } catch {
           receipts.push({ ...receipt, ok: false, code: 'statement-failed' });
           return answer(null, 'statement-failed');

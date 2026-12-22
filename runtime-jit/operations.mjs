@@ -29,8 +29,12 @@ const UNSUPPORTED_WORLD_DIRECTIVES = new Set([
 ]);
 const ALLOWED_STEP_KEYS = new Set([
   'step_id', 'entry_path', 'operation', 'input', 'checks', 'expected_error', 'simulation_overrides', 'model',
-  'target', 'id', 'op', 'error', 'from', 'patch', 'set', 'dependencies', 'effects',
+  'target', 'id', 'op', 'error', 'from', 'patch', 'set',
 ]);
+// Local comparison records (#4268), written beside staged tests by migration-batch.mjs. They hold what
+// the original code did beyond its outcome: starting and final resources, effects and the call trace.
+const LOCAL_COMPARISON_ROOT = '.pdd/local-comparison';
+const LOCAL_COMPARISON_SCHEMA = 'pdd.local-comparison.v1';
 const plainObject = value => value !== null && typeof value === 'object' &&
   [null, Object.prototype].includes(Object.getPrototypeOf(value));
 const put = (obj, key, value) => Object.defineProperty(obj, key, {
@@ -777,9 +781,6 @@ export function expandScenario(json, path, files) {
       outStep.simulation_overrides = macros.expandValue(step.simulation_overrides, `${section}.simulation_overrides`, []);
     }
     if (Object.hasOwn(step, 'model')) outStep.model = step.model;
-    // Validator-only outcomes for the step's nested calls and effects (#4138).
-    if (plainObject(step.dependencies)) outStep.dependencies = step.dependencies;
-    if (plainObject(step.effects)) outStep.effects = step.effects;
     return outStep;
   });
 
@@ -848,7 +849,7 @@ function scenarioSteps(files) {
 }
 
 // One vector from one Story step, only when its checks fix the whole outcome. Otherwise null + optional reason.
-function deriveStepVector({ path, step, first, initial }, { readFields, writes }) {
+function deriveStepVector({ path, step, first, initial }, { readFields, writes, records, bound }) {
   const reads = readFields.length > 0;
   if (!plainObject(step.input)) {
     return {
@@ -882,8 +883,33 @@ function deriveStepVector({ path, step, first, initial }, { readFields, writes }
   }
   if (Object.hasOwn(vector, 'expected') === Object.hasOwn(vector, 'expected_error')) return { vector: null, decline: null };
   if (writes && !Object.hasOwn(vector, 'expected_world')) return { vector: null, decline: null };
-  if (plainObject(step.dependencies)) vector.dependencies = step.dependencies;
-  if (plainObject(step.effects)) vector.effects = step.effects;
+  const unrepresented = reason => ({ vector: null, decline: { path, step_id: step.step_id, code: 'starting-state-unrepresented', reason } });
+  const record = records.get(path);
+  if (record) {
+    // The record restores the case's starting resources; a vector is one call from that state.
+    const resources = Array.isArray(record.resources) ? record.resources : [];
+    if (resources.length && !first) {
+      return unrepresented(`Step ${step.step_id} runs after earlier steps that change its resources, and only the case's starting resources are recorded.`);
+    }
+    const missing = resources.find(resource => !plainObject(resource) || !plainObject(resource.tables));
+    if (missing) return unrepresented(`Resource ${missing?.resource} (${missing?.mode}) has no recorded rows, so a vector cannot restore its starting state.`);
+    const local = (Array.isArray(record.steps) ? record.steps : []).find(item => plainObject(item) && item.step_id === step.step_id);
+    if (plainObject(local?.dependencies)) vector.dependencies = local.dependencies;
+    if (Array.isArray(local?.effects)) vector.effects = local.effects;
+    if (Array.isArray(local?.trace)) vector.trace = local.trace;
+    if (resources.length) {
+      vector.resources = resources;
+      if (Array.isArray(record.final_resources) && record.steps.length === 1) vector.final_resources = record.final_resources;
+    }
+  } else if (Object.keys(bound?.declared_resources ?? {}).length) {
+    return {
+      vector: null,
+      decline: {
+        path, step_id: step.step_id, code: 'starting-state-missing',
+        reason: `It uses ${Object.keys(bound.declared_resources).sort().join(', ')}, but its test has no local comparison record, so its starting state is unknown.`,
+      },
+    };
+  }
   if (reads || writes) {
     vector.world = initial;
     vector.world_fields = [...new Set([...Object.keys(initial), ...readFields])];
@@ -924,8 +950,10 @@ function worldFields(items, set) {
 // Rows for the Runtime Client's config.operations({ source_digest, sources }) port: one row for each
 // (prompt, operation) that a Story scenario step or a vector file names. With `hybrid` bindings from
 // hybrid-host.mjs, a migrated operation also carries its dependencies, interfaces and resources.
-export function discoverOperations({ sources, hybrid }) {
-  const files = new Map(sources.map(({ path, bytes }) => [path, Buffer.from(bytes)]));
+export function discoverOperations({ sources, hybrid, comparisons = [] }) {
+  const isRecord = path => path.startsWith(LOCAL_COMPARISON_ROOT + '/');
+  const files = new Map(sources.filter(({ path }) => !isRecord(path)).map(({ path, bytes }) => [path, Buffer.from(bytes)]));
+  const records = localComparisons([...sources, ...comparisons].filter(({ path }) => isRecord(path)));
   const vectors = vectorSets(files);
   const { steps: stories, declined } = scenarioSteps(files);
   const keys = new Set([...stories.keys(), ...declined.keys(), ...vectors.keys()]);
@@ -943,15 +971,33 @@ export function discoverOperations({ sources, hybrid }) {
     // No explicit vectors: derive them from the Story steps whose checks fix the whole outcome.
     if (!approved.length) {
       const seen = new Set();
-      approved = [];
+      const derived = [];
+      const bound = hybridFor(hybrid, path, operation);
       for (const item of items) {
-        const { vector, decline } = deriveStepVector(item, { readFields, writes });
+        const { vector, decline } = deriveStepVector(item, { readFields, writes, records, bound });
         if (decline) {
           declinedVectors.push(decline);
           continue;
         }
-        const id = vector && stringifyJson(vector);
-        if (id && !seen.has(id) && seen.add(id)) approved.push(vector);
+        if (vector) derived.push({ vector, item });
+      }
+      // The same call from the same starting state with two outcomes cannot both be right: such
+      // vectors are declined, never kept as ambiguous evidence.
+      const outcomes = new Map();
+      for (const { vector } of derived) {
+        const start = stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null]);
+        if (!outcomes.has(start)) outcomes.set(start, new Set());
+        outcomes.get(start).add(stringifyJson([vector.expected, vector.expected_error, vector.expected_world]));
+      }
+      approved = [];
+      for (const { vector, item } of derived) {
+        if (outcomes.get(stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null])).size > 1) {
+          declinedVectors.push({ path: item.path, step_id: item.step.step_id, code: 'ambiguous-starting-state',
+            reason: 'Another test gives the same input a different outcome, and no recorded starting state tells them apart.' });
+          continue;
+        }
+        const id = stringifyJson(vector);
+        if (!seen.has(id) && seen.add(id)) approved.push(vector);
       }
       vector_source = approved.length ? 'stories' : null;
     }
@@ -981,6 +1027,21 @@ export function discoverOperations({ sources, hybrid }) {
   }
   return rows.sort((a, b) => (a.path + '#' + a.operation > b.path + '#' + b.operation) -
     (a.path + '#' + a.operation < b.path + '#' + b.operation));
+}
+
+// Local comparison records keyed by the test path they belong to. A record whose path, schema or
+// test_path does not match is ignored.
+function localComparisons(list) {
+  const records = new Map();
+  for (const { path, bytes } of list) {
+    let value;
+    try { value = parseJson(Buffer.from(bytes).toString('utf8')); } catch { continue; }
+    const testPath = path.slice(LOCAL_COMPARISON_ROOT.length + 1);
+    if (plainObject(value) && value.schema === LOCAL_COMPARISON_SCHEMA && value.test_path === testPath && Array.isArray(value.steps)) {
+      records.set(testPath, value);
+    }
+  }
+  return records;
 }
 
 function hybridFor(hybrid, path, operation) {

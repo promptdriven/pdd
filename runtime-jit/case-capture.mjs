@@ -32,7 +32,8 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
   // Result rules apply to the batch's own operations here; the code it calls runs inside the same process.
   const hybrid = resolveHybrid({ root, plan, batch: batchId, resources });
   const batch = (plan?.batches ?? []).find(item => item.id === batchId);
-  if (!batch || plan.schema_version !== PLAN_SCHEMA) return { ...hybrid, original: [] };
+  // A blocked batch gets no original-code routes either: nothing of it may run.
+  if (!batch || plan.schema_version !== PLAN_SCHEMA || hybrid.diagnostics.some(item => item.code === 'batch-blocked')) return { ...hybrid, original: [] };
   const deps = Object.values(hybrid.routes);
   const pins = new Map();
   for (const id of batch.modules) for (const file of plan.modules.find(m => m.id === id)?.files ?? []) pins.set(file.path, file);
@@ -68,11 +69,15 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
   return { ...hybrid, routes: { ...hybrid.routes, ...routes }, original: Object.keys(routes).sort(byString) };
 }
 
-// One run of a case: a fresh scenario, its steps in order, and what each step returned and touched.
-async function runCase(executor, spec, names) {
+// One run of a case: a fresh scenario, its steps in order, what each step returned and touched,
+// and the tables of each resource before the first step and after the last.
+async function runCase(executor, spec, names, used) {
   const scenario = await executor.openScenario();
   const steps = [];
+  let start;
+  let end;
   try {
+    start = await scenario.snapshot(used);
     for (const step of spec.steps) {
       const before = scenario.receipts.length;
       const { outcome } = await scenario.call({ path: spec.module, operation: step.operation, input: step.input, call_id: step.step_id });
@@ -80,14 +85,27 @@ async function runCase(executor, spec, names) {
       steps.push({ step_id: step.step_id, outcome, receipts });
       if (outcome.status !== 'returned' && outcome.status !== 'domain-error') break;
     }
+    end = await scenario.snapshot(used);
   } finally {
     scenario.close();
   }
-  return steps;
+  return { steps, start, end };
 }
 
 const wholeOutcome = outcome => outcome.status === 'returned'
   ? { status: 'returned', result: outcome.result } : { status: 'domain-error', error: { code: outcome.error.code } };
+
+// Each successful resource call in order: its parameters and what it gave back. A local database's
+// rows are kept only as a digest; a simulation's rows are declared test data.
+function traceOf(receipts, modes) {
+  return receipts.filter(r => r.ok).map(r => ({ resource: r.resource, access: r.access, args: r.args,
+    result: modes.get(r.resource) === 'simulation' ? r.result : { sha256: sha256(stringifyJson(r.result ?? null)) } }));
+}
+
+// A resource's state: a digest of its tables, and the tables themselves for a simulation.
+function stateOf(meta, state) {
+  return { state_digest: sha256(stringifyJson(state.tables)), ...(meta.mode === 'simulation' ? { tables: state.tables } : {}) };
+}
 
 function effectsOf(receipts, resources) {
   return resources.flatMap(resource => ['read', 'write'].map(access => ({
@@ -137,18 +155,31 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
   if (!Number.isInteger(runs) || runs < 2) return { ...out, diagnostics: [diag('runs-invalid', 'Each case needs at least 2 runs to show it is stable.')] };
   if (!Array.isArray(specs) || !specs.length) return { ...out, diagnostics: [diag('cases-required', `No cases were given for ${batchId}.`)] };
 
-  // One set of bindings and one executor per resource set.
-  const captures = new Map();
+  // One set of bindings per resource set. A blocked batch or a binding that fails stops capture
+  // before any code runs.
+  const bindings = new Map();
   for (const name of Object.keys(resourceSets).sort(byString)) {
-    const capture = resolveCapture({ root, plan, batch: batchId, resources: resourceSets[name], results });
-    captures.set(name, { capture, executor: createCodeExecutor({ root, hybrid: capture, resources: resourceSets[name], limits, onSpawn }),
-      names: new Map(capture.resources.map(meta => [meta.binding_id, meta.resource])) });
+    bindings.set(name, resolveCapture({ root, plan, batch: batchId, resources: resourceSets[name], results }));
   }
-  const original = captures.get(Object.keys(resourceSets).sort(byString)[0])?.capture.original ?? [];
+  const refused = new Map();
+  for (const capture of bindings.values()) for (const item of capture.ok ? [] : capture.diagnostics) refused.set(stringifyJson(item), item);
+  if (refused.size) return { ...out, diagnostics: [...refused.values()] };
+  const stopped = [...bindings.values()].flatMap(capture => capture.original.flatMap(key => capture.routes[key].blocked ?? []));
+  if (stopped.length) {
+    const reasons = [...new Set(stopped)].sort(byString);
+    return { ...out, diagnostics: [diag('capture-blocked', `${batchId} cannot run as original code (${reasons.join(', ')}), so nothing was run.`, { reasons })] };
+  }
+  const original = bindings.get(Object.keys(resourceSets).sort(byString)[0])?.original ?? [];
   const unknownRules = Object.keys(plainObject(results) ? results : {}).filter(key => !original.includes(key)).sort(byString);
   if (unknownRules.length) {
     return { ...out, diagnostics: unknownRules.map(key => diag('result-rule-invalid', `${key} is not an operation of ${batchId}, so its result rule cannot apply.`, { operation: key })) };
   }
+
+  // One executor per resource set, made only now that nothing blocks the run.
+  const captures = new Map([...bindings].map(([name, capture]) => [name, {
+    capture, executor: createCodeExecutor({ root, hybrid: capture, resources: resourceSets[name], limits, onSpawn, trace: true }),
+    names: new Map(capture.resources.map(meta => [meta.binding_id, meta.resource])),
+  }]));
 
   const diagnostics = [];
   const frozen = [];
@@ -159,21 +190,23 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     if (problem) { diagnostics.push(diag('case-invalid', problem, { case: spec?.case_id })); continue; }
     seen.add(spec.case_id);
     const { capture, executor, names } = captures.get(spec.resource_set ?? 'default');
+    const route = capture.routes[`${spec.module}#${spec.steps[0].operation}`];
+    const used = route.resources;
     const observed = [];
-    for (let run = 0; run < runs; run += 1) observed.push(await runCase(executor, spec, names));
+    for (let run = 0; run < runs; run += 1) observed.push(await runCase(executor, spec, names, used));
 
-    const failed = observed.flatMap(steps => steps).find(step => step.outcome.status !== 'returned' && step.outcome.status !== 'domain-error');
+    const failed = observed.flatMap(seen => seen.steps).find(step => step.outcome.status !== 'returned' && step.outcome.status !== 'domain-error');
     if (failed) {
       diagnostics.push(diag('capture-failed', `Case ${spec.case_id} step ${failed.step_id} did not finish: ${failed.outcome.status} ${failed.outcome.error?.code ?? ''}. ${failed.outcome.error?.reason ?? ''}`.trim(),
         { case: spec.case_id, step: failed.step_id, status: failed.outcome.status, error: failed.outcome.error?.code ?? null }));
       continue;
     }
-    if (!observed.every(steps => isDeepStrictEqual(steps, observed[0]))) {
+    if (!observed.every(seen => isDeepStrictEqual(seen, observed[0]))) {
       diagnostics.push(diag('unstable-case', `Case ${spec.case_id} gave different results from the same clean state. Make it deterministic or review a comparison rule before freezing it.`,
         { case: spec.case_id }));
       continue;
     }
-    const steps = observed[0];
+    const { steps, start, end } = observed[0];
     let conflict = false;
     for (const [index, step] of spec.steps.entries()) {
       if (step.expect === undefined) continue;
@@ -186,17 +219,18 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     }
     if (conflict) continue;
 
-    const route = capture.routes[`${spec.module}#${spec.steps[0].operation}`];
     for (const pin of route.pins) sources.set(pin.path, pin.sha256);
     for (const input of capture.build_inputs) sources.set(input.path, input.sha256);
-    const used = route.resources;
+    const metas = used.map(name => capture.resources.find(meta => meta.resource === name));
+    const modes = new Map(metas.map(meta => [meta.resource, meta.mode]));
     frozen.push({
       case_id: spec.case_id, module: spec.module, origin: spec.origin, ref: spec.ref, summary: spec.summary, held_out: spec.held_out,
       initial_world: spec.initial_world ?? {},
-      resources: used.map(name => capture.resources.find(meta => meta.resource === name)).map(meta => ({ resource: meta.resource, mode: meta.mode, digest: meta.digest })),
+      resources: metas.map(meta => ({ resource: meta.resource, mode: meta.mode, digest: meta.digest, ...stateOf(meta, start[meta.resource]) })),
+      ...(used.length ? { final_resources: metas.map(meta => ({ resource: meta.resource, mode: meta.mode, ...stateOf(meta, end[meta.resource]) })) } : {}),
       runs,
       steps: spec.steps.map((step, index) => ({ step_id: step.step_id, operation: step.operation, input: step.input, outcome: wholeOutcome(steps[index].outcome),
-        ...(used.length ? { effects: effectsOf(steps[index].receipts, used) } : {}) })),
+        ...(used.length ? { effects: effectsOf(steps[index].receipts, used), trace: traceOf(steps[index].receipts, modes) } : {}) })),
     });
   }
   if (diagnostics.length) return { ...out, diagnostics };

@@ -42,7 +42,9 @@ If tests came from the model that writes the prompt, a wrong prompt could pass i
 
 ## Capturing checkout with Mina
 
-Mina wants to move `src/checkout.js` into a prompt. She gives three case specs and two resource sets: a simulated shop database with three teas, and one with one tea. With three teas, buying two at $7 returns `{"total": 14}`, reads once and writes once. With one tea, the same order fails with `OUT_OF_STOCK`, reads once and writes nothing. Her third case, two lines of one tea each, is a held-out challenge and returns `{"total": 14}`.
+Mina wants to move `src/checkout.js` into a prompt. She gives six case specs and three resource sets: a simulated shop database with three teas, one with one tea, and one with three teas and two cakes. With three teas, buying two at $7 returns `{"total": 14}`. It reads `tea`, subtracts `2` for `tea`, and leaves one tea. With one tea, the same order fails with `OUT_OF_STOCK`, reads once, writes nothing and leaves the stock as it was. Buying exactly the three teas left succeeds and leaves none. One tea and two cakes cost 15 and leave two teas and no cake. An unknown product fails with `OUT_OF_STOCK`. Her last case, two lines of one tea each, is a held-out challenge and returns `{"total": 14}`.
+
+These cases tell apart six simple bugs: subtracting one instead of the quantity, refusing exactly the remaining stock, writing the wrong product, ignoring the second line, selling an unknown product, and skipping the write. Each one changes an outcome, a call's parameters or the stock left.
 
 Each case runs twice, each time in a new process with a new copy of its database. Both runs match, so the result is `ok: true` with a frozen `pdd.case-inventory.v1` record. Capturing again with the same code and specs gives the same `inventory_id`. The migration batch then generates checkout's prompt from it.
 
@@ -58,13 +60,22 @@ A step may also carry `expect`: a whole outcome that a person already approved, 
 
 The code runs offline in `node --permission`, as the hybrid host describes. Network, file writes and child processes are refused. A declared adapter, such as the shop database, reaches only the resource in the case's resource set. A `remote` resource is never reached, so capture never writes to production.
 
-A batch that calls an active prompt has no whole original code to run. Its routes are blocked with `prompt-dependency`.
+**Nothing runs when the plan or a binding says no.** A batch the plan blocks, such as one over its size limit, gets no routes. Capture checks every resource set's bindings first. If the batch is blocked or a binding fails, it returns those diagnostics, such as `batch-blocked` or `remote-binding-offline`, and starts no process.
+
+A batch that calls an active prompt has no whole original code to run. Its routes are blocked with `prompt-dependency`, and capture returns `capture-blocked` before any process starts.
+
+A module the batch imports from a prerequisite batch, such as `pricing` selected together with `checkout`, is still the original code. It runs as pinned code, like any other code the batch calls.
 
 ## Freezing only what repeats
 
-**A case is frozen only when every run finishes with a result or a domain error, and every run gives the same outcomes and the same resource calls.** Each run of a case opens a new scenario: a new process for each step, and a new copy of each resource. Steps of one case share that scenario, so a second purchase sees the first one's write.
+**A case is frozen only when every run finishes with a result or a domain error, and every run gives the same outcomes, resource calls and resulting state.** Each run of a case opens a new scenario: a new process for each step, and a new copy of each resource. Steps of one case share that scenario, so a second purchase sees the first one's write.
 
-A step's `effects` count the successful reads and writes on each resource of the case, with `0` written out. Two runs are compared on outcomes, and on every resource call in order with its statement digest and row or change count.
+**Counts are not enough.** Subtracting one instead of the quantity still reads once and writes once. So capture runs the executor with `trace: true` and keeps, for each step:
+
+- `effects`: the successful reads and writes on each resource of the case, with `0` written out.
+- `trace`: each successful resource call in order, as `resource`, `access`, `args` (the statement's parameters, such as `[2, "tea"]`) and `result` (the rows or `{ "changes": n }`). For a resource that is not a simulation, `result` is `{ "sha256": ... }` instead of rows.
+
+It also reads each resource's tables before the first step and after the last, with the scenario's `snapshot`. Two runs are compared on all of this.
 
 For example: a `quote` that adds `Date.now()` gives different totals on its two runs. It gives `unstable-case`, and nothing is frozen.
 
@@ -76,7 +87,9 @@ It says no when:
 - no specs are given → `cases-required`
 - a result rule names an operation outside the batch → `result-rule-invalid`
 - a spec is malformed → `case-invalid`
-- a step is refused, times out or throws an error that is not a domain error → `capture-failed`, with the executor's code, such as `resource-unavailable`, `source-changed` or `isolation-refused`
+- the batch is blocked in the plan → `batch-blocked`, and a binding fails → its code, such as `resource-unavailable` or `remote-binding-offline`; no process starts
+- a route of the batch is blocked, such as by `prompt-dependency` → `capture-blocked`; no process starts
+- a step is refused, times out or throws an error that is not a domain error → `capture-failed`, with the executor's code, such as `source-changed` or `isolation-refused`
 - the runs of a case differ → `unstable-case`
 - a step's outcome differs from its `expect` → `observation-conflict`, listing both
 
@@ -84,6 +97,14 @@ It says no when:
 
 ## The frozen record
 
-The record is a [CaseInventory](../../contracts/lint-and-prove.md#caseinventory) for the batch's plan, batch ID and batch key. Its `sources` are every pinned file and build input the cases ran. Each case keeps its spec fields, its resources as `resource`, `mode` and `digest` (never a path or a seed row), `runs`, and each step's whole outcome and `effects`.
+The record is a [CaseInventory](../../contracts/lint-and-prove.md#caseinventory) for the batch's plan, batch ID and batch key. Its `sources` are every pinned file and build input the cases ran. Each case keeps its spec fields, `runs`, and each step's whole outcome, `effects` and `trace`.
+
+Each case also keeps its starting state in `resources` and its resulting state in `final_resources`, one entry per resource, in the same shape:
+
+- `resource` and `mode`, and in `resources` the binding `digest`.
+- `state_digest`: the sha256 of the resource's tables, so the two states compare directly. A refusal leaves it unchanged.
+- `tables`: the rows themselves, as `{ columns, rows }`, only for a `simulation`. Its seed is declared test data. A local database is kept as a digest only, and a path is never kept.
+
+The migration batch copies these into the local comparison record beside each staged test, so discovery can give each vector its own starting stock.
 
 Before returning it, capture checks the record the same way the migration batch will. Missing cases, `thin-coverage` and `missing-challenge` are returned as diagnostics, and nothing is frozen.

@@ -24,7 +24,7 @@ A migrated prompt still calls code that stays behind, and that code may reach a 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolveHybrid` | `{ root, plan: MigrationPlan, batch, resources, results }` | `{ schema: "pdd.hybrid-bindings.v1", ok, plan_id, batch, root_candidates, operations, routes, links, resources, build_inputs, diagnostics }` | — | `fs.read` |
-| `createCodeExecutor` | `{ root, hybrid, resources, limits? }` | `{ isolation, openScenario, check }` | — | `node.exec`, `sqlite.open` |
+| `createCodeExecutor` | `{ root, hybrid, resources, limits?, trace? }` | `{ isolation, openScenario, check }` | — | `node.exec`, `sqlite.open` |
 | `openScenario().call` | `{ path, operation, input, call_id?, depth?, signal? }` | `{ outcome, evidence }` | — | `node.exec`, `sqlite.open` |
 | `paramNames` | `signature: text` | `text[] \| null` | — | — |
 
@@ -109,11 +109,13 @@ Each import loads from the file the plan resolved it to, which `links` lists by 
 
 Receipts list each resource call with its call ID, `binding_id`, access, a statement digest and a row or change count. They hold no SQL text, parameters or rows.
 
+Case capture needs more, and only on this machine. With `trace: true`, each receipt also keeps `args`, the statement's parameters, and `result`, the rows or `{ "changes": n }` it gave back. A scenario's `snapshot(names)` returns each named resource's tables as `{ columns, rows }`, the shape of a simulation seed, in table and row order. Neither is part of the bindings, so no parameter or row leaves the host.
+
 ## Who routes the calls
 
 **This module never chooses a route.** The Runtime Client dispatcher behind `pdd.door.v2` chooses each call's route and owns the validation decision. Prompts run on the hosted Prompt Runtime, and local code runs on the developer's machine through this executor and its resource adapters. A local artifact cannot stand in for a fresh hosted run, so this module has no production dispatcher. The tests drive the executor with a small local dispatcher kept with the tests.
 
-Client JIT discovery takes the bindings through `discoverOperations({ sources, hybrid })`: a bound operation gets its dependencies, interfaces and resources, and its profile adds `nested-call` and `simulated-resource`. A Story step may give the outcomes of its nested calls in `dependencies`, keyed `path#operation`, and of its effects in `effects`. These become the vector's validator-only outcomes. Without bindings, discovery is unchanged.
+Client JIT discovery takes the bindings through `discoverOperations({ sources, hybrid, comparisons })`: a bound operation gets its dependencies, interfaces and resources, and its profile adds `nested-call` and `simulated-resource`. A test step itself takes no `dependencies` or `effects`, as `pdd lint` requires. The step's local comparison record may give the outcomes of its nested calls in `dependencies`, keyed `path#operation`, and its `effects`. These become the vector's validator-only outcomes. A bound operation that uses a resource needs that record for its starting state, or its vectors are declined with `starting-state-missing`. Without bindings, discovery is unchanged.
 
 It says no when:
 
