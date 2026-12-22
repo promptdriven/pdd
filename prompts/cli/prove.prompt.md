@@ -40,6 +40,7 @@ Passing tests on a branch mean little if the branch weakened its own checks, bro
 - [LintFinding](../../contracts/lint-and-prove.md#lintfinding)
 - [Repo hygiene and offline PDD lint](repo-hygiene-lint.prompt.md)
 - [File owner lookup](file-owner.prompt.md)
+- [Local proof decisions](live-local.prompt.md)
 
 </details>
 
@@ -56,9 +57,11 @@ Sam edits `src/billing.rs` on her feature branch and runs `pdd prove`. The verif
 | Bad flags (`--timeout` outside `1..120`, invalid `--expect-match`, incomplete `--test` and `--expect`, `--overlay` with `--exact-base` or `--no-overlay`, or outside a Git repository) | `Failed` | `2` |
 | Lint error, diff hygiene error (conflict markers, focus markers, or shadow binaries), invalid verify config, or a failing check or test | `Failed` | `1` |
 | Unresolved local base ref, dirty or unknown worktree under `--require-clean`, missing runner (`126`, `127`, or missing-runner output), signal stop (`SIGINT`/`130`, `SIGTERM`/`143`, or exit `129..192`), wall-clock timeout, missing host capability, lock or isolation failure, a required test runner with no command, unreadable config, or untrusted merge-base edits | `Not proved` | `3` |
-| Lint, diff hygiene, matched checks, and tests all pass | `Proved` | `0` |
+| Lint, diff hygiene, matched checks and tests pass, and every selected clause meets its required proof level | `Proved` | `0` |
 
 For example: if `pytest` is missing (`exit 127`) during `pdd prove`, the outcome is `Not proved` with `[test-runner-unavailable]` and exit `3`, not `Failed` (`exit 1`).
+
+When selected clauses require live proof, `pdd prove` adds the [local proof stage](live-local.prompt.md) to normal verification without replacing the existing recipes. It selects approved `spawn` and `tool` needs automatically, runs them through the disposable sandbox, and reports coverage by clause and part. Under merge-base trust, read the live declarations at the trusted Git ref. Untrusted changes to live declarations leave affected proof incomplete until the owner explicitly selects `--trust-worktree` and the local approval gate passes. `pdd prove contrast` retains its existing behavior. A failed existing check still wins over incomplete live proof.
 
 ## Reading project config and picking runners
 

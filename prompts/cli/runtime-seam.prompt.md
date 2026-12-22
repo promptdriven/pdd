@@ -48,6 +48,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
 - [Runtime upload scope](runtime-upload-scope.prompt.md)
+- [Local proof decisions](live-local.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -146,7 +147,9 @@ The bridge attaches PDD's shared secret redactor, the shared Story test plan (ke
 
 When root `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces that upload scope fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress. Any symlinked `pdd.json`, malformed `"runtime"` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine, while `pdd-bindings.json` stays readable locally at the repository root. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
 
-Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
+Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. Redact secrets from human output even when collecting a Story summary.
+
+The local controller owns [local proof decisions](live-local.prompt.md) on test and direct-run routes. The hosted interpreter supplies simulation or session work only. Hosted input cannot run a local binary by providing a command or target. Any authorized local step uses the controller's approved selection and disposable sandbox. Keep local manifests, host paths, approval answers and capability probes out of uploads. On Unix, keep check requests separate from standard input so repo approval and the optional manifest write confirmation can use the terminal. Keep the existing Windows hosted transport.
 
 Every `pdd test --json` report omits `requested_model` at the top level and in every entry of `rows`. This covers named and legacy criteria, including `--read`, `--retry` and `--request`. A saved check read with `--request` also omits the field from the row sent to the human renderer. Include the value for internal telemetry only when `PDD_INTERNAL_TELEMETRY` is exactly `1`.
 

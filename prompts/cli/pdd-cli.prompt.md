@@ -40,6 +40,7 @@ Every person and coding agent enters PDD through this single command line. Check
 - [Local argument parser](argument-parser.prompt.md)
 - [Local command catalog](command-catalog.prompt.md)
 - [Detailed interpreter version](interpreter-version.prompt.md)
+- [Local proof decisions](live-local.prompt.md)
 - [CliInvocation](../../contracts/cli.md#cliinvocation)
 - [CliOutput](../../contracts/cli.md#clioutput)
 - [CliConfig](../../contracts/cli.md#cliconfig)
@@ -53,6 +54,8 @@ Every person and coding agent enters PDD through this single command line. Check
 Maya opens a terminal in her repository and runs `pdd --help`. The CLI prints the core workflow (`pdd lint`, `pdd draw`, `pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd prove`, `pdd update`) and points to `pdd help prompting` and `pdd help all`, with nothing on `stderr` and exit `0`. Next she runs `pdd -VV` to check her versions before filing a bug report. The CLI reads her installed CLI version, fetches the Prompt Interpreter build and supported formats once, prints them to `stdout`, and exits `0`. In an app repository whose `pdd.json` sets `"entry": "prompts/inbox.prompt.md"`, she runs bare `pdd` to open her app directly on the Prompt Interpreter, or `pdd prove` to check her branch before review. **Every line written to `stdout` or `stderr` ends with `\n`, and invalid input is stopped before any file, token, or network read occurs.**
 
 ## Running commands and checking versions
+
+Route approved local proof on `pdd test --live-local`, `pdd prove`, Move to Code Space and `pdd .` through the [local proof decisions](live-local.prompt.md). The Move to Code Space gate needs complete live proof for selected live clauses in addition to the existing Prompt Space and user approval gates. Read-only test routes and ordinary `pdd test` never launch local dependencies. Preserve existing transport and option checks before dispatch.
 
 `pdd test --no-open` passes the request to keep the billing page closed to the hosted runner. `--no-repo-metadata` on `pdd test` and direct `pdd <PROMPT.md|STORY|.>` (including `--call` and bare `pdd` with `pdd.json` `"entry"`) opts out of `X-PDD-Repo-Slug` and `X-PDD-Project-Id` headers on hosted requests.
 

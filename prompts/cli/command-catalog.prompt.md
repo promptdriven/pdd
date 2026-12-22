@@ -56,6 +56,8 @@ Help for `pdd draw` names `.pdd/cards/` as the default card destination and expl
 
 User-facing help always names the hosted service the `Prompt Interpreter` (or "PDD interpreter").
 
+Full help shows `pdd test [PATH|STORY...] --live-local [--command-manifest PATH]` and `pdd <STORY|.> --live-local [--command-manifest PATH]` with their compatible options. Describe the manifest as an optional restriction, local proof as sandboxed, `pdd test` as simulated by default, and `pdd doctor` as the local readiness checklist. `pdd prove` help names automatic local proof and exit `3` for `Not proved`. Keep existing help length limits and completion behavior.
+
 ## Catalog lookups
 
 `pdd test --no-open` disables opening the billing page automatically. Both focused and full test help list this option. `--no-repo-metadata` on `pdd test` and direct `pdd <PROMPT.md|STORY|.>` (including `--call` and bare `pdd` with `pdd.json` `"entry"`) suppresses `X-PDD-Repo-Slug` and `X-PDD-Project-Id` headers on hosted requests.
