@@ -47,6 +47,10 @@ Jonah upgrades `pdd` to `0.9.0` and runs `pdd setup`. The installer checks his C
 
 Bundled skills are the 2 visible skills `pdd` and `autopilot`, each carrying `pdd-skills: VERSION` in its `SKILL.md` frontmatter. The 10 retired split skill names are `pdd-autopilot`, `pdd-check`, `pdd-merge`, `pdd-setup`, `pdd-prompting`, `pdd-small-change`, `pdd-bug`, `pdd-feature`, `pdd-product`, and `pdd-graph`.
 
+The `/pdd` bundle includes `SKILL.md` and every canonical guide in `skills/pdd/references/`. Installed copies preserve the paths and bytes of the source files, including the on-demand `ports-and-native.md` and `story-harnesses.md` guides.
+
+The repository checks these limits in CI. `SKILL.md` fits in `6,144` bytes. The core guides `prompting.md` and `stories.md` each fit in `8,192` bytes. Every other Markdown reference fits in `15,360` bytes.
+
 **A folder is PDD-managed only when it is a real non-symlink directory with no `.git` inside and holds either a regular `.pdd-skill.json` (`{"package":"pdd","version","digest"}`) or a regular `SKILL.md` with `pdd-skills: <version>` frontmatter.**
 
 Version checks use full SemVer precedence where prereleases sort below releases, and `pdd-skills:` frontmatter values must be strict SemVer scalars (optional matching quotes and trailing `#` comment only; values with trailing garbage are ignored). Older or same-version differing PDD-managed copies are replaced atomically via a sibling temporary directory and swap. Newer SemVer copies are never downgraded, unmarked user folders are never modified, and symlinks or developer Git checkouts are never overwritten. Whenever a PDD-managed skill folder carries a strictly newer SemVer than the running CLI — inspecting both `.pdd-skill.json` and `SKILL.md` `pdd-skills:` frontmatter and using the newer SemVer so an older marker never masks newer frontmatter — PDD keeps the newer copy untouched and emits a deduplicated version-skew warning naming both versions and instructing the user to run `pdd update`. Equal or older installed skill versions do not trigger the CLI-older skew warning.

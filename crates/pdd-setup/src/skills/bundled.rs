@@ -27,6 +27,10 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
         include_str!("../../../../skills/pdd/SKILL.md").as_bytes(),
     ),
     (
+        "references/ports-and-native.md",
+        include_str!("../../../../skills/pdd/references/ports-and-native.md").as_bytes(),
+    ),
+    (
         "references/product.md",
         include_str!("../../../../skills/pdd/references/product.md").as_bytes(),
     ),
@@ -41,6 +45,10 @@ const EMBEDDED_PDD_FILES: &[(&str, &[u8])] = &[
     (
         "references/stories.md",
         include_str!("../../../../skills/pdd/references/stories.md").as_bytes(),
+    ),
+    (
+        "references/story-harnesses.md",
+        include_str!("../../../../skills/pdd/references/story-harnesses.md").as_bytes(),
     ),
     (
         "references/ui-and-screens.md",

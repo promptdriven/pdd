@@ -1585,6 +1585,7 @@ fn test_diff_and_base_scope_story_selection_and_reject_conflicts() {
 fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
     // 1. #3802 removed `pdd update --check`. `--main` still parses so it can print the cargo hint.
     assert!(parse_argv(&["update".to_string(), "--check".to_string()], |_| None).is_err());
+    assert!(parse_argv(&["upgrade".to_string(), "--check".to_string()], |_| None).is_err());
     let plan =
         parse_argv(&["update".to_string(), "--main".to_string()], |_| None).expect("parse --main");
     assert_eq!(plan.command_id, "update");

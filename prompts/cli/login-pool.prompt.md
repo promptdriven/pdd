@@ -109,6 +109,7 @@ Writes managed Codex credentials under `${stateDir}/codex-home` (`0700` director
 
 - For `pddg_lse_*` gateway grants, write a `0600` native `chatgpt`-mode `auth.json` containing the revocable `pddg_*` grant and deterministic unsigned synthetic ID token, keeping Codex on its native `"openai"` provider (`openai_base_url` and `chatgpt_base_url` routed to the gateway or `<backend_api_url>/codex`, with `model_providers.pdd_codex_gateway` as compatibility alias).
 - Mirror only safe non-isolated `~/.codex` entries (`AGENTS.md`, `agents`, `skills`, `plugins`, `hooks.json`, `sessions`, `memories`, thread databases) while keeping `auth.json*`, `config.toml*`, lockfiles, sockets, logs, and `.tmp` isolated. Verified external dotfile symlinks on user configs are honored.
+- During `config.toml` writeback, remove only the exact [Herdr resume hook approval PDD injected](codex-rollout-repair.prompt.md#filter_codex_hook_state_writeback). Preserve all user and plugin approvals, comments, and settings. Keep a new approval for a personal hook usable in future panes by saving its durable key when that key is vacant. Ignore `.pdd-*` runtime bookkeeping during new-entry writeback.
 - Enforce `REQUIRED_CODEX_SUBSHELL_EXCLUDES` (`PDD_*`, `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `PDD_CODEX_GATEWAY_GRANT`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `CODEX_CONNECTORS_TOKEN`, `CODEX_HOME`) inside `shell_environment_policy.filters`.
 
 It says no when:
