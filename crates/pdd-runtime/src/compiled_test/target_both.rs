@@ -76,8 +76,8 @@ struct InterpTest {
     state: String,
     jit_refusal: Option<String>,
     failed: HashMap<String, Vec<ExactValue>>,
-    /// Passed checks in report order. `None` means the check passed without a measured actual.
-    passed_actuals: HashMap<String, Vec<Option<ExactValue>>>,
+    /// Passed checks in report order. A check without `actual` passed without a measured actual.
+    passed: HashMap<String, Vec<ExactValue>>,
     /// Every check the interpreter reported (passed or failed), with a count and one sample.
     reported: BTreeMap<String, (usize, ExactValue)>,
     reason: Option<String>,
@@ -122,17 +122,14 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
                 entry.0 += 1;
             }
         }
-        let mut passed_actuals: HashMap<String, Vec<Option<ExactValue>>> = HashMap::new();
+        let mut passed: HashMap<String, Vec<ExactValue>> = HashMap::new();
         let mut record_measured = |step_id: &str, chk: &ExactValue| {
             let key = check_key(step_id, chk);
             let entry = reported
                 .entry(key.clone())
                 .or_insert_with(|| (0, chk.clone()));
             entry.0 += 1;
-            passed_actuals
-                .entry(key)
-                .or_default()
-                .push(chk.get("actual").cloned());
+            passed.entry(key).or_default().push(chk.clone());
         };
         // The three shapes below are alternatives for the same checks. Read only the
         // first one present, so one check is never counted twice.
@@ -239,7 +236,7 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
                 state,
                 jit_refusal,
                 failed,
-                passed_actuals,
+                passed,
                 reported,
                 reason,
                 checks_passed,
@@ -359,11 +356,75 @@ impl SideView {
     }
 }
 
+/// Which interpreter results one scenario's code checks have already matched, per check key.
+#[derive(Default)]
+struct Matched {
+    failed: BTreeSet<usize>,
+    passed: BTreeSet<usize>,
+}
+
+impl Matched {
+    fn count(&self) -> usize {
+        self.failed.len() + self.passed.len()
+    }
+}
+
+/// Whether an interpreter result can be the result of this code check. The check key
+/// already agrees on step, criterion, target, path and `json_path`. The `op` and
+/// `expected` must also agree when the interpreter reports them, so a `contains` result
+/// can never stand in for an `equals` check on the same path. `Some(0)` means both were
+/// reported and agree; `Some(1)` means one was left out (summary lists name only the path).
+fn match_rank(code: &ExactValue, reported: &ExactValue) -> Option<u8> {
+    let mut rank = 0;
+    match reported.get("op").and_then(ExactValue::as_str) {
+        Some(op) => {
+            let code_op = code
+                .get("op")
+                .and_then(ExactValue::as_str)
+                .unwrap_or("equals");
+            if op != code_op {
+                return None;
+            }
+        }
+        None => rank = 1,
+    }
+    match reported.get("expected") {
+        Some(expected) => {
+            if !code
+                .get("expected")
+                .is_some_and(|own| exact_deep_eq(own, expected))
+            {
+                return None;
+            }
+        }
+        None => rank = 1,
+    }
+    Some(rank)
+}
+
+/// Takes the first unmatched result that fits this check, preferring a full match.
+/// Each interpreter result is matched at most once.
+fn take_match(
+    list: &[ExactValue],
+    used: &mut BTreeSet<usize>,
+    check: &ExactValue,
+) -> Option<usize> {
+    let best = list
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used.contains(i))
+        .filter_map(|(i, r)| match_rank(check, r).map(|rank| (rank, i)))
+        .min()?
+        .1;
+    used.insert(best);
+    Some(best)
+}
+
 fn interpreter_check_view(
     test: Option<&InterpTest>,
     step_id: &str,
     check: &ExactValue,
-    seen: &mut HashMap<String, usize>,
+    seen: &mut HashMap<String, Matched>,
 ) -> SideView {
     let Some(test) = test else {
         return SideView {
@@ -395,12 +456,12 @@ fn interpreter_check_view(
         };
     }
     let key = check_key(step_id, check);
-    let idx = *seen.get(&key).unwrap_or(&0);
-    seen.insert(key.clone(), idx + 1);
+    let matched = seen.entry(key.clone()).or_default();
 
     if test.state == "failed" {
         if let Some(list) = test.failed.get(&key) {
-            if let Some(fc) = list.get(idx) {
+            if let Some(i) = take_match(list, &mut matched.failed, check) {
+                let fc = &list[i];
                 return SideView {
                     status: "failed".to_string(),
                     actual: fc.get("actual").cloned(),
@@ -423,13 +484,25 @@ fn interpreter_check_view(
             };
         }
     }
-    // A passed check must carry what it measured. Never borrow `expected` as the actual.
-    let actual = test
-        .passed_actuals
+    let Some(i) = test
+        .passed
         .get(&key)
-        .and_then(|list| list.get(idx))
-        .cloned()
-        .flatten();
+        .and_then(|list| take_match(list, &mut matched.passed, check))
+    else {
+        // Results on this path that fit other checks never stand in for this one.
+        let reason = if test.reported.contains_key(&key) {
+            "The interpreter did not report this check. Its results on this path belong to other checks."
+        } else {
+            "The interpreter passed this check but did not report what it measured."
+        };
+        return SideView {
+            status: "passed".to_string(),
+            actual: None,
+            reason: Some(reason.to_string()),
+        };
+    };
+    // A passed check must carry what it measured. Never borrow `expected` as the actual.
+    let actual = test.passed[&key][i].get("actual").cloned();
     let reason = actual.is_none().then(|| {
         "The interpreter passed this check but did not report what it measured.".to_string()
     });
@@ -532,8 +605,8 @@ pub fn compare_targets(
     let mut tests = parse_interpreter_tests(interpreter_report);
     mark_unnamed_failures(&mut tests, code_report);
     let mut used = HashSet::new();
-    // How many interpreter results each scenario's checks used, per check key.
-    let mut consumed: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    // Which interpreter results each scenario's checks matched, per check key.
+    let mut consumed: HashMap<String, HashMap<String, Matched>> = HashMap::new();
     let mut story_rows = Vec::new();
     let mut total_agree = 0usize;
     let mut total_disagree = 0usize;
@@ -792,7 +865,9 @@ pub fn compare_targets(
         }
         let used_counts = consumed.get(scenario);
         for (key, (count, sample)) in &test.reported {
-            let took = used_counts.and_then(|m| m.get(key)).copied().unwrap_or(0);
+            let took = used_counts
+                .and_then(|m| m.get(key))
+                .map_or(0, Matched::count);
             if *count <= took {
                 continue;
             }
@@ -1557,5 +1632,50 @@ mod tests {
                 && reason.contains("code has no matching check")),
             "{nc:?}"
         );
+    }
+
+    /// Two checks on one path: `equals` and `contains`.
+    const EQUALS_AND_CONTAINS: &str = r#"[{"scenario":"tests/checkout.json","step_id":"one","status":"passed","checks":[
+        {"criterion_id":"AC1","path":"/stdout","status":"passed","expected":"hello\n","actual":"hello\n"},
+        {"criterion_id":"AC1","path":"/stdout","op":"contains","status":"passed","expected":"hell","actual":"hello\n"}
+    ]}]"#;
+
+    #[test]
+    fn a_duplicate_result_cannot_stand_in_for_a_different_check_on_the_same_path() {
+        let code = code_report(EQUALS_AND_CONTAINS);
+        let contains = r#"{"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout","op":"contains","expected":"hell","actual":"hello\n","passed":true}"#;
+        let interp = interp_report("passed", &format!("[{contains},{contains}]"), "[]");
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!(r.agree, 1, "{:?}", not_compared(&r));
+        assert!(!r.all_passed);
+        let nc = not_compared(&r);
+        assert_eq!(r.not_compared, 2, "{nc:?}");
+        assert!(
+            nc.iter()
+                .any(|(side, kind, _)| side == "interpreter" && kind == "extra"),
+            "{nc:?}"
+        );
+        assert!(
+            nc.iter()
+                .any(|(_, _, reason)| reason.contains("did not report this check")),
+            "{nc:?}"
+        );
+    }
+
+    #[test]
+    fn two_different_checks_on_the_same_path_each_match_their_own_result() {
+        let code = code_report(EQUALS_AND_CONTAINS);
+        // Reported in the other order, to show matching does not rely on order.
+        let interp = interp_report(
+            "passed",
+            r#"[
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout","op":"contains","expected":"hell","actual":"hello\n","passed":true},
+                {"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout","op":"equals","expected":"hello\n","actual":"hello\n","passed":true}
+            ]"#,
+            "[]",
+        );
+        let r = compare_targets(&code, Some(&interp));
+        assert_eq!((r.agree, r.disagree, r.not_compared), (2, 0, 0));
+        assert!(r.all_passed);
     }
 }

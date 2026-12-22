@@ -365,3 +365,86 @@ fn target_both_compares_what_the_interpreter_measured() {
         "a disagreement must not save a both-target record"
     );
 }
+
+/// Two checks on one step, criterion and `/stdout` path: one `equals`, one `contains`.
+fn equals_and_contains_on_stdout(root: &Path) {
+    code_project(root, Some("python3 app.py"), |doc| {
+        doc["steps"][0]["checks"] = json!([
+            {"criterion_id":"AC1","target":"result","path":"/stdout","op":"equals","value":"hello\n"},
+            {"criterion_id":"AC1","target":"result","path":"/stdout","op":"contains","value":"hell"}
+        ]);
+    });
+}
+
+/// #4271 review: each authored check is matched once. A second copy of the passing
+/// `contains` result cannot stand in for the missing `equals` result.
+#[test]
+fn a_duplicate_contains_cannot_replace_equals_on_the_same_path() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    equals_and_contains_on_stdout(root);
+    let (origin, _) = fake_runtime(|_| {
+        let one = json!({"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout",
+            "op":"contains","expected":"hell","actual":"hello\n","passed":true});
+        (
+            "passed".to_string(),
+            json!({"samples":[{"sample":1,"steps":[
+                {"step_id":"one","verdict":"passed","checks":[one,one]}
+            ]}]}),
+        )
+    });
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--target", "both", "demo", "--fresh", "--json"],
+    );
+    let record = root.join(".pdd/records/prompts/app.json");
+    if record.exists() {
+        let report = parse_json(&fs::read_to_string(record).unwrap());
+        assert_ne!(
+            report["prompt_verification"]["verification_scope"], "both",
+            "{out}"
+        );
+    }
+    assert_eq!(code, 1, "{out}\n{err}");
+}
+
+/// Positive control for the test above: both distinct checks arrive and agree.
+#[test]
+fn equals_and_contains_on_the_same_path_both_agree() {
+    let sb = sandbox();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    equals_and_contains_on_stdout(root);
+    let (origin, _) = fake_runtime(|_| {
+        (
+            "passed".to_string(),
+            json!({"samples":[{"sample":1,"steps":[
+                {"step_id":"one","verdict":"passed","checks":[
+                    {"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout",
+                        "op":"equals","expected":"hello\n","actual":"hello\n","passed":true},
+                    {"step_id":"one","criterion_id":"AC1","target":"result","path":"/stdout",
+                        "op":"contains","expected":"hell","actual":"hello\n","passed":true}
+                ]}
+            ]}]}),
+        )
+    });
+    let (code, out, err) = pdd(
+        root,
+        &sb,
+        &origin,
+        &["test", "--target", "both", "demo", "--fresh", "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let report = parse_json(&out);
+    assert_eq!(
+        report["summary"],
+        json!({"compared": 2, "agree": 2, "disagree": 0, "not_compared": 0}),
+        "{out}"
+    );
+    let record =
+        parse_json(&fs::read_to_string(root.join(".pdd/records/prompts/app.json")).unwrap());
+    assert_eq!(record["prompt_verification"]["verification_scope"], "both");
+}

@@ -36,7 +36,7 @@ Code and prompts drift apart when one side accepts an edge case, formats a numbe
 
 ## One two-target check from start to finish
 
-Ben runs `pdd test --target both ledger` at commit `a1b2c3d4`. First the runner executes `tests/ledger.json` against the local compiled code with zero AI calls and collects `6` passing checks, keeping large integers exact in memory. Next it calls the hosted Prompt Interpreter with `--json` and `--no-jit`, verifying every returned row came from `"interpreter"` rather than a local JIT run. It matches all `6` checks by scenario, step, criterion, target, and path, confirms `agree: 6`, `disagree: 0`, and `not_compared: 0`, and exits `0`. **Exit `0` happens only when every Story passes on both targets and every check was compared cleanly.**
+Ben runs `pdd test --target both ledger` at commit `a1b2c3d4`. First the runner executes `tests/ledger.json` against the local compiled code with zero AI calls and collects `6` passing checks, keeping large integers exact in memory. Next it calls the hosted Prompt Interpreter with `--json` and `--no-jit`, verifying every returned row came from `"interpreter"` rather than a local JIT run. It matches each of the `6` checks to its own interpreter result by scenario, step, criterion, target, path, `op`, and expected value, confirms `agree: 6`, `disagree: 0`, and `not_compared: 0`, and exits `0`. **Exit `0` happens only when every Story passes on both targets and every check was compared cleanly.**
 
 ## Comparing code and interpreter checks
 
@@ -46,7 +46,7 @@ Pairs checks from `code_report` and `interpreter_report` and returns `{ stories,
 
 **Any interpreter row marked `jit_local: true` or with `execution_kind` other than `"interpreter"` is placed in `not compared` (`side: "interpreter"`), never silently compared against compiled code.**
 
-All integer values from serialized interpreter JSON stay exact arbitrary-precision integers without floating-point rounding. Checks pair by `(scenario, step_id, criterion_id, target, path, json_path?)` across all targets (`result`, `world`, `calls`, `error`, and `input`). A code-side `not run` check maps to `not compared`. **A side's `actual` is only what that side measured.** The comparator never copies `expected` into a missing `actual`, and two passing checks are not equal unless their measured values are.
+All integer values from serialized interpreter JSON stay exact arbitrary-precision integers without floating-point rounding. Checks pair by `(scenario, step_id, criterion_id, target, path, json_path?)` across all targets (`result`, `world`, `calls`, `error`, and `input`). **Each code check is matched to at most one interpreter result, and each result to at most one check.** On a shared path the result must also have the same `op` (default `equals`) and `expected` when it reports them, so a second `contains` result can never stand in for a missing `equals` check on the same path. A code check left without its own result is `not compared`, and the unused result is an extra. A code-side `not run` check maps to `not compared`. **A side's `actual` is only what that side measured.** The comparator never copies `expected` into a missing `actual`, and two passing checks are not equal unless their measured values are.
 
 Read these five rules from top to bottom for every check; the first true row decides its group:
 
