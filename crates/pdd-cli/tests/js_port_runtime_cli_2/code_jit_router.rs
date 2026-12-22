@@ -29,6 +29,10 @@ fn main(){
  }
 }"#;
 
+fn test_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+}
+
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
@@ -102,7 +106,7 @@ fn hanoi_ten_live_terminal_moves_and_freshness() {
         cmd.current_dir(&repo)
             .env_clear()
             .env("HOME", home.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", test_path())
             .env("PDD_RUNTIME_URL", "http://127.0.0.1:1")
             .env("PDD_RUNTIME_RUNNER_PATH", "/nonexistent")
             .env("SECRET_TEST_KEY", "do-not-leak")
@@ -306,7 +310,7 @@ for line in sys.stdin:
                 .args(args)
                 .env_clear()
                 .env("HOME", home.path())
-                .env("PATH", "/usr/bin:/bin")
+                .env("PATH", test_path())
                 .env("PDD_RUNTIME_RUNNER_PATH", "/missing");
             cmd
         };
@@ -498,7 +502,7 @@ for line in sys.stdin:
             .current_dir(&repo)
             .env_clear()
             .env("HOME", home.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", test_path())
             .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
             .output()
             .unwrap()
@@ -525,7 +529,7 @@ for line in sys.stdin:
         .current_dir(&repo)
         .env_clear()
         .env("HOME", fresh.path())
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", test_path())
         .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
         .output()
         .unwrap();
@@ -591,7 +595,7 @@ console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks
             .current_dir(&repo)
             .env_clear()
             .env("HOME", home.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", test_path())
             .envs(mock_lint::HOSTED_TEST_ENV)
             .env("PDD_RUNTIME_RUNNER_PATH", &runner)
             .args(["test", "--target"])
