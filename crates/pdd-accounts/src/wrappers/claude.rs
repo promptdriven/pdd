@@ -1470,6 +1470,8 @@ mod tests {
             .unwrap()
             .contains("fixture-live"));
 
+        // A sibling fork can retain the open file description past drop.
+        lock.unlock().unwrap();
         drop(lock);
         assert!(live_claude_holders(pids.path(), true).is_empty());
         assert!(!record.exists());

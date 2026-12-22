@@ -1723,8 +1723,6 @@ mod payload_file_tests {
     #[cfg(unix)]
     #[test]
     fn prepare_bridge_honors_node_exec_path_and_preserves_case_insensitive_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let empty_path_dir = tmp.path().join("empty-bin");
         let node_dir = tmp.path().join("custom-node");
@@ -1743,8 +1741,7 @@ mod payload_file_tests {
         fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
 
         let fake_node = node_dir.join("node");
-        fs::write(&fake_node, "#!/bin/sh\necho v22.16.0\n").unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&fake_node, "#!/bin/sh\necho v22.16.0\n", 0o755);
 
         // Windows-style `Path` with no Node + explicit `PDD_NODE_EXEC_PATH` succeeds and preserves `Path`.
         let mut env = BTreeMap::new();

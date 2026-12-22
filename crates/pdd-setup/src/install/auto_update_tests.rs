@@ -6,6 +6,7 @@ use super::kind::classify_install_kind;
 use super::managed::{npm, upgrade_python};
 use super::native_release::{find_native_release_asset, replace_verified, trusted};
 use crate::skills::BUNDLED_VERSION;
+use crate::test_executable::write_executable;
 use pdd_infra::fs_safe::current_uid;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -16,9 +17,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Serializes unit tests that hold `.pdd-update.lock`, write executable
-/// fixtures, or spawn `cc` / package managers so parallel `fork()` calls
-/// cannot transiently inherit write FDs (`ETXTBSY`) or `flock` FDs.
+/// Serializes these update tests while native replacement writes and probes a binary.
 static TEST_EXEC_LOCK: Mutex<()> = Mutex::new(());
 
 fn write(path: &Path, bytes: impl AsRef<[u8]>) {
@@ -26,8 +25,7 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::write(path, bytes).unwrap();
 }
 fn executable(path: &Path, bytes: impl AsRef<[u8]>) {
-    write(path, bytes);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o751)).unwrap();
+    write_executable(path, bytes, 0o751);
 }
 
 #[test]
@@ -113,14 +111,14 @@ fn claim_serializes_manual_and_background_attempts_and_rejects_unsafe_state() {
     let lock = acquire().unwrap();
     assert!(acquire().is_none());
     assert!(record_attempt(&lock, 100000).is_some());
-    drop(lock);
+    lock.unlock().unwrap();
     let held = acquire().unwrap();
     for elapsed in [0, 1, 86399] {
         assert!(record_attempt(&held, 100000 + elapsed).is_none())
     }
     assert!(record_attempt(&held, 186400).is_some());
     assert!(record_attempt(&held, 100000).is_some());
-    drop(held);
+    held.unlock().unwrap();
     let state = tmp.path().join(".pdd-update.lock");
     write(&state, "bad timestamp");
     assert!(record_attempt(&acquire().unwrap(), 200000).is_none());
@@ -525,7 +523,9 @@ else
 fi
 test "$PIP_NO_INDEX$UV_NO_INDEX$UV_OFFLINE$UV_NO_CACHE" = 1111
 site="{store}/lib/python3.12/site-packages"
-cp "$HOME/candidate" "$site/pdd_cli/_bin/pdd"
+# Replace the inode so a fork during the original environment copy cannot block exec.
+cp "$HOME/candidate" "$site/pdd_cli/_bin/pdd.new"
+mv "$site/pdd_cli/_bin/pdd.new" "$site/pdd_cli/_bin/pdd"
 mkdir -p "$site/pdd_cli-99.0.0.dist-info"
 touch "$site/pdd_cli-99.0.0.dist-info/METADATA"
 exit {code}
