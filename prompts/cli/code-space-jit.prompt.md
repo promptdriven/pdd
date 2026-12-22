@@ -1,0 +1,141 @@
+# Code-Space JIT freshness and local execution
+
+PDD checks what changed before it lets a workspace run local code.
+
+A clone can carry unsafe commands. A handwritten edit can also turn a passing example into a bug. Neither should silently change what the team approves.
+
+**In short**
+- Saving, opening, resuming or calling a unit checks its prompt and its implementation.
+- Two hashes and a local receipt let verified sessions run with 0 AI calls.
+- Conflicting edits stay intact. A development run never proves the prompt.
+
+![Inputs, outputs and dependencies of cli/code-space-jit](../../.pdd/cards/cli/code-space-jit.prompt.svg)
+
+<details>
+<summary>Inputs, outputs &amp; dependencies</summary>
+
+## Interface
+
+| Operation | Takes | Returns | Errors | Calls |
+|---|---|---|---|---|
+| `classify_code_unit_freshness` | `{ baseline?: Snapshot, current: Snapshot, receipt?, interpret_only?, declared_unowned?, new_prompt?, private_newer? }` | `{ state, route, reason, reverse, rebuild, adopt }` | — | — |
+| `workspace_trust` | `{ workspace, commands: text[], local?, team_record?, built_here?, approve?, stories_passed?, env?: text[], ambient?, dotenv? }` | `{ local, ask, route, mint, ai_calls?, environment, database }` | — | — |
+| `plan_execute_real_dispatch` | `{ states: text[], kind, build?, start, warm, shell?, language?, door_check? }` | `{ execute, commands, fast_path, ai_calls?, network, server_flag, lifetime?, transport?, restart_on?, probe?, hooks?, protocol?, pool?, plugin, invoked?, actions?, transaction?, reason? }` | — | — |
+| `reconcile_edit` | `{ prior, event, code?, prompt?, removed?, dependency_changed?, private_newer?, incomplete?, bound?, granted?, auto_generate?, hold?, worker_code?, origin?, observed?, cart?, approved_premium? }` | `{ snapshot, route, proof, invalidated, cancel_build, jobs, writes, adopted, reason, failure?, proposal? }` | — | — |
+
+- Snapshot contains `{ prompt?: text, contract?: text, code?: text, callee_body?: text, inputs?: map<path,text> }`.
+- Local trust contains `{ workspace, commands, asked, trusted, receipt }`. Environment maps contain text values.
+- Door check contains `{ id: int, reply_id: int or text, stderr?, invoke?, actions?: text[], statement?, params?, failed? }`.
+- Edit history (`prior` and returned `snapshot`) contains `{ unit, callers: text[], code, prompt, state, phase, regular?: int, charges: int }`. Revisions are text. Example prices are integer cents.
+
+## Dependencies
+
+- [Team verification evidence](../../contracts/verification-records.md#verificationrecord)
+
+</details>
+
+## Dana tries a cart change
+
+Dana opens a project she built with PDD. The cart and checkout both match her local receipts. She runs `pdd .` and gets a regular cart total of `1000` cents without a network call. She saves a refactor. PDD immediately shows pending verification for the cart and invalidates checkout's dependent proof. Her unrelated profile module stays ready.
+
+## One decision for both directions
+
+### `classify_code_unit_freshness`
+
+**Prompt-JIT (#4136–#4141), reverse sync (#4264) and Code-Space JIT (#4246–#4248) use the same seven states on every change and before dispatch.**
+
+```mermaid
+flowchart TD
+  A["Inspect current files"] --> B{"Safe baseline or known new unit?"}
+  B -- No --> C["Explain missing evidence"]
+  B -- Yes --> D{"Which side changed?"}
+  D -- Both --> E["Preserve conflicting edits"]
+  D -- Prompt --> F["Interpret current prompt"]
+  D -- Code --> G["Invalidate and refresh"]
+  D -- Neither --> H{"Local proof and permission?"}
+  H -- Yes --> I["Run locally"]
+  H -- No --> F
+```
+
+Reuse the per-file evidence semantics of `crates/pdd-core/src/verification_records.rs`. Compare two hashes against the last known baseline. Per-file differences identify the changed side even when several inputs moved together.
+
+- `prompt_hash` covers the owner and referenced contracts. A caller depends on the callee's contract. An edit confined to `callee_body` changes the callee alone.
+- `proof_hash` covers **all** target `inputs`, including tagged code, untagged helpers, lockfiles, configuration, Stories and their cases, toolchain, OS and verifier version. Compare paths and contents. Normalize CRLF and CR to LF in text on every OS before comparing either hash. Reject distinct paths differing only by case before matching.
+
+Read the first applicable row. Snapshot fields represent file contents or immutable revisions. Optional flags default to `false`. A known new prompt has no prior implementation. A declared unowned target has an explicit binding and no former owner.
+
+| Evidence | State | Route | Reason |
+|---|---|---|---|
+| Case collision, lost owner, previously present code gone, other required file gone, or no reliable baseline outside the two known exceptions | `missing-or-unknown` | `interpreter` when a valid prompt survives, otherwise `blocked` | `case-collision`, `missing-owner`, `missing-code`, `missing-input` or `unknown-baseline` |
+| Both owner or contract and code changed, tracked edit beneath newer private code, or a competing edit during capture | `conflict` | `interpreter` | `concurrent-edit` |
+| `interpret-only` marker or genuinely new prompt without code | `prompt-only` | `interpreter` | `interpret-only` or `no-code` |
+| Existing declared unowned code | `declared-unowned` | `local` within grants | `bound-target` |
+| Owner or referenced contract changed alone relative to owned code | `stale` | `interpreter` | `prompt-changed` |
+| Owned code changed alone relative to the prompt | `unverified` | `blocked` for verified use | `code-changed` |
+| Other proof inputs changed or no matching passing local receipt | `unverified` | `blocked` pending local verification | `proof-changed` or `receipt-required` |
+| Both hashes match a passing local receipt | `ready` | `local` | `verified` |
+
+Here `interpreter` means the Cloud Prompt Interpreter. Never execute stale code. Report the offending paths with the diagnostic. Only the owned-code-only row sets `reverse` to `true`. Only `stale` sets `rebuild` to `true`, meaning eligibility under #4248's frequency gate, subject to generation policy. Never compile `interpret-only` prompts. No automatic decision adopts code (`adopt` is `false`). Adoption requires an explicit request under #3255/#4141. Deletion never triggers first build or broad adoption.
+
+## Who can start a command
+
+### `workspace_trust`
+
+**A teammate's passing record cannot grant permission to run a command on this machine.**
+
+Only `pdd test` writes `.pdd/records/<stem>.json`. Treat `team_record` as team evidence alone. Read trust and passing execution receipts from local state outside Git under `~/.local/state/pdd/...`. All operations take host observations. Repository data cannot supply local decisions, grants, worker identity or verification outcomes.
+
+For a specific workspace and exact command list, return updated `local` for the next turn. A changed workspace or changed commands discard prior permission, question and receipt. A local PDD build with its passing receipt (`built_here`) runs without asking. Otherwise:
+
+- On first encounter ask once (`ask: true`) and remember the question. Until explicit approval, `pdd .` and `pdd mcp` stay on `interpreter`. Ignore claims of passing Stories while untrusted.
+- Approval enables `local-stories`. A teammate runs fast local Stories once with `0` AI calls. Only a passing run for the exact current pair creates a new receipt (`mint: true`). Failure leaves local execution disabled.
+- A valid receipt selects `local` with `0` AI calls. Subsequent calls neither ask nor mint again. Otherwise `ask` and `mint` default to `false`. Recheck both hashes and grants at use.
+
+Prompt Space Try starts with an empty `environment`. Copy just the present ambient variables explicitly named in `pdd.json`'s `env`. Never load `.env` (`dotenv`) or inherit live credentials by default. Supply an isolated `scratch` test database. Apply these limits to child processes too.
+
+## One executor for four boundaries
+
+### `plan_execute_real_dispatch`
+
+**When all required units are `ready`, Rust runs them directly with `fast_path: true`, `0` AI calls, no server flag and no network round-trip.**
+
+Use the same executor for both JITs. A warm artifact can start a fresh session. Its inputs are the current tracker results for every required unit and the trusted target binding. Empty, missing or changed bindings cannot start a process. Reconcile disk changes before using the plan. Any other state disables the fast path. Respect each unit's route in mixed sessions, including transactional writes. A local unowned binding or pinned development permission never confers verified status.
+
+Run `build` once per `proof_hash` when needed, for example `cargo build`, `go build`, `tsc` or `gradle assemble`. A successful cold plan lists build then direct `start` in `commands`. A warm artifact skips build. Start the binary, jar or script directly. Reject `cargo run`, `go run`, `npm run` and `gradle run` as starts → `indirect-start`. A failed build stops before start. Reuse a running session process until its lifetime ends.
+
+| v1 kind | Lifetime | Transport and behavior |
+|---|---|---|
+| `cli` | `turn` | Start a fresh process in a scratch directory. Send `argv` and `stdin`, collect `stdout`, `stderr` and `exit_code`. Use `pipe` for Stories and a real `tty` for `--shell`. |
+| `http` | `session` | One local `http` server with a `ready` probe. Offer optional JSON hooks `["state.load","state.dump"]`. Restart between Stories and on code changes (`["story","code"]`). |
+| `mcp` | `session` | One standard `JSON-RPC` process. |
+| `door` | `session` | Persistent `NDJSON` through `DoorPool` with protocol `pdd.door.v2`. |
+
+Reserve `page` for v1.1 Playwright/DOM → `reserved-page`. Reject unknown kinds → `unsupported-boundary`. Every refusal has `execute: false`, empty `commands` and no fast path. On success `execute` is `true`. For local execution `network` and `server_flag` are `false` (no hosted contact). Always return `plugin: false`. #4256 is the JavaScript side of the same door for JS/TS, Python (`pythonDoorRunnerSource()`), Rust, Go, Java, C#, C++, Swift and Kotlin. No language-specific plugins.
+
+Use `pdd door check` to test the binding. Ignore host stderr. On stdout, one JSON frame per line carries `{v,id,call}` with increasing positive safe integer `id` and `call` holding `prompt`, `op`, `input`. Match the exact integer on replies. Reject malformed, string or mismatched IDs → `door-invalid-frame`. Finish with `result` or `error`. Allow a declared nested `invoke` with the same call shape, returning `invoke_result` to the parent. Reject cycles and undeclared targets.
+
+A `port` carries `op` and `args` and receives `reply` or `error`. Allow declared `key-value.get`, `key-value.set`, `key-value.delete`, `collection.list`, `collection.put`, `collection.delete`, `collection.append`, `clock.now`, `compute` and `sql.execute`. SQL requires an allowlisted statement identifier and separate array or object `params`. Reject raw SQL or missing parameters → `door-invalid-action`. The check summarizes the nested target as `invoked` and accepted `actions` in order. Across nested calls, `retain` successful hybrid effects within the scratch session. On failure or comparison-only turns, `rollback` the whole transaction including database writes.
+
+## A save starts reverse sync
+
+### `reconcile_edit`
+
+**A human code edit immediately invalidates the old proof and queues #4264 before another invocation, usage hint or frequency threshold.**
+
+Apply the same tracker to active `save` events and missed changes on `open`, `resume` and before `dispatch`. Carry the previous snapshot forward, replacing supplied revisions with current disk values. The phase describes pending work for this revision. It never selects another freshness state machine.
+
+- For a code-only change, show `unverified` and `pending`. Invalidate the unit followed by its affected callers, cancel obsolete builds (`cancel_build: true`) and queue `["reverse-sync"]` with phase `queued`. Leave unrelated modules alone. Coalesce rapid saves to the latest immutable snapshot before expensive work. Hold incomplete or unparseable edits as `held` with reason `incomplete`.
+- If `prior.phase` is `blocked`, refuse every `dispatch` of that known-broken revision, even when `bound` and `granted` are both `true`. Keep `snapshot.phase` at `blocked` and return `route: "blocked"`, `proof: false` and `jobs: []`. This takes precedence over `local-dev`.
+- While pending, #4247 and #4138 may dispatch just the pinned, explicitly `bound` and `granted` revision as `local-dev` marked `unverified`. A missed save discovered at dispatch queues work and permits that same development turn. Missing permission blocks dispatch → `permission`. Never substitute the old prompt as equivalent, stamp ready or count development output toward prompt truth.
+- A `hold` of `offline`, `code-only`, `budget`, `permission` or `resource` preserves work as `held` with that reason. A held operation is `blocked` with no new jobs or charges. A completed save after an incomplete edit queues the latest revision. Reserve reverse authoring and parity spend against the shared workspace cap before provider use. Turning off `jit.auto_generate` (`auto_generate: false`) disables forward generation alone. Neither setting grants provider access.
+- At funded `capture`, #4262 gathers fresh observations and independently grounded challenges before #4137 refreshes the current owner, Story links and vectors. Return `["observe","challenge","refresh-owner","refresh-links","refresh-vectors"]` in order and phase `capturing`. Increment `charges` by `1` for the reservation once. Keep staged changes outside normal discovery and uploads. Preserve the approved prompt, cases and source evidence.
+- A second code edit during capture, independent prompt or contract edit against pending code, or tracked edit under a newer private implementation → `conflict` for both state and phase. Preserve both revisions, cancel obsolete work and use `interpreter`. A late result whose pinned `worker_code` no longer matches or whose work was superseded → `obsolete`. Ignore it even when only the prompt changed. Only a matching expected revision and authenticated `worker` origin identify a `worker-write`. Never suppress a human edit. Resume interrupted work from its checkpoint without duplicate jobs, charges or generation loops.
+- Removal of `owner` or `implementation` → `missing-or-unknown`, phase `idle`, reason `missing-owner` or `missing-code`. Use `interpreter` for a surviving prompt or `blocked` for a missing owner. Dependency-only proof drift → `unverified`, phase `idle`, reason `proof-changed`. Invalidate affected proof without reverse authoring, adoption or first build.
+
+At `compare`, use #4139 strict hosted comparison and applicable property checks against approved behavior. An explicitly approved `approved_premium` amount applies only to a `premium` cart. Always compare a `regular` cart against the approved `snapshot.regular` price.
+
+On any regression, change `snapshot.phase` from `capturing` to `blocked` and keep `snapshot.state` at `unverified`. Block execution and promotion with `route: "blocked"` and `reason: "intent-required"`. Record the failing input's `cart`, approved `expected` price and `observed` price together in `failure`. Return the observed price separately as `proposal`. Preserve the approved prompt and prices.
+
+For example, even with a `900`-cent premium discount price, a `regular` cart charged `900` instead of `1000` enters the `blocked` phase. Return `failure: {"cart":"regular","expected":1000,"observed":900}` and `proposal: 900`.
+
+Compatible results keep unchanged prompt text, refresh provenance (`["refresh-provenance"]`) and await `review` while still `unverified`. Only #4141 may publish a verified update under normal project review. Across these events `proof` stays `false`, published `writes` and `adopted` stay `[]`. Return only new jobs and invalidations this turn, otherwise empty lists. Without new obsolete work, `cancel_build` is `false`.
