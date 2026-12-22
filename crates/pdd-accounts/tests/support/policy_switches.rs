@@ -575,6 +575,44 @@ fn the_other_settings_count_as_saved_only_when_the_reply_shows_them() {
 }
 
 #[test]
+fn one_other_setting_that_the_reply_does_not_show_is_enough_for_doubt() {
+    for missing in [
+        "/account/reset_credits_mode",
+        "/account/paid_credits_policy/max_daily_spend_delta",
+        "/account/paid_credits_policy/enabled",
+    ] {
+        let work = seat("acc_work", "maya-work", "codex");
+        let cloud = Cloud::start(move |method, path, body| {
+            if is_list(method, path) {
+                return (200, json!({ "accounts": [work] }));
+            }
+            let (status, mut reply) = saved(std::slice::from_ref(&work), path, body);
+            *reply.pointer_mut(missing).unwrap() = work
+                .pointer(missing.trim_start_matches("/account"))
+                .unwrap()
+                .clone();
+            reply["account"]["paid_credits_policy"]["free_until"] = Value::Null;
+            (status, reply)
+        });
+        let result = cloud.policy(
+            &["maya-work"],
+            &[
+                ("--free-credits-until", "18d"),
+                ("--daily-cap", "5"),
+                ("--extra-credits", "on"),
+                ("--reset-credits", "expiring"),
+            ],
+        );
+        assert_eq!(result.exit_code(), 1, "{missing}");
+        assert_eq!(
+            result.message(),
+            format!("{NOT_CONFIRMED} PDD Cloud did not confirm the other settings either."),
+            "{missing}"
+        );
+    }
+}
+
+#[test]
 fn a_time_counts_as_saved_only_when_the_reply_has_the_same_one() {
     for (when, reply) in [
         ("2099-01-01T00:00:00Z", json!("2098-01-01T00:00:00Z")),
