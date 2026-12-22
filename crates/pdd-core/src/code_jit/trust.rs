@@ -28,6 +28,7 @@ pub struct Binding {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Origin {
+    /// Grants approval implicitly. Use only for a build run by PDD on this host.
     LocalPddBuild,
     LocalStoryRun,
 }
@@ -353,10 +354,7 @@ pub fn try_environment(
     ambient: &BTreeMap<String, String>,
     scratch: &Path,
 ) -> BTreeMap<String, String> {
-    let mut env: BTreeMap<_, _> = allowed
-        .iter()
-        .filter_map(|k| ambient.get(k).map(|v| (k.clone(), v.clone())))
-        .collect();
+    let mut env = BTreeMap::new();
     #[cfg(unix)]
     env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
     #[cfg(windows)]
@@ -370,6 +368,11 @@ pub fn try_environment(
                 .into_owned(),
         );
     }
+    env.extend(
+        allowed
+            .iter()
+            .filter_map(|k| ambient.get(k).map(|v| (k.clone(), v.clone()))),
+    );
     env.insert(
         "PDD_SCRATCH_DB".into(),
         scratch.join("test.sqlite").to_string_lossy().into_owned(),
