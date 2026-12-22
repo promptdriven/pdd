@@ -1,0 +1,264 @@
+{
+  "entry_path": "prompts/cli/slice-plan.prompt.md",
+  "steps": [
+    {
+      "id": "valid-multi-wave",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-catalog | web, api | 1 | S01, S02 | plan PR | prompts/web/catalog*, prompts/api/catalog*, user_stories/catalog*, tests/catalog* |\n| R2-checkout | web, api | 1 | S03, S04 | Stage 0 | prompts/web/checkout*, prompts/api/checkout*, user_stories/checkout*, tests/checkout* |\n| R3-journeys | all | 2 | J1 | R1-catalog, R2-checkout | user_stories/journeys/, tests/J*.json |\n"
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/schema_version", "=", "pdd.slices.v1"],
+          ["result", "/present", "=", true],
+          ["result", "/has_owns", "=", true],
+          ["result", "/valid", "=", true],
+          ["result", "/findings", "count", 0],
+          ["result", "/waves", "count", 2],
+          ["result", "/waves/0/wave", "=", 1],
+          ["result", "/waves/0/runs", "count", 2],
+          ["result", "/waves/0/runs/0/run", "=", "R1-catalog"],
+          ["result", "/waves/0/runs/0/needs", "count", 0],
+          ["result", "/waves/0/runs/0/verify_commands", "=", ["pdd lint --diff", "pdd test --affected --no-open"]],
+          ["result", "/waves/0/runs/1/run", "=", "R2-checkout"],
+          ["result", "/waves/1/wave", "=", 2],
+          ["result", "/waves/1/runs/0/run", "=", "R3-journeys"],
+          ["result", "/waves/1/runs/0/is_journey", "=", true],
+          ["result", "/waves/1/runs/0/verify_commands", "=", ["pdd lint --diff", "pdd test --journeys --no-open"]],
+          ["result", "/rollup_commands", "=", ["pdd draw", "pdd lint", "pdd test --no-open", "pdd test --journeys --no-open"]]
+        ]
+      }
+    },
+    {
+      "id": "legacy-no-owns",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| server-1 | server | 1 | S01 | plan PR |\n| phone-1 | phone | 1 | S02 | plan PR |\n| journeys | all | 2 | J1 | server-1, phone-1 |\n"
+      },
+      "checks": {
+        "backward-compatible-without-owns": [
+          ["result", "/present", "=", true],
+          ["result", "/has_owns", "=", false],
+          ["result", "/valid", "=", true],
+          ["result", "/findings", "count", 0],
+          ["result", "/waves", "count", 2],
+          ["result", "/waves/0/runs", "count", 2],
+          ["result", "/waves/0/runs/0/owns", "count", 0],
+          ["result", "/waves/1/runs/0/run", "=", "journeys"]
+        ]
+      }
+    },
+    {
+      "id": "concurrent-overlap",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-web | web | 1 | S01 | plan PR | prompts/web/ |\n| R2-cart | web | 1 | S02 | plan PR | prompts/web/cart.prompt.md |\n"
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/rollup_commands", "count", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-owns-overlap"],
+          ["result", "/findings/0/severity", "=", "error"],
+          ["result", "/findings/0/line", "=", 8]
+        ]
+      }
+    },
+    {
+      "id": "ordered-ancestor-overlap-allowed",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-base | web | 1 | S01 | plan PR | prompts/web/cart.prompt.md |\n| R2-ext | web | 2 | S02 | R1-base | prompts/web/cart.prompt.md |\n"
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/valid", "=", true],
+          ["result", "/findings", "count", 0],
+          ["result", "/waves", "count", 2],
+          ["result", "/rollup_commands", "=", ["pdd draw", "pdd lint", "pdd test --no-open"]]
+        ]
+      }
+    },
+    {
+      "id": "glob-disjoint",
+      "op": "patterns_overlap",
+      "input": {
+        "a": "prompts/web/catalog*",
+        "b": "prompts/web/checkout*"
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/overlap", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "glob-collides",
+      "op": "patterns_overlap",
+      "input": {
+        "a": "prompts/**/order*",
+        "b": "prompts/api/orders.prompt.md"
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/overlap", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "frozen-stage0-claim",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-bad-contract | api | 1 | S01 | plan PR | contracts/orders.md |\n| R2-bad-cards | web | 1 | S02 | plan PR | .pdd/cards/ |\n| R3-bare-dir | web | 1 | S03 | plan PR | contracts |\n"
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 3],
+          ["result", "/findings/0/code", "=", "slice-claims-frozen-stage0"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/1/code", "=", "slice-claims-frozen-stage0"],
+          ["result", "/findings/1/line", "=", 8],
+          ["result", "/findings/2/code", "=", "slice-claims-frozen-stage0"],
+          ["result", "/findings/2/line", "=", 9]
+        ]
+      }
+    },
+    {
+      "id": "empty-and-invalid-owns",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-empty | api | 1 | S01 | plan PR | - |\n| R2-escape | web | 1 | S02 | plan PR | ../outside/web.prompt.md |\n"
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-empty-owns"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/1/code", "=", "slice-invalid-owns-path"],
+          ["result", "/findings/1/line", "=", 8]
+        ]
+      }
+    },
+    {
+      "id": "dag-cycle",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-a | api | 1 | S01 | R2-b | prompts/api/a.prompt.md |\n| R2-b | web | 1 | S02 | R1-a | prompts/web/b.prompt.md |\n| R3-self | worker | 1 | S03 | R3-self | prompts/worker/c.prompt.md |\n"
+      },
+      "checks": {
+        "reject-dag-cycles-and-unknown-needs": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-dependency-cycle"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/1/code", "=", "slice-dependency-cycle"],
+          ["result", "/findings/1/line", "=", 9]
+        ]
+      }
+    },
+    {
+      "id": "unknown-need-and-duplicate",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| R1-a | api | 1 | S01 | plan PR |\n| R1-a | api | 1 | S02 | plan PR |\n| R2-b | web | 2 | S03 | R9-missing |\n"
+      },
+      "checks": {
+        "reject-dag-cycles-and-unknown-needs": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-duplicate-run"],
+          ["result", "/findings/0/line", "=", 8],
+          ["result", "/findings/1/code", "=", "slice-unknown-need"],
+          ["result", "/findings/1/line", "=", 9]
+        ]
+      }
+    },
+    {
+      "id": "named-placeholder-run-and-backticks",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| `foundation` | api | 1 | S01 | plan PR | prompts/api/base* |\n| R2-app | web | 2 | S02 | foundation | prompts/web/app* |\n"
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/valid", "=", true],
+          ["result", "/waves", "count", 2],
+          ["result", "/waves/0/runs/0/run", "=", "foundation"],
+          ["result", "/waves/1/runs/0/run", "=", "R2-app"],
+          ["result", "/waves/1/runs/0/needs", "=", ["foundation"]]
+        ]
+      }
+    },
+    {
+      "id": "frozen-glob-and-scoped-double-star",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-md-glob | web | 1 | S01 | plan PR | *.md |\n| R2-prompts | api | 1 | S02 | plan PR | prompts/** |\n"
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-claims-frozen-stage0"],
+          ["result", "/findings/0/line", "=", 7]
+        ]
+      }
+    },
+    {
+      "id": "fenced-and-zero-row-runs",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n```markdown\n## Runs\n| Run | Needs |\n|---|---|\n| R1 | R1 |\n```\n\n## Runs\n\n| Run | Owns |\n|---|---|\n"
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["result", "/present", "=", false],
+          ["result", "/has_owns", "=", false],
+          ["result", "/valid", "=", true],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "star-vs-star-overlap",
+      "op": "patterns_overlap",
+      "input": {
+        "a": "a*b",
+        "b": "*c*"
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/overlap", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "short-row-and-unsupported-glob",
+      "op": "plan_slices",
+      "input": {
+        "plan_text": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-short | web | 1 | S01 | plan PR |\n| R2-glob | api | 1 | S02 | plan PR | prompts/api/order?.prompt.md |\n"
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/valid", "=", false],
+          ["result", "/waves", "count", 0],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-empty-owns"],
+          ["result", "/findings/0/line", "=", 7],
+          ["result", "/findings/1/code", "=", "slice-invalid-owns-path"],
+          ["result", "/findings/1/line", "=", 8]
+        ]
+      }
+    }
+  ]
+}

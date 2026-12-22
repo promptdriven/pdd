@@ -46,12 +46,19 @@ erDiagram
     ArchGraphSnapshot {
         string schema_version "pdd.arch-graph.v1"
     }
+    SlicePlan {
+        string schema_version "pdd.slices.v1"
+        bool present "Runs table found"
+        bool has_owns "Owns column declared"
+        bool valid "zero DAG or ownership errors"
+    }
 
     PromptSpine ||..o{ ScenarioSpec : "tested by steps"
     PromptSpine ||..o| PromptCardSvg : "renders SVG card"
     PromptSpine ||..o{ ArchGraphSnapshot : "populates nodes"
     PromptSpine ||..o{ LintFinding : "checked by lint"
     ScenarioSpec ||..o{ LintFinding : "checked by scenario lint"
+    SlicePlan ||..o{ LintFinding : "reports DAG and ownership defects"
     VerifyPath ||..o{ ProveReceipt : "executed in receipt"
     LintFinding ||..o{ ProveReceipt : "summarized in lint"
     ScreenCompareResult ||..o{ LintFinding : "compares rendered page"
@@ -136,8 +143,8 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`, `slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `slice plan`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
 | rerun | text | no | Suggested command (`pdd lint`, `pdd lint --diff`, `pdd prove`). |
@@ -181,3 +188,18 @@ Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph
 | edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `world_writer`). |
 | boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). A row with multiple distinct destinations includes `contracts` in cell order. `contract` is the first destination. |
 | world_writers | array | yes | Single-writer `{ key, writer, source, line }` rows from `contracts/world.md`. |
+
+### SlicePlan
+Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.slices.v1`. |
+| plan_path | text | yes | Canonical repo-relative plan path (default `product/plan.md`). |
+| present | bool | yes | True when an unfenced `## Runs` table declares a `Run` header and at least one run row; when false, `has_owns` is `false`, `valid` is `true`, and `waves`, `rollup_commands`, and `findings` are `[]`. |
+| has_owns | bool | yes | True only when `present` is true and `## Runs` declares an `Owns` column; false keeps legacy plans 100% backward compatible with zero ownership findings. |
+| valid | bool | yes | True when `findings` contains zero errors; false forces `waves: []` and `rollup_commands: []` fail-closed. |
+| frozen_stage0_paths | array | yes | Stage 0 protected paths that Stage 1+ runs may never claim (`["product/", "contracts/", "pdd.json", "AGENTS.md", "CLAUDE.md", ".gitattributes", ".pdd/"]`). |
+| waves | array | yes | Ordered 1-based `{ wave: int, runs: { run, part, slice, stories, needs, owns, shared_surfaces, is_journey, line, verify_commands }[] }` topological waves; empty when `present` or `valid` is false. |
+| rollup_commands | array | yes | Deterministic post-wave rollup commands (`["pdd draw", "pdd lint", "pdd test --no-open"]`, plus `"pdd test --journeys --no-open"` when any run has `is_journey: true`); empty when `present` or `valid` is false. |
+| findings | array | yes | Sorted [LintFinding](#lintfinding) errors (`slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |

@@ -28,7 +28,7 @@ Read the core guides below. Author `prompts/*.prompt.md`, card SVGs, applicable 
 
 ## 2. Coordinate related artifacts
 
-Lock shared contracts first (`contracts/`, `product/{map,plan,design}.md`) for routes, operations, ports, errors, `Tag#id`, `state.*`, rules, and criteria. For a whole PRD: map 100% across every real runtime tier (never collapse servers/daemons into stubs), freeze Stage 0 in turn 1, then run parallel slice workers (3–4 at once) with exclusive paths and guides. Before reporting done, prove every standalone part from its real entry (hard rules, limits, security/masking, negative cases, cross-part Journeys) and report gaps as `Not proved:`. [Product](references/product.md) · [Stories](references/stories.md)
+Lock shared contracts first (`contracts/`, `product/{map,plan,design}.md`) for routes, operations, ports, errors, `Tag#id`, `state.*`, rules, and criteria. For a whole PRD: map 100% across every real runtime tier (never collapse servers/daemons into stubs), freeze Stage 0 in turn 1 (`pdd lint` + `pdd status --slices --json`), then run parallel slice waves (3–4 at once) with exclusive `Owns` paths and rollup verification. Before reporting done, prove every standalone part from its real entry (hard rules, limits, security/masking, negative cases, cross-part Journeys) and report gaps as `Not proved:`. [Product](references/product.md) · [Stories](references/stories.md)
 
 Wait after launching workers without polling or early lint. On timeout/failure, confirm stopped, inspect edits, preserve unrelated work, and reconcile conflicts. Draft directly for single-file edits.
 
