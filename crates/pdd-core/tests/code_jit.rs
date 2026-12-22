@@ -2,7 +2,11 @@
 
 use pdd_core::code_jit::{reverse_sync::*, *};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 use tempfile::tempdir;
 
 fn binding() -> BTreeMap<String, Binding> {
@@ -17,7 +21,10 @@ fn binding() -> BTreeMap<String, Binding> {
     )])
 }
 fn write_snapshot(root: &Path, source: &Value) -> Unit {
-    let mut unit = Unit::default();
+    let mut owner = None;
+    let mut contracts = BTreeSet::new();
+    let mut owned = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
     for (field, path) in [
         ("prompt", "owner.prompt.md"),
         ("contract", "contract.md"),
@@ -27,12 +34,12 @@ fn write_snapshot(root: &Path, source: &Value) -> Unit {
         if let Some(text) = source[field].as_str() {
             fs::write(root.join(path), text).unwrap();
             match field {
-                "prompt" => unit.owner = Some(path.into()),
+                "prompt" => owner = Some(path.into()),
                 "contract" => {
-                    unit.contracts.insert(path.into());
+                    contracts.insert(path.into());
                 }
                 "code" => {
-                    unit.owned.insert(path.into());
+                    owned.insert(path.into());
                 }
                 _ => {}
             }
@@ -40,9 +47,9 @@ fn write_snapshot(root: &Path, source: &Value) -> Unit {
     }
     for (path, v) in source["inputs"].as_object().into_iter().flatten() {
         fs::write(root.join(path), v.as_str().unwrap()).unwrap();
-        unit.inputs.insert(path.clone());
+        inputs.insert(path.clone());
     }
-    unit
+    Unit::new(owner, contracts, owned, inputs)
 }
 
 fn assert_checks(step: &Value, result: &Value) -> usize {
@@ -161,10 +168,25 @@ fn coalesce_reserve_once_then_block_regression() {
 }
 
 #[test]
+fn persisted_unit_preserves_set_order_and_missing_owner() {
+    let unit: Unit = serde_json::from_value(json!({
+        "owner": null, "owned": ["z", "a", "a"], "contracts": ["b", "a"],
+        "inputs": ["y", "x", "y"], "toolchain": "", "verifier": ""
+    }))
+    .unwrap();
+    assert!(!unit.has_owner());
+    assert_eq!(unit.owner(), "");
+    assert_eq!(unit.owned(), ["a", "z"]);
+    assert_eq!(unit.contracts(), ["a", "b"]);
+    assert_eq!(unit.inputs(), ["x", "y"]);
+    assert_eq!(serde_json::to_value(unit).unwrap()["owner"], Value::Null);
+}
+
+#[test]
 fn proof_covers_each_input_and_reports_deletion() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let mut unit = write_snapshot(
+    let unit = write_snapshot(
         root,
         &json!({"prompt":"a\nb","contract":"c","code":"d",
         "inputs":{"helper.rs":"x\ny","Cargo.lock":"lock","pdd.json":"{}","story.md":"AC","case.json":"[]"}}),
@@ -174,7 +196,7 @@ fn proof_covers_each_input_and_reports_deletion() {
         fs::write(root.join(path), text).unwrap()
     }
     assert!(old.current(root));
-    for file in &unit.inputs {
+    for file in unit.inputs() {
         let path = root.join(file);
         let saved = fs::read(&path).unwrap();
         fs::write(&path, "new").unwrap();
@@ -188,11 +210,10 @@ fn proof_covers_each_input_and_reports_deletion() {
         assert_eq!(unit.capture(root).unwrap_err().reason, "missing-input");
         fs::write(path, saved).unwrap()
     }
-    unit.toolchain = "new".into();
-    assert_ne!(old.proof_hash, unit.capture(root).unwrap().proof_hash);
-    unit.toolchain.clear();
-    unit.verifier = "other".into();
-    assert_ne!(old.proof_hash, unit.capture(root).unwrap().proof_hash);
+    let updated = unit.clone().with_versions("new".into(), String::new());
+    assert_ne!(old.proof_hash, updated.capture(root).unwrap().proof_hash);
+    let updated = unit.with_versions(String::new(), "other".into());
+    assert_ne!(old.proof_hash, updated.capture(root).unwrap().proof_hash);
 }
 
 #[test]
@@ -320,15 +341,24 @@ fn discovery_includes_owner_case_and_contract_but_excludes_callee_body() {
         ["src/helper.rs".into()],
         "rust".into(),
     );
-    assert!(unit.owned.contains("src/cart.rs"), "{unit:?}");
-    assert!(unit.contracts.contains("contracts/price.md"), "{unit:?}");
+    assert_eq!(unit.owner(), "prompts/cart.prompt.md");
+    assert!(
+        unit.owned().iter().any(|path| path == "src/cart.rs"),
+        "{unit:?}"
+    );
+    assert!(
+        unit.contracts()
+            .iter()
+            .any(|path| path == "contracts/price.md"),
+        "{unit:?}"
+    );
     for name in [
         "src/helper.rs",
         "pdd.json",
         "user_stories/cart.md",
         "test/runtime/cart.json",
     ] {
-        assert!(unit.inputs.contains(name), "{unit:?}")
+        assert!(unit.inputs().iter().any(|path| path == name), "{unit:?}")
     }
     let old = unit.capture(root).unwrap();
     fs::write(root.join("prompts/tax.prompt.md"), "body edit").unwrap();
