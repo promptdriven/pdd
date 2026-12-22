@@ -231,6 +231,12 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
         if opts.stdin_is_tty {
             cmd.env("PDD_JIT_INTERACTIVE", "1");
         }
-        let _ = cmd.spawn();
+        // Consumers never generate. Finish their local bookkeeping before
+        // returning so a short-lived checkout or HOME can be removed safely.
+        if consumer(opts.env, opts.stdin_is_tty) {
+            let _ = cmd.status();
+        } else {
+            let _ = cmd.spawn();
+        }
     }
 }
