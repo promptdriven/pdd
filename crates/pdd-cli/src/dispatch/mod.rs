@@ -6,6 +6,8 @@
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod check_options;
+mod code_jit;
 mod ecosystem;
 mod jit;
 pub mod readonly_agent;
@@ -14,14 +16,15 @@ mod telemetry;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
-pub use crate::dispatch::authoring::{
-    build_lint_remote_check_options, build_test_check_options, build_try_options,
-};
+pub use crate::dispatch::authoring::build_try_options;
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
     dispatch_try, dispatch_vector_export, validate_scenario_only,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
+pub use crate::dispatch::check_options::{
+    build_lint_remote_check_options, build_test_check_options,
+};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
     dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,
@@ -785,17 +788,13 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             } else if plan.options.get("--jit").is_some_and(OptionValue::is_flag) {
                 dispatch_jit(&plan, opts)
             } else {
-                refuse_offline_without_jit(&plan).unwrap_or_else(|| {
-                    let mut plain = plan.clone();
-                    plain.options.remove("--no-jit");
-                    dispatch_test(&plain, opts)
-                })
+                refuse_offline_without_jit(&plan).unwrap_or_else(|| dispatch_test(&plan, opts))
             }
         }
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),
         "runtime-jobs" => dispatch_jobs(opts),
-        "mcp" => dispatch_mcp(opts),
+        "mcp" => code_jit::dispatch(&plan, opts, None).unwrap_or_else(|| dispatch_mcp(opts)),
         "setup" => dispatch_setup(&plan, opts),
         "uninstall" => dispatch_uninstall(&plan, opts),
         "request-access" => request_access::run(&plan.options, opts),

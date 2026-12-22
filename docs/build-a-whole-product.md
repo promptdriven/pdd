@@ -87,7 +87,7 @@ Under `## Dependencies` inside each prompt's `<details>` spine, link only the ex
 ## Plan, build, and verify slices
 
 1. **Approve the map and plan PR:** Review `product/map.md`, answer every blank row in `## Questions`, and approve `product/plan.md`, `product/architecture.md`, and `contracts/`. Run offline `pdd lint` and optional advisory `pdd lint --ai product/architecture.md`.
-2. **Deliver each part slice:** Work one planned run at a time (each planned-run GitHub issue carries `<!-- pdd-product: run=RUN -->` on its own line). Author the part's prompts, `.ui.svg` mockups (for user-facing parts), Stories, and tests; render cards with `pdd draw`; prove in Prompt Space with `pdd lint`, `pdd test`, and `pdd run`; then implement Code Space after approval (`Through: code` by default, or `Through: prompt-pr` to stage prompt-only PRs first).
+2. **Deliver each part slice:** Work one planned run at a time (each planned-run GitHub issue carries `<!-- pdd-product: run=RUN -->` on its own line). Author the part's prompts, `.ui.svg` mockups (for user-facing parts), Stories, and tests; render cards with `pdd draw`; prove in Prompt Space with `pdd lint`, `pdd test`, and `pdd .`; then implement Code Space after approval (`Through: code` by default, or `Through: prompt-pr` to stage prompt-only PRs first).
 3. **Verify cross-part journeys in Prompt Space and Code Space:**
    - Author cross-part journey Stories under `user_stories/journeys/J1-<slug>.md` with paired `tests/J1.json` chaining participating parts via per-step `"entry_path"` and shared `$seed` state.
    - Verify journeys on the Prompt Interpreter:

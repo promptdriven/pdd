@@ -122,6 +122,7 @@ pub struct RecordedRunEntry {
 }
 
 pub struct CodeTestExecution {
+    executed: bool,
     legacy_criteria: bool,
     pub exit: i32,
     pub report: Option<ExactValue>,
@@ -527,7 +528,7 @@ fn validate_resolved_input(plan: &StepPlan, resolved: &ExactValue) -> Option<Str
     }
 }
 
-fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
+pub(crate) fn grade_step_checks(step: &ExactValue, obs: &StepObservation<'_>) -> ExactValue {
     let step_id = step
         .get("step_id")
         .and_then(ExactValue::as_str)
@@ -936,6 +937,7 @@ fn execute_code_test(
     record_verification: bool,
 ) -> CodeTestExecution {
     let fail = |msg: String| CodeTestExecution {
+        executed: false,
         legacy_criteria: false,
         exit: 2,
         report: None,
@@ -980,6 +982,7 @@ fn execute_code_test(
         let groups: BTreeMap<String, Vec<(Option<String>, ExactValue)>> = BTreeMap::new();
         let (report, _) = build_story_entries_report(commit, dirty, opts, &groups);
         return CodeTestExecution {
+            executed: false,
             legacy_criteria: false,
             exit: 0,
             report: Some(report),
@@ -1115,6 +1118,7 @@ fn execute_code_test(
     }
 
     let mut runs = Vec::new();
+    let mut executed = false;
     let mut selected_owned = Vec::new();
 
     for test in selection.selected() {
@@ -1353,6 +1357,7 @@ fn execute_code_test(
                 },
             };
 
+            executed |= !matches!(outcome, TransportOutcome::NotRun { .. });
             match outcome {
                 TransportOutcome::NotRun { reason } => {
                     prior_results.insert(step_id.to_string(), PriorStepOutcome::NotRun);
@@ -1444,6 +1449,7 @@ fn execute_code_test(
     };
     let legacy_criteria = story_plan.migration_warning();
     CodeTestExecution {
+        executed,
         legacy_criteria,
         exit,
         report: Some(report),
@@ -1542,6 +1548,9 @@ pub fn run_compiled_test_with_options(
     if let Some(err) = exec.error {
         write_stderr_safe(&format!("{err}\n"));
         return exec.exit;
+    }
+    if exec.executed {
+        write_stderr_safe("local code\n");
     }
     if exec.legacy_criteria {
         write_stderr_safe(&format!("Warning: {MIGRATION_WARNING}\n"));

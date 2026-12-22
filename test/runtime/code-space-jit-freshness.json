@@ -1,0 +1,90 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "portable-cart",
+      "op": "classify_code_unit_freshness",
+      "input": {
+        "baseline": {"prompt": "cart\n", "contract": "price", "code": "cart\n", "callee_body": "old", "inputs": {"helper": "sum\n"}},
+        "current": {"prompt": "cart\r\n", "contract": "price", "code": "cart\r\n", "callee_body": "new", "inputs": {"helper": "sum\r\n"}},
+        "receipt": true
+      },
+      "checks": {
+        "choose-route": [["result", "/state", "=", "ready"], ["result", "/route", "=", "local"]],
+        "protect-proof": [["result", "/reverse", "=", false], ["result", "/rebuild", "=", false]]
+      }
+    },
+    {
+      "id": "first-prompt",
+      "op": "classify_code_unit_freshness",
+      "input": {"current": {"prompt": "cart"}, "new_prompt": true},
+      "checks": {"choose-route": [["result", "/state", "=", "prompt-only"], ["result", "/route", "=", "interpreter"]]}
+    },
+    {
+      "id": "always-interpret",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "summarize", "code": "old"}, "current": {"prompt": "summarize", "code": "old"}, "receipt": true, "interpret_only": true},
+      "checks": {"choose-route": [["result", "/state", "=", "prompt-only"], ["result", "/route", "=", "interpreter"], ["result", "/rebuild", "=", false]]}
+    },
+    {
+      "id": "new-contract",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "contract": "subtotal", "code": "sum"}, "current": {"prompt": "cart", "contract": "total", "code": "sum"}, "receipt": true},
+      "checks": {"choose-route": [["result", "/state", "=", "stale"], ["result", "/route", "=", "interpreter"], ["result", "/rebuild", "=", true], ["result", "/reverse", "=", false]]}
+    },
+    {
+      "id": "edited-code",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart", "code": "discount"}, "receipt": true},
+      "checks": {"choose-route": [["result", "/state", "=", "unverified"], ["result", "/route", "=", "blocked"], ["result", "/reverse", "=", true], ["result", "/rebuild", "=", false]]}
+    },
+    {
+      "id": "two-edits",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart tax", "code": "discount"}, "receipt": true},
+      "checks": {"choose-route": [["result", "/state", "=", "conflict"], ["result", "/route", "=", "interpreter"], ["result", "/reverse", "=", false], ["result", "/rebuild", "=", false]]}
+    },
+    {
+      "id": "private-ahead",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart", "code": "discount"}, "private_newer": true},
+      "checks": {"choose-route": [["result", "/state", "=", "conflict"], ["result", "/route", "=", "interpreter"], ["result", "/reverse", "=", false]]}
+    },
+    {
+      "id": "bound-tool",
+      "op": "classify_code_unit_freshness",
+      "input": {"current": {"code": "legacy"}, "declared_unowned": true},
+      "checks": {"choose-route": [["result", "/state", "=", "declared-unowned"], ["result", "/route", "=", "local"], ["result", "/adopt", "=", false]]}
+    },
+    {
+      "id": "ambiguous-paths",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart", "code": "sum", "inputs": {"Tax.rs": "a", "tax.rs": "b"}}, "receipt": true},
+      "checks": {"protect-proof": [["result", "/state", "=", "missing-or-unknown"], ["result", "/reason", "=", "case-collision"], ["result", "/route", "!=", "local"]]}
+    },
+    {
+      "id": "lost-source",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart"}, "receipt": true},
+      "checks": {"protect-proof": [["result", "/state", "=", "missing-or-unknown"], ["result", "/reason", "=", "missing-code"], ["result", "/route", "!=", "local"], ["result", "/rebuild", "=", false]]}
+    },
+    {
+      "id": "unknown-history",
+      "op": "classify_code_unit_freshness",
+      "input": {"current": {"prompt": "cart", "code": "sum"}},
+      "checks": {"protect-proof": [["result", "/state", "=", "missing-or-unknown"], ["result", "/reason", "=", "unknown-baseline"], ["result", "/route", "!=", "local"]]}
+    },
+    {
+      "id": "helper-drift",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum", "inputs": {"helper": "a"}}, "current": {"prompt": "cart", "code": "sum", "inputs": {"helper": "b"}}, "receipt": true},
+      "checks": {"protect-proof": [["result", "/state", "=", "unverified"], ["result", "/reason", "=", "proof-changed"], ["result", "/route", "!=", "local"], ["result", "/reverse", "=", false]]}
+    },
+    {
+      "id": "missing-receipt",
+      "op": "classify_code_unit_freshness",
+      "input": {"baseline": {"prompt": "cart", "code": "sum"}, "current": {"prompt": "cart", "code": "sum"}, "receipt": false},
+      "checks": {"trust-workspace": [["result", "/state", "!=", "ready"], ["result", "/route", "!=", "local"], ["result", "/reverse", "=", false]]}
+    }
+  ]
+}

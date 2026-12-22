@@ -78,7 +78,7 @@ fn record_path(prompt: &str) -> Option<String> {
     Some(format!(".pdd/records/{stem}.json"))
 }
 
-fn read(root: &Path, path: &str) -> Option<Vec<u8>> {
+pub(crate) fn read(root: &Path, path: &str) -> Option<Vec<u8>> {
     if !repo_path(path) {
         return None;
     }
@@ -176,7 +176,7 @@ pub struct VerificationRun {
     exclude_fixture_projects: bool,
 }
 
-fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
+pub fn scenario_prompts(test: &MatchedTest) -> BTreeSet<String> {
     let mut prompts = BTreeSet::new();
     if let Some(doc) = test.doc() {
         for step in doc["steps"].as_array().into_iter().flatten() {
@@ -209,6 +209,54 @@ fn related_stories<'a>(
         }
     }
     related
+}
+
+fn code_candidates(visible: &[String]) -> Vec<String> {
+    visible
+        .iter()
+        .filter(|p| {
+            !p.starts_with(".pdd/")
+                && !p.ends_with(".prompt.md")
+                && !is_test_owned_path(p)
+                && !crate::discovery::is_story_path(p)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Per-file membership for local execution. Never read a team verdict as a grant.
+pub(crate) fn jit_files(
+    found: &DiscoveredProject,
+    owner: &str,
+) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>) {
+    let paths = BTreeSet::from([owner.to_owned()]);
+    let related = related_stories(found, &paths);
+    let mut stories: BTreeSet<_> = related
+        .get(owner)
+        .into_iter()
+        .flatten()
+        .map(|s| s.to_string())
+        .collect();
+    for test in found.tests() {
+        if test.story_paths().iter().any(|s| stories.contains(s))
+            || scenario_prompts(test).contains(owner)
+        {
+            stories.insert(test.path().to_owned());
+        }
+    }
+    let contracts = read(found.root(), owner)
+        .map(|bytes| {
+            contract_refs_from_text(&String::from_utf8_lossy(&bytes), owner, found.visible_set())
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default();
+    let visible = found.discovery_visible();
+    let candidates = code_candidates(visible);
+    let owned = explicit_code_owners(found.root(), visible, &candidates)
+        .filter_map(|(file, owners)| owners.iter().any(|o| o == owner).then_some(file))
+        .collect();
+    (contracts, owned, stories)
 }
 
 fn collect_hashes(
@@ -267,16 +315,7 @@ fn collect_hashes(
 
     if !code_paths.is_empty() {
         let visible = found.discovery_visible();
-        let candidates: Vec<_> = visible
-            .iter()
-            .filter(|path| {
-                !path.starts_with(".pdd/")
-                    && !path.ends_with(".prompt.md")
-                    && !is_test_owned_path(path)
-                    && !crate::discovery::is_story_path(path)
-            })
-            .cloned()
-            .collect();
+        let candidates = code_candidates(visible);
         for (code, owners) in explicit_code_owners(found.root(), visible, &candidates) {
             let mut owners = owners
                 .iter()
@@ -559,7 +598,7 @@ fn lock_metadata(root: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn changed_paths(before: &Hashes, after: &Hashes) -> Vec<String> {
+pub(crate) fn changed_paths(before: &Hashes, after: &Hashes) -> Vec<String> {
     before
         .keys()
         .chain(after.keys())

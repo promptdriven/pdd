@@ -102,6 +102,11 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             return 2;
         }
     };
+    if plan.local == "runtime-check" {
+        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+            return code;
+        }
+    }
     let run_opts = JitRunOptions {
         cwd: opts.cwd,
         env: opts.env,

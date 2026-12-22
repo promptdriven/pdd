@@ -1,0 +1,50 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-router.prompt.md",
+  "steps": [
+    {
+      "id": "below-threshold", "op": "plan_build",
+      "input": {"state": "prompt-only", "qualifies": false, "agents": 1},
+      "checks": {"shared-build": [["result", "/action", "=", "wait"], ["result", "/builds", "=", 0], ["result", "/repo_changed", "=", false]]}
+    },
+    {
+      "id": "compile-now", "op": "plan_build",
+      "input": {"state": "prompt-only", "qualifies": false, "explicit": true, "agents": 1},
+      "checks": {"shared-build": [["result", "/action", "=", "compile"], ["result", "/builds", "=", 1], ["result", "/repo_changed", "=", false]]}
+    },
+    {
+      "id": "ten-agents-one-revision", "op": "plan_build",
+      "input": {"state": "prompt-only", "qualifies": true, "agents": 10, "verified": true, "existing": false},
+      "checks": {"shared-build": [["result", "/action", "=", "publish-new"], ["result", "/builds", "=", 1], ["result", "/duplicate_builds", "=", 0], ["result", "/cache_hits", "=", 10], ["result", "/repo_changed", "=", true]]}
+    },
+    {
+      "id": "existing-config", "op": "plan_build",
+      "input": {"state": "prompt-only", "qualifies": true, "agents": 1, "verified": true, "existing": true},
+      "checks": {"shared-build": [["result", "/action", "=", "save-diff"], ["result", "/repo_changed", "=", false]]}
+    },
+    {
+      "id": "prompt-diff", "op": "plan_build",
+      "input": {"state": "stale", "qualifies": true, "agents": 1, "verified": true, "existing": true},
+      "checks": {"shared-build": [["result", "/action", "=", "save-diff"], ["result", "/incremental", "=", true], ["result", "/builds", "=", 1], ["result", "/repo_changed", "=", false]]}
+    },
+    {
+      "id": "after-acceptance", "op": "plan_build",
+      "input": {"state": "ready", "qualifies": true, "agents": 10},
+      "checks": {"shared-build": [["result", "/action", "=", "reuse"], ["result", "/builds", "=", 0], ["result", "/cache_hits", "=", 10], ["result", "/ai_calls", "=", 0], ["result", "/duplicate_builds", "=", 0]]}
+    },
+    {
+      "id": "protect-manual-edit", "op": "plan_build",
+      "input": {"state": "conflict", "qualifies": true, "agents": 1, "existing": true},
+      "checks": {"edit-guard": [["result", "/action", "=", "blocked"], ["result", "/builds", "=", 0], ["result", "/repo_changed", "=", false]]}
+    },
+    {
+      "id": "broken-build", "op": "plan_build",
+      "input": {"state": "stale", "qualifies": true, "agents": 1, "existing": true, "verified": false},
+      "checks": {"shared-build": [["result", "/action", "=", "discard"], ["result", "/repo_changed", "=", false], ["result", "/cache_hits", "=", 0]]}
+    },
+    {
+      "id": "same-broken-revision", "op": "plan_build",
+      "input": {"state": "stale", "qualifies": true, "agents": 10, "existing": true, "failed_before": true},
+      "checks": {"shared-build": [["result", "/action", "=", "cached-failure"], ["result", "/builds", "=", 0], ["result", "/repo_changed", "=", false]]}
+    }
+  ]
+}
