@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
-use super::trust::Receipt;
+pub use super::trust::classify_code_unit_freshness;
 use crate::{
     discovery::DiscoveredProject,
     verification_records::{changed_paths, jit_files, read},
@@ -24,16 +24,69 @@ pub(crate) fn normalized(data: &[u8]) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
-    pub owner: Option<String>,
-    pub contracts: BTreeSet<String>,
-    pub owned: BTreeSet<String>,
+    owner: Option<String>,
+    #[serde(deserialize_with = "sorted_paths")]
+    contracts: Vec<String>,
+    #[serde(deserialize_with = "sorted_paths")]
+    owned: Vec<String>,
     /// Expanded target paths, including helpers, lockfiles, configuration and cases.
-    pub inputs: BTreeSet<String>,
-    pub toolchain: String,
-    pub verifier: String,
+    #[serde(deserialize_with = "sorted_paths")]
+    inputs: Vec<String>,
+    toolchain: String,
+    verifier: String,
+}
+
+fn sorted_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(BTreeSet::<String>::deserialize(d)?.into_iter().collect())
 }
 
 impl Unit {
+    pub fn new(
+        owner: Option<String>,
+        contracts: BTreeSet<String>,
+        owned: BTreeSet<String>,
+        inputs: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            owner,
+            contracts: contracts.into_iter().collect(),
+            owned: owned.into_iter().collect(),
+            inputs: inputs.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_versions(mut self, toolchain: String, verifier: String) -> Self {
+        self.toolchain = toolchain;
+        self.verifier = verifier;
+        self
+    }
+
+    /// Returns an empty path for an unowned target.
+    pub fn owner(&self) -> &str {
+        self.owner.as_deref().unwrap_or_default()
+    }
+
+    pub fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub fn owned(&self) -> &[String] {
+        &self.owned
+    }
+
+    pub fn contracts(&self) -> &[String] {
+        &self.contracts
+    }
+
+    pub fn inputs(&self) -> &[String] {
+        &self.inputs
+    }
+
+    fn owns(&self, path: &String) -> bool {
+        self.owned.binary_search(path).is_ok()
+    }
+
     pub fn discover(
         found: &DiscoveredProject,
         owner: &str,
@@ -45,14 +98,8 @@ impl Unit {
         if found.root().join("pdd.json").exists() {
             paths.insert("pdd.json".into());
         }
-        Self {
-            owner: Some(owner.into()),
-            contracts,
-            owned,
-            inputs: paths,
-            toolchain,
-            verifier: env!("CARGO_PKG_VERSION").into(),
-        }
+        Self::new(Some(owner.into()), contracts, owned, paths)
+            .with_versions(toolchain, env!("CARGO_PKG_VERSION").into())
     }
 
     pub fn capture(&self, root: &Path) -> Result<Snapshot, Decision> {
@@ -81,7 +128,7 @@ impl Unit {
                 Decision::missing(
                     if self.owner.as_ref() == Some(path) {
                         "missing-owner"
-                    } else if self.owned.contains(path) {
+                    } else if self.owns(path) {
                         "missing-code"
                     } else {
                         "missing-input"
@@ -92,7 +139,7 @@ impl Unit {
             })?;
             files.insert(path.clone(), normalized(&bytes));
         }
-        let select = |paths: &BTreeSet<String>| {
+        let select = |paths: &[String]| {
             paths
                 .iter()
                 .map(|p| (p.clone(), files[p].clone()))
@@ -132,7 +179,7 @@ impl Snapshot {
     pub fn code_revision(&self) -> String {
         let owned: Vec<_> = self
             .unit
-            .owned
+            .owned()
             .iter()
             .map(|p| (p, self.files.get(p)))
             .collect();
@@ -245,27 +292,24 @@ impl Changes {
     }
 }
 
-pub fn classify_code_unit_freshness(
+pub(super) fn classify(
     baseline: Option<&Snapshot>,
-    current: Result<&Snapshot, Decision>,
-    receipt: Option<&Receipt>,
+    now: &Snapshot,
+    verified: bool,
     mut policy: Policy,
 ) -> Decision {
-    let now = match current {
-        Ok(s) => s,
-        Err(d) => return d,
-    };
-    let owner = now.unit.owner.is_some();
+    let owner = now.unit.has_owner();
     policy.declared_unowned &=
-        !owner && baseline.is_none_or(|b| b.unit.owner.is_none()) && !now.unit.owned.is_empty();
+        !owner && baseline.is_none_or(|b| !b.unit.has_owner()) && !now.unit.owned().is_empty();
     policy.new_prompt &=
-        owner && now.unit.owned.is_empty() && baseline.is_none_or(|b| b.unit.owned.is_empty());
+        owner && now.unit.owned().is_empty() && baseline.is_none_or(|b| b.unit.owned().is_empty());
     if !owner && !policy.declared_unowned {
         return Decision::missing(
             "missing-owner",
             false,
             baseline
-                .and_then(|b| b.unit.owner.clone())
+                .filter(|b| b.unit.has_owner())
+                .map(|b| b.unit.owner().to_owned())
                 .into_iter()
                 .collect(),
         );
@@ -279,9 +323,9 @@ pub fn classify_code_unit_freshness(
     let paths = changed_paths(&old.files, &now.files);
     for path in &paths {
         if !now.files.contains_key(path) {
-            let why = if old.unit.owner.as_ref() == Some(path) {
+            let why = if old.unit.has_owner() && old.unit.owner() == path {
                 "missing-owner"
-            } else if old.unit.owned.contains(path) {
+            } else if old.unit.owns(path) {
                 "missing-code"
             } else {
                 "missing-input"
@@ -289,14 +333,14 @@ pub fn classify_code_unit_freshness(
             return Decision::missing(why, owner, paths);
         }
     }
-    if now.unit.owned.is_empty() && !policy.new_prompt && !policy.interpret_only {
+    if now.unit.owned().is_empty() && !policy.new_prompt && !policy.interpret_only {
         return Decision::missing("missing-code", owner, paths);
     }
     Changes {
         prompt: old.prompt_hash != now.prompt_hash,
-        code: old.unit.owned != now.unit.owned || paths.iter().any(|p| now.unit.owned.contains(p)),
+        code: old.unit.owned() != now.unit.owned() || paths.iter().any(|p| now.unit.owns(p)),
         proof: old.proof_hash != now.proof_hash,
-        verified: receipt.is_some_and(|r| r.matches(now)),
+        verified,
         concurrent: false,
     }
     .decide(policy, paths)

@@ -4,8 +4,8 @@
 //! This module deliberately has no input for repository verification records.
 use super::reverse_sync::{reconcile_edit, Edit, History, Outcome, Phase};
 use super::{
-    tracker::{digest, normalized},
-    Route, Snapshot,
+    tracker::{classify, digest, normalized},
+    Decision, Policy, Route, Snapshot,
 };
 use crate::verification_records::read;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,25 @@ impl Receipt {
         self.0.origin
     }
 }
+
+pub fn classify_code_unit_freshness(
+    baseline: Option<&Snapshot>,
+    current: Result<&Snapshot, Decision>,
+    receipt: Option<&Receipt>,
+    policy: Policy,
+) -> Decision {
+    let now = match current {
+        Ok(s) => s,
+        Err(d) => return d,
+    };
+    classify(
+        baseline,
+        now,
+        receipt.is_some_and(|r| r.matches(now)),
+        policy,
+    )
+}
+
 #[derive(Debug)]
 pub struct Trust {
     pub ask: bool,
