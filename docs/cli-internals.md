@@ -168,7 +168,7 @@ The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`tri
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
 | `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass, requiring both `origin/<base>:WORKFLOW.md` and personal profile set to `mode: auto`) | `observe` |
-| `code_space` | `on_demand` waits for human approval of proved prompt or behavior changes. `auto` advances proved, settled work where repository rules allow. | `on_demand` |
+| `code_space` | `on_demand` waits for approval. `auto` advances proved, settled work. `always` completes proved work in one PR when product and security decisions are resolved. All modes honor repository approvals. | `on_demand` |
 | `env` | Literal environment values for worker commands | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
@@ -301,7 +301,7 @@ For a built UI screen, serve the app in the state matching its `.ui.svg` drawing
 pdd test --screen http://127.0.0.1:8080/ --drawing prompts/views/ready__board.ui.svg --look
 ```
 
-Set `PDD_CHROME_PATH` when Chrome/Chromium auto-discovery needs a hint. Comparison checks every visible non-`context-only` text occurrence and element `id` at the SVG viewport (center and size tolerances of 0.15 times the viewport dimension per axis, with spatial order preserved). `--look` adds painted canvas and box color checks; `--full-page` includes visible below-the-fold content. Exit codes: `0` pass, `1` mismatch, `2` invalid input, `5` browser/navigation failure, `6` Prompt Interpreter Screen viewer not ready (`screen-not-ready`).
+Set `PDD_CHROME_PATH` when Chrome/Chromium auto-discovery needs a hint. Comparison checks every visible non-`context-only` text occurrence and element `id` at the SVG viewport (15% center/size tolerance per axis, preserved spatial order). `--look` adds painted canvas and box color checks; `--full-page` includes visible below-the-fold content. Exit codes: `0` pass, `1` mismatch, `2` invalid input, `5` browser/navigation failure, `6` Prompt Interpreter Screen viewer not ready (`screen-not-ready`).
 
 ### Prompt SVG cards
 

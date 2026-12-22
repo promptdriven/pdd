@@ -101,6 +101,7 @@ An optional `env:` block in trusted `WORKFLOW.md` provides literal environment v
 **Guardrails that stay on even in `auto` mode:**
 
 - **Protected files always hold for a person:** Changes to security, authentication, cryptography, billing, money, Stripe, database migrations, Terraform, production AWS infrastructure, workflow and policy paths, or custom `protected_paths` fail `ship-check` for both automated merge and deployment. For example, this covers `src/auth/session.js`, `db/migrations/001.sql`, and `infra/network.tf` even with an empty custom list.
+- Built-in protections also include Terraform JSON files, files with names beginning with `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `Jenkinsfile`, `.gitlab-ci.yml`, or `.gitlab-ci.yaml`, and the contents of `.circleci/` and `.buildkite/`. These rules ignore case and apply anywhere in the repository.
 - **Cross-family independent review required:** A `same-family` or self-approved review fails `pdd autopilot verify-receipt` and never auto-merges.
 - **Trusted config only:** `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `product_plan_max_tokens` on base and modified `--diff-ref:product/plan.md`, while always protecting `REVIEW.md`) — never from the working tree.
 
@@ -111,7 +112,7 @@ Autopilot works without any config file. To customize settings for a repository,
 | Setting | What it controls | Default |
 |---|---|---|
 | `mode` | `observe` (human merges) or `auto` | `observe` |
-| `code_space` | `on_demand` waits for approval. `auto` advances proved, settled work where repository rules allow. | `on_demand` |
+| `code_space` | `on_demand` waits for approval. `auto` advances proved, settled work. `always` completes proved work in one PR when product and security decisions are resolved. All modes honor repository approvals. | `on_demand` |
 | `env` | Literal environment values inherited by worker commands. The operator reserves `PDD_AUTOPILOT_PROFILE` and `PDD_AUTOPILOT_LOCAL_ONLY`. | Empty |
 | `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `max_concurrent` | `auto` (continuous rolling launches paced by host load, with a separate emergency free-space check before each worker) or an explicit integer `1–16` | `auto` |

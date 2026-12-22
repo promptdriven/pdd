@@ -404,13 +404,18 @@
           ".github/workflows/release.yml",
           "workflow.md",
           ".GitHub/Workflows/ci.yml",
-          "docs/workflows.md"
+          "docs/workflows.md",
+          "docs/AGENTS.md.orig",
+          ".CIRCLECI/config.yml",
+          "ci/Jenkinsfile",
+          "infra/settings.tf.json",
+          "infra/settings.tfvars.json"
         ]
       },
       "checks": {
         "ship-auto-requires-all-gates": [
           ["result", "/ok", "=", false],
-          ["result", "/violations", "count", 8],
+          ["result", "/violations", "count", 13],
           ["result", "/violations/0/code", "=", "protected_path_modified"],
           ["result", "/violations/1/code", "=", "protected_path_modified"],
           ["result", "/violations/2/code", "=", "protected_path_modified"],
@@ -422,7 +427,17 @@
           ["result", "/violations/6/code", "=", "protected_path_modified"],
           ["result", "/violations/6/path", "=", "workflow.md"],
           ["result", "/violations/7/code", "=", "protected_path_modified"],
-          ["result", "/violations/7/path", "=", ".GitHub/Workflows/ci.yml"]
+          ["result", "/violations/7/path", "=", ".GitHub/Workflows/ci.yml"],
+          ["result", "/violations/8/code", "=", "protected_path_modified"],
+          ["result", "/violations/8/path", "=", "docs/AGENTS.md.orig"],
+          ["result", "/violations/9/code", "=", "protected_path_modified"],
+          ["result", "/violations/9/path", "=", ".CIRCLECI/config.yml"],
+          ["result", "/violations/10/code", "=", "protected_path_modified"],
+          ["result", "/violations/10/path", "=", "ci/Jenkinsfile"],
+          ["result", "/violations/11/code", "=", "protected_path_modified"],
+          ["result", "/violations/11/path", "=", "infra/settings.tf.json"],
+          ["result", "/violations/12/code", "=", "protected_path_modified"],
+          ["result", "/violations/12/path", "=", "infra/settings.tfvars.json"]
         ]
       }
     },
@@ -444,7 +459,7 @@
           ["result", "/ok", "=", false],
           ["result", "/decision", "=", "blocked"],
           ["result", "/code", "=", "gate_failed"],
-          ["result", "/violations", "count", 8]
+          ["result", "/violations", "count", 13]
         ]
       }
     }

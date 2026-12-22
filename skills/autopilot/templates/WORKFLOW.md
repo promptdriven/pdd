@@ -1,6 +1,6 @@
 ---
 mode: observe            # observe: human merges via [SHIP] inbox card. auto: ships only when all 3 gates + CI pass.
-code_space: on_demand    # on_demand waits for approval of prompt or behavior changes. auto advances proved, settled work where repository rules allow.
+code_space: on_demand    # on_demand waits for approval. auto advances proved, settled work. always completes proved work when decisions are resolved.
 product_plan_max_tokens: 6000  # strict max estimated tokens (ceil(chars/4)) for product/plan.md
 allow_same_family_in_observe: false
 base: main
@@ -63,7 +63,7 @@ Trusted only from `origin/<base>` — never read from a PR or working tree. Chan
 
 1. Load Product Brain from `origin/<base>`: `product/plan.md` (with `## Product Decisions`, within `product_plan_max_tokens`), `.pdd/autopilot/triage.md`, and any repo-specific Prompt-Space specs under `.pdd/autopilot/`.
 2. Triage open issues read-only, flag semantic `[SMELL]` root-cause bursts without blocking healthy lanes, and launch ready units continuously in isolated worktrees.
-3. Apply `code_space` from this trusted base. `on_demand` waits for approval of prompt or behavior changes. `auto` advances settled work after Prompt Space checks and any repository-required approval. Product, UX, and breaking contract decisions always need approval of the exact Stage 1 revision. The next coordinator wakeup resumes the same PR after approval.
+3. Apply `code_space` from this trusted base. `on_demand` waits for approval of prompt or behavior changes. `auto` advances proved, settled work. `always` completes proved work in one PR when product and security decisions are resolved. All modes honor repository approvals and require approval of the exact Stage 1 revision for pending decisions. The next coordinator wakeup resumes the same PR after approval.
 4. Before every launch, reclaim eligible retired clean pushed worktrees and check the destination. Pause launches at `2 GB` available or less. A busy host reduces concurrency. Reclaim again after each confirmed push and worker exit.
 5. Run real BEFORE → AFTER proof with a deliberate-break probe. The Owner writes a builder exit record.
 6. A separate cross-family blind Reviewer audits `<head_sha>` against `REVIEW.md`. The coordinator writes the `pdd.autopilot.receipt.v1` receipt from independent proof and review records, then checks merge readiness.
