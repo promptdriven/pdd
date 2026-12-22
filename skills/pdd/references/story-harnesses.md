@@ -1,0 +1,114 @@
+# Story harnesses
+
+Read this guide when a Story needs outside effects, shared fixtures, owner-local commands, or cross-space CI selection. Start with the [Story format and check operators](stories.md).
+
+## Worlds and fixtures
+
+Seed `initial_world` with the state a scenario needs. You can instead pass a valid, prompt-documented reachable starting `input` (matching `render`'s state schema for a screen) to reach an edge without repetitive steering. Use chained `$step` inputs when reaching the state is itself part of the Story.
+
+Share fixture worlds with `"initial_world": {"$seed": "contracts/seed-world.json", "set": {...}}`. Put large test fixtures in `tests/` and keep each world and seed within `16 KiB`. Seed keys that match the port bindings, such as `events: []` and `clock: {"now": "2026-01-01T00:00:00Z"}`. Use injected clocks and ISO-8601 dates, and represent money as [integer minor units](prompting.md#4-behavioral-preservation-and-numerical-meaning).
+
+## Simulation port bindings
+
+Mock each external operation under top-level `simulation`. Unspecified or `null` pointers auto-fill. Use offline `pdd lint` to validate binding keys and pointers.
+
+| Family | Action / shorthand | Key fields |
+|---|---|---|
+| Key-value / world | `"kv.get(/kv, key=/key)"`, `"kv.put(/kv, key=/key, value=/value)"`, `"world.read(/p)"`, `"world.write(/p, value=/v)"` | 1-line shorthands (omit `/kv` only when keys sit at root `/`; full `key-value.get\|put`, `world.read\|write` also supported) |
+| Record collection | `collection.get` / `collection.get-or-null` / `collection.merge` | `world_pointer`, `key_argument_pointer`, `item_key_pointer` (+ `value_argument_pointer` on `merge`) |
+| SQL / tables | `"sql.rows(/db)"`, `"sql.exec(/db)"` *(shorthands for `sql.execute`)* | `world_pointer`, `statement_argument_pointer` (`statement=/sql`), `parameters_argument_pointer` (`params=/params`), `result_mode: "rows"\|"empty"` *(in-memory SQLite; also `"native"`, `"json-rows"`, `"json-row"`, `"json-value"`, `"boolean"`)* |
+| Clock | `"clock.now"` *(or `"clock.now(result=/now)"`)* | Deterministic ISO-8601 timestamp from `initial_world.clock` |
+| Blob / UTF-8 files | `"blob.read(/files)"` / `"blob.write(/files)"` / `"blob.stat(/files)"` | `world_pointer`, `path_argument_pointer` (+ `content_argument_pointer` on `write`) |
+| Varying service | `fixture.lookup` | `world_pointer` *(counter starting at `0`)*, `cases: [{args, call_index, result}]` |
+| Write / error fake | `"port.write(/events)"` | `world_pointer`, `result_template` *(records args, returns fixed reply)* |
+| Peer / adapter prompt | `"fake.prompt(prompts/svc.prompt.md#op)"`, `"http.prompt(target#op)"`, `"port.prompt(target#op)"` | Optional `, max_calls=10` (target under `## Dependencies`; full object form supports `request_mapping`/`response_mapping`) |
+| Deterministic hash | `compute` (`compute.hash_utf8`, `compute.hash_json`) | Built-in `compute.*` ops are auto-bound *(keep keyed crypto/HMAC native)* |
+
+For example, `"simulation": {"clock.now": "clock.now", "mail.send": "port.write(/events)", "svc.get": "fake.prompt(prompts/svc.prompt.md#get)"}` binds a clock, a write log, and a peer prompt.
+
+### Call counts
+
+- Entry port: `["calls", "<port>.<op>", "=", N]` expands to `/resources/<entry_stem>-<port>-<op>` and addresses a port on `entry_path`.
+- Peer port: `["calls", "<peer_stem>.<port>.<op>", "=", N]` or `["calls", "/resources/<peer_stem>-<port>-<op>", "=", N]` addresses a port declared on a downstream prompt.
+- Peer prompt node: `["calls", "internal:<peer>", "=", N]` counts calls to the prompt itself.
+
+### Per-step faults
+
+Use the five keys on a step in `"simulation_overrides": [{"operation": "<port>.<op>", "criterion_id": "<criterion>", "failure_quote": "<Story phrase>", "reason": "<why>", "binding": ...}]`. The step must check that criterion. Quote its unnegated failure condition verbatim from the Story acceptance criterion. Use a `fixture.lookup` or `port.write` object or the `"port.write(/path)"` shorthand (fixed `{"ok": true}` reply). Omit `bypass_reason`.
+
+### API example
+
+Test the handler, service, library, or pipeline directly. Put socket transport in a [native adapter](ports-and-native.md#native-only-adapters).
+
+```json
+{
+  "entry_path": "prompts/orders.prompt.md",
+  "initial_world": {"kv": {"stock": {"sku-1": 1}}, "events": []},
+  "simulation": {
+    "stock.get": "kv.get(/kv/stock, key=/key)",
+    "stock.put": "kv.put(/kv/stock, key=/key, value=/value)",
+    "audit.emit": {"action": "port.write", "world_pointer": "/events", "result_template": {"ok": true}}
+  },
+  "steps": [
+    {
+      "id": "reserve-ok",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
+      "checks": {
+        "reserve-stock": [["result", "/status", "=", 201], ["result", "/body#json:/status", "=", "reserved"], ["world", "/kv/stock/sku-1", "=", 0], ["calls", "audit.emit", "=", 1]]
+      }
+    },
+    {
+      "id": "reserve-empty",
+      "op": "handle_request",
+      "input": {"method": "POST", "path": "/orders", "body": {"sku": "sku-1", "qty": 1}},
+      "checks": {
+        "reject-overbook": [["result", "/status", "=", 409], ["result", "/body#json:/code", "=", "out_of_stock"], ["calls", "stock.put", "=", 0]]
+      }
+    }
+  ]
+}
+```
+
+### CLI example
+
+Pair this scenario with the [task Story](stories.md#2-story-structure).
+
+```json
+{
+  "entry_path": "prompts/todo.prompt.md",
+  "initial_world": {"kv": {"tasks": [{"id": 1, "title": "Buy milk", "done": false}, {"id": 4, "title": "Call mom", "done": false}]}},
+  "simulation": {
+    "world_store.get": "kv.get(/kv, key=/key)",
+    "world_store.put": "kv.put(/kv, key=/key, value=/value)"
+  },
+  "steps": [
+    {"id": "seed-extra", "op": "main", "input": {"argv": ["add", "Pay rent"]}},
+    {
+      "id": "done-4",
+      "op": "main",
+      "input": {"argv": ["done", "4"]},
+      "checks": {
+        "done-task": [["result", "/stdout", "=", "Done #4: Call mom\n"], ["result", "/exit_code", "=", 0], ["world", "/kv/tasks/1/done", "=", true]],
+        "other-task": [["world", "/kv/tasks/0/done", "=", false]]
+      }
+    },
+    {
+      "id": "missing-9",
+      "op": "main",
+      "input": {"argv": ["done", "9"]},
+      "checks": {
+        "missing-task": [["result", "/stderr", "=", "todo: no task #9\n"], ["result", "/exit_code", "=", 1], ["calls", "world_store.put", "=", 0]]
+      }
+    }
+  ]
+}
+```
+
+## Owner-local runs
+
+Run `pdd test <STORY> --live-local --command-manifest <path>` for allow-listed local commands. Keep the manifest outside Git. Add `--allow-live-writes` for confirmed writes. See `pdd test --help --all`.
+
+## Cross-space changes and CI
+
+Edit the paired `tests/<slug>.json` in place. Prompt-only PRs run `pdd test` without requiring `--target code` against untouched code. Code PRs run `pdd test --target code --affected` for changed modules. Avoid `.delta.json` forks. If a mixed-module change temporarily adds a step ahead of its implementation, set `"target": "prompt"` on the step only and remove it when Code Space implements it. Offline `pdd lint --diff` rejects silent removal of negative or security probes on surviving criteria (`dropped-negative-probes`).
