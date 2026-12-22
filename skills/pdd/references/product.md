@@ -42,6 +42,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 | `## Prompts` | List each part's checkable `.prompt.md` files and `kind: native-only` boundary specs, plus how parts start and wire together |
 
 - Describe what crosses each boundary in plain words (such as orders, status updates, or auth tokens) and link the shared topic contract in `Contract` so `pdd lint` checks cross-part boundaries and contract symmetry.
+- When both sides have runnable prompts, link the real target prompt from the caller under `## Dependencies` so it runs live. Reserve `## External ports` for systems outside the repository. Lint warns with `boundary-unlinked-prompts` when a built boundary has no dependency link.
 - Write each `## Boundaries` row in the direction the connection opens (clients behind NAT dial the server; the server cannot dial them). Put message shapes for every cross-part socket, HTTP stream, or SSE channel in one shared topic contract that both parts link.
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).

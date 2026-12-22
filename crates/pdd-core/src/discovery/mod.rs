@@ -1510,7 +1510,7 @@ pub fn read_prompt(
 
     let has_interface_frontmatter = frontmatter.has_frontmatter
         && (frontmatter.error.is_some()
-            || frontmatter.kind.is_some()
+            || frontmatter.kind.as_deref() == Some("native-only")
             || frontmatter.reason.is_some()
             || !frontmatter.owns.is_empty());
     if has_interface_frontmatter {
@@ -1548,7 +1548,7 @@ pub fn read_prompt(
             let msg = if err_code == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, and optional prompt_svg: true|false.")
+                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, or kind: screen with optional terminal: true|false. Card preferences use prompt_svg: true|false.")
             };
             let refusal = PreflightProblem::new(path, err_code, "interface", msg);
             return Ok(PromptRead {

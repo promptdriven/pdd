@@ -8,6 +8,8 @@ pub mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
+mod ui_fresh_open;
+mod ui_screen_connectivity;
 
 use crate::rules::boundary_rules::{
     collect_plan_missing_prompt_findings, collect_product_boundary_findings,
@@ -32,6 +34,7 @@ use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, Svg
 use pdd_core::discovery::match_tests_for_lint;
 use pdd_core::graph::product::PLAN_PATH;
 use pdd_core::ownership::header_entries;
+use pdd_core::project_entry::{resolve_project_entry, resolve_project_entry_in_dir};
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
@@ -1015,6 +1018,46 @@ pub fn lint_repo_project_with_svg(
                 fix,
             ));
         }
+    }
+
+    if !target_prompt_set.is_empty() || (req.test_paths.is_some() && req.prompt_paths.is_none()) {
+        let mut ui_report_prompts = target_prompt_set.clone();
+        if req.test_paths.is_some() && req.prompt_paths.is_none() && !has_explicit_scope {
+            for scenario in &target_scenarios {
+                if let Some(doc) = caches
+                    .get_full(&real_root, scenario)
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                {
+                    ui_report_prompts.extend(scenario_prompt_refs(&doc));
+                }
+            }
+        }
+        let ui_prompt_texts: std::collections::BTreeMap<_, _> = artifact_index_files
+            .iter()
+            .filter(|path| {
+                path.ends_with(".prompt.md") && !ui_screen_connectivity::is_excluded_ui_path(path)
+            })
+            .filter_map(|path| Some((path.clone(), caches.get_prompt(&real_root, path)?)))
+            .collect();
+        let project_entry = match req.config {
+            Some(config) => resolve_project_entry(Some(&config.to_string()), None),
+            None => resolve_project_entry_in_dir(&real_root),
+        };
+        let entry_paths: Vec<_> = project_entry.entry.into_iter().collect();
+        let connectivity = ui_screen_connectivity::check_ui_screen_connectivity(
+            &ui_prompt_texts,
+            &entry_paths,
+            &ui_report_prompts,
+        );
+        raw_findings.extend(connectivity.findings);
+        raw_findings.extend(ui_fresh_open::collect_ui_fresh_open_findings(
+            &artifact_index_files,
+            &ui_report_prompts,
+            &ui_prompt_texts,
+            &connectivity.surfaces,
+            &entry_paths,
+            |path| caches.get_full(&real_root, path),
+        ));
     }
 
     let mut product_prompt_match_set = target_prompt_set.clone();

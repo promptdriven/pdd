@@ -1,0 +1,358 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "files": {
+      "/unlinked/product/map.md": {
+        "kind": "file",
+        "content": "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | Web UI |\n| api | prompts/api | Orders API |\n"
+      },
+      "/unlinked/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | orders | contracts/orders.md |\n"
+      },
+      "/unlinked/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Records\n\n### Order\nWriter: api.\n"
+      },
+      "/unlinked/prompts/web/app.prompt.md": {
+        "kind": "file",
+        "content": "# Web app\n\nPlaces orders.\n\n## External ports\n\n- `api.create_order`\n\n## Dependencies\n\n- [Orders](../../contracts/orders.md#order)\n"
+      },
+      "/unlinked/prompts/api/orders.prompt.md": {
+        "kind": "file",
+        "content": "# Orders API\n\nCreates orders.\n\n## Dependencies\n\n- [Orders](../../contracts/orders.md#order)\n"
+      },
+      "/linked/product/map.md": {
+        "kind": "file",
+        "content": "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | Web UI |\n| api | prompts/api | Orders API |\n"
+      },
+      "/linked/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | orders | contracts/orders.md |\n"
+      },
+      "/linked/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Records\n\n### Order\nWriter: api.\n"
+      },
+      "/linked/prompts/web/app.prompt.md": {
+        "kind": "file",
+        "content": "# Web app\n\nPlaces orders.\n\n## Dependencies\n\n- [Orders API](../api/orders.prompt.md)\n- [Orders](../../contracts/orders.md#order)\n"
+      },
+      "/linked/prompts/api/orders.prompt.md": {
+        "kind": "file",
+        "content": "# Orders API\n\nCreates orders.\n\n## Dependencies\n\n- [Orders](../../contracts/orders.md#order)\n"
+      },
+      "/exempt-parts/product/map.md": {
+        "kind": "file",
+        "content": "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | Web UI |\n| billing | prompts/billing | Unbuilt billing slice |\n| transport | prompts/transport | Native HTTP transport |\n"
+      },
+      "/exempt-parts/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | billing | invoices | contracts/orders.md |\n| web | transport | sockets | contracts/orders.md |\n"
+      },
+      "/exempt-parts/contracts/orders.md": {
+        "kind": "file",
+        "content": "# Orders\n\n## Records\n\n### Order\nWriter: web.\n"
+      },
+      "/exempt-parts/prompts/web/app.prompt.md": {
+        "kind": "file",
+        "content": "# Web app\n\nPlaces orders.\n\n## Dependencies\n\n- [Orders](../../contracts/orders.md#order)\n"
+      },
+      "/exempt-parts/prompts/transport/http.prompt.md": {
+        "kind": "file",
+        "content": "---\nkind: native-only\nreason: Owns live HTTP sockets.\n---\n# HTTP transport\n\nServes HTTP requests.\n"
+      },
+      "/ui-seeded/prompts/home.prompt.md": {
+        "kind": "file",
+        "content": "# Home screen\n\nShows the home screen.\n\n## Appearance\n\nFidelity: Relational\n\n![Home](views/home.ui.svg)\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Sign in | `button#sign-in` | `click` | `state.signed_in` | — |\n"
+      },
+      "/ui-seeded/prompts/views/home.ui.svg": {
+        "kind": "file",
+        "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 844\" width=\"390\" height=\"844\"><text x=\"16\" y=\"40\">Sign in</text></svg>\n"
+      },
+      "/ui-seeded/user_stories/home.md": {
+        "kind": "file",
+        "content": "# Home\n\nAs a shopper, I want to open the home screen, so that I see my orders.\n\n## Acceptance criteria\n\n1. **open-home** Opening with a session shows the home screen.\n"
+      },
+      "/ui-seeded/tests/home.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/home.prompt.md\",\"steps\":[{\"id\":\"open\",\"op\":\"render\",\"input\":{\"state\":{\"session_id\":\"sess-1\"}},\"checks\":{\"open-home\":[[\"html_exists\",\"button#sign-in\"]]}}]}\n"
+      },
+      "/ui-fresh/prompts/home.prompt.md": {
+        "kind": "file",
+        "content": "# Home screen\n\nShows the home screen.\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Sign in | `button#sign-in` | `click` | `state.signed_in` | — |\n"
+      },
+      "/ui-fresh/user_stories/home.md": {
+        "kind": "file",
+        "content": "# Home\n\nAs a shopper, I want to open the home screen fresh, so that I can sign in.\n\n## Acceptance criteria\n\n1. **open-home** Opening fresh shows Sign in.\n"
+      },
+      "/ui-fresh/tests/home.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/home.prompt.md\",\"steps\":[{\"id\":\"open\",\"op\":\"render\",\"input\":{\"state\":{}},\"checks\":{\"open-home\":[[\"html_exists\",\"button#sign-in\"]]}}]}\n"
+      },
+      "/ui-child/prompts/home.prompt.md": {
+        "kind": "file",
+        "content": "# Home screen\n\nShows the home screen.\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Open order | `button#open-order` | `click` | `state.selected` | — |\n\n## Dependencies\n\n- [Order detail](detail.prompt.md)\n"
+      },
+      "/ui-child/prompts/detail.prompt.md": {
+        "kind": "file",
+        "content": "# Order detail screen\n\nShows one selected order.\n\n## Controls\n\n| Control | Tag#id | Takes | Returns | Calls |\n|---|---|---|---|---|\n| Back | `button#back` | `click` | `state.active_screen` | — |\n"
+      },
+      "/ui-child/user_stories/home.md": {
+        "kind": "file",
+        "content": "# Home\n\nAs a shopper, I want to open the home screen fresh, so that I can pick an order.\n\n## Acceptance criteria\n\n1. **open-home** Opening fresh shows Open order.\n"
+      },
+      "/ui-child/tests/home.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/home.prompt.md\",\"steps\":[{\"id\":\"open\",\"op\":\"render\",\"input\":{\"state\":{}},\"checks\":{\"open-home\":[[\"html_exists\",\"button#open-order\"]]}}]}\n"
+      },
+      "/ui-child/user_stories/detail.md": {
+        "kind": "file",
+        "content": "# Detail\n\nAs a shopper, I want to view a chosen order, so that I see its status.\n\n## Acceptance criteria\n\n1. **open-detail** Opening order ord-1 shows Back.\n"
+      },
+      "/ui-child/tests/detail.json": {
+        "kind": "file",
+        "content": "{\"entry_path\":\"prompts/detail.prompt.md\",\"steps\":[{\"id\":\"open\",\"op\":\"render\",\"input\":{\"state\":{\"order_id\":\"ord-1\"}},\"checks\":{\"open-detail\":[[\"html_exists\",\"button#back\"]]}}]}\n"
+      }
+    },
+    "peer_calls": []
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "/unlinked"},
+          "result": {
+            "paths": [
+              "/unlinked/contracts/orders.md",
+              "/unlinked/product/map.md",
+              "/unlinked/product/plan.md",
+              "/unlinked/prompts/api/orders.prompt.md",
+              "/unlinked/prompts/web/app.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {"path": "/linked"},
+          "result": {
+            "paths": [
+              "/linked/contracts/orders.md",
+              "/linked/product/map.md",
+              "/linked/product/plan.md",
+              "/linked/prompts/api/orders.prompt.md",
+              "/linked/prompts/web/app.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {"path": "/exempt-parts"},
+          "result": {
+            "paths": [
+              "/exempt-parts/contracts/orders.md",
+              "/exempt-parts/product/map.md",
+              "/exempt-parts/product/plan.md",
+              "/exempt-parts/prompts/transport/http.prompt.md",
+              "/exempt-parts/prompts/web/app.prompt.md"
+            ]
+          }
+        },
+        {
+          "args": {"path": "/ui-seeded"},
+          "result": {
+            "paths": [
+              "/ui-seeded/prompts/home.prompt.md",
+              "/ui-seeded/prompts/views/home.ui.svg",
+              "/ui-seeded/tests/home.json",
+              "/ui-seeded/user_stories/home.md"
+            ]
+          }
+        },
+        {
+          "args": {"path": "/ui-fresh"},
+          "result": {
+            "paths": [
+              "/ui-fresh/prompts/home.prompt.md",
+              "/ui-fresh/tests/home.json",
+              "/ui-fresh/user_stories/home.md"
+            ]
+          }
+        },
+        {
+          "args": {"path": "/ui-child"},
+          "result": {
+            "paths": [
+              "/ui-child/prompts/detail.prompt.md",
+              "/ui-child/prompts/home.prompt.md",
+              "/ui-child/tests/detail.json",
+              "/ui-child/tests/home.json",
+              "/ui-child/user_stories/detail.md",
+              "/ui-child/user_stories/home.md"
+            ]
+          }
+        }
+      ]
+    },
+    "git.exec": "port.write(/peer_calls)"
+  },
+  "steps": [
+    {
+      "id": "unlinked-boundary-warns",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/unlinked",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "warn-unlinked-boundary": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "boundary-unlinked-prompts"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "product/plan.md"],
+          ["result", "/findings/0/line", "=", 6]
+        ]
+      }
+    },
+    {
+      "id": "unlinked-boundary-fails-strict",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/unlinked",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "warn-unlinked-boundary": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings/0/code", "=", "boundary-unlinked-prompts"]
+        ]
+      }
+    },
+    {
+      "id": "linked-boundary-passes",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/linked",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "pass-linked-boundary": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "exempt-parts-pass",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/exempt-parts",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "skip-unbuilt-and-native-only-parts": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "ui-seeded-only-warns",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/ui-seeded",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "warn-ui-seeded-only": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-fresh-open"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "prompts/home.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "ui-seeded-only-fails-strict",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/ui-seeded",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "warn-ui-seeded-only": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings/0/code", "=", "ui-missing-fresh-open"]
+        ]
+      }
+    },
+    {
+      "id": "ui-fresh-open-passes",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/ui-fresh",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "pass-ui-fresh-open": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "ui-child-screen-exempt",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/ui-child",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false,
+        "max_warnings": 0
+      },
+      "checks": {
+        "exempt-child-ui-screen": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    }
+  ]
+}
