@@ -196,6 +196,34 @@ fn proof_covers_each_input_and_reports_deletion() {
 }
 
 #[test]
+#[cfg(unix)]
+fn path_fallback_only_applies_when_no_value_is_copied() {
+    let fallback = "/usr/local/bin:/usr/bin:/bin";
+    for (allow, path, expected) in [
+        (false, Some("/private/bin"), fallback),
+        (true, None, fallback),
+        (true, Some(""), ""),
+        (true, Some("/private/bin"), "/private/bin"),
+    ] {
+        let mut allowed = vec!["PDD_SCRATCH_DB".into()];
+        if allow {
+            allowed.push("PATH".into());
+        }
+        let mut ambient = BTreeMap::from([
+            ("HOME".into(), "/private".into()),
+            ("PDD_SCRATCH_DB".into(), "/live.sqlite".into()),
+        ]);
+        if let Some(value) = path {
+            ambient.insert("PATH".into(), value.into());
+        }
+        let env = try_environment(&allowed, &ambient, Path::new("/scratch"));
+        assert_eq!(env["PATH"], expected);
+        assert!(!env.contains_key("HOME"));
+        assert_eq!(env["PDD_SCRATCH_DB"], "/scratch/test.sqlite");
+    }
+}
+
+#[test]
 fn workspace_grants_are_local_and_command_specific() {
     let state = tempdir().unwrap();
     for _ in 0..2 {

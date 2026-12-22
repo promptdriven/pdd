@@ -134,6 +134,55 @@ fn clean_environment() {
 }
 
 #[test]
+#[cfg(unix)]
+fn allowlisted_toolchain_builds_and_starts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Isolate the test PATH and HOME from other tests running in parallel.
+    if std::env::var_os("CS_TOOLCHAIN_CHILD").is_none() {
+        let home = tempdir().unwrap();
+        let bin = home.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let tool = bin.join("cart-compiler");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+set -eu
+test "$PATH" = "$HOME/bin"
+test -z "${SECRET_TEST_KEY+x}${CS_TOOLCHAIN_CHILD+x}"
+case "$0" in
+    */app) echo started ;;
+    *) printf x >> builds; /bin/cp "$0" ./app ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "allowlisted_toolchain_builds_and_starts"])
+            .env("CS_TOOLCHAIN_CHILD", "ambient-secret")
+            .env_remove("SECRET_TEST_KEY")
+            .env("HOME", home.path())
+            .env("PATH", bin)
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let mut b = binding("cli", &["./app"]);
+    b.build = words(&["cart-compiler"]);
+    b.env = words(&["PATH", "HOME"]);
+    let p = Project::new(b);
+    p.pass();
+    for _ in 0..2 {
+        let result = p.exec().cli(&[], b"").unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"started\n");
+    }
+    assert_eq!(fs::read(p.root.path().join("builds")).unwrap(), b"x");
+}
+
+#[test]
 fn refuse_launchers_and_failed_builds() {
     for kind in ["cli", "door", "mcp", "http"] {
         for tool in ["cargo", "go", "npm", "gradle", "/usr/bin/cargo"] {
