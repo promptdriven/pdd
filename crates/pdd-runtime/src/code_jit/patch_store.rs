@@ -218,14 +218,17 @@ fn install(root: &Path, path: &str, content: &str, old: Option<&String>) -> io::
             let a = CString::new(tmp.path().as_os_str().as_bytes())?;
             let b = CString::new(target.as_os_str().as_bytes())?;
             let exchange = || {
+                // Static musl builds lack the renameat2 wrapper.
+                const RENAME_EXCHANGE: libc::c_uint = 2;
                 // Both C strings are live and the paths share a filesystem.
                 let rc = unsafe {
-                    libc::renameat2(
+                    libc::syscall(
+                        libc::SYS_renameat2,
                         libc::AT_FDCWD,
                         a.as_ptr(),
                         libc::AT_FDCWD,
                         b.as_ptr(),
-                        libc::RENAME_EXCHANGE,
+                        RENAME_EXCHANGE,
                     )
                 };
                 if rc == 0 {
