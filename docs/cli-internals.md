@@ -282,6 +282,8 @@ After the summary table, `pdd test` prints one `Prompt tests` line per Story sui
 
 Offline `pdd lint` checks repository files with zero AI or network calls.
 
+In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the selected scope and the number of tracked paths that Git left unmaterialized. They include unignored local files. Lint reports missing required dependencies with instructions to include them. Run the checks in a full checkout to verify the entire repository. `pdd lint --fix` syncs prompt cards in the selected scope and reports the lint result from the same run.
+
 - Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
 - All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.
 - Lint checks `pdd.json` syntax and configuration, Story pairing and exact criterion coverage, JSON Pointers, HTML selectors, simulation bindings, and seed world types.
