@@ -19,7 +19,7 @@ use crate::completion::render_completion;
 pub use crate::dispatch::authoring::build_try_options;
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
-    dispatch_try, dispatch_vector_export,
+    dispatch_try, dispatch_vector_export, validate_scenario_only,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
 pub use crate::dispatch::check_options::{
@@ -781,12 +781,15 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
-        // Validate opt-in Client JIT arguments before choosing the execution boundary.
-        "runtime-check" if plan.options.get("--jit").is_some_and(OptionValue::is_flag) => {
-            dispatch_jit(&plan, opts)
-        }
         "runtime-check" => {
-            refuse_offline_without_jit(&plan).unwrap_or_else(|| dispatch_test(&plan, opts))
+            if let Err(message) = validate_scenario_only(&plan, opts.cwd, false) {
+                write_stderr_safe(&format!("{message}\n"));
+                2
+            } else if plan.options.get("--jit").is_some_and(OptionValue::is_flag) {
+                dispatch_jit(&plan, opts)
+            } else {
+                refuse_offline_without_jit(&plan).unwrap_or_else(|| dispatch_test(&plan, opts))
+            }
         }
         "jit" => dispatch_jit(&plan, opts),
         "runtime-try" => dispatch_try(&plan, opts),

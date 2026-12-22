@@ -93,6 +93,7 @@ fn route(
         "--read",
         "--files",
         "--explain-bindings",
+        "--scenario-only",
         "--reconcile",
         "--reconcile-stale",
         "--stop",

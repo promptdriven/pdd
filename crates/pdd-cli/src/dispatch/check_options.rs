@@ -38,6 +38,7 @@ pub(super) fn opt_minutes_to_secs(
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
         json: has_flag(&plan.options, "--json"),
@@ -63,6 +64,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
 
     CheckOptions {
         lint_only: false,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: false,
         affected: has_flag(&plan.options, "--affected"),
