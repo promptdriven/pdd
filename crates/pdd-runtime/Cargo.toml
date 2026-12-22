@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile.workspace = true
+uuid.workspace = true
