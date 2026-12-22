@@ -3,7 +3,10 @@
 use super::{
     cache::{directory, hash, read, revision, Flight},
     frequency::{self, Options},
-    patch_store::{diff, patch_dir, safe, tree, Candidate, Files, Pending, ResultInfo},
+    patch_store::{
+        copy_declared, copy_workspace, diff, patch_dir, safe, scoped, Candidate, Files, Pending,
+        ResultInfo,
+    },
 };
 use pdd_core::code_jit::{
     reverse_sync::{Edit, History, Phase},
@@ -112,7 +115,8 @@ pub fn verify_local(
         return Err(err("local verification requires approved committed code"));
     }
     let tmp = scratch(ws)?;
-    let before = tree(ws.root(), Some(tmp.path()))?;
+    copy_workspace(ws.root(), tmp.path(), pin.unit())?;
+    let before = scoped(tmp.path(), pin.unit())?;
     let cancel = || !pin.current(ws.root());
     if !pin.current(tmp.path()) {
         return Err(err("conflict"));
@@ -127,7 +131,11 @@ pub fn verify_local(
         )?,
         true,
     )?;
-    if cancel() || before != tree(ws.root(), None)? || !pin.current(tmp.path()) {
+    if cancel()
+        || before != scoped(ws.root(), pin.unit())?
+        || before != scoped(tmp.path(), pin.unit())?
+        || !pin.current(tmp.path())
+    {
         return Err(err("conflict"));
     }
     ws.record_pass(owner, pin, Origin::LocalStoryRun)?;
@@ -166,7 +174,7 @@ pub fn promote(
     ))?);
     let flight = Flight::acquire(ws, &key)?;
     let trust = build_trust(ws, owner, pin)?;
-    let pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
+    let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
     let previous = trust
         .receipt
         .as_ref()
@@ -191,9 +199,10 @@ pub fn promote(
     if decision.state == State::Ready {
         return Ok(ResultInfo::new("reuse"));
     }
-    if let Some(p) = &pending {
+    if let Some(p) = &mut pending {
+        p.candidate.narrow();
         if p.live.prompt_hash == pin.prompt_hash {
-            if tree(ws.root(), None)? != p.candidate.expected(false) {
+            if p.candidate.live(ws.root())? != p.candidate.expected(false) {
                 return Err(err("conflict"));
             }
             return Ok(ResultInfo::new("review"));
@@ -202,11 +211,21 @@ pub fn promote(
     if decision.state == State::MissingOrUnknown && !pin.unit().owned.is_empty() {
         return Ok(ResultInfo::new("skip"));
     }
-    if let Some(candidate) = flight.get::<Candidate>()? {
+    if let Some(mut candidate) = flight.get::<Candidate>()? {
+        candidate.narrow();
         if candidate.pin.unit().owner.as_deref() != Some(owner) {
             return Err(err("wrong artifact"));
         }
-        let live = tree(ws.root(), None)?;
+        let live = candidate.live(ws.root())?;
+        if !opts.explicit && (opts.disabled || opts.consumer) {
+            return Ok(ResultInfo::new(
+                if live == candidate.expected(true) && candidate.pin.current(ws.root()) {
+                    "reuse"
+                } else {
+                    "skip"
+                },
+            ));
+        }
         if live == candidate.before || live == candidate.expected(true) {
             return candidate.publish(ws, false);
         }
@@ -251,7 +270,7 @@ pub fn promote(
     let candidate = match result {
         Ok(c) => c,
         Err(e) => {
-            if !pin.current(ws.root()) {
+            if e.to_string() == "conflict" || !pin.current(ws.root()) {
                 return Err(err("conflict"));
             }
             frequency::failure(ws, pin, Some(e.to_string()))?;
@@ -273,7 +292,8 @@ fn build(
 ) -> io::Result<Candidate> {
     let tmp = scratch(ws)?;
     let copy = tmp.path();
-    let before = tree(ws.root(), Some(copy))?;
+    copy_workspace(ws.root(), copy, pin.unit())?;
+    let initial = scoped(copy, pin.unit())?;
     if !pin.current(copy) {
         return Err(err("conflict"));
     }
@@ -321,12 +341,12 @@ fn build(
     {
         return Err(err("package approval required"));
     }
-    if tree(copy, None)? != before {
+    if scoped(copy, &unit)? != initial {
         return Err(err("builder modified inputs"));
     }
     generated
         .files
-        .retain(|path, content| before.get(path) != Some(&hash(content)));
+        .retain(|path, content| initial.get(path) != Some(&hash(content)));
     for (path, content) in &generated.files {
         if !safe(path) || path == &owner || unit.contracts.contains(path) {
             return Err(err("unsafe target"));
@@ -339,7 +359,9 @@ fn build(
                         .as_str()
                         .filter(|p| safe(p))
                         .ok_or_else(|| err("unsafe target input"))?;
-                    unit.inputs.insert(path.to_owned());
+                    if unit.inputs.insert(path.to_owned()) && !generated.files.contains_key(path) {
+                        copy_declared(ws.root(), copy, path)?;
+                    }
                 }
             }
             unit.inputs.insert(path.clone());
@@ -371,7 +393,7 @@ fn build(
             ) {
                 return Err(err("unsupported source path"));
             }
-            if before.contains_key(path) && !unit.owned.contains(path) {
+            if copy.join(path).symlink_metadata().is_ok() && !unit.owned.contains(path) {
                 return Err(err("unowned target"));
             }
             let prefix = if path.ends_with(".py") { "#" } else { "//" };
@@ -385,6 +407,14 @@ fn build(
             }
             unit.owned.insert(path.clone());
         }
+    }
+    // The generated binding can introduce helpers and destinations unknown at
+    // startup. Read their baseline from the copy before installing any output.
+    let before = scoped(copy, &unit)?;
+    if scoped(ws.root(), &unit)? != before {
+        return Err(err("conflict"));
+    }
+    for (path, content) in &generated.files {
         let dst = copy.join(path);
         fs::create_dir_all(dst.parent().unwrap())?;
         fs::write(dst, content)?;
@@ -394,7 +424,7 @@ fn build(
     }
     adapter.validate_binding(copy, &owner, &generated.binding)?;
     let verified = unit.capture(copy).map_err(|d| err(d.reason))?;
-    let expected = tree(copy, None)?;
+    let expected = scoped(copy, &unit)?;
     if cancel() {
         return Err(err("conflict"));
     }
@@ -403,7 +433,7 @@ fn build(
         adapter.verify(&owner, copy, false, &answers, &cancel)?,
         false,
     )?;
-    if cancel() || !verified.current(copy) || tree(copy, None)? != expected {
+    if cancel() || !verified.current(copy) || scoped(copy, &unit)? != expected {
         return Err(err("conflict"));
     }
     Ok(Candidate {

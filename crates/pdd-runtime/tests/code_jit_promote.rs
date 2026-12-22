@@ -73,6 +73,9 @@ struct Calculator {
     requests: Mutex<Vec<serde_json::Value>>,
     config: bool,
     broken: bool,
+    modules: bool,
+    extra_input: Option<&'static str>,
+    verify_edit: Option<&'static str>,
     edit: Option<std::path::PathBuf>,
 }
 impl Adapter for Calculator {
@@ -89,11 +92,27 @@ impl Adapter for Calculator {
             TARGET.into(),
             format!("# Prompt: {OWNER}\nimport sys\nprint(int(sys.argv[1])+{n})\n"),
         )]);
+        if self.modules {
+            assert!(!copy.join(".venv").exists() && !copy.join("unrelated-link").exists());
+            files.insert(
+                "math/offset.py".into(),
+                format!("# Prompt: {OWNER}\nvalue = {n}\n"),
+            );
+            files.insert(
+                TARGET.into(),
+                format!(
+                    "# Prompt: {OWNER}\nimport sys, offset\nprint(int(sys.argv[1])+offset.value)\n"
+                ),
+            );
+        }
         if self.config {
             files.insert(
                 "pdd.json".into(),
                 serde_json::json!({"code":{"commands":{(OWNER):["python3",TARGET]}}}).to_string(),
             );
+        }
+        if let Some(input) = self.extra_input {
+            files.insert("pdd.json".into(),serde_json::json!({"code":{"targets":{(OWNER):{"kind":"cli","start":["python3",TARGET],"inputs":[input]}}}}).to_string());
         }
         if let Some(path) = &self.edit {
             fs::write(path, "developer edit")?;
@@ -120,6 +139,8 @@ impl Adapter for Calculator {
         let mut passed = 0;
         for n in [-3, 0, 4] {
             let result = Command::new("python3")
+                .env_remove("PYTHONDONTWRITEBYTECODE")
+                .env_remove("PYTHONPYCACHEPREFIX")
                 .current_dir(copy)
                 .args([TARGET, &n.to_string()])
                 .output()?;
@@ -127,11 +148,21 @@ impl Adapter for Calculator {
                 passed += 1;
             }
         }
+        if self.modules {
+            assert!(fs::read_dir(copy.join("math/__pycache__"))?.any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "pyc")));
+        }
         let answer = answers.join("answer");
         if !local && !answer.exists() {
             let reference =
                 fs::read_to_string(copy.join("reference")).unwrap_or_else(|_| offset.to_string());
             fs::write(&answer, reference)?;
+        }
+        if let Some(path) = self.verify_edit {
+            fs::write(copy.join(path), "modified after verification")?;
         }
         Ok(Proof {
             stories: 3,
@@ -510,4 +541,177 @@ fn strict_parity_reuses_the_same_answers_on_explicit_retry() {
         "parity"
     );
     assert_eq!(calc.suites.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn unrelated_edits_survive_generation_review_and_apply() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("tools/build")).unwrap();
+    fs::write(ws.root().join("tools/build/version.py"), "version = 1").unwrap();
+    unit.inputs.insert("tools/build/version.py".into());
+    fs::write(ws.root().join("tools/build/constants.py"), "value = 2").unwrap();
+    let readme = ws.root().join("README.md");
+    fs::write(&readme, "initial").unwrap();
+    let calc = Calculator {
+        extra_input: Some("tools/build/constants.py"),
+        edit: Some(readme.clone()),
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "review"
+    );
+    fs::write(ws.root().join("notes.txt"), "notes").unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "review"
+    );
+    for path in [
+        OWNER,
+        "contract",
+        "helper",
+        "tools/build/version.py",
+        "tools/build/constants.py",
+        TARGET,
+        "pdd.json",
+    ] {
+        let file = ws.root().join(path);
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(
+            accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+            "conflict"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"changed");
+        fs::write(file, original).unwrap();
+        assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+    }
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(fs::read(readme).unwrap(), b"developer edit");
+    assert_eq!(fs::read(ws.root().join("notes.txt")).unwrap(), b"notes");
+}
+
+#[cfg(unix)]
+#[test]
+fn python_import_cache_and_unrelated_links_do_not_poison_verification() {
+    use std::os::unix::fs::symlink;
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join(".venv/bin")).unwrap();
+    for link in [".venv/bin/python", "unrelated-link"] {
+        symlink("/usr/bin/python3", ws.root().join(link)).unwrap();
+    }
+    let calc = Calculator {
+        modules: true,
+        config: true,
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    let result = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(result.written, [TARGET, "math/offset.py"]);
+    assert_eq!(result.saved, ["pdd.json"]);
+    assert!(!ws.root().join("math/__pycache__").exists());
+    assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn automatic_cache_consumers_never_install_missing_files() {
+    let (tmp, ws, unit) = project();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    promote(&ws, &pin, &explicit(), &calc).unwrap();
+    let other = tmp.path().join("other");
+    fs::create_dir_all(other.join("prompts")).unwrap();
+    for path in [OWNER, "contract", "helper", "pdd.json"] {
+        fs::copy(ws.root().join(path), other.join(path)).unwrap();
+    }
+    let ws = open(&other, &tmp.path().join("home"));
+    for disabled in [false, true] {
+        let opts = Options {
+            disabled,
+            consumer: !disabled,
+            ..Default::default()
+        };
+        assert!(promote(&ws, &pin, &opts, &calc).unwrap().written.is_empty());
+        assert!(!other.join("math").exists());
+    }
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().written,
+        [TARGET]
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_at_destinations_and_their_parents_are_never_treated_as_absent() {
+    use std::os::unix::fs::symlink;
+    for path in ["math", TARGET] {
+        let (tmp, ws, unit) = project();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = ws.root().join(path);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(
+            if path == TARGET {
+                outside.join("missing")
+            } else {
+                outside.clone()
+            },
+            &link,
+        )
+        .unwrap();
+        let pin = unit.capture(ws.root()).unwrap();
+        let calc = Calculator {
+            config: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc)
+                .unwrap_err()
+                .to_string(),
+            "conflict"
+        );
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+        assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    }
+}
+
+#[test]
+fn verification_cannot_change_scoped_files_or_add_unsafe_inputs() {
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    for path in [OWNER, "contract", "helper", TARGET, "pdd.json"] {
+        let calc = Calculator {
+            config: true,
+            verify_edit: Some(path),
+            ..Default::default()
+        };
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc)
+                .unwrap_err()
+                .to_string(),
+            "conflict"
+        );
+        assert!(pin.current(ws.root()));
+        assert!(!ws.root().join(TARGET).exists());
+        assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    }
+    let calc = Calculator {
+        extra_input: Some("math/../helper"),
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "unsafe target input"
+    );
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 0);
+    assert!(pin.current(ws.root()));
+    assert!(!ws.root().join(TARGET).exists());
 }

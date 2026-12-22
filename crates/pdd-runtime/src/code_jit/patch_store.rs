@@ -1,7 +1,7 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
 use super::cache::{directory, hash, lock, read, save};
-use pdd_core::code_jit::{Binding, Origin, Snapshot, Workspace};
+use pdd_core::code_jit::{Binding, Origin, Snapshot, Unit, Workspace};
 use pdd_infra::path::is_canonical_repo_path;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,61 +15,125 @@ use tempfile::NamedTempFile;
 
 pub type Files = BTreeMap<String, String>;
 
+fn artifact_dir(part: &str) -> bool {
+    matches!(
+        part,
+        ".venv" | "venv" | "__pycache__" | ".pytest_cache" | "dist" | "build"
+    )
+}
+
 pub(super) fn safe(path: &str) -> bool {
     is_canonical_repo_path(path)
-        && !path.contains(['\\', '\n', '\r', ':'])
+        && !path.contains(':')
         && !path
             .split('/')
             .any(|part| matches!(part, ".git" | ".pdd" | "target" | "node_modules"))
 }
 
-/// Hash the bytes actually copied. A concurrent writer cannot change a file
-/// between a separate hash pass and the copy without tripping the fence.
-pub(super) fn tree(root: &Path, copy: Option<&Path>) -> io::Result<Files> {
+fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
+    unit.owner
+        .iter()
+        .chain(&unit.contracts)
+        .chain(&unit.owned)
+        .chain(&unit.inputs)
+        .map(String::as_str)
+        .chain(["pdd.json"])
+}
+
+/// Copy project context without making it all part of the proof.
+pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Result<()> {
     let mut dirs = vec![PathBuf::new()];
-    let mut files = Files::new();
     while let Some(dir) = dirs.pop() {
-        for e in fs::read_dir(root.join(&dir))? {
-            let e = e?;
-            let rel = dir.join(e.file_name());
-            let path = rel
-                .to_str()
-                .ok_or_else(|| io::Error::other("invalid path"))?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            if matches!(
-                e.file_name().to_str(),
-                Some(".git" | ".pdd" | "target" | "node_modules")
-            ) {
+        // Logs and other unrelated files may rotate while the copy is made.
+        let entries = match fs::read_dir(root.join(&dir)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.as_os_str().is_empty() => {
+                continue
+            }
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = dir.join(entry.file_name());
+            let Some(name) = rel.to_str() else { continue };
+            if !safe(&name.replace(std::path::MAIN_SEPARATOR, "/")) {
                 continue;
             }
-            if !safe(&path) {
-                return Err(io::Error::other("unsafe project path"));
-            }
-            let ty = e.file_type()?;
+            let ty = entry.file_type()?;
             if ty.is_dir() {
-                if let Some(dst) = copy {
-                    fs::create_dir(dst.join(&rel))?;
+                if entry.file_name().to_str().is_some_and(artifact_dir) {
+                    continue;
                 }
+                fs::create_dir(copy.join(&rel))?;
                 dirs.push(rel);
             } else if ty.is_file() {
-                let source = if let Some(dst) = copy {
-                    fs::copy(e.path(), dst.join(&rel))?;
-                    dst
-                } else {
-                    root
-                };
-                files.insert(
-                    path.clone(),
-                    raw_hash(source, &path)
-                        .ok_or_else(|| io::Error::other("unreadable project file"))?,
-                );
-            } else {
-                return Err(io::Error::other("unsupported link or special file"));
+                if let Err(e) = fs::copy(entry.path(), copy.join(rel)) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(e);
+                    }
+                }
             }
+        }
+    }
+    // A declared helper such as tools/build/version.py is still an input.
+    // Copy it directly without walking the rest of the excluded directory.
+    for path in paths(unit) {
+        copy_declared(root, copy, path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn copy_declared(root: &Path, copy: &Path, path: &str) -> io::Result<()> {
+    if Path::new(path)
+        .parent()
+        .is_some_and(|p| p.iter().any(|s| s.to_str().is_some_and(artifact_dir)))
+        && file_hash(copy, path)?.is_none()
+        && file_hash(root, path)?.is_some()
+    {
+        let dst = copy.join(path);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::copy(root.join(path), dst)?;
+    }
+    Ok(())
+}
+
+/// Absence is distinct from a dangling link, including at a missing file's parent.
+fn file_hash(root: &Path, path: &str) -> io::Result<Option<String>> {
+    if !safe(path) {
+        return Err(io::Error::other("unsafe target"));
+    }
+    let mut file = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        file.push(part);
+        let meta = match file.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if parts.peek().is_some() {
+            if !meta.is_dir() {
+                return Err(io::Error::other("conflict"));
+            }
+        } else if !meta.is_file() {
+            return Err(io::Error::other("conflict"));
+        }
+    }
+    Ok(Some(hash(fs::read(file)?)))
+}
+
+pub(super) fn scoped(root: &Path, unit: &Unit) -> io::Result<Files> {
+    let mut files = Files::new();
+    for path in paths(unit) {
+        if files.contains_key(path) {
+            continue;
+        }
+        if let Some(digest) = file_hash(root, path)? {
+            files.insert(path.to_owned(), digest);
         }
     }
     Ok(files)
 }
+
 pub(super) fn diff(path: &str, before: &str, after: &str) -> io::Result<String> {
     let mut a = NamedTempFile::new()?;
     let mut b = NamedTempFile::new()?;
@@ -125,8 +189,8 @@ pub fn patch_dir(ws: &Workspace, owner: &str) -> io::Result<PathBuf> {
     )
 }
 fn install(root: &Path, path: &str, content: &str, old: Option<&String>) -> io::Result<()> {
-    if !safe(path) {
-        return Err(io::Error::other("unsafe target"));
+    if file_hash(root, path)?.as_ref() != old {
+        return Err(io::Error::other("conflict"));
     }
     let target = root.join(path);
     let parent = target.parent().unwrap();
@@ -183,6 +247,23 @@ fn install(root: &Path, path: &str, content: &str, old: Option<&String>) -> io::
     Ok(())
 }
 impl Candidate {
+    pub(super) fn live(&self, root: &Path) -> io::Result<Files> {
+        let unit = self.pin.unit();
+        if self
+            .outputs
+            .keys()
+            .any(|p| p != "pdd.json" && !unit.owned.contains(p))
+        {
+            return Err(io::Error::other("unsafe target"));
+        }
+        scoped(root, unit)
+    }
+    // Older pending patches included unrelated project files in their baseline.
+    pub(super) fn narrow(&mut self) {
+        let scope: std::collections::BTreeSet<_> = paths(self.pin.unit()).collect();
+        self.before.retain(|p, _| scope.contains(p.as_str()));
+    }
+
     pub(super) fn expected(&self, accepted: bool) -> Files {
         let mut files = self.before.clone();
         for (path, content) in &self.outputs {
@@ -199,7 +280,7 @@ impl Candidate {
         let pending = dir.join("candidate.json");
         let patch = dir.join("verified.diff");
         let _guard = lock(&ws.state_dir().join(format!("{}.lock", ws.id())))?;
-        let live = tree(root, None)?;
+        let live = self.live(root)?;
         let (existing, new): (Vec<_>, Vec<_>) = self
             .outputs
             .keys()
@@ -242,14 +323,14 @@ impl Candidate {
         }
         let mut installed: Vec<String> = vec![];
         let result = (|| {
-            if tree(root, None)? != live {
+            if self.live(root)? != live {
                 return Err(io::Error::other("conflict"));
             }
             for path in if accept { &existing } else { &new } {
                 install(root, path, &self.outputs[path], self.before.get(path))?;
                 installed.push(path.clone());
             }
-            if tree(root, None)? != self.expected(!review) {
+            if self.live(root)? != self.expected(!review) {
                 return Err(io::Error::other("conflict"));
             }
             if review {
@@ -291,19 +372,16 @@ impl Candidate {
     }
 }
 pub fn accept_pending_patch(ws: &Workspace, owner: &str) -> io::Result<ResultInfo> {
-    let candidate = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?
+    let mut candidate = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?
         .ok_or_else(|| io::Error::other("no pending patch"))?
         .candidate;
     if candidate.pin.unit().owner.as_deref() != Some(owner) {
         return Err(io::Error::other("wrong patch"));
     }
+    candidate.narrow();
     candidate.publish(ws, true)
 }
 
 fn raw_hash(root: &Path, path: &str) -> Option<String> {
-    let file = root.join(path);
-    if file.canonicalize().ok()? != file {
-        return None;
-    }
-    Some(hash(fs::read(file).ok()?))
+    file_hash(root, path).ok().flatten()
 }
