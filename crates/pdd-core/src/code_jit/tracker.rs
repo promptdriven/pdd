@@ -56,6 +56,12 @@ impl Unit {
         }
     }
 
+    pub fn with_unowned_sources(mut self, sources: BTreeSet<String>) -> Self {
+        self.owner = None;
+        self.owned = sources.into_iter().collect();
+        self
+    }
+
     pub fn with_versions(mut self, toolchain: String, verifier: String) -> Self {
         self.toolchain = toolchain;
         self.verifier = verifier;

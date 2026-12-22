@@ -15,7 +15,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, BufRead, Write},
     net::TcpListener,
-    time::Duration,
 };
 
 pub fn loopback_port() -> io::Result<u16> {
@@ -24,16 +23,10 @@ pub fn loopback_port() -> io::Result<u16> {
 
 pub fn serve_http(host: Executor, port: u16, ready: &str) -> io::Result<i32> {
     let port = if port == 0 { loopback_port()? } else { port };
-    let mut server = host.http(port, ready)?;
+    let server = host.http(port, ready)?;
     println!("http://127.0.0.1:{port}");
     io::stdout().flush()?;
-    loop {
-        if let Some(status) = server.child.0.try_wait()? {
-            return Ok(status.code().unwrap_or(1));
-        }
-        server.host.check()?;
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    server.wait()
 }
 
 pub fn relay_mcp(host: Executor) -> io::Result<i32> {

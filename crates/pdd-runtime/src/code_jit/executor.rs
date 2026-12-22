@@ -428,7 +428,7 @@ impl Executor {
         Err(error("http-not-ready"))
     }
 }
-pub(super) struct Process(pub(super) Child);
+struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -436,12 +436,22 @@ impl Drop for Process {
     }
 }
 pub struct Http {
-    pub(super) child: Process,
-    pub(super) host: Executor,
+    child: Process,
+    host: Executor,
     client: Client,
     base: String,
 }
 impl Http {
+    pub(super) fn wait(mut self) -> io::Result<i32> {
+        loop {
+            if let Some(status) = self.child.0.try_wait()? {
+                return Ok(status.code().unwrap_or(1));
+            }
+            self.host.check()?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     fn url(&self, path: &str) -> io::Result<String> {
         self.host.check()?;
         if !path.starts_with('/') {

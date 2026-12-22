@@ -1,8 +1,7 @@
 // Prompt: prompts/cli/code-space-jit-router.prompt.md
 #![cfg(unix)]
 
-#[path = "parity/mock_lint.rs"]
-mod mock_lint;
+use super::mock_lint;
 
 use serde_json::json;
 use std::{

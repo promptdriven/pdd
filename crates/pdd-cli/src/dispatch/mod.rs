@@ -6,6 +6,7 @@
 mod ai_lint;
 mod authoring;
 mod autopilot;
+mod check_options;
 mod code_jit;
 mod ecosystem;
 mod jit;
@@ -15,14 +16,15 @@ mod telemetry;
 
 use crate::catalog::{render_help_with_docs_and_options, render_topic_with_docs};
 use crate::completion::render_completion;
-pub use crate::dispatch::authoring::{
-    build_lint_remote_check_options, build_test_check_options, build_try_options,
-};
+pub use crate::dispatch::authoring::build_try_options;
 use crate::dispatch::authoring::{
     dispatch_draw, dispatch_lint, dispatch_owner, dispatch_prove, dispatch_status, dispatch_test,
     dispatch_try, dispatch_vector_export,
 };
 use crate::dispatch::autopilot::{dispatch_autopilot, dispatch_metrics};
+pub use crate::dispatch::check_options::{
+    build_lint_remote_check_options, build_test_check_options,
+};
 use crate::dispatch::ecosystem::{
     current_version, dispatch_accounts, dispatch_doctor, dispatch_init, dispatch_install,
     dispatch_jobs, dispatch_mcp, dispatch_setup, dispatch_uninstall, dispatch_update,

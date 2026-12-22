@@ -305,10 +305,9 @@ fn route(
             paths,
             format!("pdd-{}", env!("CARGO_PKG_VERSION")),
         );
-        let unowned = unit.owned.is_empty() && target["unowned"] == true;
+        let unowned = unit.owned().is_empty() && target["unowned"] == true;
         if unowned {
-            unit.owner = None;
-            unit.owned = serde_json::from_value(target["sources"].clone())?;
+            unit = unit.with_unowned_sources(serde_json::from_value(target["sources"].clone())?);
         }
         let snapshot = unit
             .capture(&root)
@@ -582,5 +581,5 @@ fn route(
     Ok(Some(0))
 }
 fn unit_missing(now: &Snapshot) -> bool {
-    now.unit().owned.is_empty()
+    now.unit().owned().is_empty()
 }
