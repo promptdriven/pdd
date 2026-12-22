@@ -4,6 +4,7 @@
 //! Codex account that the person owns. It only saves the choice.
 
 use crate::cli::share::{fetch_accounts_list, is_owned_account};
+use crate::cli::AccountsCliResult;
 use crate::cloud::client::update_cloud_account_policy;
 use crate::core::types::{sanitize_inline_text, CloudAccountsError};
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -84,7 +85,7 @@ pub(super) fn run_policy_all(
     as_json: bool,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(i32, String), CloudAccountsError> {
+) -> Result<AccountsCliResult, CloudAccountsError> {
     let text = |account: &Value, key: &str| -> String {
         let value = account.get(key).and_then(Value::as_str).unwrap_or("");
         value.trim().to_string()
@@ -107,7 +108,10 @@ pub(super) fn run_policy_all(
         .iter()
         .any(|(_, _, account)| is_owned_account(account))
     {
-        return Ok((1, "No owned codex Cloud accounts found.".to_string()));
+        return Ok(AccountsCliResult::new(
+            1,
+            "No owned codex Cloud accounts found.",
+        ));
     }
 
     let rows: Vec<Row<'_>> = codex
@@ -146,7 +150,7 @@ pub(super) fn run_policy_all(
         });
         let body = serde_json::to_string_pretty(&redact_json_value(&report, &[]))
             .unwrap_or_else(|_| "{}".to_string());
-        return Ok((exit_code, body));
+        return Ok(AccountsCliResult::json_report(exit_code, body));
     }
 
     let mut summary = format!(
@@ -162,5 +166,8 @@ pub(super) fn run_policy_all(
     }
     let mut lines: Vec<String> = rows.iter().map(|row| row.line(mode)).collect();
     lines.push(summary);
-    Ok((exit_code, redact_secrets(&lines.join("\n"), &[])))
+    Ok(AccountsCliResult::new(
+        exit_code,
+        redact_secrets(&lines.join("\n"), &[]),
+    ))
 }

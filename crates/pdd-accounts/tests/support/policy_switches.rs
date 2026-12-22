@@ -16,6 +16,7 @@ const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 const UNSUPPORTED: &str =
     "This PDD Cloud does not support --free-credits-until yet. The free credits end was not saved.";
+const NOT_CONFIRMED: &str = "PDD Cloud did not confirm the free credits end.";
 const USAGE_ALL: &str = "--all works only with --reset-credits auto|expiring|manual and --json.";
 const USAGE_TARGET: &str = "Specify either LABEL or --all on pdd accounts policy, not both.";
 
@@ -347,8 +348,13 @@ fn free_credits_until_sends_one_utc_time_and_shows_it() {
     for (when, sent) in [
         ("2099-01-02T03:04:05Z", "2099-01-02T03:04:05.000Z"),
         ("2099-01-02T03:04:05+02:00", "2099-01-02T01:04:05.000Z"),
+        ("2099-01-02T03:04:05+0200", "2099-01-02T01:04:05.000Z"),
+        ("2099-01-02T03:04Z", "2099-01-02T03:04:00.000Z"),
+        ("2099-01-02T03:04+02:00", "2099-01-02T01:04:00.000Z"),
+        ("2099-01-02T03:04-0130", "2099-01-02T04:34:00.000Z"),
         ("2099-01-02T03:04", "2099-01-02T03:04:00.000Z"),
         ("2099-01-02", "2099-01-02T00:00:00.000Z"),
+        ("9999-12-31T23:59:59Z", "9999-12-31T23:59:59.000Z"),
     ] {
         let cloud = healthy(maya_seats());
         let result = cloud.policy(&["maya-work"], &[("--free-credits-until", when)]);
@@ -422,8 +428,13 @@ fn a_past_or_unreadable_time_is_refused_before_any_request() {
         "d",
         "99999999999999999999d",
         "999999999999d",
+        // After the year 9999.
+        "3000000d",
+        "99999999d",
         "2099-13-01",
         "2099-01-02 03:04",
+        "2099-01-02T03",
+        "2099-01-02T03:04+",
         "tomorrow",
     ] {
         let result = cloud.policy(&["maya-work"], &[("--free-credits-until", when)]);
@@ -479,16 +490,6 @@ fn an_older_cloud_never_looks_like_a_success() {
             assert_eq!(result.message(), UNSUPPORTED, "{options:?}");
         }
     }
-    let result = cloud.policy(
-        &["maya-work"],
-        &[("--free-credits-until", "18d"), ("--daily-cap", "5")],
-    );
-    assert_eq!(result.exit_code(), 1);
-    assert_eq!(
-        result.message(),
-        format!("{UNSUPPORTED} The other settings were saved.")
-    );
-
     // It refuses the unknown field.
     for refusal in [
         (
@@ -509,46 +510,111 @@ fn an_older_cloud_never_looks_like_a_success() {
             _ if is_list(method, path) => (200, json!({ "accounts": [old] })),
             _ => (404, json!({ "error": "not_found" })),
         });
+        let result = cloud.policy(&["maya-work"], &[("--free-credits-until", "18d")]);
+        assert_eq!(result.exit_code(), 1);
+        assert_eq!(result.message(), UNSUPPORTED);
+        // One refused request saves nothing.
         let result = cloud.policy(
             &["maya-work"],
             &[("--free-credits-until", "18d"), ("--daily-cap", "5")],
         );
         assert_eq!(result.exit_code(), 1);
-        assert_eq!(result.message(), UNSUPPORTED);
+        assert_eq!(
+            result.message(),
+            format!("{UNSUPPORTED} The other settings were not saved either.")
+        );
+    }
+}
+
+/// `free_until` in the reply: missing, or this value.
+fn reply_with(free_until: Option<Value>, applies_others: bool) -> Cloud {
+    let work = seat("acc_work", "maya-work", "codex");
+    Cloud::start(move |method, path, body| {
+        if is_list(method, path) {
+            return (200, json!({ "accounts": [work] }));
+        }
+        let seats = [work.clone()];
+        let nothing = json!({});
+        let (status, mut reply) = saved(&seats, path, if applies_others { body } else { &nothing });
+        let paid = reply["account"]["paid_credits_policy"]
+            .as_object_mut()
+            .unwrap();
+        match &free_until {
+            Some(value) => paid.insert("free_until".to_string(), value.clone()),
+            None => paid.remove("free_until"),
+        };
+        (status, reply)
+    })
+}
+
+#[test]
+fn the_other_settings_count_as_saved_only_when_the_reply_shows_them() {
+    let others = [
+        ("--free-credits-until", "2099-01-01T00:00:00Z"),
+        ("--daily-cap", "5"),
+        ("--extra-credits", "on"),
+        ("--reset-credits", "expiring"),
+    ];
+    for (free_until, problem) in [
+        (None, UNSUPPORTED),
+        (Some(json!("2098-01-01T00:00:00Z")), NOT_CONFIRMED),
+    ] {
+        for (applies_others, rest) in [
+            (true, "The other settings were saved."),
+            (
+                false,
+                "PDD Cloud did not confirm the other settings either.",
+            ),
+        ] {
+            let cloud = reply_with(free_until.clone(), applies_others);
+            let result = cloud.policy(&["maya-work"], &others);
+            assert_eq!(result.exit_code(), 1);
+            assert_eq!(result.message(), format!("{problem} {rest}"));
+        }
     }
 }
 
 #[test]
-fn a_different_time_or_another_refusal_is_reported_as_it_is() {
-    let work = seat("acc_work", "maya-work", "codex");
-    let mut other = work.clone();
-    other["paid_credits_policy"]["free_until"] = json!("2098-01-01T00:00:00Z");
-    for (reply, expected) in [
-        (
-            (200, json!({ "account": other })),
-            "PDD Cloud did not confirm the free credits end.",
-        ),
-        (
-            (
-                422,
-                json!({ "detail": { "error": "invalid_request",
-                    "message": "free_until is too far away" } }),
-            ),
-            "free_until is too far away",
-        ),
+fn a_time_counts_as_saved_only_when_the_reply_has_the_same_one() {
+    for (when, reply) in [
+        ("2099-01-01T00:00:00Z", json!("2098-01-01T00:00:00Z")),
+        ("2099-01-01T00:00:00Z", Value::Null),
+        ("2099-01-01T00:00:00Z", json!("soon")),
+        ("off", json!("2099-01-01T00:00:00Z")),
+        ("off", json!("soon")),
     ] {
-        let work = work.clone();
-        let cloud = Cloud::start(move |method, path, _| match method {
-            "PATCH" => reply.clone(),
-            _ if is_list(method, path) => (200, json!({ "accounts": [work] })),
-            _ => (404, json!({ "error": "not_found" })),
-        });
-        let result = cloud.policy(
-            &["maya-work"],
-            &[("--free-credits-until", "2099-01-01T00:00:00Z")],
-        );
-        assert_eq!(result.exit_code(), 1);
-        assert!(result.message().contains(expected), "{}", result.message());
-        assert!(!result.message().contains("does not support"));
+        let cloud = reply_with(Some(reply.clone()), true);
+        let result = cloud.policy(&["maya-work"], &[("--free-credits-until", when)]);
+        assert_eq!(result.exit_code(), 1, "{when} and {reply}");
+        assert_eq!(result.message(), NOT_CONFIRMED, "{when} and {reply}");
     }
+    // The same moment in another zone is the same time.
+    let cloud = reply_with(Some(json!("2099-01-01T02:00:00+02:00")), true);
+    let result = cloud.policy(
+        &["maya-work"],
+        &[("--free-credits-until", "2099-01-01T00:00:00Z")],
+    );
+    assert_eq!(result.exit_code(), 0, "{}", result.message());
+}
+
+#[test]
+fn another_refusal_keeps_the_words_of_the_server() {
+    let work = seat("acc_work", "maya-work", "codex");
+    let cloud = Cloud::start(move |method, path, _| match method {
+        "PATCH" => (
+            422,
+            json!({ "detail": { "error": "invalid_request",
+                "message": "free_until is too far away" } }),
+        ),
+        _ if is_list(method, path) => (200, json!({ "accounts": [work] })),
+        _ => (404, json!({ "error": "not_found" })),
+    });
+    let result = cloud.policy(&["maya-work"], &[("--free-credits-until", "18d")]);
+    assert_eq!(result.exit_code(), 1);
+    assert!(
+        result.message().contains("free_until is too far away"),
+        "{}",
+        result.message()
+    );
+    assert!(!result.message().contains("does not support"));
 }

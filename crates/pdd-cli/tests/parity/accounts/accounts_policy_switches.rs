@@ -1,7 +1,7 @@
 //! `pdd accounts policy --all` and `--free-credits-until` through the real program.
 
 use super::{run, FakeCloud, TableFixture};
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn accounts_policy_sets_every_owned_codex_seat_and_the_free_credits_end() {
@@ -76,4 +76,52 @@ fn accounts_policy_sets_every_owned_codex_seat_and_the_free_credits_end() {
         "{}",
         neither.stderr
     );
+}
+
+#[test]
+fn accounts_policy_all_json_report_goes_to_stdout_even_when_a_seat_failed() {
+    let fx = TableFixture::new(vec![]);
+    let cloud = FakeCloud::start(|req, _| {
+        if req.method == "GET" && req.path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({ "accounts": [
+                    { "account_id": "cx-1", "label": "cx-1", "provider": "codex", "is_owner": true }
+                ] }),
+            );
+        }
+        (500, json!({ "error": "internal_error" }))
+    });
+    let mut env = fx.env.clone();
+    env.insert("PDD_CLOUD_URL".into(), cloud.origin.clone());
+    let all = ["accounts", "policy", "--all", "--reset-credits", "auto"];
+
+    let mut as_json = all.to_vec();
+    as_json.push("--json");
+    let out = run(&as_json, &fx.cwd, &env);
+    assert_eq!(out.code, 1);
+    let report: Value = serde_json::from_str(&out.stdout).expect("a JSON report on stdout");
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["accounts"][0]["result"], "failed");
+    assert_eq!(out.stderr, "");
+
+    let out = run(&all, &fx.cwd, &env);
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stdout, "");
+    assert!(out.stderr.contains("1 failed."), "{}", out.stderr);
+}
+
+#[test]
+fn accounts_policy_help_explains_the_modes_and_the_times() {
+    let fx = TableFixture::new(vec![]);
+    let help = run(&["accounts", "policy", "--help"], &fx.cwd, &fx.env).stdout;
+    for text in [
+        "  manual    PDD never uses one by itself (default).",
+        "  expiring  PDD Cloud may use one shortly before it expires.",
+        "  auto      PDD Cloud may also use one when a seat has no weekly quota left.",
+        "A month is 30 days. A date means 00:00 UTC at the start of that day.",
+        "A time without a zone is UTC",
+    ] {
+        assert!(help.contains(text), "missing {text:?} in:\n{help}");
+    }
 }

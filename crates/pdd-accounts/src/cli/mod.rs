@@ -108,6 +108,7 @@ pub struct AccountsCliInput<'a> {
 pub struct AccountsCliResult {
     exit_code: i32,
     message: String,
+    is_json_report: bool,
 }
 
 impl AccountsCliResult {
@@ -115,7 +116,21 @@ impl AccountsCliResult {
         Self {
             exit_code,
             message: message.into(),
+            is_json_report: false,
         }
+    }
+
+    /// A JSON report that a script reads from stdout, whatever the exit code is.
+    fn json_report(exit_code: i32, message: impl Into<String>) -> Self {
+        Self {
+            is_json_report: true,
+            ..Self::new(exit_code, message)
+        }
+    }
+
+    /// The message goes to stdout after a success and for a JSON report, else to stderr.
+    pub fn goes_to_stdout(&self) -> bool {
+        self.exit_code == 0 || self.is_json_report
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -1239,23 +1254,20 @@ fn dispatch_accounts_inner(
         }
         "use" => handle_use(input),
         "next" => handle_next(input),
-        "policy" => {
-            let (code, msg) = run_policy_command(&PolicyCommandInput {
-                label: input.operands.first().map(String::as_str),
-                all: opt_flag(input.options, "--all"),
-                provider: opt_str(input.options, "--provider"),
-                extra_credits: opt_str(input.options, "--extra-credits"),
-                shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
-                reset_credits: opt_str(input.options, "--reset-credits"),
-                daily_cap: opt_str(input.options, "--daily-cap"),
-                balance_floor: opt_str(input.options, "--balance-floor"),
-                free_credits_until: opt_str(input.options, "--free-credits-until"),
-                json: opt_flag(input.options, "--json"),
-                cwd: input.cwd,
-                env: input.env,
-            })?;
-            Ok(AccountsCliResult::new(code, msg))
-        }
+        "policy" => run_policy_command(&PolicyCommandInput {
+            label: input.operands.first().map(String::as_str),
+            all: opt_flag(input.options, "--all"),
+            provider: opt_str(input.options, "--provider"),
+            extra_credits: opt_str(input.options, "--extra-credits"),
+            shared_extra_credits: opt_str(input.options, "--shared-extra-credits"),
+            reset_credits: opt_str(input.options, "--reset-credits"),
+            daily_cap: opt_str(input.options, "--daily-cap"),
+            balance_floor: opt_str(input.options, "--balance-floor"),
+            free_credits_until: opt_str(input.options, "--free-credits-until"),
+            json: opt_flag(input.options, "--json"),
+            cwd: input.cwd,
+            env: input.env,
+        }),
         "why" => {
             let (listed, stale) = fetch_accounts_list_or_saved(input.cwd, input.env)?;
             let is_json = opt_flag(input.options, "--json");

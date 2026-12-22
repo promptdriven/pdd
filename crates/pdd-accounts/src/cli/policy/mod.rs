@@ -7,12 +7,13 @@ mod all;
 
 use super::format::{extract_reset_credits_mode, format_credit_amount, sanitize_status_text};
 use super::share::resolve_account;
+use super::AccountsCliResult;
 use crate::cloud::client::update_cloud_account_policy;
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
 };
 use all::run_policy_all;
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -39,6 +40,9 @@ const FREE_UNTIL_CODEX_ONLY: &str = "--free-credits-until works only for Codex a
 const FREE_UNTIL_UNSUPPORTED: &str =
     "This PDD Cloud does not support --free-credits-until yet. The free credits end was not saved.";
 const FREE_UNTIL_NOT_CONFIRMED: &str = "PDD Cloud did not confirm the free credits end.";
+const OTHERS_REFUSED: &str = "The other settings were not saved either.";
+const OTHERS_SAVED: &str = "The other settings were saved.";
+const OTHERS_NOT_CONFIRMED: &str = "PDD Cloud did not confirm the other settings either.";
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -98,22 +102,31 @@ fn parse_time_from_now(text: &str) -> Option<i64> {
     (!lower.is_empty()).then_some(total)
 }
 
-/// An ISO 8601 date or time. Without a zone it is UTC, and a date is the start of that day.
+/// An ISO 8601 date or time, with or without seconds. Without a zone it is UTC, and a date is
+/// the start of that day.
 fn parse_iso_time(text: &str) -> Option<i64> {
     if text.contains(char::is_whitespace) {
         return None;
     }
-    parse_iso_to_epoch_ms(text).or_else(|| {
+    let with_offset = || {
+        ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M%z"]
+            .iter()
+            .find_map(|format| DateTime::parse_from_str(text, format).ok())
+            .map(|time| time.timestamp_millis())
+    };
+    let in_utc = || {
+        let time = text.strip_suffix(['Z', 'z']).unwrap_or(text);
         ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
             .iter()
-            .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+            .find_map(|format| NaiveDateTime::parse_from_str(time, format).ok())
             .or_else(|| {
                 NaiveDate::parse_from_str(text, "%Y-%m-%d")
                     .ok()?
                     .and_hms_opt(0, 0, 0)
             })
             .map(|time| time.and_utc().timestamp_millis())
-    })
+    };
+    with_offset().or_else(in_utc)
 }
 
 /// The value for `free_until`: an ISO time in UTC, or null for `off`.
@@ -167,6 +180,39 @@ fn free_until_problem(sent: &Value, reply: &Value) -> Option<&'static str> {
         Some(saved) if sent.is_null() && saved.is_null() => None,
         Some(saved) if seconds(saved).is_some() && seconds(saved) == seconds(sent) => None,
         Some(_) => Some(FREE_UNTIL_NOT_CONFIRMED),
+    }
+}
+
+fn join_sentences(first: &str, second: Option<&str>) -> String {
+    match second {
+        Some(second) => format!("{first} {second}"),
+        None => first.to_string(),
+    }
+}
+
+/// What the reply shows about the settings that were sent next to `free_until`. None without any.
+fn other_settings_note(patch: &Value, reply: &Value) -> Option<&'static str> {
+    let shows = |wanted: &Value, saved: Option<&Value>| match (wanted.as_f64(), saved) {
+        (Some(wanted), Some(saved)) => saved.as_f64() == Some(wanted),
+        (_, saved) => saved == Some(wanted),
+    };
+    let mode = patch
+        .get("reset_credits_mode")
+        .map(|mode| shows(mode, reply.pointer("/account/reset_credits_mode")));
+    let paid = patch
+        .get("paid_credits_policy")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| *key != "free_until")
+        .map(|(key, wanted)| shows(wanted, policy_field(reply, key)));
+    let shown: Vec<bool> = mode.into_iter().chain(paid).collect();
+    if shown.is_empty() {
+        None
+    } else if shown.iter().all(|shown| *shown) {
+        Some(OTHERS_SAVED)
+    } else {
+        Some(OTHERS_NOT_CONFIRMED)
     }
 }
 
@@ -358,31 +404,37 @@ fn render_policy_lines(
 
 pub fn run_policy_command(
     input: &PolicyCommandInput<'_>,
-) -> Result<(i32, String), CloudAccountsError> {
+) -> Result<AccountsCliResult, CloudAccountsError> {
     if input.label.is_some_and(|label| !label.trim().is_empty()) == input.all {
-        return Ok((2, USAGE_TARGET.to_string()));
+        return Ok(AccountsCliResult::new(2, USAGE_TARGET));
     }
-    if input.all {
-        let other_flags = [
-            input.provider,
-            input.extra_credits,
-            input.shared_extra_credits,
-            input.daily_cap,
-            input.balance_floor,
-            input.free_credits_until,
-        ];
-        let Some(raw) = input
-            .reset_credits
-            .filter(|_| other_flags.iter().all(Option::is_none))
-        else {
-            return Ok((2, USAGE_ALL.to_string()));
-        };
-        return match parse_reset_credits_mode(raw) {
-            Ok(mode) => run_policy_all(mode, input.json, input.cwd, input.env),
-            Err(msg) => Ok((2, redact_secrets(&msg, &[]))),
-        };
+    if !input.all {
+        let (code, message) = run_policy_for_label(input)?;
+        return Ok(AccountsCliResult::new(code, message));
     }
+    let other_flags = [
+        input.provider,
+        input.extra_credits,
+        input.shared_extra_credits,
+        input.daily_cap,
+        input.balance_floor,
+        input.free_credits_until,
+    ];
+    let Some(raw) = input
+        .reset_credits
+        .filter(|_| other_flags.iter().all(Option::is_none))
+    else {
+        return Ok(AccountsCliResult::new(2, USAGE_ALL));
+    };
+    match parse_reset_credits_mode(raw) {
+        Ok(mode) => run_policy_all(mode, input.json, input.cwd, input.env),
+        Err(msg) => Ok(AccountsCliResult::new(2, redact_secrets(&msg, &[]))),
+    }
+}
 
+fn run_policy_for_label(
+    input: &PolicyCommandInput<'_>,
+) -> Result<(i32, String), CloudAccountsError> {
     let mut patch = Map::new();
     let mut paid = Map::new();
     if let Some(raw) = input.extra_credits {
@@ -494,7 +546,8 @@ pub fn run_policy_command(
     let reply = match update_cloud_account_policy(acc_id, &patch_val, input.cwd, input.env, 20_000)
     {
         Err(err) if free_until.is_some() && refuses_unknown_free_until(&err) => {
-            return Ok((1, FREE_UNTIL_UNSUPPORTED.to_string()));
+            let rest = has_other_settings.then_some(OTHERS_REFUSED);
+            return Ok((1, join_sentences(FREE_UNTIL_UNSUPPORTED, rest)));
         }
         other => other?,
     };
@@ -506,12 +559,8 @@ pub fn run_policy_command(
         .as_ref()
         .and_then(|sent| free_until_problem(sent, &reply))
     {
-        let rest = if has_other_settings && problem == FREE_UNTIL_UNSUPPORTED {
-            " The other settings were saved."
-        } else {
-            ""
-        };
-        return Ok((1, format!("{problem}{rest}")));
+        let rest = other_settings_note(&patch_val, &reply);
+        return Ok((1, join_sentences(problem, rest)));
     }
 
     if input.json {
