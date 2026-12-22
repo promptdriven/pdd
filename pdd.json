@@ -83,6 +83,26 @@
         "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli affected"
       },
       {
+        "id": "scenario-only-cli",
+        "name": "Scenario-only hosted CLI validation and split Story results",
+        "when": [
+          "crates/pdd-cli/src/catalog/**",
+          "crates/pdd-cli/src/dispatch/authoring.rs",
+          "crates/pdd-cli/src/dispatch/mod.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/main.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/scenario_only.rs",
+          "crates/pdd-runtime/src/bridge.rs",
+          "crates/pdd-runtime/src/bridge/verification.rs",
+          "runtime-jit/runtime-runner.mjs",
+          "prompts/cli/scenario-only-check.prompt.md",
+          "test/runtime/scenario-only-split-story*.json",
+          "test/runtime-runner.test.mjs",
+          "user_stories/scenario-only-split-story.md"
+        ],
+        "needs": ["cargo", "node", "npm"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 scenario_only:: && node --test --test-name-pattern=scenario-only test/runtime-runner.test.mjs"
+      },
+      {
         "id": "pdd-accounts-wrappers",
         "name": "pdd-accounts wrapper and formal integration tests",
         "when": ["crates/pdd-accounts/**", "crates/pdd-infra/**"],
