@@ -43,6 +43,7 @@ pub struct PromptFrontmatter {
     pub kind: Option<String>,
     pub reason: Option<String>,
     pub prompt_svg: Option<bool>,
+    pub terminal_screen: Option<bool>,
     pub owns: Vec<FrontmatterOwnedPath>,
     pub error: Option<&'static str>,
 }
@@ -169,6 +170,7 @@ impl PromptFrontmatter {
             kind: None,
             reason: None,
             prompt_svg: None,
+            terminal_screen: None,
             owns: Vec::new(),
             error: None,
         }
@@ -210,8 +212,7 @@ fn parse_owns_inline(
     Some(false)
 }
 
-/// Parse optional leading YAML frontmatter (`kind: native-only`, `reason: ...`, optional `owns:`, `prompt_svg: false`),
-/// matching `@promptdriven/runtime-client` `parsePromptFrontmatter` and `pdd draw`.
+/// Parse leading prompt frontmatter for native adapters, screen metadata, and card preferences.
 pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !stripped.starts_with("---") {
@@ -290,6 +291,16 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
                     return fm.fail("frontmatter-invalid");
                 }
             }
+            "terminal" | "terminal-screen" if fm.terminal_screen.is_none() => {
+                let val = unquote_frontmatter_scalar(raw_val);
+                if val.eq_ignore_ascii_case("true") {
+                    fm.terminal_screen = Some(true);
+                } else if val.eq_ignore_ascii_case("false") {
+                    fm.terminal_screen = Some(false);
+                } else {
+                    return fm.fail("frontmatter-invalid");
+                }
+            }
             "owns" if !seen_owns => {
                 seen_owns = true;
                 let Some(starts_block) = parse_owns_inline(raw_val, line_no, &mut fm.owns) else {
@@ -304,10 +315,14 @@ pub fn parse_prompt_frontmatter(text: &str) -> PromptFrontmatter {
     if in_owns_block && !owns_block_has_item {
         return fm.fail("frontmatter-invalid");
     }
-    if fm.kind.is_none() && fm.reason.is_none() && !seen_owns && fm.prompt_svg.is_some() {
+    if fm.reason.is_none()
+        && !seen_owns
+        && (fm.kind.as_deref() == Some("screen")
+            || (fm.kind.is_none() && (fm.prompt_svg.is_some() || fm.terminal_screen.is_some())))
+    {
         return fm;
     }
-    if fm.kind.as_deref() != Some("native-only") {
+    if fm.kind.as_deref() != Some("native-only") || fm.terminal_screen.is_some() {
         return fm.fail("frontmatter-invalid");
     }
     let clean_reason = fm
@@ -1008,6 +1023,54 @@ pub fn appearance_references(text: &str) -> BTreeMap<String, usize> {
         }
     }
     refs
+}
+
+/// First Markdown drawing reference in the prompt's Appearance section.
+pub fn ui_svg_appearance_line(text: &str) -> Option<usize> {
+    if !contains_ascii_ci(text.as_bytes(), b".svg") && !text.contains('%') {
+        return None;
+    }
+    let prose = strip_prompt_metadata_preserving_lines(text);
+    let scan = crate::prompt_meta::scan_markdown_lines_and_fences(&prose);
+    let lines = crate::prompt_meta::strip_inline_code_spans_preserving_lines(scan.prose_lines());
+    let mut masked = String::with_capacity(prose.len());
+    let mut next_line = 1;
+    for line in lines {
+        while next_line < line.line_no() {
+            masked.push('\n');
+            next_line += 1;
+        }
+        masked.push_str(line.text());
+        masked.push('\n');
+        next_line += 1;
+    }
+    let definitions = markdown_definitions(&masked);
+    let mut in_appearance = false;
+    for (index, line) in masked.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(heading) = trimmed.strip_prefix("## ") {
+            in_appearance = heading.trim().eq_ignore_ascii_case("appearance");
+        } else if trimmed.starts_with("# ") || trimmed.to_ascii_lowercase().starts_with("<details")
+        {
+            in_appearance = false;
+        } else if in_appearance
+            && markdown_links(line, &definitions, false).iter().any(|raw| {
+                appearance_target(raw)
+                    .is_some_and(|path| path.to_ascii_lowercase().ends_with(".ui.svg"))
+            })
+        {
+            return Some(index + 1);
+        }
+    }
+    None
+}
+
+pub fn is_navigation_screen(text: &str) -> bool {
+    !crate::prompt_meta::is_native_only_prompt(text)
+        && (ui_svg_appearance_line(text).is_some() || {
+            let metadata = parse_prompt_frontmatter(text);
+            metadata.error.is_none() && metadata.kind.as_deref() == Some("screen")
+        })
 }
 
 /// Candidate repository paths, in resolution order, for a decoded appearance destination.

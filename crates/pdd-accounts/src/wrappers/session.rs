@@ -807,7 +807,17 @@ pub fn spawn_wrapped_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, false, None)
+    spawn_binary(command, args, cwd, env, false, None, None)
+}
+
+pub(super) fn spawn_wrapped_binary_observing_pid(
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    on_spawn: &dyn Fn(u32),
+) -> SpawnWrappedResult {
+    spawn_binary(command, args, cwd, env, false, None, Some(on_spawn))
 }
 
 pub(super) fn spawn_wrapped_binary_with_stdout(
@@ -817,7 +827,7 @@ pub(super) fn spawn_wrapped_binary_with_stdout(
     env: &BTreeMap<String, String>,
     stdout: Stdio,
 ) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, false, Some(stdout))
+    spawn_binary(command, args, cwd, env, false, Some(stdout), None)
 }
 
 pub(crate) fn spawn_session_binary(
@@ -826,7 +836,7 @@ pub(crate) fn spawn_session_binary(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, true, None)
+    spawn_binary(command, args, cwd, env, true, None, None)
 }
 
 fn spawn_binary(
@@ -836,10 +846,17 @@ fn spawn_binary(
     env: &BTreeMap<String, String>,
     stop_on_parent_death: bool,
     stdout: Option<Stdio>,
+    on_spawn: Option<&dyn Fn(u32)>,
 ) -> SpawnWrappedResult {
     let _auto_guard =
         (WRAPPER_SIGNAL_GUARD_DEPTH.load(Ordering::SeqCst) <= 0).then(WrapperSignalGuard::install);
     let prev_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
+    if prev_sig != 0 {
+        return SpawnWrappedResult {
+            exit_code: 128 + prev_sig,
+            spawn_error: None,
+        };
+    }
 
     let mut cmd = Command::new(command);
     cmd.args(args)
@@ -895,12 +912,13 @@ fn spawn_binary(
         let child_pid = child.id() as libc::pid_t;
         ACTIVE_WRAPPED_CHILD_PID.store(child_pid, Ordering::SeqCst);
         let now_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
-        if now_sig != 0 && now_sig != prev_sig {
+        if now_sig != 0 {
             forward_signal_to_child_pid(child_pid, now_sig);
         }
     }
-    #[cfg(not(unix))]
-    let _ = prev_sig;
+    if let Some(on_spawn) = on_spawn {
+        on_spawn(child.id());
+    }
     let status = loop {
         match child.wait() {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1035,6 +1053,15 @@ pub(super) fn spawn_wrapped_binary_tee(
     let _auto_guard =
         (WRAPPER_SIGNAL_GUARD_DEPTH.load(Ordering::SeqCst) <= 0).then(WrapperSignalGuard::install);
     let prev_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
+    if prev_sig != 0 {
+        return SpawnWrappedTeeResult {
+            exit_code: 128 + prev_sig,
+            spawn_error: None,
+            stdout_bytes: 0,
+            has_non_preamble_json_output: false,
+            classified_failure: None,
+        };
+    }
 
     let stdin_stdio = match stdin_mode {
         TeeStdinMode::Inherit => Stdio::inherit(),
@@ -1079,12 +1106,10 @@ pub(super) fn spawn_wrapped_binary_tee(
         let child_pid = child.id() as libc::pid_t;
         ACTIVE_WRAPPED_CHILD_PID.store(child_pid, Ordering::SeqCst);
         let now_sig = RECEIVED_WRAPPER_SIGNAL.load(Ordering::SeqCst);
-        if now_sig != 0 && now_sig != prev_sig {
+        if now_sig != 0 {
             forward_signal_to_child_pid(child_pid, now_sig);
         }
     }
-    #[cfg(not(unix))]
-    let _ = prev_sig;
 
     let replay_stdin_handle = match stdin_mode {
         TeeStdinMode::CaptureAndForward(shared_state) => {

@@ -102,6 +102,7 @@ pub struct CheckOptions {
     pub fail_fast: bool,
     pub no_restart_replacement: bool,
     pub single_request: bool,
+    pub scenario_only: bool,
     pub steps: Vec<String>,
     pub poll_ms: Option<u64>,
 }
@@ -500,6 +501,9 @@ fn build_check_options_json(ext: &CheckOptionsExt) -> (Map<String, Value>, Optio
     if o.no_restart_replacement {
         map.insert("--no-restart-replacement".to_string(), Value::Bool(true));
     }
+    if o.scenario_only {
+        map.insert("--scenario-only".to_string(), Value::Bool(true));
+    }
     if o.single_request {
         map.insert("--single-request".to_string(), Value::Bool(true));
     }
@@ -818,9 +822,7 @@ fn spawn_runner(
     let capture_check_output = bridge.check_output.is_some();
     let stdout_thread = thread::spawn(move || {
         let mut reader = stdout;
-        if (json_stdout && (!suppress_stdout || capture_check_output))
-            || (!suppress_stdout && capture_story_rows)
-        {
+        if json_stdout && (!suppress_stdout || capture_check_output) {
             let mut raw = Vec::new();
             let _ = reader.read_to_end(&mut raw);
             return raw;
@@ -834,7 +836,7 @@ fn spawn_runner(
     if let Some(sender) = sender {
         let _ = sender.join();
     }
-    let mut code = child
+    let code = child
         .wait()
         .ok()
         .and_then(|status| status.code())
@@ -847,10 +849,10 @@ fn spawn_runner(
         }
     }
     let mut output = stdout;
-    if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
-        output = report_story_results(plan, &rows, code, json_stdout, output, &mut code);
-    }
     if json_stdout {
+        if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
+            output = report_story_results(plan, &rows, output);
+        }
         if let Some(slot) = bridge.check_output.as_ref() {
             if let Ok(mut guard) = slot.lock() {
                 *guard = String::from_utf8(output.clone()).ok();
@@ -869,16 +871,8 @@ fn spawn_runner(
     code
 }
 
-fn report_story_results(
-    plan: &ReportingPlan,
-    rows: &[Value],
-    bridge_exit: i32,
-    json_mode: bool,
-    output: Vec<u8>,
-    exit: &mut i32,
-) -> Vec<u8> {
+fn report_story_results(plan: &ReportingPlan, rows: &[Value], output: Vec<u8>) -> Vec<u8> {
     let mut results = RunResults::default();
-    let mut passed_slices = BTreeMap::new();
     for row in rows {
         let Some(path) = row["test"].as_str() else {
             continue;
@@ -889,20 +883,11 @@ fn report_story_results(
         let all_passed = !checks.is_empty()
             && row["checks"]["passed"].as_u64() == Some(checks.len() as u64)
             && row["checks"]["total"].as_u64() == Some(checks.len() as u64);
-        let passed_slice = plan.explicit_file
-            && bridge_exit == 5
-            && all_passed
-            && matches!(row["state"].as_str(), Some("not_run" | "not run"))
-            && row["note_code"].as_str() == Some("criteria-not-checked");
         let state = match row["state"].as_str() {
             Some("passed") if all_passed => Verdict::Passed,
             Some("failed") => Verdict::Failed,
-            _ if passed_slice => Verdict::Passed,
             _ => Verdict::Partial,
         };
-        if passed_slice {
-            passed_slices.insert(path, row["report_url"].as_str());
-        }
         results.files.insert(path.to_string(), state);
         let actual = row["all_checks"]
             .as_array()
@@ -949,67 +934,11 @@ fn report_story_results(
     if stories.is_empty() {
         return output;
     }
-    let partial = !passed_slices.is_empty()
-        && results
-            .files
-            .values()
-            .all(|state| *state == Verdict::Passed);
-    let partial_line = passed_slices
-        .keys()
-        .map(|path| format!("{path} passed. Story partial."))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if partial {
-        *exit = 0;
-    }
-    if json_mode {
-        let Ok(mut body) = serde_json::from_slice::<Value>(&output) else {
-            return output;
-        };
-        if partial {
-            body["exit_code"] = json!(0);
-            body["summary_line"] = json!(partial_line);
-            if let Some(scope) = body.get_mut("check_scope") {
-                scope["target"]["state"] = json!("passed");
-                scope["target"]["passed"] = json!(passed_slices.keys().collect::<Vec<_>>());
-                scope["target"]["unresolved"] = json!([]);
-                scope["guidance"] = json!("The selected file passed. The Story is partial.");
-            }
-            for row in body["rows"].as_array_mut().into_iter().flatten() {
-                if row["test"]
-                    .as_str()
-                    .is_some_and(|path| passed_slices.contains_key(path))
-                {
-                    row["state"] = json!("passed");
-                    row["summary_line"] = json!(partial_line);
-                    if let Some(row) = row.as_object_mut() {
-                        row.remove("reason");
-                    }
-                }
-            }
-        }
-        body["stories"] = json!(stories);
-        return format!("{body}\n").into_bytes();
-    }
-    if partial {
-        let mut text = format!("{partial_line}\n");
-        for url in passed_slices.values().flatten() {
-            text.push_str(&format!("Report: {url}\n"));
-        }
-        for story in stories {
-            for (name, verdict) in story.criteria {
-                let state = match verdict {
-                    Verdict::Passed => "passed",
-                    Verdict::Failed => "failed",
-                    Verdict::Partial => "not run",
-                };
-                text.push_str(&format!("  {name}: {state}\n"));
-            }
-        }
-        text.into_bytes()
-    } else {
-        output
-    }
+    let Ok(mut body) = serde_json::from_slice::<Value>(&output) else {
+        return output;
+    };
+    body["stories"] = json!(stories);
+    format!("{body}\n").into_bytes()
 }
 
 fn hosted_refusal(problem: &pdd_core::discovery::PreflightProblem) -> Value {
@@ -1189,7 +1118,8 @@ fn run_check_command(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.fresh && ext.base.steps.is_empty();
+    let cache = !ext.base.scenario_only && !ext.base.fresh && ext.base.steps.is_empty();
+    let mut partial_tests = BTreeSet::new();
     let mut compiled_scenarios = Map::new();
     let mut criterion_names = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
@@ -1232,6 +1162,19 @@ fn run_check_command(
                         && matches!(normalized.as_slice(), [word] if word.ends_with(".json")),
                 },
             );
+            if ordinary && !normalized.is_empty() {
+                for story in plan.stories.values() {
+                    if story.members.iter().any(|path| !plan.files[path].selected) {
+                        partial_tests.extend(
+                            story
+                                .members
+                                .iter()
+                                .filter(|path| plan.files[*path].selected)
+                                .cloned(),
+                        );
+                    }
+                }
+            }
             if ordinary {
                 if plan.migration_warning() {
                     write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
@@ -1275,10 +1218,18 @@ fn run_check_command(
                                 })
                             })
                             .collect();
-                        let _ = write_stdout_epipe_safe(&format!(
-                            "{}\n",
-                            json!({"exit_code": 4, "rows": rows, "problems": problems.iter().map(hosted_refusal).collect::<Vec<_>>()})
-                        ));
+                        let mut report = json!({
+                            "exit_code": 4, "rows": rows,
+                            "problems": problems.iter().map(hosted_refusal).collect::<Vec<_>>(),
+                        });
+                        if ext.base.scenario_only {
+                            report["scenario_only"] = json!(true);
+                            report["scenario_passed"] = json!(false);
+                            report["story_passed"] = json!(false);
+                            report["partial_story"] = json!(!partial_tests.is_empty());
+                            report["summary_line"] = json!("Check did not complete.");
+                        }
+                        let _ = write_stdout_epipe_safe(&format!("{report}\n"));
                     } else {
                         for problem in problems {
                             write_err(&format!(
@@ -1335,7 +1286,8 @@ fn run_check_command(
         "cwd": cwd.to_string_lossy(),
         "words": final_words,
         "options": options_map,
-        "cache": cache,
+        "cache": cache && partial_tests.is_empty(),
+        "partial_story_tests": partial_tests,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
         "verification_receipt": receipt.map(|receipt| &receipt.0),
@@ -1706,8 +1658,6 @@ mod payload_file_tests {
     #[cfg(unix)]
     #[test]
     fn prepare_bridge_honors_node_exec_path_and_preserves_case_insensitive_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let empty_path_dir = tmp.path().join("empty-bin");
         let node_dir = tmp.path().join("custom-node");
@@ -1726,8 +1676,7 @@ mod payload_file_tests {
         fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
 
         let fake_node = node_dir.join("node");
-        fs::write(&fake_node, "#!/bin/sh\necho v22.16.0\n").unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&fake_node, "#!/bin/sh\necho v22.16.0\n", 0o755);
 
         // Windows-style `Path` with no Node + explicit `PDD_NODE_EXEC_PATH` succeeds and preserves `Path`.
         let mut env = BTreeMap::new();

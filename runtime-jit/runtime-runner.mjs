@@ -969,7 +969,7 @@ export function namedCaseInput(runtime, compiled, input = process.stdin, reload)
   }));
 }
 
-export function namedCriterionOutput(runtime, names, asJson, output = process.stdout, env = process.env) {
+export function namedCriterionOutput(runtime, names, asJson, output = process.stdout, env = process.env, decorate = () => {}) {
   const mapId = id => typeof id === 'string' && Object.hasOwn(names, id) ? names[id] : id;
   const rewriteRows = rows => {
     for (const row of rows) {
@@ -1013,6 +1013,7 @@ export function namedCriterionOutput(runtime, names, asJson, output = process.st
           for (const row of rows) delete row?.requested_model;
         }
         if (Object.keys(names).length) rewriteRows(rows);
+        decorate(report);
         return output.write(stringify(report) + '\n', ...args);
       }
       return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
@@ -2065,6 +2066,52 @@ async function exitAfterFlush(code) {
   process.exit(typeof code === 'number' ? code : 0);
 }
 
+function splitStoryOutcome(rows, code, { scenarioOnly, lint, scope, names }) {
+  const omitted = row => [...new Set((row.not_checked ?? []).map(item => {
+    const id = item.criterion_id ?? item;
+    return names[id] ?? /^\*\*([a-z0-9-]+)\*\*/.exec(item.text ?? '')?.[1] ?? id;
+  }))];
+  const partial = row => scope.has(row.test) || row.partial_story === true || omitted(row).length > 0;
+  const partialStory = rows.some(partial);
+  if (!scenarioOnly && !partialStory) return null;
+
+  const anyFailed = rows.some(row => row.state === 'failed' || row.checks?.failed > 0
+    || row.failed_checks?.length > 0);
+  const allChecksPassed = rows.length > 0 && rows.every(row =>
+    row.checks?.total > 0 && row.checks.passed === row.checks.total);
+  const emptyPass = code === 0 && !lint && !allChecksPassed;
+  const coverageExit = code === 5 && rows.some(row =>
+    (row.note?.code ?? row.reason?.code) === 'criteria-not-checked');
+  const strict = !scenarioOnly && partialStory && !anyFailed && !emptyPass
+    && (code === 0 || coverageExit);
+  const omission = [...new Set(rows.flatMap(omitted))];
+  const detail = omission.length ? `omitted: ${omission.join(', ')}` : 'unselected sibling scenarios not run';
+  const statuses = rows.map(row => ({
+    partial_story: partial(row),
+    omitted_criteria: omitted(row),
+  }));
+
+  let summary, guidance = null;
+  if (anyFailed || emptyPass) {
+    if (code === 0) code = 1;
+    summary = 'Scenario checks failed.';
+  } else if (strict) {
+    code = 5;
+    guidance = 'Run the full Story or pass --scenario-only to run this file alone.';
+    summary = `Incomplete Story (${detail}); run the full Story or pass --scenario-only.`;
+  } else if (code !== 0) {
+    summary = 'Check did not complete.';
+  } else {
+    summary = partialStory
+      ? `Scenario passed (Story partial; ${detail})`
+      : 'Story passed (scenario-only mode; cache and verification records skipped)';
+  }
+  const scenarioPassed = code === 0 || (strict && (lint || allChecksPassed));
+  return {
+    code, summary, statuses, guidance, scenarioPassed, partialStory, omission,
+  };
+}
+
 async function main() {
   const command = process.argv[2];
   const env = process.env;
@@ -2132,20 +2179,80 @@ async function main() {
       process.stderr.write(`${singleRequestUnsupportedMessage(located?.version)}\n`);
       return 5;
     }
-    let passedTests = [];
-    if (typeof payload.verification_receipt === 'string') {
-      // The outcome port receives the same rows used for JSON and human output, including
-      // fully cached passes where the runtime client creates no saved batch.
-      const exitCodeFor = ports.exitCodeFor;
-      ports.exitCodeFor = (rows, options, outcomePorts) => {
-        const exitCode = exitCodeFor(rows, options, outcomePorts);
-        passedTests = exitCode === 0 ? rows
-          .filter(row => row.state === 'passed' && !row.unsent && !row.diagnostic_subset
-            && row.checks?.total > 0 && row.checks.passed === row.checks.total)
-          .map(row => row.test) : [];
-        return exitCode;
+    const scope = new Set(payload.partial_story_tests ?? []);
+    const names = Object.assign(Object.create(null), payload.criterion_names);
+    const scenarioOnly = options['--scenario-only'] === true;
+    const readback = Object.hasOwn(options, '--read');
+    let savedScenarioOnly = false;
+    let lint = options['--lint'] === true;
+    let outcomeRows = [];
+    let outcome;
+    const skipCache = !scenarioOnly && (scope.size > 0 || readback);
+    if (skipCache) {
+      // The client can open the cache when dispatching an ordinary Check or
+      // continuing a saved Check, even when request.cache is false.
+      ports.cacheFiles = {
+        lstat() { throw new Error('this Check skips the pass cache'); },
       };
     }
+    if (scope.size || readback) {
+      // The client owns the batch and its location. Keep the sibling membership
+      // observed at launch alongside its receipt, since the worktree can change.
+      const seen = new Set();
+      ports.onUsageReceipt = (_entry, context) => {
+        if (!context.batch || !context.store || !context.folder || seen.has(context.batch)) return;
+        seen.add(context.batch);
+        const path = join(context.folder, 'pdd-split-story.json');
+        if (readback) {
+          savedScenarioOnly = context.scenarioOnly === true;
+          lint = context.intent === 'lint-only';
+          const saved = context.store.read(path);
+          if (Array.isArray(saved?.partial_tests)) {
+            for (const test of saved.partial_tests) scope.add(test);
+          }
+          if (saved?.criterion_names && typeof saved.criterion_names === 'object') {
+            for (const id of Object.keys(names)) delete names[id];
+            Object.assign(names, saved.criterion_names);
+          }
+        } else {
+          try { context.store.write(path, { partial_tests: [...scope], criterion_names: names }); }
+          catch { ports.stderr.write('Warning: could not save split Story scope.\n'); }
+        }
+      };
+    }
+    const exitCodeFor = ports.exitCodeFor;
+    ports.exitCodeFor = (rows, ...args) => {
+      outcomeRows = rows;
+      return exitCodeFor(rows, ...args);
+    };
+    const reconcile = (rows, code, flagged) =>
+      flagged || scope.size
+        ? splitStoryOutcome(rows, code, { scenarioOnly: flagged, lint, scope, names })
+        : null;
+    const decorateReport = report => {
+      if (skipCache && Array.isArray(report?.warnings)) {
+        report.warnings = report.warnings.filter(warning => !warning.includes('(this Check skips the pass cache)'));
+      }
+      if (!Array.isArray(report?.rows) || !Number.isInteger(report.exit_code)) return;
+      const flagged = scenarioOnly || report.scenario_only === true || savedScenarioOnly;
+      if (!flagged && !scope.size) return;
+      const rawByTest = new Map(outcomeRows.map(row => [row.test, row]));
+      const rows = report.rows.map(row => ({ ...rawByTest.get(row.test), ...row }));
+      outcome = reconcile(rows, report.exit_code, flagged);
+      if (!outcome) return;
+      report.scenario_only = flagged;
+      report.partial_story = outcome.partialStory;
+      report.scenario_passed = outcome.scenarioPassed;
+      report.story_passed = outcome.code === 0 && !outcome.partialStory;
+      report.omitted_criteria = outcome.omission;
+      report.exit_code = outcome.code;
+      if (outcome.guidance) {
+        report.guidance = outcome.guidance;
+        if (lint && report.lint_state === 'passed') report.lint_state = 'not run';
+      }
+      report.summary_line = outcome.summary;
+      report.rows.forEach((row, index) => Object.assign(row, outcome.statuses[index]));
+    };
     const localVerbose = Boolean(options['--verbose'] || options['--details']);
     // `@promptdriven/runtime-client` already emits complete candidate lists for
     // `--explain-bindings` (and complete JSON for `--json`), and rejects `--details`
@@ -2155,11 +2262,12 @@ async function main() {
       delete options['--verbose'];
       delete options['--details'];
     }
+    // The remote lint mode prints its full findings without a client detail flag.
+    if (lint && scenarioOnly) delete options['--details'];
     // The client accepts a resolved commit through its affected-plan host port.
     if (affectedBase !== undefined) ports.workflowBaseSha = affectedBase;
-    const names = payload.criterion_names ?? {};
     if (options['--json'] || Object.keys(names).length) {
-      ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env);
+      ports.stdout = namedCriterionOutput(mod, names, options['--json'], ports.stdout, env, decorateReport);
     }
     let filteredStderr = null;
     let filteredStdout = null;
@@ -2172,6 +2280,10 @@ async function main() {
       filteredStdout = wrapLineFilteredStream(ports.stdout, line =>
         formatExplainBindingLine(line, { verbose: false }));
       ports.stdout = filteredStdout;
+    } else if (skipCache && !options['--json']) {
+      filteredStdout = wrapLineFilteredStream(ports.stdout, line =>
+        line.includes('(this Check skips the pass cache)') ? null : line);
+      ports.stdout = filteredStdout;
     }
     let storyRows;
     let measuredRows;
@@ -2182,9 +2294,7 @@ async function main() {
         if (payload.report_story_results) storyRows = rows.map(row => ({
           test: row.test,
           state: row.state,
-          note_code: row.note?.code,
           checks: row.checks,
-          report_url: row.report_url,
           all_checks: (row.all_checks ?? []).map(check => ({
             step_id: check.step_id, target: check.target, path: check.path,
             criterion_id: check.criterion_id, passed: check.passed,
@@ -2212,7 +2322,7 @@ async function main() {
           cwd: payload.cwd ?? process.cwd(),
           words: payload.words ?? [],
           options,
-          cache: payload.cache !== false,
+          cache: payload.cache !== false && !scenarioOnly && !readback && !scope.size,
           ...(archGraphPath ? { archGraphPath } : {}),
           client: {
             version: ports.clientVersion,
@@ -2226,9 +2336,26 @@ async function main() {
       filteredStderr?.flush();
       filteredStdout?.flush();
     }
-    if (code === 0 && passedTests.length) {
-      try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
-      catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+    if (!options['--json']) {
+      outcome = reconcile(outcomeRows, code, scenarioOnly || savedScenarioOnly);
+      if (outcome) ports.stdout.write(`${outcome.summary}\n`);
+    } else if (!outcome && scenarioOnly) {
+      const report = { exit_code: code, rows: [] };
+      decorateReport(report);
+      process.stdout.write(JSON.stringify(report) + '\n');
+    }
+    // A formatter may add context, but it cannot turn a client error into a pass.
+    if (code === 0 && outcome) code = outcome.code;
+    if (code === 0 && !scenarioOnly && !readback && !lint && typeof payload.verification_receipt === 'string') {
+      const passedTests = outcomeRows
+        .filter(row => row.state === 'passed' && !row.unsent && !row.diagnostic_subset
+          && !row.partial_story && !row.not_checked?.length && !scope.has(row.test)
+          && row.checks?.total > 0 && row.checks.passed === row.checks.total)
+        .map(row => row.test);
+      if (passedTests.length) {
+        try { writeFileSync(payload.verification_receipt, JSON.stringify(passedTests)); }
+        catch { process.stderr.write('Warning: could not collect verification evidence for this check.\n'); }
+      }
     }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
     if (measuredRows) process.stderr.write(`pdd: internal measured checks ${stringifyExact(measuredRows)}\n`);

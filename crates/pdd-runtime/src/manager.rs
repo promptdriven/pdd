@@ -171,6 +171,19 @@ pub fn is_within_semver_ceiling(version: &str) -> bool {
     parse_semver(version).is_some_and(|v| v.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE)
 }
 
+fn valid_hint_version(version: &str) -> bool {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)",
+            r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)",
+            r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?",
+            r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
+        ))
+        .unwrap()
+    });
+    VERSION.is_match(version)
+}
+
 pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Option<&str>) -> String {
     if let Some(explicit) = spec_override.map(str::trim).filter(|s| !s.is_empty()) {
         return explicit.to_string();
@@ -182,7 +195,8 @@ pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Optio
         .filter(|s| !s.is_empty())
     {
         if let Some(parsed) = parse_semver(hint) {
-            if parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE
+            if valid_hint_version(&parsed.raw)
+                && parsed.major < RUNTIME_CLIENT_MAX_MAJOR_EXCLUSIVE
                 && compare_semver(&parsed.raw, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
             {
                 return format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{}", parsed.raw);
@@ -190,6 +204,14 @@ pub fn resolve_refresh_spec(env: &BTreeMap<String, String>, spec_override: Optio
         }
     }
     RUNTIME_CLIENT_LATEST_SPEC.to_string()
+}
+
+fn exact_refresh_version(spec: &str) -> Option<&str> {
+    let version = spec
+        .strip_prefix(RUNTIME_CLIENT_PACKAGE_NAME)?
+        .strip_prefix('@')?;
+    parse_semver(version)?;
+    Some(version)
 }
 
 pub fn is_higher_semver(candidate: &str, active: &str) -> bool {
@@ -605,6 +627,27 @@ pub fn refresh_managed_runtime_client(
     install_client(env, package_root, current_exe, spec_override, None)
 }
 
+/// Refresh an explicit update using the same exact release selected by its preview.
+pub fn update_managed_runtime_client(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    package_root: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> RefreshOutcome {
+    match resolve_update_release(env, cwd)
+        .and_then(|release| release.ok_or("no compatible release found"))
+    {
+        Ok(version) => {
+            let spec = format!("{RUNTIME_CLIENT_PACKAGE_NAME}@{version}");
+            refresh_managed_runtime_client(env, package_root, current_exe, Some(&spec))
+        }
+        Err(reason) => RefreshOutcome::Failed {
+            reason: reason.to_owned(),
+            active: current_active(env, package_root, current_exe),
+        },
+    }
+}
+
 fn install_client(
     env: &BTreeMap<String, String>,
     package_root: Option<&Path>,
@@ -767,7 +810,7 @@ fn install_client(
         };
     }
 
-    if background_target.is_some_and(|target| version != target) {
+    if exact_refresh_version(&spec).is_some_and(|target| version != target) {
         let _ = fs::remove_dir_all(&staging);
         return RefreshOutcome::Failed {
             reason: "Downloaded client differs from the requested release.".into(),
@@ -910,7 +953,7 @@ fn schedule_npm_check(env: &BTreeMap<String, String>, exe: &Path) {
     }
 }
 
-fn eligible_release(version: &str, installed: &str) -> bool {
+fn compatible_release(version: &str) -> bool {
     static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
@@ -919,21 +962,102 @@ fn eligible_release(version: &str, installed: &str) -> bool {
     });
     RELEASE.is_match(version)
         && compare_semver(version, RUNTIME_CLIENT_MIN_VERSION) != Ordering::Less
-        && is_higher_semver(version, installed)
+}
+
+fn eligible_release(version: &str, installed: &str) -> bool {
+    compatible_release(version) && is_higher_semver(version, installed)
+}
+
+fn registry_versions(output: &str) -> Option<Vec<String>> {
+    use serde_json::Value;
+    match serde_json::from_str(output).ok()? {
+        Value::String(version) => Some(vec![version]),
+        Value::Array(versions) => Some(
+            versions
+                .into_iter()
+                .filter_map(|value| match value {
+                    Value::String(version) => Some(version),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 fn newest_release(output: &str, installed: &str) -> Option<String> {
-    use serde_json::Value;
-    match serde_json::from_str(output).ok()? {
-        Value::String(version) => eligible_release(&version, installed).then_some(version),
-        Value::Array(versions) => versions
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|v| eligible_release(v, installed))
-            .max_by(|a, b| compare_semver(a, b))
-            .map(str::to_owned),
-        _ => None,
+    registry_versions(output)?
+        .into_iter()
+        .filter(|v| eligible_release(v, installed))
+        .max_by(|a, b| compare_semver(a, b))
+}
+
+fn npm_view_command(
+    npm: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    spec: &str,
+    field: &str,
+) -> Command {
+    let mut probe = Command::new(npm);
+    probe
+        .args(["view", spec, field, "--json"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env);
+    #[cfg(windows)]
+    probe.creation_flags(CREATE_NO_WINDOW);
+    probe
+}
+
+/// Resolve the release for an explicit update, using the version hint when set.
+/// A disposable prefix matches managed staging and keeps npm diagnostics outside user state.
+pub fn resolve_update_release(
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<Option<String>, &'static str> {
+    let npm = find_npm(env).ok_or("npm is unavailable")?;
+    let scratch = tempfile::tempdir().map_err(|_| "could not isolate the npm probe")?;
+    let scratch_dir = scratch.path();
+    let spec = resolve_refresh_spec(env, None);
+    let requested = exact_refresh_version(&spec);
+    // A range query reports E404 when no version matches. Keep an empty
+    // compatible list distinguishable from a failed registry lookup.
+    let (view_spec, field) = if requested.is_some() {
+        (spec.as_str(), "version")
+    } else {
+        (RUNTIME_CLIENT_PACKAGE_NAME, "versions")
+    };
+    let mut probe = npm_view_command(&npm, env, cwd, view_spec, field);
+    probe
+        .arg("--prefix")
+        .arg(scratch_dir)
+        .arg("--cache")
+        .arg(scratch_dir.join("cache"))
+        .arg("--logs-dir")
+        .arg(scratch_dir.join("logs"))
+        .args([
+            "--prefer-online",
+            "--no-update-notifier",
+            "--logs-max=0",
+            "--no-timing",
+        ]);
+    let result = run_prepared_command(probe, None, 30_000);
+    if !result.ok() {
+        return Err("npm registry lookup failed");
     }
+    let versions = registry_versions(result.stdout()).ok_or("invalid npm registry response")?;
+    if let Some(requested) = requested {
+        return versions
+            .into_iter()
+            .find(|version| version == requested)
+            .map(Some)
+            .ok_or("npm registry did not return the requested version");
+    }
+    Ok(versions
+        .into_iter()
+        .filter(|v| !v.contains('+') && compatible_release(v))
+        .max_by(|a, b| compare_semver(a, b)))
 }
 
 /// Private CLI child. Probe outside the install lock so a slow registry cannot
@@ -949,14 +1073,7 @@ pub fn run_npm_check(env: &BTreeMap<String, String>, root: Option<&Path>, exe: O
     ) else {
         return;
     };
-    let mut probe = Command::new(npm);
-    probe
-        .args(["view", RUNTIME_CLIENT_PACKAGE_NAME, "versions", "--json"])
-        .current_dir(base)
-        .env_clear()
-        .envs(env);
-    #[cfg(windows)]
-    probe.creation_flags(CREATE_NO_WINDOW);
+    let probe = npm_view_command(&npm, env, &base, RUNTIME_CLIENT_PACKAGE_NAME, "versions");
     let result = run_prepared_command(probe, None, 30_000);
     if !result.ok() {
         return;
@@ -1192,15 +1309,11 @@ mod daily_tests {
         let fake_runner = root.path().join("runner.mjs");
         fs::write(&fake_runner, "// stub\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::write(
-                &fake_exe,
-                format!("#!/bin/sh\necho called > '{}'\n", spawned.display()),
-            )
-            .unwrap();
-            fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_executable::write_executable(
+            &fake_exe,
+            format!("#!/bin/sh\necho called > '{}'\n", spawned.display()),
+            0o755,
+        );
         #[cfg(not(unix))]
         {
             fs::write(&fake_exe, "").unwrap();
