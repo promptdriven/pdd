@@ -49,12 +49,12 @@ fn project() -> (TempDir, Workspace, Unit) {
         fs::create_dir(root.join(dir)).unwrap();
     }
     let ws = open(&root, &tmp.path().join("home"));
-    let unit = Unit {
-        owner: Some(OWNER.into()),
-        contracts: ["contract".into()].into(),
-        inputs: ["helper".into(), "pdd.json".into()].into(),
-        ..Default::default()
-    };
+    let unit = Unit::new(
+        Some(OWNER.into()),
+        ["contract".into()].into(),
+        Default::default(),
+        ["helper".into(), "pdd.json".into()].into(),
+    );
     (tmp, ws, unit)
 }
 fn explicit() -> Options {
@@ -193,7 +193,7 @@ fn frequency_is_local_for_first_and_stale_with_quiet_window_and_pins() {
         assert_eq!(promote(&ws, &pin, &opts, &calc).unwrap().action, action);
         assert_eq!(calc.calls.load(Ordering::SeqCst), usize::from(id == "c"));
     }
-    unit.owned.insert(TARGET.into());
+    unit.add_owned(TARGET.into());
     fs::write(ws.root().join(OWNER), "2\n").unwrap();
     let pin = unit.capture(ws.root()).unwrap();
     for id in 1..=3 {
@@ -256,7 +256,7 @@ fn saved_config_and_existing_code_are_fenced_and_only_accepted_together() {
     assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
     assert!(!ws.root().join("src").exists() && !ws.root().join(".pdd").exists());
     assert!(ws.root().join(TARGET).exists());
-    unit.owned.insert(TARGET.into());
+    unit.add_owned(TARGET.into());
     assert!(ws
         .workspace_trust(OWNER, &unit.capture(ws.root()).unwrap())
         .unwrap()
@@ -380,7 +380,7 @@ fn ten_concurrent_consumers_one_build_and_local_teammate_proof() {
     eprintln!("10/10 verified, warm hit {elapsed:?}");
     assert!(elapsed < Duration::from_millis(5));
     assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
-    unit.owned.insert(TARGET.into());
+    unit.add_owned(TARGET.into());
     let pin = unit.capture(ws.root()).unwrap();
     let other = open(ws.root(), &tmp.path().join("second-user"));
     assert!(verify_local(&other, &pin, &calc).is_err());
@@ -457,7 +457,7 @@ fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
     let (_tmp, ws, mut unit) = project();
     let calc = Calculator::default();
     promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
-    unit.owned.insert(TARGET.into());
+    unit.add_owned(TARGET.into());
     let original = fs::read(ws.root().join(TARGET)).unwrap();
     for offset in [2, 3] {
         fs::write(ws.root().join(OWNER), format!("{offset}\n")).unwrap();
@@ -548,7 +548,7 @@ fn unrelated_edits_survive_generation_review_and_apply() {
     let (_tmp, ws, mut unit) = project();
     fs::create_dir_all(ws.root().join("tools/build")).unwrap();
     fs::write(ws.root().join("tools/build/version.py"), "version = 1").unwrap();
-    unit.inputs.insert("tools/build/version.py".into());
+    unit.add_input("tools/build/version.py".into());
     fs::write(ws.root().join("tools/build/constants.py"), "value = 2").unwrap();
     let readme = ws.root().join("README.md");
     fs::write(&readme, "initial").unwrap();

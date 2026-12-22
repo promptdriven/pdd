@@ -10,7 +10,7 @@
           "crates/pdd-cli/src/catalog/**",
           "crates/pdd-cli/src/dispatch/mod.rs",
           "crates/pdd-cli/src/dispatch/promotion.rs",
-          "crates/pdd-cli/tests/code_jit_promote.rs",
+          "crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_promote.rs",
           "crates/pdd-core/src/code_jit/**",
           "crates/pdd-core/src/verification_records.rs",
           "crates/pdd-runtime/src/code_jit/**",
@@ -20,7 +20,7 @@
           "docs/cli.md"
         ],
         "needs": ["cargo", "python3"],
-        "run": "cargo test --locked -p pdd-runtime -p pdd-cli --test code_jit_promote"
+        "run": "cargo test --locked -p pdd-runtime --test code_jit_promote && cargo test --locked -p pdd-cli --test js_port_runtime_cli_2 code_jit_promote"
       },
       {
         "id": "code-space-jit",

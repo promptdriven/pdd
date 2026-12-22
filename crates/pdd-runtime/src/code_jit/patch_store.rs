@@ -31,12 +31,16 @@ pub(super) fn safe(path: &str) -> bool {
 }
 
 fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
-    unit.owner
-        .iter()
-        .chain(&unit.contracts)
-        .chain(&unit.owned)
-        .chain(&unit.inputs)
-        .map(String::as_str)
+    unit.has_owner()
+        .then_some(unit.owner())
+        .into_iter()
+        .chain(
+            unit.contracts()
+                .iter()
+                .chain(unit.owned())
+                .chain(unit.inputs())
+                .map(String::as_str),
+        )
         .chain(["pdd.json"])
 }
 
@@ -252,7 +256,7 @@ impl Candidate {
         if self
             .outputs
             .keys()
-            .any(|p| p != "pdd.json" && !unit.owned.contains(p))
+            .any(|p| p != "pdd.json" && !unit.owned().contains(p))
         {
             return Err(io::Error::other("unsafe target"));
         }
@@ -274,7 +278,7 @@ impl Candidate {
         files
     }
     pub(super) fn publish(&self, ws: &Workspace, accept: bool) -> io::Result<ResultInfo> {
-        let owner = self.pin.unit().owner.as_deref().unwrap();
+        let owner = self.pin.unit().owner();
         let root = ws.root();
         let dir = patch_dir(ws, owner)?;
         let pending = dir.join("candidate.json");
@@ -375,7 +379,7 @@ pub fn accept_pending_patch(ws: &Workspace, owner: &str) -> io::Result<ResultInf
     let mut candidate = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?
         .ok_or_else(|| io::Error::other("no pending patch"))?
         .candidate;
-    if candidate.pin.unit().owner.as_deref() != Some(owner) {
+    if !candidate.pin.unit().has_owner() || candidate.pin.unit().owner() != owner {
         return Err(io::Error::other("wrong patch"));
     }
     candidate.narrow();

@@ -32,11 +32,16 @@ pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
 }
 fn committed(root: &Path, pin: &Snapshot) -> bool {
     let unit = pin.unit();
-    unit.owner
-        .iter()
-        .chain(&unit.owned)
-        .chain(&unit.contracts)
-        .chain(&unit.inputs)
+    unit.has_owner()
+        .then_some(unit.owner())
+        .into_iter()
+        .chain(
+            unit.owned()
+                .iter()
+                .chain(unit.contracts())
+                .chain(unit.inputs())
+                .map(String::as_str),
+        )
         .all(|path| {
             Command::new("git")
                 .current_dir(root)
@@ -148,14 +153,14 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
         options.compile_hints = advisory(&root, opts.env, &pin);
         let info = if !options.excluded
             && !unbound
-            && !pin.unit().owned.is_empty()
+            && !pin.unit().owned().is_empty()
             && trust.receipt.is_none()
             && watchable(&ws, owner)?
             && committed(&root, &pin)
         {
             verify_local(&ws, &pin, &adapter)?
         } else {
-            if !unbound && pin.unit().owned.is_empty() {
+            if !unbound && pin.unit().owned().is_empty() {
                 options.excluded = true;
             }
             promote(&ws, &pin, &options, &adapter)?

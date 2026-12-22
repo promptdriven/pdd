@@ -69,11 +69,7 @@ fn transaction<T>(ws: &Workspace, f: impl FnOnce(&mut Ledger) -> T) -> io::Resul
     Ok(result)
 }
 fn key(ws: &Workspace, pin: &Snapshot) -> String {
-    format!(
-        "{}/{}",
-        ws.id(),
-        pin.unit().owner.as_deref().unwrap_or_default()
-    )
+    format!("{}/{}", ws.id(), pin.unit().owner())
 }
 pub fn observe(
     ws: &Workspace,
@@ -140,11 +136,16 @@ pub(super) fn failure(ws: &Workspace, pin: &Snapshot, reason: Option<String>) ->
 }
 pub fn last_edit(ws: &Workspace, pin: &Snapshot) -> io::Result<u64> {
     let u = pin.unit();
-    u.owner
-        .iter()
-        .chain(&u.contracts)
-        .chain(&u.inputs)
-        .chain(&u.owned)
+    u.has_owner()
+        .then_some(u.owner())
+        .into_iter()
+        .chain(
+            u.contracts()
+                .iter()
+                .chain(u.inputs())
+                .chain(u.owned())
+                .map(String::as_str),
+        )
         .try_fold(0, |last, p| {
             Ok(last.max(
                 ws.root()

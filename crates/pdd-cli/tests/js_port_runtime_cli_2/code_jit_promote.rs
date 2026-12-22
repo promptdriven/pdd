@@ -55,7 +55,7 @@ fn trusted_teammate_runs_actual_cli_story_once_without_a_provider() {
         [],
         format!("pdd-{}", env!("CARGO_PKG_VERSION")),
     );
-    assert!(unit.owned.contains("add.py"));
+    assert!(unit.owned().iter().any(|path| path == "add.py"));
     let pin = unit.capture(&root).unwrap();
     let state = tmp.path().join("state");
     let ws = Workspace::at(

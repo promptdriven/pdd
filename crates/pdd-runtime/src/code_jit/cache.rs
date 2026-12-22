@@ -51,9 +51,13 @@ pub(super) fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
 /// Keep this guard through admission so waiters never see a half-installed build.
 pub struct Flight {
     _guard: File,
-    pub(super) dir: PathBuf,
+    dir: PathBuf,
 }
 impl Flight {
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn acquire(ws: &Workspace, key: &str) -> io::Result<Self> {
         let dir = directory(ws.state_dir().join("cache").join(hash(key)))?;
         Ok(Self {

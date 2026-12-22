@@ -324,8 +324,8 @@ impl Workspace {
         let _lock = self.lock()?;
         let prompt_text = pinned
             .unit()
-            .owner
-            .as_ref()
+            .has_owner()
+            .then(|| pinned.unit().owner())
             .and_then(|path| read(&self.root, path))
             .and_then(|bytes| String::from_utf8(bytes).ok());
         if !pinned.current(&self.root) {

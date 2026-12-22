@@ -40,7 +40,23 @@ fn sorted_paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D
     Ok(BTreeSet::<String>::deserialize(d)?.into_iter().collect())
 }
 
+fn insert_path(paths: &mut Vec<String>, path: String) -> bool {
+    let Err(index) = paths.binary_search(&path) else {
+        return false;
+    };
+    paths.insert(index, path);
+    true
+}
+
 impl Unit {
+    pub fn add_input(&mut self, path: String) -> bool {
+        insert_path(&mut self.inputs, path)
+    }
+
+    pub fn add_owned(&mut self, path: String) -> bool {
+        insert_path(&mut self.owned, path)
+    }
+
     pub fn new(
         owner: Option<String>,
         contracts: BTreeSet<String>,

@@ -7,6 +7,7 @@
 //! Part 2 of the tests ported from JS; shared helpers are repeated in each part.
 #![allow(dead_code, unused_imports)]
 
+mod code_jit_promote;
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 

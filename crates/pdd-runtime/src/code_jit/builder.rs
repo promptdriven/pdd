@@ -103,14 +103,16 @@ pub fn verify_local(
     let _flight = Flight::acquire(ws, &revision(pin))?;
     let owner = pin
         .unit()
-        .owner
-        .as_deref()
+        .has_owner()
+        .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
     let trust = build_trust(ws, owner, pin)?;
     if trust.route == Route::Local {
         return Ok(ResultInfo::new("reuse"));
     }
-    if trust.route != Route::LocalStories || trust.receipt.is_some() || pin.unit().owned.is_empty()
+    if trust.route != Route::LocalStories
+        || trust.receipt.is_some()
+        || pin.unit().owned().is_empty()
     {
         return Err(err("local verification requires approved committed code"));
     }
@@ -162,8 +164,8 @@ pub fn promote(
 ) -> io::Result<ResultInfo> {
     let owner = pin
         .unit()
-        .owner
-        .as_deref()
+        .has_owner()
+        .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
     let key = hash(serde_json::to_vec(&(
         revision(pin),
@@ -208,12 +210,12 @@ pub fn promote(
             return Ok(ResultInfo::new("review"));
         }
     }
-    if decision.state == State::MissingOrUnknown && !pin.unit().owned.is_empty() {
+    if decision.state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
         return Ok(ResultInfo::new("skip"));
     }
     if let Some(mut candidate) = flight.get::<Candidate>()? {
         candidate.narrow();
-        if candidate.pin.unit().owner.as_deref() != Some(owner) {
+        if !candidate.pin.unit().has_owner() || candidate.pin.unit().owner() != owner {
             return Err(err("wrong artifact"));
         }
         let live = candidate.live(ws.root())?;
@@ -298,15 +300,15 @@ fn build(
         return Err(err("conflict"));
     }
     let mut unit = pin.unit().clone();
-    let owner = unit.owner.clone().unwrap();
+    let owner = unit.owner().to_owned();
     let prompt = fs::read_to_string(copy.join(&owner))?;
     let cancel = || fs::read(ws.root().join(&owner)).as_deref().ok() != Some(prompt.as_bytes());
     let mut existing = Files::new();
-    let prompt_diff = if !unit.owned.is_empty() && !opts.fresh {
+    let prompt_diff = if !unit.owned().is_empty() && !opts.fresh {
         let old = prior_prompt
             .as_deref()
             .ok_or_else(|| err("missing prompt baseline"))?;
-        for path in &unit.owned {
+        for path in unit.owned() {
             existing.insert(path.clone(), fs::read_to_string(copy.join(path))?);
         }
         Some(diff(&owner, old, &prompt)?)
@@ -348,7 +350,7 @@ fn build(
         .files
         .retain(|path, content| initial.get(path) != Some(&hash(content)));
     for (path, content) in &generated.files {
-        if !safe(path) || path == &owner || unit.contracts.contains(path) {
+        if !safe(path) || path == &owner || unit.contracts().contains(path) {
             return Err(err("unsafe target"));
         }
         if path == "pdd.json" {
@@ -359,12 +361,12 @@ fn build(
                         .as_str()
                         .filter(|p| safe(p))
                         .ok_or_else(|| err("unsafe target input"))?;
-                    if unit.inputs.insert(path.to_owned()) && !generated.files.contains_key(path) {
+                    if unit.add_input(path.to_owned()) && !generated.files.contains_key(path) {
                         copy_declared(ws.root(), copy, path)?;
                     }
                 }
             }
-            unit.inputs.insert(path.clone());
+            unit.add_input(path.clone());
         } else {
             if !matches!(
                 Path::new(path).extension().and_then(|s| s.to_str()),
@@ -393,7 +395,7 @@ fn build(
             ) {
                 return Err(err("unsupported source path"));
             }
-            if copy.join(path).symlink_metadata().is_ok() && !unit.owned.contains(path) {
+            if copy.join(path).symlink_metadata().is_ok() && !unit.owned().contains(path) {
                 return Err(err("unowned target"));
             }
             let prefix = if path.ends_with(".py") { "#" } else { "//" };
@@ -405,7 +407,7 @@ fn build(
             {
                 return Err(err("missing ownership header"));
             }
-            unit.owned.insert(path.clone());
+            unit.add_owned(path.clone());
         }
     }
     // The generated binding can introduce helpers and destinations unknown at
@@ -419,7 +421,7 @@ fn build(
         fs::create_dir_all(dst.parent().unwrap())?;
         fs::write(dst, content)?;
     }
-    if unit.owned.is_empty() {
+    if unit.owned().is_empty() {
         return Err(err("no generated code"));
     }
     adapter.validate_binding(copy, &owner, &generated.binding)?;
@@ -428,7 +430,7 @@ fn build(
     if cancel() {
         return Err(err("conflict"));
     }
-    let answers = directory(flight.dir.join("answers"))?;
+    let answers = directory(flight.dir().join("answers"))?;
     check(
         adapter.verify(&owner, copy, false, &answers, &cancel)?,
         false,
