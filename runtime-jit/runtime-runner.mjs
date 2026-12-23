@@ -2295,6 +2295,15 @@ async function main() {
         },
         checkPorts,
       );
+    } catch (error) {
+      const state = resolve(env.HOME || homedir(), '.pdd', 'runtime');
+      if (!env.PDD_STATE_DIR && error?.syscall === 'mkdir'
+          && ['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(error.code)
+          && (error.path === state || error.path === dirname(state))
+          && (error.exitCode ?? 5) === 5) {
+        throw new Error('Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun.', { cause: error });
+      }
+      throw error;
     } finally {
       filteredStderr?.flush();
       filteredStdout?.flush();

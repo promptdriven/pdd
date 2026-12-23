@@ -2893,3 +2893,39 @@ export async function runCheck(input, ports) {
     assert.equal(report.story_passed, false);
   }
 });
+
+test('hosted check guides recovery only for blocked default state creation', async t => {
+  const work = makeTmp(t);
+  const clientDir = join(work, 'client');
+  const home = join(work, 'home');
+  const state = join(home, '.pdd', 'runtime');
+  writeFakeClient(clientDir, '2.6.0');
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+    export function runCheck({ words: [code, syscall, path] }) {
+      if (!code) return 0;
+      throw Object.assign(new Error('original diagnostic'), { code, syscall, path });
+    }
+  `);
+  const run = (words, override = '') => runRunnerSubprocess('check', {
+    clientDir, payload: { cwd: work, words, options: {} },
+    env: { HOME: home, PDD_STATE_DIR: override },
+  });
+  for (const code of ['EACCES', 'ENOENT', 'EROFS', 'EPERM']) {
+    const result = await run([code, 'mkdir', code === 'ENOENT' ? dirname(state) : state]);
+    assert.equal(result.code, 5);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun.\n');
+  }
+  for (const result of [
+    await run(['EACCES', 'mkdir', join(work, 'output')]),
+    await run(['EACCES', 'open', state]),
+    await run(['ENOSPC', 'mkdir', state]),
+    await run(['EACCES', 'mkdir', state], state),
+  ]) {
+    assert.equal(result.code, 5);
+    assert.equal(result.stderr, 'original diagnostic\n');
+  }
+  const control = await run([], join(work, 'writable'));
+  assert.equal(control.code, 0);
+  assert.equal(control.stderr, '');
+});
