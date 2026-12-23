@@ -23,6 +23,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
 | `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `scenario-only-check.validate_scenario_only_invocation`, `scenario-only-check.reconcile_split_story_outcome`, `agent-timing-sync.sync_agent_turns` |
 | `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
+| `validate_max_calls_budget` | `{ mode: "try" \| "check" \| "lint", max_calls?: int, auto_rollover?: bool, serve?: bool }` | `{ ok: bool, ceiling: int, max_calls?: int, forward_auto_rollover: bool, error_code?: text, exit_code: int }` | — | — |
 | `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
 | `plan_arch_graph_attachment` | `{ command: "check" \| "try" \| "lint" \| "jobs" \| "mcp", flags?: text[], has_git_root?: bool }` | `{ attach: bool, path?: text }` | — | — |
 | `parse_product_world_writers` | `{ world_text: text }` | `{ writers: { key: text, writer: text, line: int }[] }` | — | — |
@@ -166,6 +167,7 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 - `--single-request` forwards `"--single-request": true` to `@promptdriven/runtime-client` without altering `--no-restart-replacement` or normal proven-zero-work capacity recovery, and refuses non-new-check options (`--lint`, `--local`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--explain-bindings`) with exit `2` before starting Node. Before calling `runCheck`, the runner verifies `mod?.runCheck?.supportsSingleRequest === true`; if the loaded `@promptdriven/runtime-client` lacks that capability, it fails closed with exit `5` and a clear diagnostic on `stderr` pointing to `pdd update`, without calling `runCheck` or silently dropping the flag.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
+- Try commands (`pdd <PROMPT.md|STORY|.>`, `--serve`, `--cli`, `--page`, `--call`) accept explicit `--max-calls` from `1` through `10000` (forwarded unchanged to `@promptdriven/runtime-client`, where the server enforces its configured ceiling while keeping the `400` initial allowance and `1000` default owner ceiling unchanged). Check (`pdd test`) and `pdd lint --remote` keep `--max-calls` within `1` through `1000`. `--auto-rollover` is forwarded on `--serve` sessions for owner-only same-session rollover after exhaustion.
 - `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`. When the target is a plain-prose UI Story or `.prompt.md` with no named HTTP routes, no surface registry, and no Screen app map, the runner serves the UI locally on `http://127.0.0.1:<port>` using the open Try session's `render` and `handle_event` operations so Playwright and `pdd test --screen` can drive live DOM transitions without a bespoke HTTP bridge. The local UI server binds only to `127.0.0.1`, enforces `Host` and `Origin` checks (honoring `--allow-origins`, `--trust-proxy`, `--serve-token`, and `--serve-header`), serves the rendered HTML at `GET /`, serves the interactive event bridge at `GET /__pdd/ui/bridge.js`, handles interactive clicks, form submissions, links, and keys via serialized `POST /__pdd/ui/event`, exposes read-only `GET /__pdd/ui/state` and `POST /__pdd/ui/reset`, and keeps private hosted session URLs out of stdout, stderr, and HTTP responses.
 - `pdd <STORY|PROMPT.md> --call <operation>` reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd --no-open prompts/calc.prompt.md add 1 2` leaves it out.
@@ -205,11 +207,26 @@ It says no with `ok: false` and `exit_code: 2` in the first of these cases that 
 1. `target` or `operation` is blank after trimming → `error_code: "missing_target_or_operation"`
 2. more than one of `input_json`, `input_file`, or `stdin: true` is provided → `error_code: "conflicting_input_sources"`
 3. `prompt` is provided and is blank, absolute (starts with `/` or a Windows drive letter), contains `..` path segments, or contains control characters → `error_code: "invalid_prompt_path"`
-4. `max_calls` is provided and is outside `1..1000` → `error_code: "invalid_max_calls"`
+4. `max_calls` is provided and is outside `1..10000` → `error_code: "invalid_max_calls"`
 
 Otherwise it returns `ok: true`, `exit_code: 0`, `input_source` as `"inline"` (`input_json` set), `"file"` (`input_file` set), `"stdin"` (`stdin: true`), or `"default"` (none set, meaning `{}`), normalized `prompt` (stripping a leading `./` and converting `\` to `/`), and boolean flags `fresh`, `new_session`, `json`, and `quiet` (defaulting to `false`).
 
 For example: Maya passes both `input_json: "{}"` and `stdin: true`; `plan_headless_call` returns `{ ok: false, error_code: "conflicting_input_sources", exit_code: 2 }`.
+
+### `validate_max_calls_budget`
+
+Validates an explicit `--max-calls` budget and `--auto-rollover` flag against the command mode (`"try"`, `"check"`, or `"lint"`) before spawning Node or calling the network.
+
+**Try routes allow explicit `--max-calls` up to `10000` for servers configured above `1000`, while Check and Lint remain capped at `1000`.**
+
+Evaluate these rules in order:
+
+1. Determine `ceiling`: `10000` when `mode == "try"`, and `1000` when `mode` is `"check"` or `"lint"`.
+2. If `auto_rollover == true` and (`mode != "try"` or `serve != true`) → return `{ ok: false, ceiling, forward_auto_rollover: false, error_code: "auto_rollover_requires_serve", exit_code: 2 }`.
+3. If `max_calls` is provided and (`max_calls < 1` or `max_calls > ceiling`) → return `{ ok: false, ceiling, forward_auto_rollover: false, error_code: "invalid_max_calls", exit_code: 2 }`.
+4. Otherwise return `{ ok: true, ceiling, forward_auto_rollover: auto_rollover == true, exit_code: 0 }`, including `max_calls` when provided.
+
+For example: `mode: "try"` with `max_calls: 2000`, `serve: true`, and `auto_rollover: true` returns `{ ok: true, ceiling: 10000, max_calls: 2000, forward_auto_rollover: true, exit_code: 0 }`, while `mode: "check"` with `max_calls: 1001` returns `{ ok: false, ceiling: 1000, forward_auto_rollover: false, error_code: "invalid_max_calls", exit_code: 2 }`.
 
 ### `classify_plain_ui_serve`
 

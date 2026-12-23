@@ -144,7 +144,7 @@ pub fn plan_headless_call(req: &HeadlessCallPlanRequest<'_>) -> HeadlessCallPlan
         None => None,
     };
     if let Some(mc) = req.max_calls {
-        if !(1..=1000).contains(&mc) {
+        if !(1..=10000).contains(&mc) {
             return fail("invalid_max_calls");
         }
     }
@@ -259,4 +259,137 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         "repo_metadata": repo_metadata,
     });
     spawn_runner(&bridge, "call", cwd, &payload, req.json, false, false)
+}
+
+pub const CHECK_MAX_CALLS: u64 = 1000;
+pub const TRY_MAX_CALLS: u64 = 10000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxCallsBudgetResult {
+    pub ok: bool,
+    pub ceiling: u64,
+    pub max_calls: Option<i64>,
+    pub forward_auto_rollover: bool,
+    pub error_code: Option<&'static str>,
+    pub exit_code: i32,
+}
+
+pub fn validate_max_calls_budget(
+    mode: &str,
+    max_calls: Option<i64>,
+    auto_rollover: bool,
+    serve: bool,
+) -> MaxCallsBudgetResult {
+    let ceiling = if mode == "try" {
+        TRY_MAX_CALLS
+    } else {
+        CHECK_MAX_CALLS
+    };
+    if auto_rollover && (mode != "try" || !serve) {
+        return MaxCallsBudgetResult {
+            ok: false,
+            ceiling,
+            max_calls: None,
+            forward_auto_rollover: false,
+            error_code: Some("auto_rollover_requires_serve"),
+            exit_code: 2,
+        };
+    }
+    if let Some(mc) = max_calls {
+        if mc < 1 || mc as u64 > ceiling {
+            return MaxCallsBudgetResult {
+                ok: false,
+                ceiling,
+                max_calls: None,
+                forward_auto_rollover: false,
+                error_code: Some("invalid_max_calls"),
+                exit_code: 2,
+            };
+        }
+    }
+    MaxCallsBudgetResult {
+        ok: true,
+        ceiling,
+        max_calls,
+        forward_auto_rollover: auto_rollover,
+        error_code: None,
+        exit_code: 0,
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn validate_max_calls_budget_splits_try_and_check_ceilings() {
+        for valid in [1, 1000, 1001, 2000, 5000, 10000] {
+            let res = validate_max_calls_budget("try", Some(valid), false, false);
+            assert!(res.ok, "expected try max_calls={valid} to pass");
+            assert_eq!(res.ceiling, TRY_MAX_CALLS);
+            assert_eq!(res.max_calls, Some(valid));
+            assert_eq!(res.exit_code, 0);
+        }
+        for invalid in [0, -1, 10001, 999999] {
+            let res = validate_max_calls_budget("try", Some(invalid), false, false);
+            assert!(!res.ok, "expected try max_calls={invalid} to fail");
+            assert_eq!(res.error_code, Some("invalid_max_calls"));
+            assert_eq!(res.exit_code, 2);
+        }
+        for mode in ["check", "lint"] {
+            let ok_1000 = validate_max_calls_budget(mode, Some(1000), false, false);
+            assert!(ok_1000.ok);
+            assert_eq!(ok_1000.ceiling, CHECK_MAX_CALLS);
+            let bad_1001 = validate_max_calls_budget(mode, Some(1001), false, false);
+            assert!(!bad_1001.ok);
+            assert_eq!(bad_1001.ceiling, CHECK_MAX_CALLS);
+            assert_eq!(bad_1001.error_code, Some("invalid_max_calls"));
+            assert_eq!(bad_1001.exit_code, 2);
+        }
+        let ok_roll = validate_max_calls_budget("try", Some(2000), true, true);
+        assert!(ok_roll.ok && ok_roll.forward_auto_rollover);
+        let bad_roll = validate_max_calls_budget("try", Some(2000), true, false);
+        assert!(!bad_roll.ok);
+        assert_eq!(bad_roll.error_code, Some("auto_rollover_requires_serve"));
+        assert_eq!(bad_roll.exit_code, 2);
+    }
+
+    #[test]
+    fn plan_headless_call_honors_try_budget_up_to_10000() {
+        let base = HeadlessCallPlanRequest {
+            target: "place-order",
+            operation: "place_order",
+            input_json: None,
+            input_file: None,
+            stdin: false,
+            prompt: None,
+            fresh: false,
+            new_session: false,
+            max_calls: Some(2000),
+            json: true,
+            quiet: false,
+        };
+        assert!(plan_headless_call(&base).ok);
+        let max_ok = HeadlessCallPlanRequest {
+            max_calls: Some(10000),
+            ..base
+        };
+        assert!(plan_headless_call(&max_ok).ok);
+        let over = HeadlessCallPlanRequest {
+            max_calls: Some(10001),
+            ..base
+        };
+        let res_over = plan_headless_call(&over);
+        assert!(!res_over.ok);
+        assert_eq!(res_over.error_code.as_deref(), Some("invalid_max_calls"));
+        assert_eq!(res_over.exit_code, 2);
+        let zero = HeadlessCallPlanRequest {
+            max_calls: Some(0),
+            ..base
+        };
+        assert_eq!(
+            plan_headless_call(&zero).error_code.as_deref(),
+            Some("invalid_max_calls")
+        );
+    }
 }

@@ -14,8 +14,9 @@ mod scope;
 pub(crate) mod verification;
 
 pub use call::{
-    classify_plain_ui_serve, plan_headless_call, run_call, CallRequest, HeadlessCallPlanRequest,
-    HeadlessCallPlanResult, PlainUiServeInput, PlainUiServeMode,
+    classify_plain_ui_serve, plan_headless_call, run_call, validate_max_calls_budget, CallRequest,
+    HeadlessCallPlanRequest, HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput,
+    PlainUiServeMode, CHECK_MAX_CALLS, TRY_MAX_CALLS,
 };
 pub use metadata::{
     normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,
@@ -154,6 +155,7 @@ pub struct ServeOptions {
     pub serve_token: Option<String>,
     pub serve_header: Option<String>,
     pub explicit_port: bool,
+    pub auto_rollover: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -661,6 +663,9 @@ fn build_try_options_json(
     }
     if let Some(ref hdr) = ext.serve_options.serve_header {
         map.insert("--serve-header".to_string(), Value::String(hdr.clone()));
+    }
+    if ext.serve_options.auto_rollover {
+        map.insert("--auto-rollover".to_string(), Value::Bool(true));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));

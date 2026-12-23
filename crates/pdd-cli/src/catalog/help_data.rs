@@ -517,7 +517,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --call OP        Invoke one prompt op headlessly (--input/--json).\n",
             "  --fresh          Skip cached Prompt Interpreter answers.\n",
             "  --new            Start a fresh session.\n",
-            "  --max-calls N    Limit interpreter calls (1..1000, default 400).\n",
+            "  --max-calls N    Limit interpreter calls (1..10000, default 400).\n",
             "  --no-open        Do not open the browser automatically.\n",
             "  --stop [TARGET]  Stop an open session.\n",
             "\n",
