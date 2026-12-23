@@ -26,6 +26,7 @@ const EXPECTED_AUTOPILOT_FILES = [
   'playbooks/build-and-ship.md',
   'playbooks/review-and-retro.md',
   'playbooks/triage-and-pick.md',
+  'templates/PRD.md',
   'templates/REVIEW.md',
   'templates/WORKFLOW.md',
 ];
@@ -97,7 +98,6 @@ test('SKILLS2: skill files stay bounded with zero dead commands or legacy terms'
     assert.ok(lines <= 160, `autopilot/${rel} line count (${lines}) must be <= 160`);
     const text = readFileSync(full, 'utf8');
     assert.doesNotMatch(text, /\bReset Credits\b|\b0 RC\b/, `internal RC leak in autopilot/${rel}`);
-    assert.doesNotMatch(text, /\bPRD\.md\b|\bPRD Impact\b/, `stale PRD.md contradiction in autopilot/${rel}`);
     assert.doesNotMatch(text, /\bPDD Simulator\b/, `retired PDD Simulator term in autopilot/${rel}`);
     assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b|--local\b/i, `dead/retired command in autopilot/${rel}`);
     assert.doesNotMatch(text, /\.schema\.json\b|\bapp\.json\b|\bapp-map\b|\bpdd-interface\b|\bRuntime interface\b/i, `retired format mention in autopilot/${rel}`);

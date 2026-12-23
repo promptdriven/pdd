@@ -1,35 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="208" viewBox="0 0 920 208" role="img"><title>Inputs, outputs and dependencies of cli/infra-glob-regex</title><style>.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="207" rx="12" class="f14 s1a"/>
-<rect x="310" y="23" width="300" height="168" rx="10" class="f10" opacity="0.07"/>
-<rect x="309" y="20" width="302" height="168" rx="10" class="f1g s1b"/>
-<path d="M309 56V30A10 10 0 0 1 319 20H601A10 10 0 0 1 611 30V56Z" class="f10"/>
-<line x1="309" y1="105" x2="611" y2="105" class="s1a"/>
-<line x1="309" y1="154" x2="611" y2="154" class="s1a"/>
-<rect x="105.88" y="67.5" width="147.12" height="26" rx="6" class="f1e s1b"/>
-<rect x="105.88" y="116.5" width="147.12" height="26" rx="6" class="f1e s1b"/>
-<rect x="105.88" y="158" width="147.12" height="26" rx="6" class="f1e s1b"/>
-<rect x="667" y="60" width="228.08" height="41" rx="6" class="f1g s1b"/>
-<rect x="667" y="109" width="228.08" height="41" rx="6" class="f1g s1b"/>
-<rect x="667" y="158" width="228.08" height="26" rx="6" class="f1g s1b"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="275" viewBox="0 0 920 275" role="img"><title>Inputs, outputs and dependencies of cli/infra-glob-regex</title><style>.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="274" rx="12" class="f14 s1a"/>
+<rect x="296" y="23" width="328" height="235" rx="10" class="f10" opacity="0.07"/>
+<rect x="295" y="20" width="330" height="235" rx="10" class="f1g s1b"/>
+<path d="M295 56V30A10 10 0 0 1 305 20H615A10 10 0 0 1 625 30V56Z" class="f10"/>
+<line x1="295" y1="107" x2="625" y2="107" class="s1a"/>
+<line x1="295" y1="157" x2="625" y2="157" class="s1a"/>
+<line x1="295" y1="206" x2="625" y2="206" class="s1a"/>
+<rect x="91.88" y="93.75" width="147.12" height="26" rx="6" class="f1e s1b"/>
+<rect x="91.88" y="168.5" width="147.12" height="26" rx="6" class="f1e s1b"/>
+<rect x="91.88" y="217.5" width="147.12" height="26" rx="6" class="f1e s1b"/>
+<rect x="681" y="86.25" width="206" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="161" width="206" height="41" rx="6" class="f1g s1b"/>
+<rect x="681" y="210" width="206" height="41" rx="6" class="f1g s1b"/>
 <g fill="none" stroke-width="1.5">
-<path d="M253 80.5H301M253 129.5H301M253 171H301M611 80.5H659M611 129.5H659M611 171H659" class="s1d"/>
+<path d="M239 106.75C263 106.75 263 81.5 287 81.5M239 106.75C263 106.75 263 132 287 132M239 181.5H287M239 230.5H287M625 81.5C649 81.5 649 106.75 673 106.75M625 132C649 132 649 106.75 673 106.75M625 181.5H673M625 230.5H673" class="s1d"/>
 </g>
-<path d="M308 129.5l-8 -5v10zM308 171l-8 -5v10zM308 80.5l-8 -5v10zM666 129.5l-8 -5v10zM666 171l-8 -5v10zM666 80.5l-8 -5v10z" class="f1d"/>
-<circle cx="253" cy="80.5" r="3" class="f1d"/>
-<circle cx="253" cy="129.5" r="3" class="f1d"/>
-<circle cx="253" cy="171" r="3" class="f1d"/>
-<circle cx="611" cy="80.5" r="3" class="f1d"/>
-<circle cx="611" cy="129.5" r="3" class="f1d"/>
-<circle cx="611" cy="171" r="3" class="f1d"/>
+<path d="M294 132l-8 -5v10zM294 181.5l-8 -5v10zM294 230.5l-8 -5v10zM294 81.5l-8 -5v10zM680 106.75l-8 -5v10zM680 181.5l-8 -5v10zM680 230.5l-8 -5v10z" class="f1d"/>
+<circle cx="239" cy="106.75" r="3" class="f1d"/>
+<circle cx="239" cy="181.5" r="3" class="f1d"/>
+<circle cx="239" cy="230.5" r="3" class="f1d"/>
+<circle cx="625" cy="81.5" r="3" class="f1d"/>
+<circle cx="625" cy="132" r="3" class="f1d"/>
+<circle cx="625" cy="181.5" r="3" class="f1d"/>
+<circle cx="625" cy="230.5" r="3" class="f1d"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="595" y="43">3 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="323" y="85">1</text><text x="323" y="134">2</text><text x="323" y="175.5">3</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="105.88" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="667" y="43">OUTPUTS</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="609" y="43">4 operations</text></g>
+<g font-size="10" class="f1c"><text x="331" y="91">A whole segment matches zero or more path segments</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="309" y="75.5">1</text><text x="309" y="128.5">2</text><text x="309" y="186">3</text><text x="309" y="235">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="91.88" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="681" y="43">OUTPUTS</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="325" y="43">cli/infra-glob-regex</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="345" y="85">compile_glob_matcher</text><text x="345" y="134">parse_regex_safe</text><text x="345" y="175.5">sha256_hex</text></g>
-<g font-size="11.5" class="f13"><text x="116.88" y="84.5">Glob text</text><text x="116.88" y="133.5">Pattern and flags</text><text x="116.88" y="175">Bytes</text><text x="678" y="77">Optional matcher with raw</text><text x="678" y="92">pattern and path match</text><text x="678" y="126">Optional compiled</text><text x="678" y="141">regular expression</text><text x="678" y="175">Lowercase hexadecimal digest</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="311" y="43">cli/infra-glob-regex</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="331" y="75.5">compile_glob_matcher</text><text x="331" y="128.5">compile_glob_matcher_with_ascii_</text><text x="331" y="144.5">case_pairs</text><text x="331" y="186">parse_regex_safe</text><text x="331" y="235">sha256_hex</text></g>
+<g font-size="11.5" class="f13"><text x="102.88" y="110.75">Glob text</text><text x="102.88" y="185.5">Pattern and flags</text><text x="102.88" y="234.5">Bytes</text><text x="692" y="103.25">Optional matcher with raw</text><text x="692" y="118.25">pattern and path match</text><text x="692" y="178">Optional compiled</text><text x="692" y="193">regular expression</text><text x="692" y="227">Lowercase</text><text x="692" y="242">hexadecimal digest</text></g>
 </g>
 </svg>

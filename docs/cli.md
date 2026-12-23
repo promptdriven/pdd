@@ -68,7 +68,7 @@ Run `pdd init` to set up repository instructions explicitly, including in script
 
 `pdd status`, `pdd owner` and `pdd doctor` only read. They make no network call and no AI call.
 
-`pdd install herdr [--yes] [--dry-run] [--json]` installs optional Herdr Mission-Control by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
+`pdd install herdr [--yes] [--dry-run] [--json]` installs Herdr Mission-Control by downloading its official platform installer (`https://herdr.dev/install.sh` on Linux/macOS or `https://herdr.dev/install.ps1` on Windows) to a temporary file and running it fail-closed. It checks `PATH` (and `~/.local/bin/herdr`) first and skips re-installing when `herdr` is already present. On an interactive terminal, it previews the command and asks `[y/N]` unless `--yes` is passed. Pass `--dry-run` to preview the command without spawning anything, or `--json` for structured JSON output.
 
 More detail: [Setup, skills and health checks](cli-internals.md#setup-skills-and-health-checks), [Inspect authored files](cli-internals.md#inspect-authored-files), [Find the prompt that owns a file](cli-internals.md#find-the-prompt-that-owns-a-file), [Inspect changed code files](cli-internals.md#inspect-changed-code-files-against-owning-prompts).
 
@@ -160,16 +160,21 @@ More detail: [Tests on the PDD interpreter](cli-internals.md#tests-on-the-pdd-in
 
 ## Autopilot on this machine
 
-Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent, defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). Read the [Autopilot guide](AUTOPILOT.md) first.
+Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your coding agent. It defaults to native subagents and selects Herdr Mission-Control inside a live Herdr session. Use the skill argument `--no-herdr` or the profile setting `runner: subagents` to select native subagents. Read the [Autopilot guide](AUTOPILOT.md) for setup.
 
 <!-- BEGIN GENERATED: cli-commands:autopilot -->
 | Command | What it does |
 |---|---|
-| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with pdd setup, optional Herdr Mission-Control (pdd install herdr), and pdd metrics pointers. |
+| `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, setup, and metrics pointers. Autopilot selects Herdr Mission-Control inside a live Herdr session. |
+| `pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]` | Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and product_plan_max_tokens budget, and block protected paths across the diff, including deletions and both sides of renames. |
+| `pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]` | Verify a pdd.autopilot.receipt.v1 or pdd.autopilot.receipt.v2 JSON proof receipt against --head-sha (default git rev-parse HEAD): Prompt Space ancestor proof, repro-before, real-surface live-after commands, Full-Flow Live Coverage & Missed-Places Audit, and a cross-family independent blind SHIP verdict with 0 P0 and 0 P1 findings. |
+| `pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--draft-only] [--json]` | Run check-policy, verify-receipt, CI status, and base-branch mode together: refuses auto-merge with observe_mode_inbox_only and prints a [SHIP] Founder Inbox card in mode: observe, and exits 0 in mode: auto only when policy, exact-SHA receipt, and --ci-green all pass. |
+| `pdd autopilot preflight --worktree-dir PATH [--reclaim RECORD]... [--dry-run] [--lease-file PATH] [--exit-record PATH] [--deadline-seconds N] [--json] [-- COMMAND [ARG...]]` | Reclaim retired clean pushed worktrees, check the destination for the emergency disk limit, and optionally launch a worker command under an exclusive lease lock, deadline, atomic exit record, and trusted base workflow environment. |
+| `pdd autopilot watch [--once] [--shadow] [--shadow-prd PATH] [--install] [--uninstall] [--max-concurrent N] [--draft-only] [--interval SEC] [--json]` | Run the level-triggered 24/7 Autopilot reconciler with full GitHub pagination, ETag caching, kernel flock leases, finish-first priority, North-Star PRD verification, and systemd or launchd unit installation. |
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
-Autopilot reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` only from your base branch on GitHub (`origin/<base>`). It never reads them from an open pull request or from uncommitted files.
+Autopilot reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` from the trusted base branch. `preflight` reclaims eligible worktrees before measuring disk, and `ship-check` blocks protected paths even in auto mode.
 
 More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Execution pipeline and trust boundaries](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Local state and personal profile](cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
