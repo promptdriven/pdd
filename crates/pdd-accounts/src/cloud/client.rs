@@ -690,10 +690,8 @@ pub(crate) fn cloud_accounts_request_with_status(
                         ));
                     }
                     Err(CloudBodyReadError::Timeout) => {
-                        let error = CloudAccountsError::new(
-                            "Cloud Accounts request timed out.",
-                            "timeout",
-                        );
+                        let error =
+                            CloudAccountsError::new("Cloud Accounts request timed out.", "timeout");
                         (None, None, None, Some("timeout"), error)
                     }
                     Err(CloudBodyReadError::Network(detail)) => {

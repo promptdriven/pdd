@@ -294,7 +294,9 @@ fn lease_lifecycle_and_status_advertise_gzip_decode_gzip_and_x_gzip_and_register
 
 fn exact_size_json(target_bytes: usize, secret_marker: Option<&str>) -> Vec<u8> {
     let prefix = match secret_marker {
-        Some(secret) => format!(r#"{{"accounts":[],"lease":{{"gateway_bearer_token":"{secret}"}},"pad":""#),
+        Some(secret) => {
+            format!(r#"{{"accounts":[],"lease":{{"gateway_bearer_token":"{secret}"}},"pad":""#)
+        }
         None => r#"{"accounts":[],"pad":""#.to_string(),
     };
     let suffix = r#""}"#;
