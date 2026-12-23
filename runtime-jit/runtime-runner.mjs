@@ -8,6 +8,7 @@ import fs, {
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse as parsePath, posix, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -867,9 +868,83 @@ export function createArchGraphHostFiles(origIo = null) {
   };
 }
 
+const SANDBOX_BRIDGE_MAX_RESP_BYTES = 1024 * 1024;
+
+function callSandboxExecBridge(sockPath, payload, { timeoutMs = 35_000, signal } = {}) {
+  return new Promise((resolveRpc, rejectRpc) => {
+    if (signal?.aborted) {
+      rejectRpc(Object.assign(new Error('Live-local sandbox command aborted.'), { name: 'AbortError' }));
+      return;
+    }
+    let settled = false;
+    const chunks = [];
+    let totalBytes = 0;
+    const sock = createConnection(sockPath);
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try { sock.destroy(); } catch {}
+      if (err) rejectRpc(err);
+      else resolveRpc(val);
+    };
+    const onAbort = () => finish(Object.assign(new Error('Live-local sandbox command aborted.'), { name: 'AbortError' }));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      finish(new Error('Live-local sandbox bridge timed out.'));
+    }, Math.max(5_000, Number(timeoutMs) + 5_000));
+
+    sock.once('error', err => finish(err));
+    sock.once('connect', () => {
+      try {
+        sock.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        finish(err);
+      }
+    });
+    sock.on('data', chunk => {
+      totalBytes += chunk.length;
+      if (totalBytes > SANDBOX_BRIDGE_MAX_RESP_BYTES) {
+        finish(new Error('Live-local sandbox bridge response exceeded size limit.'));
+        return;
+      }
+      chunks.push(chunk);
+      if (chunk.includes(10)) {
+        const raw = Buffer.concat(chunks).toString('utf8').split('\n', 1)[0];
+        try {
+          finish(null, JSON.parse(raw));
+        } catch (err) {
+          finish(err);
+        }
+      }
+    });
+    sock.once('end', () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        finish(new Error('Live-local sandbox bridge closed without a response.'));
+        return;
+      }
+      try {
+        finish(null, JSON.parse(raw));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  });
+}
+
 function createLiveLocalHost(env, terminalOutput) {
   const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
   const journalMem = new Map();
+  const sandboxSock = typeof env?.PDD_LIVE_LOCAL_SANDBOX_SOCK === 'string' && env.PDD_LIVE_LOCAL_SANDBOX_SOCK.trim()
+    ? env.PDD_LIVE_LOCAL_SANDBOX_SOCK.trim()
+    : null;
+  const sandboxToken = typeof env?.PDD_LIVE_LOCAL_SANDBOX_TOKEN === 'string' && env.PDD_LIVE_LOCAL_SANDBOX_TOKEN.trim()
+    ? env.PDD_LIVE_LOCAL_SANDBOX_TOKEN.trim()
+    : null;
+
   return {
     readManifest: input => {
       const manifestPath = typeof input === 'string' ? input : input?.path;
@@ -889,19 +964,41 @@ function createLiveLocalHost(env, terminalOutput) {
         return false;
       }
     },
-    execute: async ({ command, args = [], cwd, env: childEnv, timeoutMs = 30_000, stdin }) => {
-      const res = spawnSync(command, args, {
-        cwd,
-        env: childEnv ?? env,
-        input: stdin,
-        encoding: 'utf8',
-        timeout: timeoutMs,
-      });
+    execute: async input => {
+      const req = input?.request ?? null;
+      if (!sandboxSock || !sandboxToken) {
+        throw new Error('Live-local sandbox bridge is required; unsandboxed host execution is forbidden.');
+      }
+      if (!req || !Array.isArray(req.argv) || !req.argv.length) {
+        throw new Error('Live-local sandbox bridge refused invalid execution request.');
+      }
+      const resp = await callSandboxExecBridge(
+        sandboxSock,
+        {
+          token: sandboxToken,
+          action: 'execute',
+          resource: typeof req.resource === 'string' ? req.resource : null,
+          operation: typeof req.operation === 'string' ? req.operation : null,
+          argv: req.argv,
+          cwd: req.cwd ?? '.',
+          stdin: typeof req.stdin === 'string' ? req.stdin : '',
+          timeout_ms: Number.isInteger(req.timeout_ms) ? req.timeout_ms : 30_000,
+          stdout_limit_bytes: Number.isInteger(req.stdout_limit_bytes) ? req.stdout_limit_bytes : 16_384,
+          stderr_limit_bytes: Number.isInteger(req.stderr_limit_bytes) ? req.stderr_limit_bytes : 16_384,
+        },
+        { timeoutMs: req.timeout_ms ?? 30_000, signal: input?.signal },
+      );
+      if (!resp || resp.ok !== true) {
+        throw new Error(resp?.error || 'Live-local sandbox execution failed.');
+      }
+      const timedOut = Boolean(resp.timed_out);
       return {
-        exitCode: res.status ?? (res.error ? 127 : 1),
-        stdout: res.stdout ?? '',
-        stderr: res.stderr ?? (res.error ? String(res.error.message) : ''),
-        timedOut: res.error?.code === 'ETIMEDOUT',
+        stdout: String(resp.stdout ?? ''),
+        stderr: String(resp.stderr ?? ''),
+        exit_code: timedOut ? null : (Number.isInteger(resp.exit_code) ? resp.exit_code : 1),
+        timed_out: timedOut,
+        stdout_truncated: Boolean(resp.stdout_truncated),
+        stderr_truncated: Boolean(resp.stderr_truncated),
       };
     },
     async confirm({ binding_id, argv, signal }) {
@@ -918,21 +1015,59 @@ function createLiveLocalHost(env, terminalOutput) {
       }
     },
     randomUUID: () => randomUUID(),
-    sleep: ms => new Promise(r => setTimeout(r, ms)),
-    redact: text => String(text ?? ''),
-    resolveExecutable: name => {
-      if (!name) return null;
-      if (isAbsolute(name) && existsSync(name)) return name;
-      const pathVar = env.PATH ?? process.env.PATH ?? '';
-      const sep = process.platform === 'win32' ? ';' : ':';
-      for (const dir of pathVar.split(sep)) {
+    sleep: (ms, signal) => new Promise((resolveSleep, rejectSleep) => {
+      if (signal?.aborted) {
+        rejectSleep(Object.assign(new Error('Live-local sleep aborted.'), { name: 'AbortError' }));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        rejectSleep(Object.assign(new Error('Live-local sleep aborted.'), { name: 'AbortError' }));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolveSleep();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }),
+    redact: input => {
+      const raw = typeof input === 'string' ? input : (input?.text ?? '');
+      return { text: redactHostedString(String(raw)) };
+    },
+    resolveExecutable: async input => {
+      const name = typeof input === 'string' ? input : input?.executable;
+      if (!name || typeof name !== 'string') return null;
+      if (sandboxSock) {
+        if (!sandboxToken) return null;
+        try {
+          const resp = await callSandboxExecBridge(
+            sandboxSock,
+            { token: sandboxToken, action: 'resolve', executable: name },
+            { timeoutMs: 5_000 },
+          );
+          return resp?.ok && typeof resp.path === 'string' && resp.path.startsWith('/') ? resp.path : null;
+        } catch {
+          return null;
+        }
+      }
+      if (isAbsolute(name) && existsSync(name)) return realpathSync(name);
+      const pathVar = env?.PATH ?? process.env.PATH ?? '';
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      for (const dir of pathVar.split(pathSep)) {
         if (!dir) continue;
         const cand = join(dir, name);
-        if (existsSync(cand)) return cand;
+        try {
+          if (lstatSync(cand).isFile() || lstatSync(cand).isSymbolicLink()) {
+            const real = realpathSync(cand);
+            if (statSync(real).isFile()) return real;
+          }
+        } catch { /* next */ }
       }
       return null;
     },
-    environment: () => ({ ...env }),
+    // Host env vars are never forwarded to the Hosted Prompt Interpreter; sandboxed commands
+    // receive only PDD's curated clean sandbox environment inside `SandboxRunner`.
+    environment: () => Object.create(null),
     journal: {
       read: key => journalMem.get(key) ?? null,
       write: (key, val) => { journalMem.set(key, val); },

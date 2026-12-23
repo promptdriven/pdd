@@ -5,6 +5,12 @@
 use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
+use crate::live_local::cli_bridge::{
+    build_prove_live_local_hook_for_plan, maybe_emit_stage1_live_hint,
+    maybe_run_prove_mutation_check, run_live_local_cli_invocation_with_prompt_bridge,
+    validate_live_local_plan, validate_prove_live_local_flags,
+};
+use crate::live_local::prompt_bridge::{PromptSpaceBridgeConfig, PromptSpaceLiveKind};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::{
     discover_project, discover_project_with_runtime_policy, is_non_code_pdd_or_doc_path,
@@ -33,9 +39,9 @@ use pdd_runtime::{
     is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
     run_compiled_test_with_options, run_compiled_test_with_verbose, run_request_mode,
     run_target_both, run_try_ext, BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt,
-    CodeTestOptions, HeadlessCallPlanRequest, LiveLocalOptions, ServeOptions, TargetBothOptions,
-    TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
-    STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
+    CodeTestOptions, HeadlessCallPlanRequest, ServeOptions, TargetBothOptions, TryOptions,
+    TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
+    STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -47,6 +53,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--live-local",
     "--command-manifest",
     "--allow-live-writes",
+    "--unsafe-no-sandbox",
     "--affected",
     "--journeys",
     "--lf",
@@ -75,126 +82,6 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--request",
     "--step",
 ];
-
-const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--target",
-    "--ports",
-    "--blind-build",
-    "--builds",
-    "--agent",
-    "--resume",
-    "--read",
-    "--retry",
-    "--retry-unresolved",
-    "--reconcile",
-    "--reconcile-stale",
-    "--files",
-    "--explain-bindings",
-    "--screen",
-    "--drawing",
-    "--look",
-    "--full-page",
-    "--affected",
-    "--journeys",
-    "--lf",
-    "--cache-clear",
-    "--request",
-    "--step",
-];
-
-const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
-    "--product",
-    "--parts",
-    "--journey",
-    "--stop",
-    "--save-last",
-    "--no-wait",
-    "--cli",
-    "--shell",
-    "--serve",
-    "--allow-origins",
-    "--trust-proxy",
-    "--serve-token",
-    "--serve-header",
-    "--data",
-    "--show-data",
-    "--quiet",
-    "-q",
-];
-
-fn is_standalone_program_target(word: &str) -> bool {
-    word.to_ascii_lowercase().ends_with(".prompt.md")
-}
-
-fn validate_live_local_plan(
-    plan: &ParsedPlan,
-    cwd: &Path,
-    is_check: bool,
-) -> Result<LiveLocalOptions, i32> {
-    let enabled = has_flag(&plan.options, "--live-local");
-    let manifest = opt_str(&plan.options, "--command-manifest").map(String::from);
-    let allow_live_writes = has_flag(&plan.options, "--allow-live-writes");
-    if !enabled {
-        if plan.options.contains_key("--command-manifest")
-            || plan.options.contains_key("--allow-live-writes")
-        {
-            write_stderr_safe("--command-manifest and --allow-live-writes require --live-local.\n");
-            return Err(2);
-        }
-        return Ok(LiveLocalOptions::default());
-    }
-    if manifest.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        write_stderr_safe(
-            "--live-local requires an explicit --command-manifest path and Boolean write flag.\n",
-        );
-        return Err(2);
-    }
-    let incompatible = if is_check {
-        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
-    } else {
-        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
-    };
-    if incompatible.iter().any(|f| plan.options.contains_key(*f)) {
-        if is_check {
-            write_stderr_safe(&format!(
-                "This option combination is unavailable with --live-local. Run pdd {NAME_TEST} --help.\n"
-            ));
-        } else {
-            write_stderr_safe(
-                "This option combination is unavailable with --live-local. Live Prompt Interpreter sessions must stay in the foreground.\n",
-            );
-        }
-        return Err(2);
-    }
-    if !is_check {
-        let standalone_arg = plan
-            .operands
-            .iter()
-            .any(|w| is_standalone_program_target(w));
-        let solo_no_stories = plan.operands.is_empty()
-            && git_root(cwd).is_some_and(|r| {
-                discover_project(&r, false).is_ok_and(|proj| proj.tests().is_empty())
-            });
-        if standalone_arg || solo_no_stories {
-            write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
-            );
-            return Err(2);
-        }
-    }
-    if let Some(ref mpath) = manifest {
-        let p = Path::new(mpath);
-        if p.is_absolute() && !p.is_file() {
-            write_stderr_safe("live-local-manifest-invalid\n");
-            return Err(2);
-        }
-    }
-    Ok(LiveLocalOptions {
-        enabled: true,
-        command_manifest: manifest,
-        allow_live_writes,
-    })
-}
 
 fn has_flag(options: &BTreeMap<String, OptionValue>, key: &str) -> bool {
     options.get(key).is_some_and(OptionValue::is_flag)
@@ -353,6 +240,12 @@ pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>
 }
 
 pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if let Err(code) = validate_prove_live_local_flags(plan, opts.cwd, opts.env) {
+        return code;
+    }
+    if let Some(code) = maybe_run_prove_mutation_check(plan, opts.cwd, opts.env) {
+        return code;
+    }
     let explicit_timeout_minutes =
         opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<i32>().ok());
     let focused_command = opt_str(&plan.options, "--focused").map(String::from);
@@ -383,6 +276,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
         timeout_ms_override: None,
+        live_local_hook: Some(build_prove_live_local_hook_for_plan(plan)),
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
@@ -1171,6 +1065,45 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             }
         }
     }
+    if live_local.enabled {
+        let timeout_ms = check_opts.timeout_secs.map(|s| s.saturating_mul(1000));
+        let json_flag = check_opts.json;
+        let run_prompt_check = |manifest_path: &Path,
+                                scoped_operands: &[String],
+                                bridge_env: &BTreeMap<String, String>|
+         -> i32 {
+            let mut ll = live_local.clone();
+            ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
+            let ext = CheckOptionsExt {
+                base: check_opts.clone(),
+                retry_unresolved: None,
+                live_local: ll,
+                skip_auto_reconcile: false,
+                suppress_stdout: json_flag,
+            };
+            run_check_ext(opts.cwd, scoped_operands, &ext, bridge_env)
+        };
+        return run_live_local_cli_invocation_with_prompt_bridge(
+            plan,
+            opts.cwd,
+            opts.env,
+            &live_local,
+            timeout_ms,
+            Some(PromptSpaceBridgeConfig {
+                kind: PromptSpaceLiveKind::Check,
+                operands: &plan.operands,
+                run_fn: &run_prompt_check,
+            }),
+        );
+    }
+
+    let json_flag = check_opts.json;
+    let is_diagnostic = has_flag(&plan.options, "--read")
+        || has_flag(&plan.options, "--files")
+        || check_opts.explain_bindings
+        || check_opts.reconcile.is_some()
+        || check_opts.reconcile_stale
+        || check_opts.lint_only;
     let ext = CheckOptionsExt {
         base: check_opts,
         retry_unresolved: None,
@@ -1178,7 +1111,11 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         skip_auto_reconcile: false,
         suppress_stdout: false,
     };
-    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
+    if exit_code == 0 && !json_flag && !is_diagnostic {
+        maybe_emit_stage1_live_hint(opts.cwd, opts.env);
+    }
+    exit_code
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
@@ -1565,16 +1502,46 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         write_stderr_safe("--auto-rollover requires --serve.\n");
         return 2;
     }
+    let serve_options = ServeOptions {
+        allow_origins: opt_str(&plan.options, "--allow-origins").map(String::from),
+        trust_proxy: has_flag(&plan.options, "--trust-proxy"),
+        serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
+        serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
+        explicit_port: opt_str(&plan.options, "--serve").is_some(),
+        auto_rollover: has_flag(&plan.options, "--auto-rollover"),
+    };
+
+    if live_local.enabled {
+        let run_prompt_try = |manifest_path: &Path,
+                              scoped_operands: &[String],
+                              bridge_env: &BTreeMap<String, String>|
+         -> i32 {
+            let mut ll = live_local.clone();
+            ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
+            let ext = TryOptionsExt {
+                base: try_opts.clone(),
+                serve_options: serve_options.clone(),
+                live_local: ll,
+            };
+            run_try_ext(opts.cwd, scoped_operands, &ext, bridge_env)
+        };
+        return run_live_local_cli_invocation_with_prompt_bridge(
+            plan,
+            opts.cwd,
+            opts.env,
+            &live_local,
+            None,
+            Some(PromptSpaceBridgeConfig {
+                kind: PromptSpaceLiveKind::Try,
+                operands: &plan.operands,
+                run_fn: &run_prompt_try,
+            }),
+        );
+    }
+
     let ext = TryOptionsExt {
         base: try_opts,
-        serve_options: ServeOptions {
-            allow_origins: opt_str(&plan.options, "--allow-origins").map(String::from),
-            trust_proxy: has_flag(&plan.options, "--trust-proxy"),
-            serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
-            serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
-            explicit_port: opt_str(&plan.options, "--serve").is_some(),
-            auto_rollover: has_flag(&plan.options, "--auto-rollover"),
-        },
+        serve_options,
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)

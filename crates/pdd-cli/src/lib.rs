@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod completion;
 pub mod dispatch;
+pub mod live_local;
 pub mod parser;
 
 pub use catalog::{render_help, render_topic};
