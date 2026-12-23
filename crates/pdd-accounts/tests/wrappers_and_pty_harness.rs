@@ -371,6 +371,10 @@ exit 7
         "PDD_CODEX_RUNTIME_ROOT".to_string(),
         rt_root.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "PDD_CODEX_WARM_LEASE_GRACE_SECONDS".to_string(),
+        "0".to_string(),
+    );
 
     // C01a: --pdd-help exits 0 without touching Cloud
     let help = Command::new(pdd_codex_bin)
@@ -823,6 +827,10 @@ exit 0
         "PDD_CODEX_RUNTIME_ROOT".to_string(),
         rt_root.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "PDD_CODEX_WARM_LEASE_GRACE_SECONDS".to_string(),
+        "0".to_string(),
+    );
 
     // C02/C03/C04: Interactive multi-turn + SIGWINCH resize over pure native POSIX PTY!
     let mut pty = PtyHandle::spawn(pdd_codex_bin, &[], tmp.path(), &env, 24, 80).unwrap();
@@ -1144,9 +1152,8 @@ esac
         let start = Instant::now();
         while ids.len() < 2 {
             if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
+                // Darwin returns EINVAL when the peer already closed; the read still succeeds.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let _ = writeln!(stream, "{{\"result\":{{}}}}");
