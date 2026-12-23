@@ -52,7 +52,7 @@ Check these rules from top to bottom and return the first match:
 | 4 | `accept_encoding` already allows `gzip` or `x-gzip` with non-zero weight (case-insensitive) | incoming `accept_encoding` unchanged | `true` |
 | 5 | Otherwise (for example `deflate, br`) | `<trimmed accept_encoding>, gzip` | `true` |
 
-Direct passthrough calls never inject PDD headers so third-party traffic stays untouched. For example: a gateway call with `accept_encoding: "identity"` keeps `accept_encoding: "identity"` and returns `advertise_gzip_response: false`, while a gateway call with `accept_encoding: "deflate, br"` returns `accept_encoding: "deflate, br, gzip"` and `advertise_gzip_response: true`.
+Direct passthrough calls never inject PDD headers so third-party traffic stays untouched. The resolved `accept_encoding` is also the encoding key used by startup RPC deduplication so gzipped cached replies are never replayed to an `identity`-only caller. For example: a gateway call with `accept_encoding: "identity"` keeps `accept_encoding: "identity"` and returns `advertise_gzip_response: false`, while a gateway call with `accept_encoding: "deflate, br"` returns `accept_encoding: "deflate, br, gzip"` and `advertise_gzip_response: true`.
 
 ## Classifying gateway response headers
 
@@ -89,7 +89,7 @@ Independently classify `stream_scan_mode` from `content_encoding` (trimmed, case
 - Single token `gzip` or `x-gzip` → `gzip`
 - Any other encoding or multi-encoding chain (such as `br`, `deflate`, or `gzip, br`) → `passthrough-only`
 
-For example: HTTP `403` with `lease_invalid_header: true`, `no_retry_header: true`, and `content_encoding: "gzip"` returns `invalidate_lease: true`, `reacquire_lease: false`, and `stream_scan_mode: "gzip"`; HTTP `403` with `lease_invalid_header: false` and `no_retry_header: true` (policy denial) returns `invalidate_lease: false` and `reacquire_lease: false`.
+For example: HTTP `403` with `lease_invalid_header: true`, `no_retry_header: true`, and `content_encoding: "gzip"` returns `invalidate_lease: true`, `reacquire_lease: false`, and `stream_scan_mode: "gzip"`; HTTP `403` with `lease_invalid_header: false` and `no_retry_header: true` (policy denial) returns `invalidate_lease: false` and `reacquire_lease: false`. Whenever `invalidate_lease` is `true` here or in `evaluate_stream_scan_event`, the proxy also purges its startup RPC dedupe cache immediately.
 
 ## Bounding streaming scan peeks
 
