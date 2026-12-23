@@ -9,3 +9,7 @@ As a Story author, I want to catch an incomplete clock fixture locally so that a
 3. **explicit-calls** Answers numbered `2` then `1` keep those numbers in that order.
 4. **repeatable** Without a counter, my unnumbered answer stays repeatable.
 5. **step-override** An unnumbered answer in an indexed override in a canonical scenario identifies the missing field in that step.
+
+## What must not change
+
+- Affected checks and their file previews report the same missing field for a selected scenario. An unchanged, unrelated fixture cannot block the selection.
