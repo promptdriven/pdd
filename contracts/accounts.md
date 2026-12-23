@@ -87,6 +87,7 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | account_id | text | yes | Opaque PDD Cloud account UUID. |
 | provider | text | yes | `codex`, `claude`, or `agy`. |
 | label | text | yes | Seat label stripped of ANSI CSI sequences and control chars. |
+| plan_type | text | no | Normalized lowercase provider plan tier when known (for example `pro`, `plus`, `team`, or `enterprise`). |
 | is_owner | bool | yes | True when owned by the signed-in user; false when borrowed via share. |
 | provider_email | text | no | Normalized lowercase owner email (`<= 254` chars); always null for borrowed or revoked seats. |
 | status | text | yes | `ready`, `cooling`, `paused`, `reauth_required`, or `revoked`. |
@@ -123,6 +124,7 @@ Writer: prompts/cli/login-pool.prompt.md. Active materialized credential lease b
 | isolated_home | text | yes | PDD-managed home (`codex-home`, `claude-home`, or ephemeral `agy` session dir); personal homes stay untouched. |
 | expires_at | text | yes | RFC 3339 UTC lease expiry timestamp. |
 | pinned | bool | yes | True when pinned via `pdd accounts use` or `pdd agy --account`. |
+| plan_type | text | no | Normalized lowercase provider plan tier for the leased seat (for example `pro`, `plus`, `team`, or `enterprise`). |
 | owner_solo_mode | bool | no | True when the lease serves the account owner without auto-rotation (`is_owner` and `!auto_rotate`), unlocking owner-only native capabilities. |
 | rate_limit_tier | text | no | Provider rate-limit tier forwarded to the wrapped CLI (such as `CLAUDE_CODE_RATE_LIMIT_TIER`) when available. |
 | gateway_api_base_url | text | no | Root-origin gateway URL for non-SDK API calls (`CLAUDE_CODE_API_BASE_URL` for Claude). |
@@ -136,7 +138,7 @@ Writer: prompts/cli/login-pool.prompt.md. Rate-limit cooldown excluding an exhau
 | account_id | text | yes | References [AccountSeat](#accountseat) `account_id`. |
 | reason | text | yes | `five_hour_limit`, `weekly_limit`, `rate_limited`, or `manual_skip`. |
 | cooling_until | text | yes | RFC 3339 UTC timestamp when seat re-enters the ready pool. |
-| reset_credits_available | integer | yes | Available usage-reset credits; PDD never spends credits automatically (only explicit `pdd accounts reset --yes`). |
+| reset_credits_available | integer | yes | Available usage-reset credits. The CLI spends one only for an explicit `pdd accounts reset --yes`. PDD Cloud may use one by itself, as the reset mode of the seat allows. |
 | reported_at | text | yes | RFC 3339 UTC timestamp when exhaustion was reported. |
 
 ### AgentWrapperConfig

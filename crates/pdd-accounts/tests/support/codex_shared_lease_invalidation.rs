@@ -738,6 +738,8 @@ exit 0
     );
     sb.env
         .insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    sb.env
+        .insert("PDD_CODEX_WARM_LEASE_GRACE_SECONDS".into(), "0".into());
 
     let (code, msg) = sb.cli("accounts.use", &["fixture-a"], &[("--provider", "codex")]);
     assert_eq!(code, 0, "{msg}");

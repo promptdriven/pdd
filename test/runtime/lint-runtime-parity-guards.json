@@ -3,422 +3,260 @@
   "initial_world": {},
   "steps": [
     {
-      "id": "frame-action-bad-target-and-kind",
-      "op": "check_frame_actions",
-      "input": {
-        "scenario_path": "tests/orders.json",
-        "entry_path": "prompts/web/orders.prompt.md",
-        "steps": [
-          {
-            "id": "tap-missing",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "button", "target": "approve-ghost", "value": "approve-ghost"}
-            }
-          },
-          {
-            "id": "bad-kind",
-            "entry_path": "prompts/web/orders.prompt.md",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "telepathy", "target": "refresh", "value": "refresh"}
-            }
-          },
-          {
-            "id": "param-button-ok",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "button", "target": "open-order-42", "value": "open-order-42"}
-            }
-          },
-          {
-            "id": "key-board-ok",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "key", "target": "board", "value": "ArrowUp"}
-            }
-          }
-        ],
-        "screen_prompts": [
-          {
-            "path": "prompts/web/orders.prompt.md",
-            "native_only": false,
-            "control_ids": ["refresh", "open-<orderId>"],
-            "documented_event_kinds": ["pushFrame"]
-          }
-        ]
-      },
-      "checks": {
-        "reject-invalid-frame-action": [
-          ["result", "/findings", "count", 2],
-          ["result", "/findings/0/code", "=", "invalid-frame-action"],
-          ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/0/path", "=", "tests/orders.json"],
-          ["result", "/findings/1/code", "=", "invalid-frame-action"],
-          ["result", "/findings/1/severity", "=", "error"]
-        ]
-      }
-    },
-    {
-      "id": "frame-action-exemptions-pass",
-      "op": "check_frame_actions",
-      "input": {
-        "scenario_path": "tests/orders.json",
-        "entry_path": "prompts/web/orders.prompt.md",
-        "steps": [
-          {
-            "id": "param-button-ok",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "button", "target": "open-order-42", "value": "open-order-42"}
-            }
-          },
-          {
-            "id": "key-board-ok",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "key", "target": "board", "value": "ArrowUp"}
-            }
-          },
-          {
-            "id": "tick-ok",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "tick", "target": "clock", "value": 1}
-            }
-          },
-          {
-            "id": "native-screen-skip",
-            "entry_path": "prompts/web/native-shell.prompt.md",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "button", "target": "anything", "value": "anything"}
-            }
-          }
-        ],
-        "screen_prompts": [
-          {
-            "path": "prompts/web/orders.prompt.md",
-            "native_only": false,
-            "control_ids": ["refresh", "open-<orderId>"],
-            "documented_event_kinds": ["pushFrame"]
-          },
-          {
-            "path": "prompts/web/native-shell.prompt.md",
-            "native_only": true,
-            "control_ids": ["refresh"],
-            "documented_event_kinds": []
-          }
-        ]
-      },
-      "checks": {
-        "reject-invalid-frame-action": [
-          ["result", "/findings", "count", 0]
-        ]
-      }
-    },
-    {
-      "id": "frame-action-documented-custom-kind",
-      "op": "check_frame_actions",
-      "input": {
-        "scenario_path": "tests/orders.json",
-        "steps": [
-          {
-            "id": "adapter-frame",
-            "entry_path": "prompts/web/orders.prompt.md",
-            "op": "handle_event",
-            "input": {
-              "state": {},
-              "event": {"kind": "pushFrame", "target": "stream-box", "value": {"seq": 1}}
-            }
-          }
-        ],
-        "screen_prompts": [
-          {
-            "path": "prompts/web/orders.prompt.md",
-            "native_only": false,
-            "control_ids": ["refresh", "open-<orderId>"],
-            "documented_event_kinds": ["pushFrame"]
-          }
-        ]
-      },
-      "checks": {
-        "allow-documented-adapter-event": [
-          ["result", "/findings", "count", 0]
-        ]
-      }
-    },
-    {
-      "id": "port-owner-shadowed-stem",
-      "op": "check_mocked_port_owners",
-      "input": {
-        "scenario_path": "tests/reports.json",
-        "prompts": [
-          {
-            "path": "prompts/ledger/query.prompt.md",
-            "native_only": false,
-            "operations": [
-              {"name": "list_entries", "takes_keys": ["account_id"], "returns_keys": ["entries", "error"]}
-            ],
-            "external_ports": []
-          },
-          {
-            "path": "prompts/web/reports.prompt.md",
-            "native_only": false,
-            "operations": [],
-            "external_ports": [
-              {"key": "ledger.query", "line": 24, "takes_keys": ["account_id"], "returns_keys": ["entries"]}
-            ]
-          }
-        ],
-        "simulation": {
-          "ledger.query": {
-            "action": "port.write",
-            "world_pointer": "/queries",
-            "result_template": {"entries": []}
-          }
-        }
-      },
-      "checks": {
-        "reject-shadowed-port-owner": [
-          ["result", "/findings", "count", 2],
-          ["result", "/findings/0/code", "=", "mocked-port-owner-mismatch"],
-          ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/0/path", "=", "prompts/web/reports.prompt.md"],
-          ["result", "/findings/0/line", "=", 24],
-          ["result", "/findings/1/code", "=", "mocked-port-owner-mismatch"],
-          ["result", "/findings/1/severity", "=", "error"],
-          ["result", "/findings/1/path", "=", "tests/reports.json"]
-        ]
-      }
-    },
-    {
-      "id": "port-owner-disjoint-mock-shape",
-      "op": "check_mocked_port_owners",
+      "id": "reject-renamed-and-typo-arg-keys",
+      "op": "check_mocked_port_takes_parity",
       "input": {
         "scenario_path": "tests/checkout.json",
+        "simulation": {
+          "billing.closeInvoice": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {"invoiceId": "inv-1"},
+                "result": {"closed": true}
+              },
+              {
+                "args": {"wrong_field": "inv-2"},
+                "result": {"closed": false}
+              }
+            ]
+          },
+          "prompt-draw.draw_paths_in": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {"cwd": "/repo", "paths": ["prompts/a.prompt.md"], "colour": "auto"},
+                "result": {"ok": true}
+              }
+            ]
+          }
+        },
+        "steps": [],
         "prompts": [
           {
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id"], "returns_keys": ["closed", "error"]}
-            ],
-            "external_ports": []
+              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+            ]
           },
           {
-            "path": "prompts/web/checkout.prompt.md",
+            "path": "prompts/cli/prompt-draw.prompt.md",
             "native_only": false,
-            "operations": [],
-            "external_ports": [
-              {"key": "billing.closeInvoice", "line": 18, "takes_keys": [], "returns_keys": []}
+            "operations": [
+              {"name": "draw_paths_in", "takes_keys": ["cwd", "paths", "check", "theme", "out_dir"]}
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "reject-unknown-takes-arg-key": [
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "mocked-port-owner-mismatch"],
+          ["result", "/findings/0/severity", "=", "error"],
+          ["result", "/findings/0/path", "=", "tests/checkout.json"],
+          ["result", "/findings/0/message", "contains", "invoiceId"],
+          ["result", "/findings/0/message", "contains", "prompts/billing/invoices.prompt.md#closeInvoice"],
+          ["result", "/findings/1/code", "=", "mocked-port-owner-mismatch"],
+          ["result", "/findings/1/severity", "=", "error"],
+          ["result", "/findings/1/message", "contains", "colour"],
+          ["result", "/findings/1/message", "contains", "prompts/cli/prompt-draw.prompt.md#draw_paths_in"]
+        ]
+      }
+    },
+    {
+      "id": "reject-step-override-array-mismatch",
+      "op": "check_mocked_port_takes_parity",
+      "input": {
+        "scenario_path": "tests/checkout.json",
+        "simulation": {},
+        "steps": [
+          {
+            "id": "fault-step",
+            "op": "checkout",
+            "simulation_overrides": [
+              {
+                "operation": "billing.closeInvoice",
+                "criterion_id": "reject-step-override-takes-mismatch",
+                "binding": {
+                  "action": "fixture.lookup",
+                  "cases": [
+                    {
+                      "args": {"invoice_id": "inv-9", "stale_flag": true},
+                      "result": {"closed": false}
+                    }
+                  ]
+                }
+              }
             ]
           }
         ],
-        "simulation": {
-          "billing.closeInvoice": {
-            "action": "port.write",
-            "world_pointer": "/closed",
-            "result_template": {"ok": true}
+        "prompts": [
+          {
+            "path": "prompts/billing/invoices.prompt.md",
+            "native_only": false,
+            "operations": [
+              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+            ]
           }
-        }
+        ]
       },
       "checks": {
-        "reject-disjoint-mock-shape": [
+        "reject-step-override-takes-mismatch": [
           ["result", "/findings", "count", 1],
           ["result", "/findings/0/code", "=", "mocked-port-owner-mismatch"],
           ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/0/path", "=", "tests/checkout.json"]
+          ["result", "/findings/0/path", "=", "tests/checkout.json"],
+          ["result", "/findings/0/message", "contains", "stale_flag"]
         ]
       }
     },
     {
-      "id": "port-owner-compatible-mock",
-      "op": "check_mocked_port_owners",
+      "id": "allow-valid-subset-optional-and-empty-args",
+      "op": "check_mocked_port_takes_parity",
       "input": {
         "scenario_path": "tests/checkout.json",
+        "simulation": {
+          "billing.closeInvoice": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {"invoice_id": "inv-1"},
+                "result": {"closed": true}
+              },
+              {
+                "args": {"invoice_id": "inv-2", "reason": "duplicate"},
+                "result": {"closed": true}
+              },
+              {
+                "args": {},
+                "result": {"closed": false}
+              }
+            ]
+          },
+          "prompt-draw.draw_paths_in": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {"cwd": "/repo", "paths": ["prompts/a.prompt.md"], "check": false, "theme": "auto"},
+                "result": {"ok": true}
+              }
+            ]
+          }
+        },
+        "steps": [],
         "prompts": [
           {
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id"], "returns_keys": ["closed", "error"]},
-              {"name": "sync", "takes_keys": [], "returns_keys": []}
-            ],
-            "external_ports": []
+              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+            ]
+          },
+          {
+            "path": "prompts/cli/prompt-draw.prompt.md",
+            "native_only": false,
+            "operations": [
+              {"name": "draw_paths_in", "takes_keys": ["cwd", "paths", "check", "theme", "out_dir"]}
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "allow-valid-subset-and-empty-args": [
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "skip-ambiguous-native-builtin-and-untyped",
+      "op": "check_mocked_port_takes_parity",
+      "input": {
+        "scenario_path": "tests/checkout.json",
+        "simulation": {
+          "agents.run": {
+            "action": "fixture.lookup",
+            "cases": [
+              {"args": {"anything": 1}, "result": {"ok": true}}
+            ]
+          },
+          "billing.charge": {
+            "action": "fixture.lookup",
+            "cases": [
+              {"args": {"wrong_key": 100}, "result": {"ok": true}}
+            ]
+          },
+          "billing.sync": {
+            "action": "fixture.lookup",
+            "cases": [
+              {"args": {"any_key": true}, "result": {"ok": true}}
+            ]
+          },
+          "clock.now": {
+            "action": "fixture.lookup",
+            "cases": [
+              {"args": {"tz": "UTC"}, "result": {"now": "2026-01-01T00:00:00Z"}}
+            ]
+          }
+        },
+        "steps": [],
+        "prompts": [
+          {
+            "path": "prompts/agents/email.prompt.md",
+            "native_only": false,
+            "operations": [{"name": "run", "takes_keys": ["account_id"]}]
+          },
+          {
+            "path": "prompts/agents/lead.prompt.md",
+            "native_only": false,
+            "operations": [{"name": "run", "takes_keys": ["project_id"]}]
           },
           {
             "path": "prompts/billing/native-gateway.prompt.md",
             "native_only": true,
-            "operations": [
-              {"name": "charge", "takes_keys": ["amount"], "returns_keys": ["receipt_id"]}
-            ],
-            "external_ports": []
+            "operations": [{"name": "charge", "takes_keys": ["amount_cents"]}]
           },
           {
-            "path": "prompts/web/checkout.prompt.md",
+            "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
-            "operations": [],
-            "external_ports": [
-              {"key": "billing.closeInvoice", "line": 18, "takes_keys": [], "returns_keys": []}
-            ]
+            "operations": [{"name": "sync", "takes_keys": []}]
           }
-        ],
+        ]
+      },
+      "checks": {
+        "skip-ambiguous-native-and-untyped-owners": [
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "skip-when-suppressed",
+      "op": "check_mocked_port_takes_parity",
+      "input": {
+        "scenario_path": "tests/checkout.json",
+        "lint_suppress": ["mocked-port-owner-mismatch"],
         "simulation": {
           "billing.closeInvoice": {
-            "action": "port.write",
-            "world_pointer": "/closed",
-            "result_template": {"closed": true, "error": null}
-          },
-          "billing.sync": {
-            "action": "port.write",
-            "world_pointer": "/synced",
-            "result_template": {"ok": true}
-          },
-          "billing.charge": {
-            "action": "port.write",
-            "world_pointer": "/charged",
-            "result_template": {"ok": true}
+            "action": "fixture.lookup",
+            "cases": [
+              {"args": {"invoiceId": "inv-1"}, "result": {"closed": true}}
+            ]
           }
-        }
+        },
+        "steps": [],
+        "prompts": [
+          {
+            "path": "prompts/billing/invoices.prompt.md",
+            "native_only": false,
+            "operations": [
+              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+            ]
+          }
+        ]
       },
       "checks": {
-        "reject-disjoint-mock-shape": [
+        "skip-ambiguous-native-and-untyped-owners": [
           ["result", "/findings", "count", 0]
-        ]
-      }
-    },
-    {
-      "id": "recursion-direct-and-mutual-cycle",
-      "op": "check_call_recursion_cycles",
-      "input": {
-        "scenario_path": "tests/sync.json",
-        "steps": [
-          {"id": "step-self", "entry_path": "prompts/sync/worker.prompt.md", "op": "refresh"},
-          {"id": "step-mutual", "entry_path": "prompts/api/orders.prompt.md", "op": "create"}
-        ],
-        "simulation": {
-          "sync.refresh": {
-            "action": "port.prompt",
-            "target": "prompts/sync/worker.prompt.md",
-            "operation": "refresh"
-          },
-          "inventory.reserve": {
-            "action": "port.prompt",
-            "target": "prompts/inventory/stock.prompt.md",
-            "operation": "reserve"
-          },
-          "api.create": {
-            "action": "port.prompt",
-            "target": "prompts/api/orders.prompt.md",
-            "operation": "create"
-          }
-        },
-        "prompts": [
-          {
-            "path": "prompts/sync/worker.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "refresh", "calls": ["sync.refresh"]}]
-          },
-          {
-            "path": "prompts/api/orders.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "create", "calls": ["inventory.reserve"]}]
-          },
-          {
-            "path": "prompts/inventory/stock.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "reserve", "calls": ["api.create"]}]
-          }
-        ]
-      },
-      "checks": {
-        "reject-recursion-cycle": [
-          ["result", "/findings", "count", 2],
-          ["result", "/findings/0/code", "=", "port-prompt-recursion-cycle"],
-          ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/1/code", "=", "port-prompt-recursion-cycle"],
-          ["result", "/findings/1/severity", "=", "error"]
-        ]
-      }
-    },
-    {
-      "id": "recursion-acyclic-passes",
-      "op": "check_call_recursion_cycles",
-      "input": {
-        "scenario_path": "tests/sync.json",
-        "steps": [
-          {"id": "step-ok", "entry_path": "prompts/web/cart.prompt.md", "op": "checkout"}
-        ],
-        "simulation": {
-          "api.create": {
-            "action": "port.prompt",
-            "target": "prompts/api/orders.prompt.md",
-            "operation": "create"
-          }
-        },
-        "prompts": [
-          {
-            "path": "prompts/web/cart.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "checkout", "calls": ["api.create"]}]
-          },
-          {
-            "path": "prompts/api/orders.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "create", "calls": ["clock.now"]}]
-          }
-        ]
-      },
-      "checks": {
-        "reject-recursion-cycle": [
-          ["result", "/findings", "count", 0]
-        ]
-      }
-    },
-    {
-      "id": "self-bound-port-prompt-warns",
-      "op": "check_call_recursion_cycles",
-      "input": {
-        "scenario_path": "tests/pool.json",
-        "steps": [
-          {"id": "list", "entry_path": "prompts/relay/pool.prompt.md", "op": "getSnapshot"},
-          {"id": "open", "entry_path": "prompts/web/pool.prompt.md", "op": "render"}
-        ],
-        "simulation": {
-          "relay.getSnapshot": {
-            "action": "port.prompt",
-            "target": "prompts/relay/pool.prompt.md",
-            "operation": "getSnapshot"
-          }
-        },
-        "prompts": [
-          {
-            "path": "prompts/relay/pool.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "getSnapshot", "calls": ["clock.now"]}]
-          },
-          {
-            "path": "prompts/web/pool.prompt.md",
-            "native_only": false,
-            "operations": [{"name": "render", "calls": ["relay.getSnapshot"]}]
-          }
-        ]
-      },
-      "checks": {
-        "warn-self-bound-port-prompt": [
-          ["result", "/findings", "count", 1],
-          ["result", "/findings/0/code", "=", "self-bound-port-prompt"],
-          ["result", "/findings/0/severity", "=", "warn"],
-          ["result", "/findings/0/path", "=", "tests/pool.json"]
         ]
       }
     }

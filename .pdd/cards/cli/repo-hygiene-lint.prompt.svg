@@ -5,16 +5,20 @@
 <path d="M305 56V30A10 10 0 0 1 315 20H605A10 10 0 0 1 615 30V56Z" class="f10"/>
 <line x1="305" y1="213" x2="615" y2="213" class="s1a"/>
 <line x1="305" y1="389" x2="615" y2="389" class="s1a"/>
-<rect x="341" y="550.5" width="133.4" height="18" rx="9" class="fe sf"/>
-<circle cx="351" cy="559.5" r="6" class="fd"/>
-<rect x="480.4" y="550.5" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="490.4" cy="559.5" r="6" class="fd"/>
-<rect x="341" y="572.5" width="133.4" height="18" rx="9" class="fe sf"/>
-<circle cx="351" cy="581.5" r="6" class="fd"/>
-<rect x="480.4" y="572.5" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="490.4" cy="581.5" r="6" class="fd"/>
-<rect x="341" y="594.5" width="95" height="18" rx="9" class="fe sf"/>
-<circle cx="351" cy="603.5" r="6" class="fd"/>
+<rect x="341" y="539.5" width="133.4" height="18" rx="9" class="fe sf"/>
+<circle cx="351" cy="548.5" r="6" class="fd"/>
+<rect x="480.4" y="539.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="490.4" cy="548.5" r="6" class="fd"/>
+<rect x="341" y="561.5" width="133.4" height="18" rx="9" class="fe sf"/>
+<circle cx="351" cy="570.5" r="6" class="fd"/>
+<rect x="480.4" y="561.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="490.4" cy="570.5" r="6" class="fd"/>
+<rect x="341" y="583.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="351" cy="592.5" r="6" class="fd"/>
+<rect x="442" y="583.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="452" cy="592.5" r="6" class="fd"/>
+<rect x="341" y="605.5" width="95" height="18" rx="9" class="fe sf"/>
+<circle cx="351" cy="614.5" r="6" class="fd"/>
 <line x1="305" y1="757" x2="615" y2="757" class="s1a"/>
 <line x1="305" y1="892" x2="615" y2="892" class="s1a"/>
 <rect x="49" y="78.5" width="218" height="112" rx="7" class="f1h"/>
@@ -177,19 +181,17 @@
 <circle cx="50" cy="1147.5" r="8" class="fd"/>
 <rect x="291.5" y="1134.5" width="247.5" height="26" rx="13" class="fe sf"/>
 <circle cx="305.5" cy="1147.5" r="8" class="fd"/>
-<rect x="36" y="1166.5" width="247.5" height="26" rx="13" class="fe sf"/>
-<circle cx="50" cy="1179.5" r="8" class="fd"/>
-<rect x="291.5" y="1166.5" width="247.5" height="26" rx="13" class="fe sf"/>
-<circle cx="305.5" cy="1179.5" r="8" class="fd"/>
-<line x1="20" y1="1204.5" x2="555" y2="1204.5" class="s1a"/>
+<line x1="20" y1="1172.5" x2="555" y2="1172.5" class="s1a"/>
+<rect x="36" y="1200.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="1213.5" r="8" class="f1"/>
+<rect x="291.5" y="1200.5" width="247.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="305.5" cy="1213.5" r="8" class="f1"/>
 <rect x="36" y="1232.5" width="247.5" height="26" rx="13" class="f2 s3"/>
 <circle cx="50" cy="1245.5" r="8" class="f1"/>
 <rect x="291.5" y="1232.5" width="247.5" height="26" rx="13" class="f2 s3"/>
 <circle cx="305.5" cy="1245.5" r="8" class="f1"/>
 <rect x="36" y="1264.5" width="247.5" height="26" rx="13" class="f2 s3"/>
 <circle cx="50" cy="1277.5" r="8" class="f1"/>
-<rect x="291.5" y="1264.5" width="247.5" height="26" rx="13" class="f2 s3"/>
-<circle cx="305.5" cy="1277.5" r="8" class="f1"/>
 <rect x="571" y="1074.5" width="329" height="228" rx="10" class="f1g s1b"/>
 <rect x="587" y="1103.5" width="297" height="26" rx="13" class="f8 s9"/>
 <circle cx="601" cy="1116.5" r="8" class="f7"/>
@@ -223,23 +225,23 @@
 <circle cx="593" cy="1044.5" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <g font-size="11.5" text-anchor="end" class="f12"><text x="599" y="43">5 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="319" y="139">1</text><text x="319" y="305.5">2</text><text x="319" y="542.5">3</text><text x="319" y="829">4</text><text x="319" y="972.75">5</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="351" y="562.5">P</text><text x="490.4" y="562.5">P</text><text x="351" y="584.5">P</text><text x="490.4" y="584.5">P</text><text x="351" y="606.5">P</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="319" y="139">1</text><text x="319" y="305.5">2</text><text x="319" y="531.5">3</text><text x="319" y="829">4</text><text x="319" y="972.75">5</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="351" y="551.5">P</text><text x="490.4" y="551.5">P</text><text x="351" y="573.5">P</text><text x="490.4" y="573.5">P</text><text x="351" y="595.5">P</text><text x="452" y="595.5">P</text><text x="351" y="617.5">P</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="49" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="653" y="43">OUTPUTS</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="257" y="94">2 req · 1 opt</text><text x="257" y="249.5">3 req · 1 opt</text><text x="257" y="477.5">5 req · 3 opt</text><text x="257" y="782.5">4 req</text><text x="257" y="917.5">2 req</text><text x="861" y="81.5">5 req</text><text x="861" y="238.5">4 req · 1 opt</text><text x="861" y="414.5">7 req · 3 opt</text><text x="861" y="784.75">1 req</text><text x="861" y="959.25">1 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="60" y="159.3">OPTIONAL (1)</text><text x="60" y="336.8">OPTIONAL (1)</text><text x="60" y="608.8">OPTIONAL (3)</text><text x="664" y="347.8">OPTIONAL (1)</text><text x="664" y="671.8">OPTIONAL (3)</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="1093.5">PROMPTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="50" y="1119">P</text><text x="305.5" y="1119">P</text><text x="50" y="1151">P</text><text x="305.5" y="1151">P</text><text x="50" y="1183">P</text><text x="305.5" y="1183">P</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="1223.5">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="50" y="1249">C</text><text x="305.5" y="1249">C</text><text x="50" y="1281">C</text><text x="305.5" y="1281">C</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="50" y="1119">P</text><text x="305.5" y="1119">P</text><text x="50" y="1151">P</text><text x="305.5" y="1151">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="1191.5">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="50" y="1217">C</text><text x="305.5" y="1217">C</text><text x="50" y="1249">C</text><text x="305.5" y="1249">C</text><text x="50" y="1281">C</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="587" y="1094.5">EXTERNAL PORTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="601" y="1120">E</text><text x="601" y="1152">E</text><text x="601" y="1184">E</text><text x="601" y="1216">E</text><text x="601" y="1248">E</text><text x="601" y="1280">E</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="321" y="43">cli/repo-hygiene-lint</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="341" y="139">load_project_lint_config</text><text x="341" y="305.5">resolve_lint_scope</text><text x="341" y="542.5">run_offline_lint</text><text x="341" y="829">apply_safe_lint_fixes</text><text x="341" y="972.75">check_diff_tamper</text></g>
-<g font-size="10" class="fh"><text x="362" y="563">lint-exit-status</text><text x="501.4" y="563">story-lint</text><text x="362" y="585">scenario-compile</text><text x="501.4" y="585">svg-layout</text><text x="362" y="607">arch-graph</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="341" y="139">load_project_lint_config</text><text x="341" y="305.5">resolve_lint_scope</text><text x="341" y="531.5">run_offline_lint</text><text x="341" y="829">apply_safe_lint_fixes</text><text x="341" y="972.75">check_diff_tamper</text></g>
+<g font-size="10" class="fh"><text x="362" y="552">lint-exit-status</text><text x="501.4" y="552">story-lint</text><text x="362" y="574">scenario-compile</text><text x="501.4" y="574">svg-layout</text><text x="362" y="596">arch-graph</text><text x="463" y="596">slice-plan</text><text x="362" y="618">file-owner</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="240.5" y="117.2">str</text><text x="240.5" y="272.7">str</text><text x="234.5" y="294.7">str[]</text><text x="240.5" y="500.7">str</text><text x="234.5" y="522.7">str[]</text><text x="240.5" y="805.7">str</text><text x="234.5" y="827.7">str[]</text><text x="234.5" y="849.7">str[]</text><text x="234.5" y="1024.2">str[]</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="60" y="117.5">root</text><text x="60" y="139.5">enforce_base_trust</text><text x="60" y="273">root</text><text x="60" y="295">targets</text><text x="60" y="317">no_git</text><text x="60" y="501">cwd</text><text x="60" y="523">targets</text><text x="60" y="545">no_git</text><text x="60" y="567">json</text><text x="60" y="589">metrics</text><text x="60" y="806">root</text><text x="60" y="828">target_prompts</text><text x="60" y="850">visible_files</text><text x="60" y="872">no_git</text><text x="60" y="941">gitattributes</text><text x="60" y="1024.5">numstat</text><text x="664" y="105">rules</text><text x="664" y="127">disable</text><text x="664" y="149">deny</text><text x="664" y="171">ignore_paths</text><text x="664" y="193">notes</text><text x="664" y="262">visible_files</text><text x="664" y="284">scoped_prompts</text><text x="664" y="306">scoped_stories</text><text x="664" y="328">scoped_scenarios</text><text x="664" y="438">ok</text><text x="664" y="460">exit_code</text><text x="664" y="482">summary_line</text><text x="664" y="504">counts</text><text x="664" y="608">findings</text><text x="664" y="630">problems</text><text x="664" y="652">warnings</text><text x="664" y="808.25">fixes_applied</text><text x="664" y="982.75">warnings</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="237.5" y="139.2">bool</text><text x="237.5" y="316.7">bool</text><text x="237.5" y="544.7">bool</text><text x="237.5" y="566.7">bool</text><text x="237.5" y="588.7">bool</text><text x="237.5" y="673.7">bool</text><text x="237.5" y="871.7">bool</text><text x="841.5" y="437.7">bool</text></g>
@@ -250,8 +252,8 @@
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="844.5" y="459.7">int</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="middle" class="fb"><text x="845" y="524.5">int</text><text x="845" y="545">int</text><text x="845" y="565.5">int</text><text x="845" y="586">int</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="813" y="607.7">LintFinding[]</text><text x="813" y="982.45">LintFinding[]</text></g>
-<g font-size="11.5" class="fh"><text x="64" y="1119.5">cli/prompt-draw</text><text x="319.5" y="1119.5">cli/story-test-plan</text><text x="64" y="1151.5">cli/scenario-hygiene</text><text x="319.5" y="1151.5">cli/file-owner</text><text x="64" y="1183.5">cli/ui-screen-connectivity</text><text x="319.5" y="1183.5">cli/runtime-upload-scope</text></g>
-<g font-size="11.5" class="f5"><text x="64" y="1249.5">LintFinding</text><text x="319.5" y="1249.5">PromptSpine</text><text x="64" y="1281.5">ScenarioSpec</text><text x="319.5" y="1281.5">ArchGraphSnapshot</text></g>
+<g font-size="11.5" class="fh"><text x="64" y="1119.5">cli/prompt-draw</text><text x="319.5" y="1119.5">cli/story-test-plan</text><text x="64" y="1151.5">cli/ui-screen-connectivity</text><text x="319.5" y="1151.5">cli/runtime-upload-scope</text></g>
+<g font-size="11.5" class="f5"><text x="64" y="1217.5">LintFinding</text><text x="319.5" y="1217.5">PromptSpine</text><text x="64" y="1249.5">ScenarioSpec</text><text x="319.5" y="1249.5">ArchGraphSnapshot</text><text x="64" y="1281.5">SlicePlan</text></g>
 <g font-size="11.5" class="fb"><text x="615" y="1120.5">fs.read</text><text x="615" y="1152.5">lint_files.walk</text><text x="615" y="1184.5">fs.write</text><text x="615" y="1216.5">git_files.list</text><text x="615" y="1248.5">prompt-draw.draw_paths_in</text><text x="615" y="1280.5">git.exec</text></g>
 </g>
 </svg>

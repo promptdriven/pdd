@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1456,6 +1456,127 @@ test('Save as Test reloads names on each save, even when MCP started empty', asy
   assert.deepEqual(text.trim().split('\n').map(line => JSON.parse(line).params.arguments.criterion_id), ['blue-1','blue-2']);
 });
 
+test('live-local host routes resolveExecutable and execute through SandboxExecBridge UDS with token auth', async t => {
+  const { createServer } = await import('node:net');
+  const tmp = makeTmp(t);
+  const sockPath = join(tmp, 'exec.sock');
+  const token = 'a'.repeat(64);
+  const seen = [];
+  const server = createServer(conn => {
+    let buf = '';
+    conn.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      if (!buf.includes('\n')) return;
+      const req = JSON.parse(buf.split('\n', 1)[0]);
+      seen.push(req);
+      if (req.token !== token) {
+        conn.end(JSON.stringify({ ok: false, error: 'unauthorized' }) + '\n');
+        return;
+      }
+      if (req.action === 'resolve') {
+        conn.end(JSON.stringify({ ok: true, path: '/pdd-tools/' + req.executable }) + '\n');
+      } else if (req.action === 'execute') {
+        conn.end(JSON.stringify({
+          ok: true,
+          stdout: 'sandbox-main\n',
+          stderr: '',
+          exit_code: 0,
+          timed_out: false,
+          stdout_truncated: false,
+          stderr_truncated: false,
+        }) + '\n');
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const { liveLocal } = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: {
+      PATH: '/usr/bin:/bin',
+      PDD_LIVE_LOCAL_SANDBOX_SOCK: sockPath,
+      PDD_LIVE_LOCAL_SANDBOX_TOKEN: token,
+      SAFE_FLAG: 'hello',
+    },
+  });
+
+  const resolved = await liveLocal.resolveExecutable({ executable: 'git' });
+  assert.equal(resolved, '/pdd-tools/git');
+
+  const envMap = liveLocal.environment({ names: ['SAFE_FLAG', 'GH_TOKEN', 'PDD_LIVE_LOCAL_SANDBOX_TOKEN'] });
+  assert.deepEqual({ ...envMap }, {});
+
+  const redacted = liveLocal.redact({ text: 'ok output' });
+  assert.deepEqual(redacted, { text: 'ok output' });
+
+  const outcome = await liveLocal.execute({
+    request: {
+      resource: 'git',
+      operation: 'branch',
+      argv: ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+      cwd: '.',
+      stdin: '',
+      timeout_ms: 5000,
+      stdout_limit_bytes: 1024,
+      stderr_limit_bytes: 1024,
+    },
+    resolvedExecutable: resolved,
+    environment: envMap,
+    root: tmp,
+  });
+  assert.deepEqual(outcome, {
+    stdout: 'sandbox-main\n',
+    stderr: '',
+    exit_code: 0,
+    timed_out: false,
+    stdout_truncated: false,
+    stderr_truncated: false,
+  });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].action, 'resolve');
+  assert.equal(seen[1].action, 'execute');
+  assert.equal(seen[1].resource, 'git');
+  assert.equal(seen[1].operation, 'branch');
+
+  // Missing PDD_LIVE_LOCAL_SANDBOX_SOCK must fail closed (never execute on host).
+  const unbridged = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: { PATH: '/usr/bin:/bin' },
+  }).liveLocal;
+  await assert.rejects(
+    () => unbridged.execute({ request: { argv: ['git', '--version'] } }),
+    /sandbox bridge is required/i,
+  );
+
+  // Sleep must abort promptly on AbortSignal.
+  const ac = new AbortController();
+  const sleepPromise = liveLocal.sleep(60_000, ac.signal);
+  ac.abort();
+  await assert.rejects(sleepPromise, { name: 'AbortError' });
+
+  // Bridge socket without valid token fails closed (never falls back to host execution).
+  const badHost = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: {
+      PDD_LIVE_LOCAL_SANDBOX_SOCK: sockPath,
+      PDD_LIVE_LOCAL_SANDBOX_TOKEN: 'wrong-token',
+    },
+  }).liveLocal;
+  assert.equal(await badHost.resolveExecutable({ executable: 'git' }), null);
+  await assert.rejects(
+    badHost.execute({
+      request: { argv: ['git', 'status'], cwd: '.', stdin: '', timeout_ms: 1000, stdout_limit_bytes: 1024, stderr_limit_bytes: 1024 },
+      resolvedExecutable: '/pdd-tools/git',
+      environment: {},
+      root: tmp,
+    }),
+  );
+});
+
 test('live-local declines a write without an interactive terminal', async () => {
   const { liveLocal } = buildHostPorts({liveLocal:true, terminalOutput:false});
   assert.equal(liveLocal.terminal, false);
@@ -2892,4 +3013,199 @@ export async function runCheck(input, ports) {
     assert.equal(report.scenario_passed, false);
     assert.equal(report.story_passed, false);
   }
+});
+
+test("runtime-runner forwards authored Story line counts and binds localLintSourcePort across root and nested/work (#4279)", async t => {
+  const {
+    buildHostPorts,
+    countTextLines,
+    createAuthoredLineCountPort,
+    measurePreOverlayAuthoredLineCounts,
+    resolveRuntimeClientLocation,
+  } = await import("../runtime-jit/runtime-runner.mjs");
+
+  const located = resolveRuntimeClientLocation(process.env);
+  if (!located) { t.skip("managed or bundled @promptdriven/runtime-client not available"); return; }
+
+  // Unit check for createAuthoredLineCountPort precedence & traversal guard
+  let diskMap = new Map([["/repo/tests/fallback.json", 1004], ["/repo/tests/app.json", 103]]);
+  const port = createAuthoredLineCountPort({
+    forwardedCounts: { "tests/app.json": 103, "../escape.json": 5, "tests/bad.json": -1 },
+    preOverlayCounts: () => diskMap,
+  });
+  assert.equal(port.authoredLineCount("tests/app.json", "/repo"), 103);
+  assert.equal(port.authoredLineCount("./tests/app.json", "/repo"), 103);
+  assert.equal(port.authoredLineCount("tests/fallback.json", "/repo"), 1004);
+  assert.equal(port.authoredLineCount("../escape.json", "/repo"), undefined);
+  assert.equal(port.authoredLineCount("tests/bad.json", "/repo"), undefined);
+  // After MCP snapshot reload, clearing forwarded counts lets refreshed pre-overlay counts take effect.
+  diskMap = new Map([["/repo/tests/app.json", 1004]]);
+  port.resetForwardedCounts(null);
+  assert.equal(port.authoredLineCount("tests/app.json", "/repo"), 1004);
+
+  // Build Fixture A (103 authored / >1,300 compiled lines) and Control B (1,004 authored / >1,300 compiled lines)
+  const makeCompact = blankLines => {
+    const lines = [
+      "{ \"entry_path\": \"prompts/app.prompt.md\",",
+      "  \"steps\": [{",
+      "    \"id\": \"s1\", \"op\": \"run\", \"input\": {},",
+      "    \"checks\": {\"ok\": [",
+    ];
+    for (let i = 0; i < 96; i += 1) {
+      const comma = i === 95 ? "" : ",";
+      lines.push(`      ["result", "/a${i}", "=", ${i}], ["result", "/b${i}", "=", ${i}]${comma}`);
+    }
+    lines.push("    ]}");
+    lines.push("  }]");
+    for (let i = 0; i < blankLines; i += 1) lines.push("");
+    lines.push("}");
+    return lines.join("\n") + "\n";
+  };
+  const compactA = makeCompact(0);
+  const controlB = makeCompact(901);
+  assert.equal(countTextLines(compactA), 103);
+  assert.equal(countTextLines(controlB), 1004);
+
+  const repo = mkdtempSync(join(tmpdir(), "pdd-4279-runner-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "t@example.com" };
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: repo, env: gitEnv }).status, 0);
+  mkdirSync(join(repo, "prompts"), { recursive: true });
+  mkdirSync(join(repo, "user_stories"), { recursive: true });
+  mkdirSync(join(repo, "tests"), { recursive: true });
+  mkdirSync(join(repo, "nested/work"), { recursive: true });
+  writeFileSync(join(repo, "prompts/app.prompt.md"), "# App\n\nReturns fields.\n");
+  writeFileSync(join(repo, "user_stories/app.md"), "# App\n\n## Acceptance criteria\n\n1. **ok** Returns fields.\n");
+
+  // Compile equivalent v1 JSON (>1,300 lines) for the overlay
+  const v1Checks = [];
+  for (let i = 0; i < 96; i += 1) {
+    v1Checks.push({ criterion_id: "AC1", target: "result", path: `/a${i}`, op: "equals", value: i });
+    v1Checks.push({ criterion_id: "AC1", target: "result", path: `/b${i}`, op: "equals", value: i });
+  }
+  const compiledV1 = JSON.stringify({
+    schema_version: "prompt-runtime.program-scenario.v1",
+    story_path: "user_stories/app.md",
+    criteria: [{ id: "AC1", text: "**ok** Returns fields." }],
+    initial_world: {},
+    steps: [{ step_id: "s1", entry_path: "prompts/app.prompt.md", operation: "run", input: {}, checks: v1Checks }],
+  }, null, 2) + "\n";
+  const compiledLines = countTextLines(compiledV1);
+  assert.ok(compiledLines > 1300, `expected >1300 compiled lines, got ${compiledLines}`);
+
+  const testAbs = join(realpathSync(repo), "tests/app.json");
+  const runnerPath = fileURLToPath(new URL("../runtime-jit/runtime-runner.mjs", import.meta.url));
+  const home = mkdtempSync(join(tmpdir(), "pdd-4279-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const runRunnerLocalLint = (cwd, authoredText, authoredLineCounts) => {
+    writeFileSync(testAbs, authoredText);
+    const payload = {
+      cwd,
+      words: [],
+      options: { "--lint": true, "--local": true, "--json": true },
+      compiled_scenarios: { [testAbs]: compiledV1 },
+      ...(authoredLineCounts ? { authored_line_counts: authoredLineCounts } : {}),
+    };
+    const res = spawnSync(process.execPath, [runnerPath, "check"], {
+      cwd,
+      env: { ...process.env, HOME: home, PDD_STATE_DIR: join(home, "state"), PDD_RUNTIME_CLIENT_PATH: located.dir, PDD_RUNTIME_PAYLOAD: JSON.stringify(payload) },
+      encoding: "utf8",
+    });
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  };
+
+  // Fixture A (103 authored / >1,300 compiled): 0 oversized warnings from root and nested/work, both with explicit forwarded map and pre-overlay disk measurement.
+  for (const cwd of [repo, join(repo, "nested/work")]) {
+    for (const forwarded of [{ "tests/app.json": 103 }, null]) {
+      const res = runRunnerLocalLint(cwd, compactA, forwarded);
+      assert.equal(res.status, 0, `Fixture A failed (${cwd}): stderr=${res.stderr} stdout=${res.stdout}`);
+      const doc = JSON.parse(res.stdout);
+      const sizeWarnings = (doc.warnings ?? []).filter(w => w.includes("oversized Story"));
+      assert.deepEqual(sizeWarnings, [], `Fixture A should not warn (${cwd}): ${JSON.stringify(doc.warnings)}`);
+    }
+  }
+
+  // Control B (1,004 authored / >1,300 compiled): 1 oversized warning quoting 1004 lines from both root and nested/work.
+  for (const cwd of [repo, join(repo, "nested/work")]) {
+    const res = runRunnerLocalLint(cwd, controlB, { "tests/app.json": 1004 });
+    assert.equal(res.status, 0, `Control B failed (${cwd}): stderr=${res.stderr} stdout=${res.stdout}`);
+    const doc = JSON.parse(res.stdout);
+    const sizeWarnings = (doc.warnings ?? []).filter(w => w.includes("oversized Story"));
+    assert.equal(sizeWarnings.length, 1, `Control B should emit 1 warning (${cwd}): ${JSON.stringify(doc.warnings)}`);
+    assert.match(sizeWarnings[0], /1004 lines \(limit: 1000\)/);
+  }
+
+  // Client control: WITHOUT authored line count override on the exact same >1,300-line compiled text,
+  // @promptdriven/runtime-client falls back to expanded compiled text and warns with compiledLines!
+  writeFileSync(testAbs, compiledV1);
+  const rcMod = await import(pathToFileURL(join(located.dir, "src", "runtime", "index.mjs")).href);
+  let controlOut = "";
+  const controlPorts = {
+    ...buildHostPorts({ env: { ...process.env, HOME: home, PDD_STATE_DIR: join(home, "state-ctrl") }, activeVersion: located.version, runtimeMod: rcMod, payloadCwd: repo }),
+    stdout: { write: chunk => { controlOut += chunk; return true; } },
+    stderr: { write: () => true },
+  };
+  const controlCode = await rcMod.runCheck({ cwd: repo, words: [], options: { "--lint": true, "--local": true, "--json": true } }, controlPorts);
+  assert.equal(controlCode, 0, controlOut);
+  const controlDoc = JSON.parse(controlOut);
+  const controlWarnings = (controlDoc.warnings ?? []).filter(w => w.includes("oversized Story"));
+  assert.equal(controlWarnings.length, 1, JSON.stringify(controlDoc.warnings));
+  assert.match(controlWarnings[0], new RegExp(`${compiledLines} lines \\(limit: 1000\\)`));
+  assert.equal(measurePreOverlayAuthoredLineCounts({ [testAbs]: compiledV1 }).get(testAbs), compiledLines);
+});
+
+test('resolveSandboxStateDir and cache defaultStateDir handle read-only HOME safely (#3743)', async t => {
+  const { resolveSandboxStateDir } = await import('../runtime-jit/runtime-runner.mjs');
+  const { defaultStateDir } = await import('../runtime-jit/cache.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-3743-js-'));
+  const roHome = join(tmp, 'ro-home');
+  const rwTmp = join(tmp, 'rw-tmp');
+  const roTmp = join(tmp, 'ro-tmp');
+  const explicit = join(tmp, 'explicit');
+  mkdirSync(roHome);
+  mkdirSync(rwTmp);
+  mkdirSync(roTmp);
+  mkdirSync(explicit);
+  chmodSync(roHome, 0o555);
+  chmodSync(roTmp, 0o555);
+  t.after(() => {
+    try { chmodSync(roHome, 0o755); } catch {}
+    try { chmodSync(roTmp, 0o755); } catch {}
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Read-only HOME + writable TMPDIR -> fallback with PDD_STATE_DIR note
+  let errText = '';
+  const r1 = resolveSandboxStateDir(
+    { HOME: roHome, TMPDIR: rwTmp },
+    tmp,
+    { needsWrite: true, quiet: false, stderr: { write(s) { errText += String(s); } } },
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.usedFallback, true);
+  assert.ok(r1.stateDir.startsWith(realpathSync(rwTmp)));
+  assert.match(errText, /PDD_STATE_DIR/);
+
+  // 2. Explicit writable PDD_STATE_DIR control
+  const r2 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: rwTmp, PDD_STATE_DIR: explicit }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.usedFallback, false);
+  assert.equal(r2.stateDir, resolve(explicit));
+
+  // 3. Both read-only -> fail closed with exit 2 + PDD_STATE_DIR hint
+  const r3 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: roTmp }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.exitCode, 2);
+  assert.match(r3.message, /PDD_STATE_DIR/);
+
+  // 4. Explicit unwritable -> fail closed with exit 2 (never falls back!)
+  const r4 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: rwTmp, PDD_STATE_DIR: join(roHome, 'child') }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.exitCode, 2);
+  assert.match(r4.message, /PDD_STATE_DIR/);
+
+  // 5. cache.mjs defaultStateDir falls back to writable TMPDIR when HOME is read-only
+  const cacheDir = defaultStateDir({ HOME: roHome, TMPDIR: rwTmp });
+  assert.ok(cacheDir.startsWith(resolve(rwTmp)), `expected cacheDir under ${rwTmp}, got ${cacheDir}`);
 });

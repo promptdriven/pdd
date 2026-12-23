@@ -370,9 +370,9 @@ fn compute_recommended_next_reset_optimizes_quota_urgency_and_natural_reset() {
                 "next_reset_credit_expires_at": iso_after(15 * 60_000),
             }),
             json!({
-                "account_id": "a_claude",
-                "label": "cl-1",
-                "provider": "claude",
+                "account_id": "a_agy",
+                "label": "agy-1",
+                "provider": "agy",
                 "state": "cooling",
                 "weekly_used_percent": 100,
                 "reset_credits_available": 2,

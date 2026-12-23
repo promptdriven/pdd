@@ -5,7 +5,7 @@ use pdd_lint::ai_lint::{
     build_adaptive_lint_prompt_with_delta, build_ai_lint_target, collect_linked_manifest,
     collect_prompt_security_delta, compute_ai_lint_cache_key_with_delta, load_checklist_docs,
     select_review_checklists_with_delta, AiLintTarget, GraphFacts, LinkedManifest,
-    CHECKLIST_ABUSE_MD,
+    CHECKLIST_SECURITY_MD,
 };
 use std::fs;
 use std::path::Path;
@@ -35,7 +35,7 @@ fn init_git_repo(root: &Path) {
 
 #[test]
 fn abuse_checklist_covers_laundering_confused_deputy_receipts_and_fail_open() {
-    let lower = CHECKLIST_ABUSE_MD.to_ascii_lowercase();
+    let lower = CHECKLIST_SECURITY_MD.to_ascii_lowercase();
     for needle in [
         "prompt-amendment security laundering",
         "base -> head",
@@ -48,7 +48,7 @@ fn abuse_checklist_covers_laundering_confused_deputy_receipts_and_fail_open() {
     ] {
         assert!(
             lower.contains(needle),
-            "CHECKLIST_ABUSE_MD missing expected clause: {needle}"
+            "CHECKLIST_SECURITY_MD missing expected clause: {needle}"
         );
     }
 }
@@ -74,7 +74,7 @@ fn select_checklists_with_delta_triggers_abuse_on_security_terms() {
         &[],
         None,
     );
-    assert_eq!(none_sel.checklists(), &["contract"]);
+    assert_eq!(none_sel.checklists(), &["contracts"]);
 
     let benign_sel = select_review_checklists_with_delta(
         "adaptive",
@@ -84,7 +84,7 @@ fn select_checklists_with_delta_triggers_abuse_on_security_terms() {
         &[],
         Some("-Stores short notes.\n+Stores short plain notes."),
     );
-    assert_eq!(benign_sel.checklists(), &["contract"]);
+    assert_eq!(benign_sel.checklists(), &["contracts"]);
 
     let sock_sel = select_review_checklists_with_delta(
         "adaptive",
@@ -94,10 +94,10 @@ fn select_checklists_with_delta_triggers_abuse_on_security_terms() {
         &[],
         Some("+Accept IPC requests on client.sock."),
     );
-    assert!(sock_sel.checklists().contains(&"abuse".to_string()));
+    assert!(sock_sel.checklists().contains(&"security".to_string()));
     assert!(sock_sel
         .reasons()
-        .get("abuse")
+        .get("security")
         .is_some_and(|r| r.iter().any(|s| s == "security_delta_terms")));
 
     let receipt_sel = select_review_checklists_with_delta(
@@ -108,7 +108,7 @@ fn select_checklists_with_delta_triggers_abuse_on_security_terms() {
         &[],
         Some("+Emit a synthetic delivery receipt when offline."),
     );
-    assert!(receipt_sel.checklists().contains(&"abuse".to_string()));
+    assert!(receipt_sel.checklists().contains(&"security".to_string()));
 
     let native_target = AiLintTarget {
         path: "prompts/bridge.prompt.md".to_string(),
@@ -127,10 +127,10 @@ fn select_checklists_with_delta_triggers_abuse_on_security_terms() {
         &[],
         Some("-Forwards frames.\n+Forwards bytes."),
     );
-    assert!(native_sel.checklists().contains(&"abuse".to_string()));
+    assert!(native_sel.checklists().contains(&"security".to_string()));
     assert!(native_sel
         .reasons()
-        .get("abuse")
+        .get("security")
         .is_some_and(|r| r.iter().any(|s| s == "security_delta")));
 }
 
@@ -311,7 +311,7 @@ fn cache_key_changes_when_security_delta_changes() {
     };
     let manifest = LinkedManifest::default();
     let facts = GraphFacts::default();
-    let docs = load_checklist_docs(&["contract".to_string(), "abuse".to_string()], None);
+    let docs = load_checklist_docs(&["contract".to_string(), "security".to_string()], None);
 
     let k_none = compute_ai_lint_cache_key_with_delta(
         root,

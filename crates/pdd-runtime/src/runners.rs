@@ -145,12 +145,19 @@ fn materialize_into_parent(runners_parent: &Path, digest: &str) -> Result<PathBu
     ))
 }
 
-fn temp_runners_parent() -> PathBuf {
+fn temp_runners_parent(env: &BTreeMap<String, String>) -> PathBuf {
+    let base = env
+        .get("TMPDIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     #[cfg(unix)]
     let suffix = format!("pdd-runners-{}", unsafe { libc::geteuid() });
     #[cfg(not(unix))]
     let suffix = "pdd-runners".to_string();
-    std::env::temp_dir().join(suffix)
+    base.join(suffix)
 }
 
 /// Atomically materialize all embedded `runtime-jit/` files into
@@ -163,7 +170,7 @@ pub fn materialize_embedded_runners(env: &BTreeMap<String, String>) -> Result<Pa
             return Ok(dir);
         }
     }
-    materialize_into_parent(&temp_runners_parent(), digest)
+    materialize_into_parent(&temp_runners_parent(env), digest)
 }
 
 /// Materialize the embedded runner set and return the full path to `name` (e.g. `"runtime-runner.mjs"`
@@ -184,19 +191,25 @@ pub fn materialize_embedded_runner(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ScenarioOverlay {
+    pub(crate) compiled_scenarios: Map<String, Value>,
+    pub(crate) authored_line_counts: Map<String, Value>,
+}
+
 /// Collect changed scenario documents for the managed client's in-memory source reader.
 pub(crate) fn collect_compiled_scenarios_for_root(root: &Path) -> Map<String, Value> {
-    scenario_overlay(root, false)
+    collect_scenario_overlay_for_root(root, false).compiled_scenarios
 }
 
 /// MCP must offer every named promise, including those still awaiting a check.
-pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value> {
+pub(crate) fn collect_scenario_overlay_for_root(root: &Path, for_save: bool) -> ScenarioOverlay {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(runtime_policy) = load_runtime_upload_policy(&root) else {
-        return Map::new();
+        return ScenarioOverlay::default();
     };
     let Ok(found) = discover_project_with_runtime_policy(&root, false, &runtime_policy) else {
-        return Map::new();
+        return ScenarioOverlay::default();
     };
     let selected: Vec<_> = found.tests().iter().collect();
     let plan = plan(
@@ -207,24 +220,29 @@ pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value
             explicit_file: false,
         },
     );
-    let mut documents: Map<String, Value> = plan
-        .files
-        .into_iter()
-        .filter_map(|(path, file)| {
-            let compiled = if for_save && !file.legacy() {
-                file.compiled.clone()?
-            } else {
-                file.hosted_document()?
-            };
-            if Some(compiled.as_str()) == file.authored.as_deref() {
-                return None;
+    let mut documents = Map::new();
+    let mut authored_line_counts = Map::new();
+    for (path, file) in plan.files {
+        let lines = file
+            .authored
+            .as_deref()
+            .map(pdd_core::discovery::count_text_lines)
+            .unwrap_or_else(|| file.test.raw_line_count());
+        authored_line_counts.insert(path.clone(), Value::from(lines));
+        let compiled = if for_save && !file.legacy() {
+            file.compiled.clone()
+        } else {
+            file.hosted_document()
+        };
+        if let Some(compiled) = compiled {
+            if Some(compiled.as_str()) != file.authored.as_deref() {
+                documents.insert(
+                    root.join(&path).to_string_lossy().into_owned(),
+                    Value::String(compiled),
+                );
             }
-            Some((
-                root.join(path).to_string_lossy().into_owned(),
-                Value::String(compiled),
-            ))
-        })
-        .collect();
+        }
+    }
     for (path, story) in plan.stories {
         if let Some(source) = story.hosted_text {
             documents.insert(
@@ -233,7 +251,10 @@ pub(crate) fn scenario_overlay(root: &Path, for_save: bool) -> Map<String, Value
             );
         }
     }
-    documents
+    ScenarioOverlay {
+        compiled_scenarios: documents,
+        authored_line_counts,
+    }
 }
 
 #[cfg(test)]
@@ -431,6 +452,78 @@ mod tests {
         assert_eq!(
             sim_only_doc["simulation"]["kv.get"]["action"],
             Value::String("key-value.get".to_string())
+        );
+    }
+
+    #[test]
+    fn scenario_overlay_records_root_relative_authored_line_counts_separately_from_compiled() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::create_dir_all(root.join("user_stories")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("prompts/app.prompt.md"),
+            "# App\n\nReturns fields.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("user_stories/compact.md"),
+            "# Compact\n\n## Acceptance criteria\n\n1. **ok** Returns fields.\n",
+        )
+        .unwrap();
+        let mut lines = vec![
+            r#"{ "entry_path": "prompts/app.prompt.md","#.to_string(),
+            r#"  "steps": [{"#.to_string(),
+            r#"    "id": "s1", "op": "run", "input": {},"#.to_string(),
+            r#"    "checks": {"ok": ["#.to_string(),
+        ];
+        for i in 0..96 {
+            let suffix = if i == 95 { "" } else { "," };
+            lines.push(format!(
+                r#"      ["result", "/a{}", "=", {}], ["result", "/b{}", "=", {}]{suffix}"#,
+                i, i, i, i
+            ));
+        }
+        lines.push("    ]}".to_string());
+        lines.push("  }]".to_string());
+        lines.push("}".to_string());
+        let compact = format!("{}\n", lines.join("\n"));
+        assert_eq!(pdd_core::discovery::count_text_lines(&compact), 103);
+        fs::write(root.join("tests/compact.json"), &compact).unwrap();
+
+        let overlay = collect_scenario_overlay_for_root(root, false);
+        assert_eq!(
+            overlay.authored_line_counts.get("tests/compact.json"),
+            Some(&json!(103)),
+            "expected root-relative authored line count 103: {:?}",
+            overlay.authored_line_counts
+        );
+        assert!(
+            !overlay
+                .authored_line_counts
+                .contains_key("user_stories/compact.md"),
+            "story markdown should not appear in authored_line_counts"
+        );
+        let real_root = fs::canonicalize(root).unwrap();
+        let key = real_root
+            .join("tests/compact.json")
+            .to_string_lossy()
+            .into_owned();
+        let compiled = overlay
+            .compiled_scenarios
+            .get(&key)
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            pdd_core::discovery::count_text_lines(compiled) > 1300,
+            "compiled overlay should exceed 1300 lines"
         );
     }
 }
