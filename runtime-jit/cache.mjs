@@ -1,8 +1,8 @@
 // Prompt: prompts/cli/client-jit-host.prompt.md
 
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { accessSync, chmodSync, closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, realpathSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseJson, stringifyJson } from './module-host.mjs';
 
 export const CACHE_SCHEMA_VERSION = 1;
@@ -16,8 +16,93 @@ const { DatabaseSync } = await (async () => {
   finally { process.emitWarning = emitWarning; }
 })();
 
-export function defaultStateDir(env = process.env) {
-  return env.PDD_STATE_DIR || join(env.HOME || homedir(), '.local', 'state', 'pdd');
+function isDirOrAncestorWritable(dirPath) {
+  let cur = resolve(dirPath);
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const st = statSync(cur);
+      if (!st.isDirectory()) return false;
+      accessSync(cur, fsConstants.W_OK | fsConstants.X_OK);
+      return true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+function realish(p) {
+  let cur = resolve(p);
+  const tail = [];
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const base = realpathSync(cur);
+      return tail.length ? join(base, ...tail.reverse()) : base;
+    } catch { /* walk up */ }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+  return resolve(p);
+}
+
+function isInside(child, parent) {
+  const rel = relative(realish(parent), realish(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function findRepoRoot(cwd) {
+  let cur = resolve(cwd);
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      lstatSync(join(cur, '.git'));
+      return cur;
+    } catch { /* walk up */ }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function isSafePrivateDir(dirPath) {
+  try {
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (uid !== null && st.uid !== uid) return false;
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function defaultStateDir(env = process.env, cwd = process.cwd()) {
+  const explicit = env.PDD_STATE_DIR?.trim();
+  if (explicit) return explicit;
+  const primary = join(env.HOME || homedir(), '.local', 'state', 'pdd');
+  if (isDirOrAncestorWritable(primary)) return primary;
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const fallbackBase = env.TMPDIR?.trim() || env.TEMP?.trim() || env.TMP?.trim() || tmpdir();
+  const baseReal = realish(fallbackBase);
+  const repoRoot = findRepoRoot(cwd);
+  if (repoRoot && isInside(baseReal, repoRoot)) return primary;
+  const fallback = join(baseReal, `pdd-state-${uid}`);
+  try {
+    const existing = lstatSync(fallback);
+    if (existing.isSymbolicLink() || !existing.isDirectory()) return primary;
+    if (!isSafePrivateDir(fallback)) return primary;
+    return fallback;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return primary;
+  }
+  if (isDirOrAncestorWritable(fallback)) return fallback;
+  return primary;
 }
 
 function validWorkspace(workspace) {
@@ -77,8 +162,23 @@ function removeRecords(state, matches) {
 
 export function openArtifactCache({ stateDir = defaultStateDir(), filename } = {}) {
   const dir = join(stateDir, 'client-jit');
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+  try {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      const st = lstatSync(stateDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Refusing non-directory or symlinked Client JIT state directory "${stateDir}". Set PDD_STATE_DIR to a real directory outside the repository.`);
+      }
+      if (/^pdd-state-/.test(basename(stateDir))) chmodSync(stateDir, 0o700);
+    }
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(dir, 0o700);
+  } catch (err) {
+    if (['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR'].includes(err?.code)) {
+      throw new Error(`Cannot write Client JIT state directory "${dir}" (${err.code}). Set PDD_STATE_DIR to a writable folder outside the repository and rerun.`);
+    }
+    throw err;
+  }
   const path = filename ?? join(dir, 'inventory.sqlite');
   privateFile(path);
   const db = new DatabaseSync(path);

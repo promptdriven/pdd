@@ -218,7 +218,7 @@ fn ai_pack_reads_architecture_docs_and_graph_and_busts_cache_on_change() {
     for doc in ["product/architecture.md", "prompts/server/architecture.md"] {
         assert!(targets.iter().any(|t| t == doc), "{targets:?}");
     }
-    assert!(pack["checklists"].to_string().contains("architecture"));
+    assert!(pack["checklists"].to_string().contains("contracts"));
     let facts = &pack["graph_facts"];
     assert_eq!(
         facts["architecture_docs"],
@@ -237,7 +237,7 @@ fn ai_pack_reads_architecture_docs_and_graph_and_busts_cache_on_change() {
     );
     assert_eq!(arch["boundaries"][0]["contract"], "contracts/orders.md");
     let prompt = pack["prompt"].as_str().unwrap();
-    assert!(prompt.contains("--- CHECKLIST: architecture ---"));
+    assert!(prompt.contains("--- CHECKLIST: contracts ---"));
     assert!(prompt.contains("adb reverse"));
     assert!(prompt.contains("The phone never writes orders."));
 
@@ -342,8 +342,11 @@ fn ai_diff_keeps_adaptive_mode_reviews_changed_files_in_the_repo_with_read_tools
         ]
     );
     let checklists = doc["checklists"].to_string();
-    assert!(checklists.contains("architecture"), "{checklists}");
-    assert!(checklists.contains("design"), "new prompt: {checklists}");
+    assert!(checklists.contains("contracts"), "{checklists}");
+    assert!(
+        !checklists.contains("design"),
+        "design checklist removed: {checklists}"
+    );
 
     let recorded = fs::read_to_string(&record).expect("claude ran");
     let first = recorded.lines().next().unwrap();
@@ -365,7 +368,7 @@ fn ai_claude_envelope_is_unwrapped_and_architecture_advice_keeps_without_a_secon
     // Claude `--output-format json` wraps the answer in a result envelope. The second quote
     // points at text that is not in the file: the finding stays, without it.
     let answer = serde_json::json!({ "findings": [{
-        "checklist": "architecture",
+        "checklist": "contracts",
         "severity": "medium",
         "file": "product/architecture.md",
         "line": 5,
@@ -393,7 +396,7 @@ fn ai_claude_envelope_is_unwrapped_and_architecture_advice_keeps_without_a_secon
     let doc: Value = serde_json::from_str(&out).unwrap();
     let findings = doc["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{doc}");
-    assert_eq!(findings[0]["checklist"], "architecture");
+    assert_eq!(findings[0]["checklist"], "contracts");
     assert_eq!(findings[0]["file"], "product/architecture.md");
     assert!(findings[0]["cross_file"].is_null(), "{doc}");
 }

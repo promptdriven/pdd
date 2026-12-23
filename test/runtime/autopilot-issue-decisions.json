@@ -1,0 +1,487 @@
+{
+  "entry_path": "prompts/cli/autopilot-decision.prompt.md",
+  "steps": [
+    {
+      "id": "valid-adapted-enhancement",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 3852,
+          "decision_key": "k3852",
+          "verdict": "ready",
+          "kind": "enhancement",
+          "adapted": true,
+          "cites": [
+            {
+              "file": "PRD.md",
+              "clause": "P1",
+              "quote": "Extend an existing command before adding a verb"
+            }
+          ],
+          "evidence": [
+            {
+              "path": "prompts/cli/prove.prompt.md",
+              "finding": "existing surface"
+            }
+          ],
+          "goal": "Catch defects using a blind reviewer",
+          "plan": "Fold blind probing into pdd prove instead of adding pdd audit",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n",
+        "is_public_repo": true,
+        "private_aliases": {
+          "cloud-platform": "example-org/private-service"
+        }
+      },
+      "checks": {
+        "exact-prd-quote-required": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ]
+        ],
+        "adapted-surface-builds-without-nag": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/violations",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "fabricated-prd-quote",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 3852,
+          "decision_key": "k3852",
+          "verdict": "ready",
+          "kind": "enhancement",
+          "adapted": true,
+          "cites": [
+            {
+              "file": "PRD.md",
+              "clause": "P9",
+              "quote": "Always invent new subcommands freely"
+            }
+          ],
+          "evidence": [],
+          "goal": "Add audit",
+          "plan": "Build audit",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n"
+      },
+      "checks": {
+        "exact-prd-quote-required": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/violations/0/code",
+            "=",
+            "invalid_prd_quote"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "needs-person-missing-quote-and-options",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 3935,
+          "decision_key": "k3935",
+          "verdict": "needs-person",
+          "kind": "enhancement",
+          "adapted": false,
+          "cites": [],
+          "evidence": [],
+          "goal": "Check PRD coverage",
+          "plan": "Ask human",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": {
+            "wants": "Add pdd.json section",
+            "conflict": "Unsure",
+            "options": {
+              "A": "Add it",
+              "B": "Skip it"
+            },
+            "recommended": "B",
+            "rationale": "Simpler"
+          }
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n"
+      },
+      "checks": {
+        "needs-person-requires-conflict-and-abc": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/retry_other_family",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/violations/0/code",
+            "=",
+            "missing_conflict_quote"
+          ],
+          [
+            "result",
+            "/violations/1/code",
+            "=",
+            "invalid_choice_options"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "needs-person-valid-and-card",
+      "op": "render_card",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 3935,
+          "decision_key": "k3935",
+          "verdict": "needs-person",
+          "kind": "enhancement",
+          "adapted": false,
+          "cites": [
+            {
+              "file": "PRD.md",
+              "clause": "P1",
+              "quote": "Extend an existing command before adding a verb, flag, file format or config key."
+            }
+          ],
+          "evidence": [],
+          "goal": "check that every PRD requirement has a Story",
+          "plan": "Present A/B/C choice card",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": {
+            "wants": "a new pdd.json section for PRD sources and waivers.",
+            "conflict": "PRD.md P1: Extend an existing command before adding a verb, flag, file format or config key.",
+            "options": {
+              "A": "Update PRD.md to allow pdd.json PRD sources and build.",
+              "B": "Build it in pdd lint --ai reading PRD.md by convention.",
+              "C": "Close as won't-do."
+            },
+            "recommended": "B",
+            "rationale": "Same check, no new format to maintain."
+          }
+        },
+        "is_public_repo": true,
+        "private_aliases": {
+          "cloud-platform": "example-org/private-service"
+        }
+      },
+      "checks": {
+        "needs-person-requires-conflict-and-abc": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/card",
+            "contains",
+            "[DECIDE] #3935:"
+          ],
+          [
+            "result",
+            "/card",
+            "contains",
+            "A) "
+          ],
+          [
+            "result",
+            "/card",
+            "contains",
+            "B) "
+          ],
+          [
+            "result",
+            "/card",
+            "contains",
+            "C) "
+          ],
+          [
+            "result",
+            "/card",
+            "contains",
+            "Reply A, B or C. Until then this issue waits and other work continues."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "retired-verdict-rejected",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 4000,
+          "decision_key": "k4000",
+          "verdict": "paused-design",
+          "kind": "enhancement",
+          "adapted": false,
+          "cites": [],
+          "evidence": [],
+          "goal": "Old label",
+          "plan": "Wait",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n"
+      },
+      "checks": {
+        "adapted-surface-builds-without-nag": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/violations/0/code",
+            "=",
+            "invalid_verdict"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "bug-missing-repro",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 4100,
+          "decision_key": "k4100",
+          "verdict": "ready",
+          "kind": "bug",
+          "adapted": false,
+          "cites": [],
+          "evidence": [
+            {
+              "path": "crates/pdd-cli/src/main.rs",
+              "finding": "claimed bug"
+            }
+          ],
+          "repro": "",
+          "goal": "Disguised feature",
+          "plan": "Change behavior",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n"
+      },
+      "checks": {
+        "bug-requires-promise-and-repro": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/violations/0/code",
+            "=",
+            "missing_bug_repro"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "bug-valid-repro",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 4101,
+          "decision_key": "k4101",
+          "verdict": "ready",
+          "kind": "bug",
+          "adapted": false,
+          "cites": [],
+          "evidence": [
+            {
+              "path": "prompts/cli/lint.prompt.md",
+              "finding": "offline guarantee"
+            }
+          ],
+          "repro": "pdd lint fails with panic on empty directory",
+          "goal": "Stop crash on empty directory",
+          "plan": "Return empty file list",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n"
+      },
+      "checks": {
+        "bug-requires-promise-and-repro": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/violations",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "private-name-leak-in-decision",
+      "op": "validate_decision",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 4200,
+          "decision_key": "k4200",
+          "verdict": "cross-repo",
+          "kind": null,
+          "adapted": false,
+          "cites": [],
+          "evidence": [],
+          "goal": "Billing bug",
+          "plan": "Route to example-org/private-service",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": "cloud-platform",
+          "parts": [],
+          "ask": null
+        },
+        "prd_md": "# PDD: product requirements\n\n## Principles\n- P1. Extend an existing command before adding a verb, flag, file format or config key.\n- P2. Prompt Space comes before Code Space.\n",
+        "is_public_repo": true,
+        "private_aliases": {
+          "cloud-platform": "example-org/private-service"
+        }
+      },
+      "checks": {
+        "private-name-leak-blocked": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/violations/0/code",
+            "=",
+            "private_name_leak"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "private-name-leak-in-card",
+      "op": "render_card",
+      "input": {
+        "decision": {
+          "schema": "pdd.autopilot.triage.v2",
+          "issue": 4201,
+          "decision_key": "k4201",
+          "verdict": "needs-person",
+          "kind": "enhancement",
+          "adapted": false,
+          "cites": [],
+          "evidence": [],
+          "goal": "Expose billing endpoint from example-org/private-service",
+          "plan": "Ask",
+          "surface_delta": [],
+          "wait_on": [],
+          "target": null,
+          "parts": [],
+          "ask": {
+            "wants": "Add billing API",
+            "conflict": "PRD.md N1",
+            "options": {
+              "A": "Allow",
+              "B": "Keep in cloud",
+              "C": "Close"
+            },
+            "recommended": "B",
+            "rationale": "Belongs in cloud"
+          }
+        },
+        "is_public_repo": true,
+        "private_aliases": {
+          "cloud-platform": "example-org/private-service"
+        }
+      },
+      "checks": {
+        "private-name-leak-blocked": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "=",
+            "private_name_leak"
+          ]
+        ]
+      }
+    }
+  ]
+}

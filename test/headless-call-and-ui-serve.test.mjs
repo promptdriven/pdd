@@ -72,6 +72,13 @@ test('planHeadlessCall validates inputs, exclusivity, prompt paths, and call bud
     planHeadlessCall({ target: 'place-order', operation: 'place_order', max_calls: 0 }),
     { ok: false, error_code: 'invalid_max_calls', exit_code: 2 },
   );
+  assert.equal(planHeadlessCall({ target: 'place-order', operation: 'place_order', max_calls: 1001 }).ok, true);
+  assert.equal(planHeadlessCall({ target: 'place-order', operation: 'place_order', max_calls: 2000 }).ok, true);
+  assert.equal(planHeadlessCall({ target: 'place-order', operation: 'place_order', max_calls: 10000 }).ok, true);
+  assert.deepEqual(
+    planHeadlessCall({ target: 'place-order', operation: 'place_order', max_calls: 10001 }),
+    { ok: false, error_code: 'invalid_max_calls', exit_code: 2 },
+  );
   assert.deepEqual(
     planHeadlessCall({ target: '', operation: 'place_order' }),
     { ok: false, error_code: 'missing_target_or_operation', exit_code: 2 },

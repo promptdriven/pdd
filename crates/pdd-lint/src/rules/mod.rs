@@ -2,11 +2,13 @@
 
 pub mod boundary_rules;
 pub mod config;
+pub mod contract_ownership;
 pub mod diff_spotlight;
 mod native_artifact;
 pub mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
+pub mod scenario_parity;
 pub mod scope;
 mod ui_fresh_open;
 mod ui_screen_connectivity;
@@ -19,6 +21,7 @@ use crate::rules::config::{
     load_base_trusted_lint_overrides, load_project_lint_config,
     load_project_lint_config_from_value, LintPolicy,
 };
+use crate::rules::contract_ownership::collect_contract_and_slice_findings;
 use crate::rules::native_artifact::{
     collect_native_only_stale_path_findings, NATIVE_ONLY_STALE_PATH,
 };
@@ -1088,6 +1091,9 @@ pub fn lint_repo_project_with_svg(
                     .filter_map(|p| Some((p.clone(), caches.get_prompt(&real_root, p)?)))
                     .collect();
                 let read_input = |p: &str| texts.get(p).cloned();
+                raw_findings.extend(collect_contract_and_slice_findings(&scoped_files, |p| {
+                    caches.get_full(&real_root, p)
+                }));
                 for item in collect_product_boundary_findings(&scoped_files, &read_input) {
                     let filter_this = if item.raw.file_path() == PLAN_PATH {
                         filter_plan_by_prompt
@@ -1130,7 +1136,8 @@ pub fn lint_repo_project_with_svg(
     let mut seen = HashSet::new();
     for item in raw_findings {
         let non_suppress = is_non_suppressible_config_code(&item.code)
-            || (item.code == "invalid-json" && item.file_path == "pdd.json");
+            || (item.code == "invalid-json"
+                && (item.file_path == "pdd.json" || item.file_path == "pdd-source.json"));
         if !non_suppress
             && (lint_policy.disabled.contains(&item.code) || lint_policy.ignores(&item.file_path))
         {

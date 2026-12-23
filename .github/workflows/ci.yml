@@ -292,6 +292,39 @@ jobs:
           node-version: '22'
       - name: Install the locked runtime client for offline CLI tests
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Enable Linux bwrap sandbox with Ubuntu AppArmor userns profile
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+          bwrap_args=(--unshare-user --disable-userns --assert-userns-disabled --unshare-net --unshare-pid --die-with-parent --ro-bind /usr /usr)
+          for p in /bin /sbin /lib /lib64; do
+            if [ -L "$p" ]; then
+              bwrap_args+=(--symlink "$(readlink "$p")" "$p")
+            elif [ -d "$p" ]; then
+              bwrap_args+=(--ro-bind "$p" "$p")
+            fi
+          done
+          bwrap "${bwrap_args[@]}" --dev /dev --proc /proc -- /bin/true
+      - name: Pre-pull digest-pinned live-local test images (postgres, redis, python)
+        run: |
+          set -euo pipefail
+          if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+            docker pull postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+            docker pull redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+            docker pull python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          fi
       - run: cargo test --locked --workspace
       - name: Verify committed prompt cards and links
         run: node scripts/check-prompt-cards.mjs
