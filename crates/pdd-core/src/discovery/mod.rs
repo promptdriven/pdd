@@ -33,9 +33,10 @@ use crate::scenario::exact_json::{
 use crate::scenario::{compile_scenario_exact, has_acceptance_heading, V1_SCENARIO_SCHEMA};
 use crate::workspace::{discovery_visible_files_with_excluded, WorkspaceError, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, ReadStatus, DEFAULT_MAX_FILE_BYTES};
-use pdd_infra::path::posix_basename;
+use pdd_infra::path::{is_secret_path, posix_basename};
 use pdd_infra::test_paths::{
-    is_candidate_scenario_json_path, is_pdd_scenario_json_file, DEFAULT_SCENARIO_SNIFF_BYTES,
+    is_candidate_scenario_json_path, is_pdd_scenario_document, is_pdd_scenario_json_file,
+    DEFAULT_SCENARIO_SNIFF_BYTES,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -824,6 +825,127 @@ pub fn match_tests_for_lint(story_paths: &[String], files: &[String]) -> MatchTe
     match_tests_with_ctx(story_paths, files, None, None, true)
 }
 
+/// Find Story and scenario references that would resolve if excluded files were present.
+pub fn sparse_story_dependencies(
+    project: &DiscoveredProject,
+    exclusions: &BTreeSet<String>,
+    selected: impl Fn(&str) -> bool,
+) -> BTreeSet<(String, String)> {
+    if exclusions.is_empty() {
+        return BTreeSet::new();
+    }
+    let excluded: Vec<String> = exclusions
+        .iter()
+        .filter(|path| !is_secret_path(path) && project.workspace.allows(path))
+        .cloned()
+        .collect();
+    let excluded_set: HashSet<&str> = excluded.iter().map(String::as_str).collect();
+    let mut visible = project.visible_set.as_ref().clone();
+    visible.extend(excluded.iter().cloned());
+    let selected_stories: Vec<String> = project
+        .stories
+        .iter()
+        .filter(|story| selected(story.path()))
+        .map(|story| story.path.clone())
+        .collect();
+    let selected_scenarios: Vec<String> = project
+        .discovery_visible
+        .iter()
+        .filter(|path| is_candidate_scenario_json_path(path, true) && selected(path))
+        .cloned()
+        .collect();
+    let mut gaps = BTreeSet::new();
+    for story in &selected_stories {
+        if let Some(text) = project.story_texts.get(story) {
+            gaps.extend(
+                crate::prompt_meta::extract_relative_markdown_links(text, story)
+                    .iter()
+                    .filter(|link| !link.is_image())
+                    .filter_map(|link| {
+                        let target = markdown_refs::resolve_context_path(
+                            link.raw_target(),
+                            story,
+                            &visible,
+                        )?;
+                        (link.in_dependencies()
+                            || target.ends_with(".prompt.md")
+                            || target.ends_with(".ui.svg")
+                            || crate::graph::facts::is_contract_doc_path(&target)
+                            || crate::graph::facts::is_lintable_story_path(&target)
+                            || is_candidate_scenario_json_path(&target, true))
+                        .then_some(target)
+                    })
+                    .chain(sparse_uses_targets(text, story, &visible))
+                    .filter(|target| excluded_set.contains(target.as_str()))
+                    .map(|target| (story.clone(), target)),
+            );
+        }
+    }
+    let excluded_stories: Vec<String> = excluded
+        .iter()
+        .filter(|path| crate::graph::facts::is_lintable_story_path(path))
+        .cloned()
+        .collect();
+    for test in match_tests_for_lint(&selected_stories, &excluded).tests() {
+        gaps.extend(test.story_paths().iter().flat_map(|story| {
+            test.files()
+                .iter()
+                .map(|path| (story.clone(), path.clone()))
+        }));
+    }
+    let excluded_story_matches = match_tests_for_lint(&excluded_stories, &selected_scenarios);
+    for test in excluded_story_matches.tests() {
+        for path in test.files() {
+            if is_pdd_scenario_json_file(&project.root, path, DEFAULT_SCENARIO_SNIFF_BYTES) {
+                gaps.extend(
+                    test.story_paths()
+                        .iter()
+                        .map(|story| (path.clone(), story.clone())),
+                );
+            }
+        }
+    }
+    for scenario in selected_scenarios {
+        let Some(doc) = read_text_file(&project.root, &scenario)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(is_pdd_scenario_document)
+        else {
+            continue;
+        };
+        let mut refs = crate::graph::facts::scenario_prompt_refs(&doc);
+        if let Some(story) = doc["story_path"].as_str() {
+            refs.push(story.strip_prefix("./").unwrap_or(story).to_owned());
+        }
+        gaps.extend(refs.into_iter().filter_map(|target| {
+            excluded_set
+                .contains(target.as_str())
+                .then(|| (scenario.clone(), target))
+        }));
+    }
+    gaps
+}
+
+pub fn sparse_uses_targets(text: &str, source: &str, visible: &HashSet<String>) -> Vec<String> {
+    let prose = markdown_refs::mask_markdown_prose(text);
+    text.lines()
+        .zip(prose.lines())
+        .filter(|(_, masked)| {
+            masked
+                .trim_start()
+                .trim_start_matches("- ")
+                .starts_with("Uses:")
+        })
+        .flat_map(|(line, _)| {
+            let (_, targets) = line.split_once("Uses:").expect("matched Uses line");
+            targets.trim().split(',').map(str::trim)
+        })
+        .filter_map(|target| {
+            markdown_refs::resolve_context_path(target.trim_matches('`'), source, visible)
+        })
+        .collect()
+}
+
 fn match_tests_with_ctx(
     story_paths: &[String],
     files: &[String],
@@ -1060,7 +1182,7 @@ fn extract_story_title(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn count_text_lines(text: &str) -> usize {
+pub fn count_text_lines(text: &str) -> usize {
     let trimmed = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
@@ -1388,7 +1510,7 @@ pub fn read_prompt(
 
     let has_interface_frontmatter = frontmatter.has_frontmatter
         && (frontmatter.error.is_some()
-            || frontmatter.kind.is_some()
+            || frontmatter.kind.as_deref() == Some("native-only")
             || frontmatter.reason.is_some()
             || !frontmatter.owns.is_empty());
     if has_interface_frontmatter {
@@ -1426,7 +1548,7 @@ pub fn read_prompt(
             let msg = if err_code == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, and optional prompt_svg: true|false.")
+                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, or kind: screen with optional terminal: true|false. Card preferences use prompt_svg: true|false.")
             };
             let refusal = PreflightProblem::new(path, err_code, "interface", msg);
             return Ok(PromptRead {

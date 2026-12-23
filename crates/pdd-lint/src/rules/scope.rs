@@ -411,10 +411,42 @@ pub struct LintScope {
     test_files: HashSet<String>,
     product_plan: bool,
     unmatched: Vec<String>,
+    sparse_exclusions: BTreeSet<String>,
     caches: ScopeCaches,
 }
 
 impl LintScope {
+    pub fn set_sparse_exclusions(&mut self, exclusions: BTreeSet<String>) {
+        self.sparse_exclusions = exclusions;
+    }
+
+    pub fn sparse_exclusions(&self) -> &BTreeSet<String> {
+        &self.sparse_exclusions
+    }
+
+    pub(crate) fn sparse_targets(&self, root: &Path, cwd: &Path) -> HashSet<String> {
+        if self.sparse_exclusions.is_empty() || self.unmatched.is_empty() {
+            return HashSet::new();
+        }
+        let policy = load_workspace_policy(root).unwrap_or_default();
+        let files: Vec<_> = self
+            .sparse_exclusions
+            .iter()
+            .filter(|path| {
+                is_canonical_repo_path(path) && !is_secret_path(path) && policy.allows(path)
+            })
+            .cloned()
+            .collect();
+        let set = files.iter().cloned().collect();
+        let (_, unmatched) = match_target_words(&self.unmatched, root, cwd, &files, &set);
+        let unmatched: HashSet<_> = unmatched.into_iter().collect();
+        self.unmatched
+            .iter()
+            .filter(|word| !unmatched.contains(*word))
+            .cloned()
+            .collect()
+    }
+
     pub fn is_full_repo(&self) -> bool {
         self.full_repo
     }
@@ -597,6 +629,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             test_files: HashSet::new(),
             product_plan: true,
             unmatched: Vec::new(),
+            sparse_exclusions: BTreeSet::new(),
             caches: ScopeCaches::default(),
         };
     }
@@ -634,6 +667,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 test_files: HashSet::new(),
                 product_plan: false,
                 unmatched,
+                sparse_exclusions: BTreeSet::new(),
                 caches: ScopeCaches::default(),
             };
         }
@@ -1074,6 +1108,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         test_files,
         product_plan,
         unmatched: Vec::new(),
+        sparse_exclusions: BTreeSet::new(),
         caches,
     }
 }

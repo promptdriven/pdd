@@ -169,6 +169,54 @@ pub fn git_files(root: &Path) -> Result<Vec<String>, String> {
     Ok(split_null_sorted(&out.stdout_utf8()))
 }
 
+#[derive(Debug, Default)]
+pub struct GitWorkspaceFiles {
+    pub files: Vec<String>,
+    pub sparse_exclusions: BTreeSet<String>,
+}
+
+pub fn git_workspace_files(root: &Path) -> Result<GitWorkspaceFiles, String> {
+    let out = git_exec(root, &["ls-files", "-v", "-z", "-co", "--exclude-standard"]);
+    if !out.ok() {
+        return Err("pdd could not list the Git files of this repository.".to_string());
+    }
+
+    // With --sparse omitted, Git expands sparse-directory index entries to file records.
+    let mut files = BTreeSet::new();
+    let mut sparse_exclusions = BTreeSet::new();
+    for record in out.stdout.split(|byte| *byte == 0) {
+        let [tag, b' ', name @ ..] = record else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(name) else {
+            continue;
+        };
+        if matches!(tag, b'S' | b's')
+            && fs::symlink_metadata(root.join(path))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            sparse_exclusions.insert(path.to_owned());
+        } else {
+            files.insert(path.to_owned());
+        }
+    }
+    sparse_exclusions.retain(|path| !files.contains(path));
+    Ok(GitWorkspaceFiles {
+        files: files.into_iter().collect(),
+        sparse_exclusions,
+    })
+}
+
+pub const SPARSE_PATH_GUIDANCE: &str =
+    "Expand the sparse checkout to include this path, or rerun in a full checkout.";
+
+pub fn sparse_scope_note(excluded: usize, scope: &str) -> Option<String> {
+    (excluded > 0).then(|| {
+        let noun = if excluded == 1 { "path" } else { "paths" };
+        format!("Sparse checkout: {scope} ({excluded} tracked {noun} excluded). Rerun in a full checkout for a repository-wide check.")
+    })
+}
+
 pub fn resolve_default_base_ref(cwd: &Path) -> Option<String> {
     for candidate in [
         "origin/HEAD",
@@ -426,6 +474,98 @@ pub fn walk_workspace_files_filtered(
     let mut out = BTreeSet::new();
     walk_dir_recursive(&real_root, "", &[], &mut out, &descend);
     Ok(out.into_iter().collect())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn workspace_listing_distinguishes_skip_flags_from_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let files = ["excluded\npath", "materialized path", "removed", "regular"];
+    assert!(git_exec(root, &["init", "-q"]).ok());
+    for path in files {
+        fs::write(root.join(path), "fixture\n").unwrap();
+    }
+    assert!(git_exec(root, &["add", "."]).ok());
+    assert!(git_exec(
+        root,
+        &["update-index", "--skip-worktree", files[0], files[1]]
+    )
+    .ok());
+    assert!(git_exec(
+        root,
+        &["update-index", "--assume-unchanged", files[0], files[3]]
+    )
+    .ok());
+    for path in [files[0], files[2]] {
+        fs::remove_file(root.join(path)).unwrap();
+    }
+    fs::write(root.join("untracked"), "fixture\n").unwrap();
+
+    let listing = git_workspace_files(root).unwrap();
+    assert_eq!(listing.files, [files[1], files[3], files[2], "untracked"]);
+    assert_eq!(
+        listing.sparse_exclusions,
+        BTreeSet::from([files[0].to_owned()])
+    );
+    assert!(git_files(root).unwrap().iter().any(|path| path == files[0]));
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_listing_uses_the_linked_worktrees_sparse_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let linked = dir.path().join("linked");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("catalog")).unwrap();
+    fs::create_dir(root.join("game")).unwrap();
+    fs::write(root.join("catalog/rules.md"), "fixture\n").unwrap();
+    fs::write(root.join("game/rules.md"), "fixture\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    ] {
+        assert!(git_exec(&root, args).ok(), "git {args:?}");
+    }
+    assert!(git_exec(
+        &linked,
+        &[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--sparse-index",
+            "catalog"
+        ]
+    )
+    .ok());
+    let sparse_index = git_exec(&linked, &["ls-files", "--sparse"]);
+    assert!(sparse_index
+        .stdout_utf8()
+        .lines()
+        .any(|path| path == "game/"));
+    let listing = git_workspace_files(&linked).unwrap();
+    assert_eq!(listing.files, ["catalog/rules.md"]);
+    assert_eq!(
+        listing.sparse_exclusions,
+        BTreeSet::from(["game/rules.md".to_owned()])
+    );
+    assert!(git_workspace_files(&root)
+        .unwrap()
+        .sparse_exclusions
+        .is_empty());
 }
 
 #[cfg(test)]

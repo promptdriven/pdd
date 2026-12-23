@@ -13,10 +13,15 @@ use pdd_core::discovery::{
     MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
-use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
+use pdd_core::runtime_scope::{
+    ensure_no_allowlisted_symlinks, load_runtime_include, load_runtime_upload_policy,
+    parse_runtime_upload_policy_json, validate_runtime_include_paths, RuntimeScopeError,
+};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
-use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
+use pdd_infra::git::{
+    git_exec, git_root, merge_base, resolve_default_base_ref, sparse_scope_note, split_null_tokens,
+};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -219,8 +224,10 @@ fn opt_minutes_to_secs(options: &BTreeMap<String, OptionValue>, key: &str) -> Op
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
+        details: has_flag(&plan.options, "--details"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -244,6 +251,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
 
     CheckOptions {
         lint_only: false,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: false,
         affected: has_flag(&plan.options, "--affected"),
@@ -379,7 +387,88 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     run_prove_with_options(&req, &prove_opts).exit_code
 }
 
+pub(crate) fn validate_scenario_only(
+    plan: &ParsedPlan,
+    cwd: &Path,
+    lint: bool,
+) -> Result<(), String> {
+    if !has_flag(&plan.options, "--scenario-only") {
+        return Ok(());
+    }
+    if lint && !has_flag(&plan.options, "--remote") {
+        return Err("--scenario-only requires pdd lint --remote.".into());
+    }
+    const COMMON_CONFLICTS: &[&str] = &[
+        "--affected",
+        "--full",
+        "--dry-run",
+        "--files",
+        "--read",
+        "--retry",
+        "--reconcile",
+        "--reconcile-stale",
+        "--request",
+        "--explain-bindings",
+        "--local",
+        "--lf",
+        "--step",
+        "--journeys",
+        "--journey",
+        "--parts",
+        "--samples",
+        "--screen",
+        "--drawing",
+        "--look",
+        "--live",
+        "--live-local",
+        "--target",
+    ];
+    let route_conflicts = if lint {
+        &[
+            "--ai",
+            "--graph",
+            "--diff",
+            "--base",
+            "--no-git",
+            "--fix",
+            "--fail-on-warning",
+            "--max-warnings",
+        ][..]
+    } else {
+        &["--offline", "--blind-build", "--jit", "--retry-unresolved"][..]
+    };
+    if let Some(flag) = COMMON_CONFLICTS
+        .iter()
+        .chain(route_conflicts)
+        .find(|flag| plan.options.contains_key(**flag))
+    {
+        return Err(format!("--scenario-only cannot be combined with {flag}."));
+    }
+    if plan.operands.is_empty() {
+        return Err("--scenario-only requires explicit Story or scenario targets.".into());
+    }
+    let root = git_root(cwd);
+    if plan.operands.iter().any(|operand| {
+        let target = operand.trim();
+        matches!(target, "" | "." | "..")
+            || target.ends_with(['/', '\\'])
+            || cwd.join(target).is_dir()
+            || root.as_ref().is_some_and(|root| root.join(target).is_dir())
+    }) {
+        return Err("--scenario-only requires Story or scenario targets. Directory operands are unsupported.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if let Err(message) = validate_scenario_only(plan, opts.cwd, true) {
+        write_stderr_safe(&format!("{message}\n"));
+        return 2;
+    }
+    if has_flag(&plan.options, "--details") && !has_flag(&plan.options, "--scenario-only") {
+        write_stderr_safe("Use --details with pdd lint --remote --scenario-only.\n");
+        return 2;
+    }
     if LINT_FORBIDDEN_TEST_FLAGS
         .iter()
         .any(|f| plan.options.contains_key(*f))
@@ -943,11 +1032,15 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let changed = if let Some(base_ref) = explicit_base {
-            let result = explicit_affected_anchor(&real_root, base_ref)
-                .and_then(|anchor| collect_changed_files(&real_root, &anchor));
-            match result {
-                Ok(changed) => changed,
+        let (base_anchor, changed) = if let Some(base_ref) = explicit_base {
+            match explicit_affected_anchor(&real_root, base_ref) {
+                Ok(anchor) => match collect_changed_files(&real_root, &anchor) {
+                    Ok(changed) => (Some(anchor), changed),
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                },
                 Err(message) => {
                     write_stderr_safe(&format!("{message}\n"));
                     return 2;
@@ -956,44 +1049,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         } else {
             let base_ref =
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-            collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+            let anchor = merge_base(&real_root, "HEAD", &base_ref).unwrap_or(base_ref.clone());
+            let changed =
+                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+            (Some(anchor), changed)
         };
-        let runtime_policy = match load_runtime_upload_policy(&real_root) {
-            Ok(p) => p,
-            Err(e) => {
-                if has_flag(&plan.options, "--json") {
-                    let payload = serde_json::json!({
-                        "repo": real_root.to_string_lossy(),
-                        "exit_code": e.exit_code(),
-                        "ok": false,
-                        "rows": [],
-                        "problems": [{
-                            "path": "pdd.json",
-                            "code": e.code(),
-                            "section": "runtime",
-                            "message": e.message(),
-                        }],
-                    });
-                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-                } else {
-                    write_stderr_safe(&format!("{}\n", e.message()));
-                }
-                return e.exit_code();
-            }
-        };
-        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
-            Ok(f) => f,
-            Err(e) => {
-                write_stderr_safe(&format!("{}\n", e.message()));
-                return e.exit_code();
-            }
-        };
-        if let Err(e) = ensure_no_allowlisted_symlinks(
-            &real_root,
-            found.visible(),
-            &runtime_policy,
-            Some(found.workspace()),
-        ) {
+        let emit_scope_err = |e: &RuntimeScopeError| -> i32 {
             if has_flag(&plan.options, "--json") {
                 let payload = serde_json::json!({
                     "repo": real_root.to_string_lossy(),
@@ -1011,10 +1072,53 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             } else {
                 write_stderr_safe(&format!("{}\n", e.message()));
             }
-            return e.exit_code();
+            e.exit_code()
+        };
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let include_res = match load_runtime_include(&real_root, &runtime_policy) {
+            Ok(res) => res,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
+            Ok(f) => f,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            return emit_scope_err(&e);
         }
-        let selected_paths =
-            select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+        if let Some(ref include_paths) = include_res.include {
+            let ws = found
+                .workspace()
+                .is_configured()
+                .then_some(found.workspace());
+            if let Err(e) =
+                validate_runtime_include_paths(&real_root, &runtime_policy, ws, include_paths)
+            {
+                return emit_scope_err(&e);
+            }
+        }
+        if let Some(ref warning) = include_res.warning {
+            write_stderr_safe(&format!("Warning: {warning}\n"));
+        }
+        let selected_paths = select_tests_affected_by_paths(
+            &real_root,
+            &found,
+            found.tests(),
+            &changed,
+            include_res.include.as_deref(),
+            base_anchor.as_deref(),
+        );
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -1284,16 +1388,34 @@ fn select_tests_affected_by_paths(
     found: &DiscoveredProject,
     candidates: &[MatchedTest],
     changed: &[String],
+    resolved_include: Option<&[String]>,
+    base_anchor: Option<&str>,
 ) -> Vec<String> {
     if changed.is_empty() {
         return Vec::new();
     }
-    if changed.iter().any(|p| {
-        matches!(
-            p.as_str(),
-            "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
-        )
-    }) {
+    let pdd_json_runtime_changed = changed.iter().any(|p| p == "pdd.json")
+        && (load_runtime_upload_policy(root)
+            .is_ok_and(|p| p.is_configured() || p.include().is_some())
+            || base_anchor.is_some_and(|anchor| {
+                pdd_infra::git::git_show(root, &format!("{anchor}:pdd.json"))
+                    .ok()
+                    .and_then(|raw| parse_runtime_upload_policy_json(&raw).ok())
+                    .is_some_and(|p| p.is_configured() || p.include().is_some())
+            }));
+    let included_file_changed = resolved_include.is_some_and(|inc| {
+        let inc_set: HashSet<&str> = inc.iter().map(String::as_str).collect();
+        changed.iter().any(|p| inc_set.contains(p.as_str()))
+    });
+    if pdd_json_runtime_changed
+        || included_file_changed
+        || changed.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
+            )
+        })
+    {
         return candidates.iter().map(|t| t.path().to_string()).collect();
     }
 
@@ -1671,8 +1793,14 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         write_stderr_safe(&format!("{warning}\n"));
     }
 
+    let sparse_scope = if targets.is_empty() {
+        "processed cards in the selected worktree"
+    } else {
+        "processed cards for the requested targets"
+    };
+    let sparse_note = sparse_scope_note(report.sparse_excluded_paths, sparse_scope);
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema_version": "pdd.draw.v1",
             "ok": report.ok,
             "check": report.check,
@@ -1686,8 +1814,15 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "cards": report.cards,
             "skipped": report.skipped,
         });
+        if let Some(note) = sparse_note {
+            payload["sparse_excluded_paths"] = report.sparse_excluded_paths.into();
+            payload["notes"] = serde_json::json!([note]);
+        }
         let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
         return if report.ok { 0 } else { 1 };
+    }
+    if let Some(note) = sparse_note {
+        let _ = write_stdout_epipe_safe(&format!("{note}\n"));
     }
 
     let card_id = |card: &pdd_draw::CardReport| -> String {

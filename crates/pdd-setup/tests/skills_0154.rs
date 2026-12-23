@@ -5,10 +5,12 @@ use std::path::Path;
 
 const EXPECTED_PDD_FILES: &[&str] = &[
     "SKILL.md",
+    "references/ports-and-native.md",
     "references/product.md",
     "references/prompting.md",
     "references/review.md",
     "references/stories.md",
+    "references/story-harnesses.md",
     "references/ui-and-screens.md",
     "references/verification.md",
 ];

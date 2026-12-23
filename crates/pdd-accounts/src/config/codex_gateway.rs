@@ -943,7 +943,7 @@ pub fn stop_codex_app_server_daemon(
         "stop".to_string(),
     ];
     let res = run_direct_command(bin, &args, &cwd, &child_env, 2500);
-    res.spawn_error().is_none()
+    res.ok()
 }
 
 pub fn is_safe_codex_source_entry(
