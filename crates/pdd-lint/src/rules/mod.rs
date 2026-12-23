@@ -8,6 +8,8 @@ pub mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scope;
+mod ui_fresh_open;
+mod ui_screen_connectivity;
 
 use crate::rules::boundary_rules::{
     collect_plan_missing_prompt_findings, collect_product_boundary_findings,
@@ -32,6 +34,7 @@ use crate::ui::{collect_svg_layout_findings_with_drawings, SvgLayoutRequest, Svg
 use pdd_core::discovery::match_tests_for_lint;
 use pdd_core::graph::product::PLAN_PATH;
 use pdd_core::ownership::header_entries;
+use pdd_core::project_entry::{resolve_project_entry, resolve_project_entry_in_dir};
 use pdd_core::prompt_meta::count_file_lines;
 use pdd_core::workspace::{load_workspace_policy, WorkspacePolicy};
 use pdd_infra::fs_safe::{read_regular_bytes, read_safe_utf8, ReadStatus, DEFAULT_MAX_FILE_BYTES};
@@ -618,6 +621,14 @@ pub fn lint_repo_project_with_svg(
         .unwrap_or_default();
     let scope_product_plan = req.scope.as_ref().is_some_and(|s| s.product_plan());
     let is_diff_scope = req.scope.as_ref().is_some_and(|s| s.mode() == "diff");
+    let sparse_exclusions: Option<BTreeSet<String>> = req.scope.as_ref().map(|scope| {
+        scope
+            .sparse_exclusions()
+            .iter()
+            .filter(|path| policy.allows(path))
+            .cloned()
+            .collect()
+    });
     let caches: &mut ScopeCaches = match req.scope.as_deref_mut() {
         Some(sc) => sc.caches_mut(),
         None => &mut fallback_caches,
@@ -629,6 +640,14 @@ pub fn lint_repo_project_with_svg(
 
     let mut broken_header_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut owners_by_code: HashMap<String, Vec<String>> = HashMap::new();
+    let excluded_owner = |path: &str| {
+        path.ends_with(".prompt.md")
+            && is_canonical_repo_path(path)
+            && !is_secret_path(path)
+            && sparse_exclusions
+                .as_ref()
+                .is_some_and(|paths| paths.contains(path))
+    };
     for code_path in &header_candidate_paths {
         let Some(head) = caches.get_head(&real_root, code_path) else {
             continue;
@@ -638,7 +657,7 @@ pub fn lint_repo_project_with_svg(
             let mut prompts_for_code = Vec::with_capacity(entries.len());
             for entry in entries {
                 let p = entry.prompt();
-                if !allowed_set.contains(p) {
+                if !allowed_set.contains(p) && !excluded_owner(p) {
                     broken_header_candidates.push((code_path.clone(), entry.line(), p.to_string()));
                 }
                 prompts_for_code.push(p.to_string());
@@ -721,7 +740,7 @@ pub fn lint_repo_project_with_svg(
         let owners: Vec<&str> = owners
             .iter()
             .map(String::as_str)
-            .filter(|owner| all_prompt_set.contains(owner))
+            .filter(|owner| all_prompt_set.contains(owner) || excluded_owner(owner))
             .collect();
         if owners.len() < 2 {
             continue;
@@ -760,6 +779,7 @@ pub fn lint_repo_project_with_svg(
             |p| caches.get_prompt(&real_root, p),
             Some(&real_root),
             lint_policy.allowed_external_link_prefixes(),
+            sparse_exclusions.as_ref(),
         ));
     }
 
@@ -866,7 +886,22 @@ pub fn lint_repo_project_with_svg(
                 ));
                 continue;
             }
-            DetailedUtf8::Unreadable => continue,
+            DetailedUtf8::Unreadable => {
+                if fs::symlink_metadata(real_root.join(story_path))
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    raw_findings.push(RawFinding::with_fix(
+                        story_path,
+                        1,
+                        0,
+                        "source-missing",
+                        "Story source",
+                        "error",
+                        "Story file is missing from the working tree.",
+                        "Restore the Story or update its references",
+                    ));
+                }
+            }
             DetailedUtf8::Ok(content) => {
                 raw_findings.extend(collect_conflict_marker_findings(&content, story_path));
                 raw_findings.extend(collect_markdown_integrity_findings(&content, story_path));
@@ -983,6 +1018,46 @@ pub fn lint_repo_project_with_svg(
                 fix,
             ));
         }
+    }
+
+    if !target_prompt_set.is_empty() || (req.test_paths.is_some() && req.prompt_paths.is_none()) {
+        let mut ui_report_prompts = target_prompt_set.clone();
+        if req.test_paths.is_some() && req.prompt_paths.is_none() && !has_explicit_scope {
+            for scenario in &target_scenarios {
+                if let Some(doc) = caches
+                    .get_full(&real_root, scenario)
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                {
+                    ui_report_prompts.extend(scenario_prompt_refs(&doc));
+                }
+            }
+        }
+        let ui_prompt_texts: std::collections::BTreeMap<_, _> = artifact_index_files
+            .iter()
+            .filter(|path| {
+                path.ends_with(".prompt.md") && !ui_screen_connectivity::is_excluded_ui_path(path)
+            })
+            .filter_map(|path| Some((path.clone(), caches.get_prompt(&real_root, path)?)))
+            .collect();
+        let project_entry = match req.config {
+            Some(config) => resolve_project_entry(Some(&config.to_string()), None),
+            None => resolve_project_entry_in_dir(&real_root),
+        };
+        let entry_paths: Vec<_> = project_entry.entry.into_iter().collect();
+        let connectivity = ui_screen_connectivity::check_ui_screen_connectivity(
+            &ui_prompt_texts,
+            &entry_paths,
+            &ui_report_prompts,
+        );
+        raw_findings.extend(connectivity.findings);
+        raw_findings.extend(ui_fresh_open::collect_ui_fresh_open_findings(
+            &artifact_index_files,
+            &ui_report_prompts,
+            &ui_prompt_texts,
+            &connectivity.surfaces,
+            &entry_paths,
+            |path| caches.get_full(&real_root, path),
+        ));
     }
 
     let mut product_prompt_match_set = target_prompt_set.clone();
