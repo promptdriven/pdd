@@ -54,9 +54,11 @@ test('#3498 package.json, python/pyproject.toml, and python/pdd_cli/__init__.py 
   assert.equal(readPyprojectVersion(pyproject), pkg.version);
   assert.equal(readPythonInitVersion(pyInit), pkg.version);
 
-  const parity = checkVersionParity({ root, tag: `alpha-v${pkg.version}` });
-  assert.equal(parity.ok, true, parity.problems.join('\n'));
-  assert.equal(parity.version, pkg.version);
+  for (const tag of [`v${pkg.version}`, `alpha-v${pkg.version}`]) {
+    const parity = checkVersionParity({ root, tag });
+    assert.equal(parity.ok, true, parity.problems.join('\n'));
+    assert.equal(parity.version, pkg.version);
+  }
 });
 
 test('#3498 sync-pypi-version updates pyproject.toml + __init__.py on version bump and enforces release tag parity', t => {
@@ -289,10 +291,35 @@ const fakeTarget = (system, machine, extra = '') =>
 test('PyPI fallback on an unsupported OS/CPU exits 1 and says how to build pdd with cargo for this release', t => {
   const py = findPython3();
   if (!py) return t.skip('python3 not available');
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const expectedCurrentTag = `v${pkg.version}`;
+  const currentSandbox = launcherSandbox(t, {});
+  const currentTag = runLauncher(py, currentSandbox, 'print(cli._release_tag())');
+  assert.equal(currentTag.status, 0, currentTag.stderr);
+  assert.equal(currentTag.stdout.trim(), expectedCurrentTag);
+  const currentCli = runLauncher(py, currentSandbox, `${fakeTarget('FreeBSD', 'amd64')} raise SystemExit(cli.main(['--version']))`);
+  assert.equal(currentCli.status, 1);
+  assert.equal(currentCli.stdout, '');
+  assert.ok(currentCli.stderr.includes('no native build for this platform (FreeBSD amd64)'), currentCli.stderr);
+  assert.ok(
+    currentCli.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${expectedCurrentTag} pdd-cli pdd-accounts`),
+    currentCli.stderr,
+  );
+  assert.ok(currentCli.stderr.includes('pip uninstall pdd-cli'), currentCli.stderr);
+  assert.doesNotMatch(currentCli.stderr, /alpha-v/);
+
   const sandbox = launcherSandbox(t, { pdd: 'exit 0' });
   const targets = [['FreeBSD', 'amd64'], ['Linux', 'riscv64'], ['Windows', 'ARM64'], ['Linux', 'armv7l']];
-  for (const [i, [version, tag]] of [['0.1.65', 'alpha-v0.1.65'], ['0.1.66rc2', 'alpha-v0.1.66-rc.2'], ['0.2.0b1', 'alpha-v0.2.0-beta.1']].entries()) {
+  for (const [i, [version, tag]] of [
+    ['0.2.10', 'v0.2.10'],
+    ['0.1.66rc2', 'v0.1.66-rc.2'],
+    ['0.2.0b1', 'v0.2.0-beta.1'],
+    ['0.2.0a1', 'v0.2.0-alpha.1'],
+  ].entries()) {
     writeFileSync(join(sandbox, 'pdd_cli', '__init__.py'), `__version__ = "${version}"\n`);
+    const tagOut = runLauncher(py, sandbox, 'print(cli._release_tag())');
+    assert.equal(tagOut.status, 0, tagOut.stderr);
+    assert.equal(tagOut.stdout.trim(), tag);
     for (const fn of ['main_codex', 'main_agy']) {
       const [system, machine] = targets[(i + fn.length) % targets.length];
       const res = runLauncher(py, sandbox, `${fakeTarget(system, machine)} raise SystemExit(cli.${fn}())`);
@@ -300,6 +327,8 @@ test('PyPI fallback on an unsupported OS/CPU exits 1 and says how to build pdd w
       assert.equal(res.stdout, '');
       assert.ok(res.stderr.includes(`no native build for this platform (${system} ${machine})`), res.stderr);
       assert.ok(res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${tag} pdd-cli pdd-accounts`), res.stderr);
+      assert.ok(res.stderr.includes('pip uninstall pdd-cli'), res.stderr);
+      assert.doesNotMatch(res.stderr, /alpha-v/);
     }
   }
 });
