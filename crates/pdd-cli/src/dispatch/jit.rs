@@ -102,6 +102,11 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             return 2;
         }
     };
+    if matches!(request.command, JitCommand::Test) {
+        if let Some(code) = check_fixture_indices(opts.cwd, &plan.operands, request.json) {
+            return code;
+        }
+    }
     let run_opts = JitRunOptions {
         cwd: opts.cwd,
         env: opts.env,
@@ -109,4 +114,17 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         current_exe: opts.current_bin,
     };
     run_jit(&request, &run_opts)
+}
+
+fn check_fixture_indices(cwd: &std::path::Path, words: &[String], json: bool) -> Option<i32> {
+    use pdd_core::discovery::{
+        discover_project_with_runtime_policy, scenario_cmds::normalize_selection_words,
+        select_tests,
+    };
+    let root = pdd_infra::git::git_root(cwd)?;
+    let policy = pdd_core::runtime_scope::load_runtime_upload_policy(&root).ok()?;
+    let found = discover_project_with_runtime_policy(&root, words.is_empty(), &policy).ok()?;
+    let words = normalize_selection_words(words, cwd, &root, &found);
+    let selection = select_tests(&found, &words);
+    super::authoring::refuse_missing_index(selection.selected(), json, |_| true)
 }

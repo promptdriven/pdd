@@ -1172,11 +1172,19 @@ fn run_check_command(
             .any(|flag| options_map.contains_key(*flag));
             // A refused compact scenario has no compiled overlay. Delegating it
             // would diagnose the raw document as a malformed canonical scenario.
-            let refused_binding = (ext.base.files || is_step)
-                && selected.iter().any(|test| {
-                    test.short_refusal()
-                        .is_some_and(|r| r.code() == "invalid-simulation-binding")
+            // Last-failure filtering can narrow a multi-Story selection in the client.
+            let single_story_lf = ext.base.last_failed
+                && selected.first().is_some_and(|first| {
+                    selected
+                        .iter()
+                        .all(|test| test.story_path() == first.story_path())
                 });
+            let refused_binding =
+                (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                    && selected.iter().any(|test| {
+                        test.short_refusal()
+                            .is_some_and(|r| r.code() == "invalid-simulation-binding")
+                    });
             let all: Vec<_> = found.tests().iter().collect();
             let plan = plan(
                 &found,

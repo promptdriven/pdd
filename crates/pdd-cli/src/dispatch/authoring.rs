@@ -1134,32 +1134,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         );
         // Refused compact documents have no compiled overlay for the hosted planner.
         // Check only the affected paths, leaving unrelated invalid scenarios alone.
-        for test in found.tests() {
-            let Some(refusal) = test.short_refusal().filter(|r| {
-                r.code() == "invalid-simulation-binding" && r.section().ends_with(".call_index")
-            }) else {
-                continue;
-            };
-            let path = test.path();
-            if !selected_paths.iter().any(|selected| selected == path) {
-                continue;
-            }
-            if has_flag(&plan.options, "--json") {
-                let mut problem = serde_json::json!(refusal);
-                problem["path"] = serde_json::json!(path);
-                let report = serde_json::json!({
-                    "exit_code": 4, "problems": [problem],
-                    "rows": [{"test": path, "state": "refused", "refusals": [problem]}],
-                });
-                let _ = write_stdout_epipe_safe(&format!("{report}\n"));
-            } else {
-                write_stderr_safe(&format!(
-                    "{path} [{}]: {}\n",
-                    refusal.code(),
-                    refusal.message()
-                ));
-            }
-            return 4;
+        if let Some(code) =
+            refuse_missing_index(found.tests(), has_flag(&plan.options, "--json"), |path| {
+                selected_paths.iter().any(|selected| selected == path)
+            })
+        {
+            return code;
         }
         if !preview {
             return run_hosted(explicit_base.and(base_anchor));
@@ -1210,6 +1190,41 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     }
 
     run_hosted(None)
+}
+
+pub(super) fn refuse_missing_index(
+    tests: &[MatchedTest],
+    json: bool,
+    selected: impl Fn(&str) -> bool,
+) -> Option<i32> {
+    for test in tests {
+        let Some(refusal) = test.short_refusal().filter(|r| {
+            r.code() == "invalid-simulation-binding" && r.section().ends_with(".call_index")
+        }) else {
+            continue;
+        };
+        let path = test.path();
+        if !selected(path) {
+            continue;
+        }
+        if json {
+            let mut problem = serde_json::json!(refusal);
+            problem["path"] = serde_json::json!(path);
+            let report = serde_json::json!({
+                "exit_code": 4, "problems": [problem],
+                "rows": [{"test": path, "state": "refused", "refusals": [problem]}],
+            });
+            let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+        } else {
+            write_stderr_safe(&format!(
+                "{path} [{}]: {}\n",
+                refusal.code(),
+                refusal.message()
+            ));
+        }
+        return Some(4);
+    }
+    None
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
