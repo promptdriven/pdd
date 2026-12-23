@@ -6,7 +6,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 **In short**
 - Starts when a CLI command or agent wrapper calls PDD Cloud, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
-- Limits: `4194304` bytes (`4 MiB`) max decoded Cloud response; at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
+- Limits: `4194304` bytes (`4 MiB`) max decoded Cloud response; `gh auth token` cached in process RAM only (cleared and re-fetched at most once on HTTP `401`); at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
 - When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), oversized or corrupt responses (`response_too_large`, `decode_error`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
 ![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
@@ -18,7 +18,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
+| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env, cached_gh_token? }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
 | `lease_cloud_account` | [LeaseRequest](../../contracts/accounts.md#leaserequest) | [LeaseResponse](../../contracts/accounts.md#leaseresponse) | `invalid_lease`, `reauth_required`, `all_cooling` | `http.request`, `secret-redaction.rememberSecrets` |
 | `materialize_local_codex_auth` | `{ lease, env }` | `{ codex_home, auth_path, config_path }` | `invalid_lease`, `symlink_refused` | `fs.write`, `process.spawn` |
 | `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
@@ -36,7 +36,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 ## External ports
 
 - `http.request` takes the absolute request `url`, HTTP `method`, request `headers`, and optional `body`. It returns the HTTP `status` and response `body` (along with optional parsed `data`, `content_encoding`, `decoded_bytes`, `decode_error`, and `retry_after`).
-- `credentials.read_token`
+- `credentials.read_token` takes `{}` and returns `{ token: text? }`.
 - `fs.read`
 - `fs.write`
 - `process.spawn`
@@ -81,7 +81,7 @@ flowchart TD
 
 Resolve the base URL from `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai` (trimmed, without trailing `/`), never falling back to `PDD_RUNTIME_URL`. Require `https://` outside loopback (`127.0.0.1`, `localhost`, `[::1]`) and reject embedded URL credentials. Normalize `path` with a leading `/` and uppercase `method`.
 
-Authenticate using the first non-blank trimmed token from `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `credentials.read_token`, and call `secret-redaction.rememberSecrets` with `{ values: [<token>] }` before sending the request. Resolve `X-PDD-Machine-Id` from non-empty `PDD_MACHINE_ID` (else host name, else `local`).
+Authenticate using the first non-blank trimmed token from `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else the process-memory cached `gh` token (`cached_gh_token` when supplied and non-blank), else `credentials.read_token` called with `{}` — and call `secret-redaction.rememberSecrets` with `{ values: [<token>] }` before sending the request. When the token comes from `credentials.read_token` (no explicit environment token was set), cache that resolved token strictly in process memory keyed by the ambient `gh` environment (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GH_HOST`) so subsequent Cloud Accounts calls in the same process reuse it without invoking `credentials.read_token` again; never write the cached token to disk. If a request authenticated with a cached `gh` token receives HTTP `401`, clear that cached entry immediately, call `credentials.read_token` with `{}` once to fetch a refreshed token, register the refreshed token with `secret-redaction.rememberSecrets`, and retry the request once only if a different non-blank token is returned; if the refreshed token is blank, identical to the rejected token, or still receives HTTP `401`, stop with `http_error` without looping. Never re-fetch or retry on HTTP `401` when the token came from an explicit environment variable (and ignore `cached_gh_token` whenever an explicit environment token is set). Reuse a single process-wide pooled HTTP client (with HTTP/2 and TLS keep-alive, applying each attempt's timeout per request) across Cloud Accounts calls. Resolve `X-PDD-Machine-Id` from non-empty `PDD_MACHINE_ID` (else host name, else `local`).
 
 Send `http.request` with `{ url, method, headers }` (plus `body` only when supplied and non-null) using these exact request headers on every Cloud Accounts API call — including `GET /v1/accounts` (and `?refresh=true`), `POST /v1/accounts/lease`, lease heartbeat (`POST /v1/accounts/leases/{lease_id}/heartbeat`), lease release (`POST /v1/accounts/leases/{lease_id}/release`), and seat status or detail (`GET /v1/accounts/{account_id}`):
 

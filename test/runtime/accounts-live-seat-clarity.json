@@ -1,0 +1,237 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {"unused": []},
+  "simulation": {
+    "credentials.read_bundle": "port.write(/unused)",
+    "fs.lock": "port.write(/unused)",
+    "fs.read": "port.write(/unused)",
+    "fs.write": "port.write(/unused)",
+    "fs.unlink_shared_lease": "port.write(/unused)",
+    "fs.clear_reauth": "port.write(/unused)",
+    "http.accounts_request": "port.write(/unused)",
+    "process.spawn": "port.write(/unused)",
+    "clock.now": {"action": "port.write", "world_pointer": "/unused", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/unused)",
+    "accounts_cloud.list": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "status": 200,
+        "accounts": [
+          {"account_id": "cx-live-id", "label": "cx-live", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": true},
+          {"account_id": "cx-def-id", "label": "cx-default", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": false},
+          {"account_id": "cl-pin-id", "label": "cl-pin", "provider": "claude", "state": "cooling", "is_owner": true}
+        ],
+        "pending_invites": []
+      }
+    },
+    "accounts_cloud.upload": "port.write(/unused)",
+    "accounts_state.read": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "state": {
+          "version": 1,
+          "enrolled": true,
+          "providers": ["codex", "claude"],
+          "active": {
+            "codex": {"account_id": "cx-def-id", "label": "cx-default", "auto_rotate": true},
+            "claude": {"account_id": "cl-pin-id", "label": "cl-pin", "auto_rotate": false, "pinned_while_cooling": true}
+          }
+        }
+      }
+    },
+    "accounts_state.write": "port.write(/unused)",
+    "cloud.release_lease": "port.write(/unused)",
+    "credentials.read_token": "port.write(/unused)",
+    "fs.read_shared_lease": "port.write(/unused)",
+    "fs.unlink": "port.write(/unused)",
+    "fs.write_shared_lease": "port.write(/unused)",
+    "http.request": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "table-distinguishes-active-default-pinned",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {"account_id": "cx-live-id", "label": "cx-live", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": true},
+          {"account_id": "cx-def-id", "label": "cx-default", "provider": "codex", "state": "ready", "is_owner": true, "interpreter_enabled": false},
+          {"account_id": "cl-pin-id", "label": "cl-pin", "provider": "claude", "state": "cooling", "is_owner": true}
+        ],
+        "pending_invites": [],
+        "active": {
+          "codex": {"account_id": "cx-def-id", "label": "cx-default", "auto_rotate": true},
+          "claude": {"account_id": "cl-pin-id", "label": "cl-pin", "auto_rotate": false, "pinned_while_cooling": true}
+        },
+        "live_seats": {
+          "codex": {"cx-live-id": 2}
+        },
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "table-distinguishes-active-default-pinned": [
+          ["result", "/text", "!=", ""],
+          ["result", "/text", "contains", "LOCAL"],
+          ["result", "/text", "contains", "● active (2)"],
+          ["result", "/text", "contains", "◆ default"],
+          ["result", "/text", "contains", "◆ pinned"],
+          ["result", "/text", "contains", "ready"],
+          ["result", "/text", "contains", "cooling"]
+        ]
+      }
+    },
+    {
+      "id": "list-json-includes-live-seat-fields",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.list",
+        "operands": [],
+        "options": {"--json": true},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"},
+        "live_sessions": [
+          {"provider": "codex", "account_id": "cx-live-id", "label": "cx-live", "pid": 4102, "herdr_pane": "pane-7", "mode": "shared"},
+          {"provider": "codex", "account_id": "cx-live-id", "label": "cx-live", "pid": 4108, "herdr_pane": null, "mode": "shared"}
+        ]
+      },
+      "checks": {
+        "list-json-keeps-compat-and-adds-live-fields": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/list_source", "=", "live"],
+          ["result", "/message#json:/accounts", "count", 3],
+          ["result", "/message#json:/live_sessions", "count", 2],
+          ["result", "/message#json:/accounts/0/active_sessions", "=", 2],
+          ["result", "/message#json:/accounts/0/active_pids", "=", [4102, 4108]],
+          ["result", "/message#json:/accounts/0/selection_state", "=", "active"],
+          ["result", "/message#json:/accounts/1/active_sessions", "=", 0],
+          ["result", "/message#json:/accounts/1/selection_state", "=", "default"],
+          ["result", "/message#json:/accounts/2/active_sessions", "=", 0],
+          ["result", "/message#json:/accounts/2/selection_state", "=", "pinned"]
+        ]
+      }
+    },
+    {
+      "id": "status-lists-live-local-sessions",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.status",
+        "operands": [],
+        "options": {},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"},
+        "live_sessions": [
+          {"provider": "claude", "account_id": "cl-pin-id", "label": "cl-pin", "pid": 4102, "herdr_pane": "pane-7", "mode": "pinned"}
+        ]
+      },
+      "checks": {
+        "status-lists-live-local-sessions": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Live Local Sessions"],
+          ["result", "/message", "contains", "claude"],
+          ["result", "/message", "contains", "cl-pin"],
+          ["result", "/message", "contains", "pid 4102"],
+          ["result", "/message", "contains", "pane pane-7"],
+          ["result", "/message", "contains", "pinned"]
+        ]
+      }
+    },
+    {
+      "id": "status-json-includes-live-sessions",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.status",
+        "operands": [],
+        "options": {"--json": true},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"},
+        "live_sessions": [
+          {"provider": "claude", "account_id": "cl-pin-id", "label": "cl-pin", "pid": 4102, "herdr_pane": "pane-7", "mode": "pinned"}
+        ]
+      },
+      "checks": {
+        "status-lists-live-local-sessions": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/live_sessions", "count", 1],
+          ["result", "/message#json:/live_sessions/0/pid", "=", 4102],
+          ["result", "/message#json:/live_sessions/0/herdr_pane", "=", "pane-7"],
+          ["result", "/message#json:/live_sessions/0/mode", "=", "pinned"]
+        ]
+      }
+    },
+    {
+      "id": "whoami-text-offline-with-pane",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.whoami",
+        "operands": [],
+        "options": {},
+        "cwd": "/work",
+        "env": {
+          "PDD_ACTIVE_SEAT": "glt-claude2",
+          "PDD_ACTIVE_ACCOUNT_OWNER": "alice",
+          "HERDR_PANE_ID": "pane-7"
+        },
+        "live_sessions": [
+          {"provider": "claude", "account_id": "cl-2", "label": "glt-claude2", "owner_login": "alice", "pid": 4102, "herdr_pane": "pane-7", "mode": "shared"}
+        ]
+      },
+      "checks": {
+        "whoami-and-current-report-active-seats-offline": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "accounts_cloud.list", "=", 0],
+          ["calls", "http.accounts_request", "=", 0],
+          ["result", "/message", "contains", "glt-claude2"],
+          ["result", "/message", "contains", "pane-7"]
+        ]
+      }
+    },
+    {
+      "id": "current-alias-json-filtered-by-provider",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.current",
+        "operands": [],
+        "options": {"--provider": "claude", "--json": true},
+        "cwd": "/work",
+        "env": {
+          "PDD_ACTIVE_SEAT": "glt-claude2",
+          "HERDR_PANE_ID": "pane-7"
+        },
+        "live_sessions": [
+          {"provider": "claude", "account_id": "cl-2", "label": "glt-claude2", "pid": 4102, "herdr_pane": "pane-7", "mode": "shared"},
+          {"provider": "codex", "account_id": "cx-live-id", "label": "cx-live", "pid": 4108, "herdr_pane": null, "mode": "shared"}
+        ]
+      },
+      "checks": {
+        "whoami-and-current-report-active-seats-offline": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "accounts_cloud.list", "=", 0],
+          ["calls", "http.accounts_request", "=", 0],
+          ["result", "/message#json:/provider_filter", "=", "claude"],
+          ["result", "/message#json:/live_sessions", "count", 1],
+          ["result", "/message#json:/live_sessions/0/label", "=", "glt-claude2"]
+        ]
+      }
+    },
+    {
+      "id": "whoami-rejects-invalid-provider",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.whoami",
+        "operands": [],
+        "options": {"--provider": "bogus"},
+        "cwd": "/work",
+        "env": {}
+      },
+      "checks": {
+        "whoami-and-current-report-active-seats-offline": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "accounts_cloud.list", "=", 0],
+          ["calls", "http.accounts_request", "=", 0]
+        ]
+      }
+    }
+  ]
+}

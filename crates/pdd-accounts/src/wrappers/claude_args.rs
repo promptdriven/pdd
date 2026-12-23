@@ -363,6 +363,17 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
+        if let Some(value) = token.strip_prefix("-r=") {
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
+            }
+            if !value.is_empty() {
+                resume_id = Some(value.to_string());
+            }
+            i += 1;
+            continue;
+        }
         if let Some((flag_name, value)) = token.split_once('=').filter(|_| token.starts_with("--"))
         {
             if CLAUDE_SESSION_ONLY_FLAGS.contains(&flag_name) {
@@ -374,7 +385,9 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             match flag_name {
                 "--output-format" => output_format = Some(value.to_string()),
                 "--effort" => effort = Some(value.to_string()),
-                "--resume" => resume_id = Some(value.to_string()),
+                "--resume" if !value.is_empty() => {
+                    resume_id = Some(value.to_string());
+                }
                 _ => {}
             }
             i += 1;
@@ -418,7 +431,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         if CLAUDE_OPTIONAL_VALUE_FLAGS.contains(&token.as_str()) {
             if let Some(next) = claude_args.get(i + 1) {
                 if next != "--" && !next.starts_with('-') {
-                    if token == "--resume" {
+                    if matches!(token.as_str(), "--resume" | "-r") {
                         resume_id = Some(next.clone());
                     }
                     i += 1;
@@ -760,6 +773,42 @@ mod tests {
         assert_eq!(
             inspect_claude_invocation(&args(&["mcp", "list"])).mode(),
             "pass_through"
+        );
+    }
+
+    #[test]
+    fn inspect_captures_short_and_long_resume_flags_for_herdr() {
+        assert_eq!(
+            inspect_claude_invocation(&args(&["-r", "sess-short-1"]))
+                .resume_id
+                .as_deref(),
+            Some("sess-short-1")
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["-r=sess-eq-2"]))
+                .resume_id
+                .as_deref(),
+            Some("sess-eq-2")
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["--resume", "sess-long-3"]))
+                .resume_id
+                .as_deref(),
+            Some("sess-long-3")
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["--resume=sess-long-eq-4"]))
+                .resume_id
+                .as_deref(),
+            Some("sess-long-eq-4")
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["-r", "--model", "opus"])).resume_id,
+            None
+        );
+        assert_eq!(
+            inspect_claude_invocation(&args(&["--", "-r", "ignored"])).resume_id,
+            None
         );
     }
 }

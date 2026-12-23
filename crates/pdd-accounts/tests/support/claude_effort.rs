@@ -182,7 +182,8 @@ printf '{"result":"ok"}\n'"#,
     let mut env = super::base_wrapper_env(root, &root.join("state"), &server.origin);
     env.insert("PATH".into(), root.display().to_string());
 
-    // By default, leased mode emits stock JSON untouched and releases the lease.
+    // By default, leased -p mode emits stock JSON untouched and keeps the shared lease warm
+    // for the 120s idle grace window so the immediate next -p run reuses it without churn.
     let preserved = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
         .args(["--effort", "max", "--output-format", "json", "-p", "hi"])
         .current_dir(root)
@@ -191,10 +192,11 @@ printf '{"result":"ok"}\n'"#,
         .output()
         .unwrap();
     expect(preserved, 0, "{\"result\":\"ok\"}\n");
-    assert_eq!(server.state.lock().unwrap().released_leases, ["lse_1"]);
+    assert!(server.state.lock().unwrap().released_leases.is_empty());
 
-    // With explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1, leased mode injects pdd_effort and releases the lease.
-    let mut opt_in_env = env;
+    // With explicit opt-in PDD_CLAUDE_INJECT_EFFORT_JSON=1, leased mode injects pdd_effort
+    // while reusing the warm shared lease from the prior -p run.
+    let mut opt_in_env = env.clone();
     opt_in_env.insert("PDD_CLAUDE_INJECT_EFFORT_JSON".into(), "1".into());
     let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
         .args(["--effort", "max", "--output-format", "json", "-p", "hi"])
@@ -208,8 +210,14 @@ printf '{"result":"ok"}\n'"#,
         0,
         "{\"result\":\"ok\",\"pdd_effort\":{\"requested_effort\":\"max\",\"source\":\"flag\"}}\n",
     );
-    assert_eq!(
-        server.state.lock().unwrap().released_leases,
-        ["lse_1", "lse_2"]
-    );
+    // Explicit logout revokes the shared warm lease on Cloud.
+    let logout = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+        .arg("logout")
+        .current_dir(root)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(logout.status.code(), Some(0));
+    assert_eq!(server.state.lock().unwrap().released_leases, ["lse_1"]);
 }

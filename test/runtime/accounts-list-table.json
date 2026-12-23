@@ -117,7 +117,8 @@
           ["result", "/text", "contains", "Codex"],
           ["result", "/text", "contains", "Claude"],
           ["result", "/text", "contains", "Antigravity"],
-          ["result", "/text", "contains", "* active-seat"],
+          ["result", "/text", "contains", "active-seat"],
+          ["result", "/text", "contains", "◆ default"],
           ["result", "/text", "!=", ""]
         ],
         "3": [

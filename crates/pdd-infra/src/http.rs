@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Starts a blocking client that leaves redirect responses with the original caller
@@ -9,6 +10,25 @@ pub fn no_redirect_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .gzip(true)
+}
+
+/// Process-wide pooled blocking HTTP client for Cloud Accounts calls (HTTP/2 + TLS keep-alive,
+/// gzip enabled, redirects disabled, proxy disabled). Callers apply per-request timeouts on
+/// each `RequestBuilder`.
+pub fn shared_cloud_client() -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        no_redirect_client_builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(client) => Ok(client),
+        Err(_) => no_redirect_client_builder()
+            .no_proxy()
+            .build()
+            .map(|_| unreachable!()),
+    }
 }
 
 /// Response returned by `forward_pinned_http_request`.
