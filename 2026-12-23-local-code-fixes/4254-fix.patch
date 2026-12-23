@@ -1,0 +1,260 @@
+diff --git a/prompts/cli/migration-batch.prompt.md b/prompts/cli/migration-batch.prompt.md
+index 642ee52e1..492f56ebf 100644
+--- a/prompts/cli/migration-batch.prompt.md
++++ b/prompts/cli/migration-batch.prompt.md
+@@ -84,13 +84,15 @@ PDD retries an invalid reply or a provider error up to `max_attempts` times. It
+ 
+ ## Tests and Story criteria
+ 
+-Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
++Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world` plus the rows of each simulated resource, as `{ "inventory-db": { "items": [{ "sku": "tea", "stock": 1 }] } }`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
++
++**A test states the stock it starts from.** Buying two teas gives `{"total": 14}` from three in stock and `OUT_OF_STOCK` from one, so without the stock the two tests would contradict each other. Only seeds that a person wrote go into a test. Rows from a real database (`mode: "local"`) stay in the local comparison record.
+ 
+ The Story lists every case of the module as a numbered criterion, `**<case_id>** <summary>`, in inventory order. That is the same text as the test's criterion, which `pdd lint` requires. Held-out cases are in the tests and the Story. They are only kept from the provider.
+ 
+ ## Local comparison records
+ 
+-**What a case saw beyond its outcome goes in a local comparison record beside its test, never in the test.** For test `<test path>`, the [LocalComparison](../../contracts/lint-and-prove.md#localcomparison) record is `.pdd/local-comparison/<test path>`, such as `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. A later step (#4268) reads it during discovery. Its keys, in this order:
++**What a case saw beyond its starting stock and outcome goes in a local comparison record beside its test, never in the test.** For test `<test path>`, the [LocalComparison](../../contracts/lint-and-prove.md#localcomparison) record is `.pdd/local-comparison/<test path>`, such as `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. A later step (#4268) reads it during discovery. Its keys, in this order:
+ 
+ | Key | Value |
+ |---|---|
+@@ -105,25 +107,25 @@ Every test gets a record, even one with no resources. `.pdd/local-comparison/.gi
+ 
+ ## Approved tests
+ 
+-**An approved test that disagrees with a frozen case is never overruled.** PDD reads every approved scenario in `test/runtime/`, `tests/runtime/` and `tests/`, resolving named inputs and shared `$seed` worlds from the repository. For a step with the same target prompt, operation, input and starting world as a case step, it checks each of the step's checks against the captured outcome:
++**An approved test that disagrees with a frozen case is never overruled.** PDD reads every approved scenario in `test/runtime/`, `tests/runtime/` and `tests/`, resolving named inputs and shared `$seed` worlds from the repository. For a step with the same target prompt, operation, input, earlier steps and starting world as a case step, it checks each of the step's checks against the captured outcome:
+ 
+-- target `result` at any JSON pointer, such as `/total`, or the whole result at `""`
++- target `result` at any JSON pointer, such as `/total`, inside JSON text, such as `/body#json:/total`, or the whole result at `""`
+ - target `error` at `/code`
+-- operators `equals`, `not_equals`, `one_of`, `at_least`, `at_most`, `lt` and `gt`, or their short forms such as `=`
++- operators `equals`, `not_equals`, `one_of`, `exists`, `at_least`, `at_most`, `lt` and `gt`, or their other names such as `=` and `lte`
+ 
+ A check on a result when the case failed, or on an error when it returned, disagrees. Other targets, such as `world` or `calls`, and other operators are not compared, because the case did not capture them. A disagreement blocks the batch with `expectation-conflict` before any provider call. The diagnostic's `evidence` lists the approved check (`target`, `path`, `op`, `value`) and what the case saw at that place.
+ 
+ For example: an approved test says `checkout` of two single lines has `/total` `17`, and the frozen case says `{"total": 14}`. The batch is blocked, listing `existing-test /total 17` and `case /total 14`.
+ 
+-**An approved test that cannot be compared also stops spending.** If an approved test names a target prompt but cannot be expanded, such as a `$seed` world file that is missing, or a step for a batch operation takes its input or world from something only known while it runs, such as `{"$step": ...}`, the batch is blocked with `unresolved-approved-test` before any provider call.
++**An approved test that cannot be compared also stops spending.** If an approved test names a target prompt but cannot be expanded, such as a `$seed` world file that is missing, or a step for a batch operation takes its input or world from something only known while it runs, such as `{"$step": ...}`, the batch is blocked with `unresolved-approved-test` before any provider call. The same happens when an approved test has a case's input, expects an answer that no such case gives, and states its starting world in a way PDD cannot compare, such as `{"stock": {"tea": 3}}`.
+ 
+ ## Staging
+ 
+-**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree.
++**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree. `.pdd/migrate/.gitignore` holds `*`, so drafts stay out of `git status` and out of the project's own `pdd lint`, even in a project with no `.pdd/.gitignore`.
+ 
+ **Every draft has its own revision folder, and no revision is deleted.** PDD writes each new draft to `.pdd/migrate/revisions/<batch>/<id>/`. To switch, it moves the current staged folder to its own revision folder, then checks it against the manifest it read before the provider call: the same manifest, and every staged file and record still matching its `sha256`. Only then does the draft become `.pdd/migrate/staged/<batch>/`. The result's `previous_dir` names where the earlier staged folder went.
+ 
+-If a person edited a staged file while the provider ran, PDD puts the staged folder back as it was, keeps the draft in its revision folder, and returns `blocked` with `staged-edited`. If the staged folder changed in another way, such as another run staging it, the code is `stage-changed`. Either diagnostic has `draft_dir`, the new draft's folder, so the person can compare the two.
++If a person edited a staged file, or added one, while the provider ran, PDD puts the staged folder back as it was, keeps the draft in its revision folder, and returns `blocked` with `staged-edited`. If the staged folder changed in another way, such as another run staging it, the code is `stage-changed`. Either diagnostic has `draft_dir`, the new draft's folder, so the person can compare the two.
+ 
+ Targets are `prompts/` plus the module path without its extension and without a leading `src/`. The Story is `user_stories/<slug>.md`. If a target prompt, Story or test already exists in the repository, the batch is refused with `target-exists`.
+ 
+@@ -131,7 +133,7 @@ The manifest records the plan ID, batch key, `inventory_id`, a `request_key`, th
+ 
+ A cycle is staged together or not at all.
+ 
+-A retry with the same plan, batch key and `inventory_id` returns `reused` with 0 provider calls. If a person edited a staged file, PDD refuses with `staged-edited` and leaves the edit in place.
++A retry with the same plan, batch key and `inventory_id` returns `reused` with 0 provider calls. If a person edited a staged file or added one, PDD refuses with `staged-edited` and leaves it in place.
+ 
+ Before the provider call and again before staging, PDD checks that every file of the batch, of the contracts it calls, and of the cases' `sources` still matches its `sha256`. If not, it refuses with `source-changed`. So an edit during generation stages nothing, and the cases must be captured again.
+ 
+diff --git a/runtime-jit/migration-batch.mjs b/runtime-jit/migration-batch.mjs
+index 4ce25aa2e..0b8616eb6 100644
+--- a/runtime-jit/migration-batch.mjs
++++ b/runtime-jit/migration-batch.mjs
+@@ -7,7 +7,7 @@
+ 
+ import { createHash, randomBytes } from 'node:crypto';
+ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+-import { dirname, join } from 'node:path';
++import { dirname, join, relative } from 'node:path';
+ import { isDeepStrictEqual } from 'node:util';
+ import { parseJson, stringifyJson } from './module-host.mjs';
+ import { expandScenario } from './operations.mjs';
+@@ -115,11 +115,12 @@ function approvedSteps(root) {
+           unresolved.push({ path, text, reason: error?.message ?? String(error) });
+           continue;
+         }
+-        for (const step of scenario?.steps ?? []) {
++        for (const [index, step] of (scenario?.steps ?? []).entries()) {
+           if (!plainObject(step) || typeof step.entry_path !== 'string' || typeof step.operation !== 'string') continue;
++          const before = scenario.steps.slice(0, index).map(earlier => [earlier?.operation, earlier?.input]);
+           const key = `${step.entry_path}#${step.operation}`;
+           if (!out.has(key)) out.set(key, []);
+-          out.get(key).push({ path, step, world: scenario.initial_world });
++          out.get(key).push({ path, step, before, world: scenario.initial_world });
+         }
+       }
+     }
+@@ -143,7 +144,15 @@ function pointer(value, path) {
+   return { found: true, value: current };
+ }
+ 
+-const OPERATOR_NAMES = { '=': 'equals', '==': 'equals', '!=': 'not_equals', '>=': 'at_least', '<=': 'at_most', '<': 'lt', '>': 'gt' };
++// The value a check reads. `/body#json:/total` reads `/total` inside the JSON text at `/body`.
++function checked(value, check) {
++  const [path, inside = check.json_path] = check.path.split('#json:');
++  const got = pointer(value, path);
++  if (inside === undefined || !got.found) return got;
++  try { return pointer(parseJson(got.value), inside); } catch { return { found: false }; }
++}
++
++const OPERATOR_NAMES = { '=': 'equals', '==': 'equals', '!=': 'not_equals', '>=': 'at_least', gte: 'at_least', '<=': 'at_most', lte: 'at_most', '<': 'lt', '>': 'gt' };
+ const numbers = (a, b) => typeof a === 'number' && typeof b === 'number';
+ const COMPARE = {
+   equals: (a, b) => isDeepStrictEqual(a, b),
+@@ -163,12 +172,16 @@ const COMPARE = {
+ export function checkOutcome(check, outcome) {
+   if (!plainObject(check)) return null;
+   const op = OPERATOR_NAMES[check.op] ?? check.op;
++  const error = outcome.status === 'domain-error';
++  if (op === 'exists' && check.target === 'result' && typeof check.path === 'string') {
++    const got = error ? { found: false } : checked(outcome.result, check);
++    return { agree: got.found === (check.value ?? true), observed: { target: 'result', path: check.path, ...(got.found ? { value: got.value } : { missing: true }) } };
++  }
+   const compare = Object.hasOwn(COMPARE, op) ? COMPARE[op] : null;
+   if (!compare) return null;
+-  const error = outcome.status === 'domain-error';
+   if (check.target === 'result' && typeof check.path === 'string') {
+     if (error) return { agree: false, observed: { target: 'error', path: '/code', value: outcome.error.code } };
+-    const got = pointer(outcome.result, check.path);
++    const got = checked(outcome.result, check);
+     return got.found ? { agree: compare(got.value, check.value), observed: { target: 'result', path: check.path, value: got.value } }
+       : { agree: op === 'not_equals', observed: { target: 'result', path: check.path, missing: true } };
+   }
+@@ -312,12 +325,17 @@ function readManifest(dir) {
+   try { return parseJson(readFileSync(join(dir, 'manifest.json'), 'utf8')); } catch { return null; }
+ }
+ 
+-// Staged files whose bytes no longer match the manifest: the person edited them.
++// Staged files that a person edited or added: bytes that no longer match the manifest, or a file it does not list.
+ function editedFiles(dir, manifest) {
+   if (!manifest || !Array.isArray(manifest.staged)) return [];
+-  return [...manifest.staged, ...(Array.isArray(manifest.local_comparisons) ? manifest.local_comparisons : [])].filter(file => {
++  const files = [...manifest.staged, ...(Array.isArray(manifest.local_comparisons) ? manifest.local_comparisons : [])];
++  const known = new Set(['manifest.json', ...files.map(file => file.target)]);
++  const added = readdirSync(dir, { recursive: true, withFileTypes: true })
++    .filter(entry => entry.isFile() && !entry.name.startsWith('.'))
++    .map(entry => relative(dir, join(entry.parentPath, entry.name)).replaceAll('\\', '/')).filter(path => !known.has(path));
++  return [...files.filter(file => {
+     try { return sha256(readFileSync(join(dir, file.target))) !== file.sha256; } catch { return true; }
+-  }).map(file => file.target);
++  }).map(file => file.target), ...added.sort(byString)];
+ }
+ 
+ function pinCheck(root, plan, moduleIds) {
+@@ -405,6 +423,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+   // it makes on the result or the error code is compared, down to a single field such as /total.
+   const approved = approvedSteps(root);
+   const unresolvedSeen = new Set();
++  const unclear = new Map();
+   for (const t of targets) {
+     for (const { path, text, reason } of approved.unresolved) {
+       if (!text.includes(JSON.stringify(t.entry_path))) continue;
+@@ -412,8 +431,10 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+         { module: t.module.id, path }));
+     }
+     for (const c of t.cases) {
+-      for (const step of c.steps) {
+-        for (const { path, step: other, world } of approved.steps.get(`${t.entry_path}#${step.operation}`) ?? []) {
++      const start = startOf(c);
++      for (const [index, step] of c.steps.entries()) {
++        const before = c.steps.slice(0, index).map(earlier => [earlier.operation, earlier.input]);
++        for (const { path, step: other, before: otherBefore, world = {} } of approved.steps.get(`${t.entry_path}#${step.operation}`) ?? []) {
+           if (hasReference(other.input) || hasReference(world)) {
+             const key = `${path}#${other.step_id}`;
+             if (unresolvedSeen.has(key)) continue;
+@@ -422,8 +443,18 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+               { module: t.module.id, operation: step.operation, path, step_id: other.step_id }));
+             continue;
+           }
+-          if (!isDeepStrictEqual(other.input, step.input) || !isDeepStrictEqual(world ?? {}, c.initial_world)) continue;
+-          for (const check of Array.isArray(other.checks) ? other.checks : []) {
++          // A step compares only with one that has the same input and came after the same calls.
++          if (!isDeepStrictEqual(other.input, step.input) || !isDeepStrictEqual(otherBefore, before)) continue;
++          const checks = Array.isArray(other.checks) ? other.checks : [];
++          if (!isDeepStrictEqual(world, c.initial_world) && !isDeepStrictEqual(world, start)) {
++            // It states the same resources with other rows, so it is a different case. A resource with no rows in `start` is not known.
++            if (c.resources.every(r => Object.hasOwn(start, r.resource)) && Object.keys(start).every(name => Object.hasOwn(world, name))) continue;
++            const key = `${path}#${other.step_id}`;
++            const agrees = checks.every(check => checkOutcome(check, step.outcome)?.agree !== false);
++            unclear.set(key, { module: t.module.id, operation: step.operation, path, step_id: other.step_id, agrees: agrees || unclear.get(key)?.agrees === true });
++            continue;
++          }
++          for (const check of checks) {
+             const compared = checkOutcome(check, step.outcome);
+             if (!compared || compared.agree) continue;
+             diagnostics.push(diag('expectation-conflict', `${t.module.id}#${step.operation} case ${c.case_id} disagrees with the approved test ${path} at ${check.target} ${check.path === '' ? '(whole)' : check.path}. Review them before generating.`,
+@@ -436,6 +467,10 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+       }
+     }
+   }
++  // An approved test with a case's input, whose starting state PDD cannot match to any case and which no such case agrees with.
++  for (const { agrees, ...where } of unclear.values()) {
++    if (!agrees) diagnostics.push(diag('unresolved-approved-test', `Step ${where.step_id} of the approved test ${where.path} has the same input as a frozen case and expects another answer, and its starting state cannot be compared with the case's. Review it before generating.`, where));
++  }
+   if (diagnostics.length) return result(base, 'blocked', { diagnostics });
+ 
+   // One key for this exact request. A retry with the same key reuses the staged files.
+@@ -444,7 +479,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+   const edited = editedFiles(stage.abs, previous);
+   if (edited.length) {
+     return result(base, 'blocked', { diagnostics: edited.map(path => diag('staged-edited',
+-      `The staged ${path} was edited after generation. Keep or remove the edit before generating again.`, { path })) });
++      `The staged ${path} was edited or added after generation. Move or remove your change before generating again.`, { path })) });
+   }
+   if (previous?.request_key === request_key) {
+     return result({ ...base, staged: previous.staged, operations: previous.operations, diagnostics: previous.diagnostics }, 'reused', { request_key });
+@@ -500,7 +535,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+     for (const { case: c, path } of t.tests) {
+       const scenario = {
+         schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria: [{ id: c.case_id, text: criterionText(c) }],
+-        initial_world: c.initial_world, context: [],
++        initial_world: startOf(c), context: [],
+         steps: c.steps.map(step => ({ step_id: step.step_id, entry_path: t.entry_path, operation: step.operation, input: step.input,
+           checks: outcomeChecks(step.outcome, c.case_id) })),
+       };
+@@ -552,6 +587,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+   // is moved aside first, checked against what was read before the provider call, and only then
+   // replaced. A person's edit made in the meantime blocks the switch and stays where it is.
+   const draft = revisionDir(root, stage, request_key);
++  ignoreDrafts(root);
+   try {
+     for (const f of [...files, ...locals]) {
+       mkdirSync(dirname(join(draft.abs, f.target)), { recursive: true });
+@@ -580,6 +616,18 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
+   return result({ ...base, staged, operations, diagnostics }, 'staged', { request_key, ...(retired ? { previous_dir: retired.rel } : {}) });
+ }
+ 
++// The rows a case starts from, as { "<resource>": { "<table>": [{ "<column>": value }] } }, so that a test says why
++// its answer differs from another one with the same input. Only seeds a person wrote: rows from a real database stay local.
++function startOf(c) {
++  const out = {};
++  for (const { resource, mode, tables } of c.resources) {
++    if (mode !== 'simulation' || !plainObject(tables)) continue;
++    out[resource] = Object.fromEntries(Object.entries(tables).map(([name, { columns, rows }]) =>
++      [name, rows.map(row => Object.fromEntries(columns.map((column, i) => [column, row[i]])))]));
++  }
++  return { ...out, ...c.initial_world };
++}
++
+ // The criterion text shared by the Story item and the test: `**<case_id>** <summary>`.
+ const criterionText = c => `**${c.case_id}** ${c.summary.trim()}`;
+ 
+@@ -601,6 +649,13 @@ function localComparison(testPath, c) {
+   };
+ }
+ 
++// Drafts are not part of the project until a person accepts them. Without this file, a project that does not
++// ignore .pdd/ sees them in `git status`, and its own `pdd lint` reads and fails on them.
++function ignoreDrafts(root) {
++  const path = join(root, '.pdd/migrate/.gitignore');
++  if (!existsSync(path)) writeFileSync(path, '*\n');
++}
++
+ // A new revision folder under .pdd/migrate/revisions/<batch>/. Created when `create` is true.
+ function revisionDir(root, stage, key, create = true) {
+   const name = `${String(key).slice(0, 12)}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;

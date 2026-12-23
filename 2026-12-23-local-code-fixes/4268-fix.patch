@@ -1,0 +1,71 @@
+diff --git a/prompts/cli/client-jit-host.prompt.md b/prompts/cli/client-jit-host.prompt.md
+index 83ee95146..bbd6e0c00 100644
+--- a/prompts/cli/client-jit-host.prompt.md
++++ b/prompts/cli/client-jit-host.prompt.md
+@@ -57,7 +57,7 @@ Staged migration tests (#4268) come with a local comparison record at `.pdd/loca
+ 
+ - the step runs after earlier steps of a case that uses resources, or a resource has no recorded rows → `starting-state-unrepresented`
+ - a bound operation uses a resource and its test has no record → `starting-state-missing`
+-- two tests give the same input, world and resources different outcomes → `ambiguous-starting-state`, for each of them
++- two tests with a record, or for a bound operation, give the same input, world and resources different outcomes → `ambiguous-starting-state`, for each of them. In any other project both vectors stay. Adding tea twice gives 1, then 2, so a program that always answers 1 fails one of them
+ 
+ Cold hosted run (`run_bridge`). Sam runs `pdd test --jit` with `PDD_RUNTIME_URL` set and no `--offline`. The bridge resolves `@promptdriven/runtime-client` from `PDD_RUNTIME_CLIENT_PATH`, else the higher SemVer between `~/.pdd/runtime-client/current` and the bundled copy. Her first pass runs `{"value": 1}` (expected `2`) on the hosted Prompt Interpreter (`route: "hosted"`, `state: "passed"`, `1` hosted AI call). Once warm passes send a compile hint, the host compiles locally.
+ 
+diff --git a/runtime-jit/hybrid-host.mjs b/runtime-jit/hybrid-host.mjs
+index c738fac23..5459676ab 100644
+--- a/runtime-jit/hybrid-host.mjs
++++ b/runtime-jit/hybrid-host.mjs
+@@ -119,12 +119,15 @@ async function openResource(root, config) {
+ function dumpTables(db) {
+   const tables = {};
+   const quote = name => '"' + String(name).replaceAll('"', '""') + '"';
+-  const cell = value => (value instanceof Uint8Array ? Buffer.from(value).toString('base64') : typeof value === 'bigint' ? value.toString() : value);
++  // A 64-bit ID does not fit a JavaScript number. Read every integer as a BigInt, and keep the large ones as text.
++  const cell = value => (value instanceof Uint8Array ? Buffer.from(value).toString('base64')
++    : typeof value === 'bigint' ? (Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()) : value);
++  const read = sql => { const statement = db.prepare(sql); statement.setReadBigInts(true); return statement.all(); };
+   for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
+     const columns = db.prepare(`PRAGMA table_info(${quote(name)})`).all().map(column => column.name);
+     let rows;
+-    try { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY rowid`).all(); }
+-    catch { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`).all(); }
++    try { rows = read(`SELECT * FROM ${quote(name)} ORDER BY rowid`); }
++    catch { rows = read(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`); }
+     tables[name] = { columns, rows: rows.map(row => columns.map(column => cell(row[column]))) };
+   }
+   return tables;
+diff --git a/runtime-jit/operations.mjs b/runtime-jit/operations.mjs
+index f90a2f4ec..1a850a367 100644
+--- a/runtime-jit/operations.mjs
++++ b/runtime-jit/operations.mjs
+@@ -991,7 +991,9 @@ export function discoverOperations({ sources, hybrid, comparisons = [] }) {
+       }
+       approved = [];
+       for (const { vector, item } of derived) {
+-        if (outcomes.get(stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null])).size > 1) {
++        // Only for operations being migrated. In any other project, vectors that disagree must stay, so no single program can pass them all.
++        const migrating = bound || records.has(item.path);
++        if (migrating && outcomes.get(stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null])).size > 1) {
+           declinedVectors.push({ path: item.path, step_id: item.step.step_id, code: 'ambiguous-starting-state',
+             reason: 'Another test gives the same input a different outcome, and no recorded starting state tells them apart.' });
+           continue;
+diff --git a/test/case-capture.test.mjs b/test/case-capture.test.mjs
+index 9597fe0e0..e7a28d593 100644
+--- a/test/case-capture.test.mjs
++++ b/test/case-capture.test.mjs
+@@ -309,12 +309,10 @@ test('each case keeps its starting stock from capture through generation to disc
+   const twoTeas = cart(tea(2, 7));
+   const same = row => row.vectors.filter(v => isDeepStrictEqual(v.input, twoTeas));
+ 
+-  // Without the local records, the same cart has two outcomes and nothing tells them apart: both are declined.
++  // Without the local records, the same cart has two outcomes and nothing tells them apart. Both stay, so no
++  // program can pass them all, and the prompt keeps running on the interpreter.
+   const [bare] = discoverOperations({ sources: tests });
+-  assert.deepEqual(same(bare), []);
+-  assert.deepEqual(bare.declined_vectors.filter(d => d.code === 'ambiguous-starting-state').map(d => d.path).sort(), [
+-    'tests/runtime/checkout.buy-two-of-one.json', 'tests/runtime/checkout.buy-two-of-three.json',
+-  ]);
++  assert.deepEqual(same(bare).map(v => v.expected ?? v.expected_error), [{ code: 'OUT_OF_STOCK' }, { total: 14 }]);
+ 
+   // With them, each vector carries its own starting stock, its resource calls and the stock left.
+   for (const row of [discoverOperations({ sources: tests, comparisons: records })[0], discoverOperations({ sources: [...tests, ...records] })[0]]) {

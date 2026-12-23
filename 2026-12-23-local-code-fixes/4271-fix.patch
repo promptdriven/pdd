@@ -1,0 +1,544 @@
+diff --git a/crates/pdd-cli/src/catalog/routes.rs b/crates/pdd-cli/src/catalog/routes.rs
+index 98694532c..2eb9a0aca 100644
+--- a/crates/pdd-cli/src/catalog/routes.rs
++++ b/crates/pdd-cli/src/catalog/routes.rs
+@@ -121,7 +121,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
+         topics: &[],
+         operands: &[OperandSpec { name: "story", ty: OperandType::Text, optional: true, repeat: true }],
+         options: &[OptionSpec::value("--target", CHOICES_1), OptionSpec::hidden_value("--ports", CHOICES_2), OptionSpec::flag("--blind-build"), OptionSpec::integer("--builds", 1, 2), OptionSpec::text("--agent"), OptionSpec::text("--resume"), OptionSpec::flag("--jit"), OptionSpec::flag("--no-jit"), OptionSpec::flag("--offline"), OptionSpec::repeatable_text("--step"), OptionSpec::flag("--scenario-only"), OptionSpec::flag("--affected"), OptionSpec::text("--base"), OptionSpec::flag("--journeys"), OptionSpec::flag("--lf"), OptionSpec::flag("--cache-clear"), OptionSpec::flag("--fresh"), OptionSpec::flag("--no-open"), OptionSpec::flag("--no-repo-metadata"), OptionSpec::flag("--json"), OptionSpec::flag("--verbose"), OptionSpec::flag("--details"), OptionSpec::integer("--timeout", 1, 120), OptionSpec::integer("--batch-timeout", 1, 1440), OptionSpec::integer("--maintenance-timeout", 0, 86400), OptionSpec::flag("--fail-fast"), OptionSpec::integer("--max-calls", 1, 1000), OptionSpec::integer("--max-total-calls", 1, 999999), OptionSpec::flag("--no-restart-replacement"), OptionSpec::flag("--single-request"), OptionSpec::flag("--live-local"), OptionSpec::text("--command-manifest"), OptionSpec::flag("--allow-live-writes"), OptionSpec::flag("--read"), OptionSpec::text("--retry"), OptionSpec::hidden_optional_text("--retry-unresolved"), OptionSpec::uuid_or_batch("--reconcile"), OptionSpec::flag("--reconcile-stale"), OptionSpec::flag("--explain-bindings"), OptionSpec::flag("--files"), OptionSpec::text("--screen"), OptionSpec::text("--drawing"), OptionSpec::flag("--look"), OptionSpec::flag("--full-page"), OptionSpec::hidden_uuid("--request")],
+-        forms: &[HelpForm { form: "pdd test [PATH|STORY...] [--lf] [--cache-clear] [--fresh] [--no-open] [--no-repo-metadata] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--max-calls N]", description: "Check stories or individual scenario JSON files (tests/<file>.json) on the Prompt Interpreter with your gh login. --no-open skips opening billing in a browser; --no-repo-metadata (or PDD_NO_REPO_METADATA=1 / PDD_TELEMETRY=0) suppresses X-PDD-Repo-Slug and X-PDD-Project-Id headers. The check automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears .pdd/cache/test/ and requests fresh interpreter checks (fresh: true), --fresh does the same as --cache-clear (also accepted with --affected and --journeys), and --lf refuses both; sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait, --batch-timeout MIN caps the whole batch wait, --maintenance-timeout SEC bounds upstream maintenance waits in seconds, and --fail-fast stops immediately on maintenance) with a progress line every 30 s, then prints one table with report links. When --max-calls is omitted, default call caps are owned by the interpreter service; explicit --max-calls overrides the cap within 1 to 1000." }, HelpForm { form: "pdd test <PATH|STORY> [PATH|STORY...] --scenario-only [--json] [--fresh]", description: "Check explicit scenario or Story targets without requiring sibling coverage. Reports omitted criteria and skips the Story pass cache and verification records." }, HelpForm { form: "pdd test <PATH|STORY> --step STEP_ID [--step STEP_ID...] [--json] [--verbose] [--details] [--max-calls N] [--max-total-calls N] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--no-restart-replacement] [--no-open]", description: "Run only the named step_id subset of one scenario on the Prompt Interpreter without editing files on disk. Strictly diagnostic: disables local .pdd/cache/test/ reads and writes, marks results as a diagnostic subset (not a full Story pass), and never writes .pdd/records/ verification evidence." }, HelpForm { form: "pdd test --target code [PATH|STORY...] [--affected [--base REF]] [--verbose] [--json]", description: "Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls. With --affected [--base REF], prompt-only diffs skip code execution cleanly (exit 0) and code diffs run only scenarios owned by changed code modules (falling back to full on shared config or unowned code)." }, HelpForm { form: "pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]", description: "Run the same Story cases on declared code, then on the Prompt Interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh is passed." }, HelpForm { form: "pdd test --blind-build [STORY...] [--builds 1|2] [--agent NAME] [--timeout MIN] [--json]", description: "Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input." }, HelpForm { form: "pdd test --blind-build --resume ID [--timeout MIN] [--json]", description: "Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again." }, HelpForm { form: "pdd test --jit [STORY...] [--offline] [--json]", description: "Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the Prompt Interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node). --no-jit forces the ordinary Prompt Interpreter Check, which is also the default." }, HelpForm { form: "pdd test --affected [--base REF] [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. --base REF selects the Git merge base with REF. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test --affected --files [--base REF] [--json]", description: "Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; --base REF selects the Git merge base with REF. 0 AI calls, 0 network calls." }, HelpForm { form: "pdd test --journeys [JOURNEY] [--max-calls N]", description: "Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test [PATH|STORY...] --live-local --command-manifest PATH [--allow-live-writes] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check Stories against allow-listed local commands defined in PATH on your machine (read-only by default; --allow-live-writes enables manifest write commands with a fresh terminal yes confirmation per write). Keep the manifest excluded from uploaded Git source." }, HelpForm { form: "pdd test [PATH|STORY...] [--max-total-calls N] [--no-restart-replacement] [--single-request] [--max-calls N] [--timeout MIN] [--json]", description: "Cap logical interpreter calls across all selected Stories and any permitted service-restarted replacement (--max-total-calls 1..999999), decline automatic service-restarted replacement (--no-restart-replacement; saved across --read and --retry), or bound one selected scenario to at most one check submission (--single-request; stops on the first terminal capacity refusal without submitting another request ID). Also accepted with --affected, --journeys and --batch-timeout MIN." }, HelpForm { form: "pdd test --read [BATCH|CALL_ID] [--json] [--details] [--timeout MIN]", description: "Read saved results (--details includes step and check detail, outputs, errors, calls and draft interfaces; also accepts --batch-timeout MIN); a normal Check held for lint may continue its original checks. Other reads send no work." }, HelpForm { form: "pdd test --retry BATCH [--json] [--details] [--timeout MIN]", description: "Retry only confirmed unstarted checks from a saved batch, with the same source and call caps (also accepts --batch-timeout MIN); preserve completed and uncertain runs." }, HelpForm { form: "pdd test --reconcile REQUEST_ID|BATCH [--json]", description: "Read-only reconciliation of a historical CHECK request UUID against the Prompt Interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks." }, HelpForm { form: "pdd test --reconcile-stale [--json]", description: "Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks." }, HelpForm { form: "pdd test --explain-bindings [STORY...] [--json]", description: "Explain local resource edges, fixture selection and repairs before any paid call." }, HelpForm { form: "pdd test --files [PATH|STORY...] [--json]", description: "List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network." }, HelpForm { form: "pdd test --screen URL --drawing PATH [--look] [--full-page] [--json]", description: "Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance; --full-page includes visible below-the-fold scrollable page content); no AI or interpreter calls." }],
++        forms: &[HelpForm { form: "pdd test [PATH|STORY...] [--lf] [--cache-clear] [--fresh] [--no-open] [--no-repo-metadata] [--json] [--verbose] [--details] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--max-calls N]", description: "Check stories or individual scenario JSON files (tests/<file>.json) on the Prompt Interpreter with your gh login. --no-open skips opening billing in a browser; --no-repo-metadata (or PDD_NO_REPO_METADATA=1 / PDD_TELEMETRY=0) suppresses X-PDD-Repo-Slug and X-PDD-Project-Id headers. The check automatically reconciles stale prior reservations when present (fail-open with bounded timeout), reuses unchanged passing Stories from .pdd/cache/test/; --lf selects previous failures in scope or uses the normal selection when none match, --cache-clear clears .pdd/cache/test/ and requests fresh interpreter checks (fresh: true), --fresh does the same as --cache-clear (also accepted with --affected and --journeys), and --lf refuses both; sends selected PATH or STORY dependencies (every Story when you name none), waits for every check (no default limit in any shell; --timeout MIN caps each Story wait, --batch-timeout MIN caps the whole batch wait, --maintenance-timeout SEC bounds upstream maintenance waits in seconds, and --fail-fast stops immediately on maintenance) with a progress line every 30 s, then prints one table with report links. When --max-calls is omitted, default call caps are owned by the interpreter service; explicit --max-calls overrides the cap within 1 to 1000." }, HelpForm { form: "pdd test <PATH|STORY> [PATH|STORY...] --scenario-only [--json] [--fresh]", description: "Check explicit scenario or Story targets without requiring sibling coverage. Reports omitted criteria and skips the Story pass cache and verification records." }, HelpForm { form: "pdd test <PATH|STORY> --step STEP_ID [--step STEP_ID...] [--json] [--verbose] [--details] [--max-calls N] [--max-total-calls N] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--no-restart-replacement] [--no-open]", description: "Run only the named step_id subset of one scenario on the Prompt Interpreter without editing files on disk. Strictly diagnostic: disables local .pdd/cache/test/ reads and writes, marks results as a diagnostic subset (not a full Story pass), and never writes .pdd/records/ verification evidence." }, HelpForm { form: "pdd test --target code [PATH|STORY...] [--affected [--base REF]] [--verbose] [--json]", description: "Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls. With --affected [--base REF], prompt-only diffs skip code execution cleanly (exit 0) and code diffs run only scenarios owned by changed code modules (falling back to full on shared config or unowned code)." }, HelpForm { form: "pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]", description: "Run the same Story cases on declared code, then on the Prompt Interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter side always asks the service, because a saved pass does not keep what it measured; --fresh also skips the service's own saved answers." }, HelpForm { form: "pdd test --blind-build [STORY...] [--builds 1|2] [--agent NAME] [--timeout MIN] [--json]", description: "Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input." }, HelpForm { form: "pdd test --blind-build --resume ID [--timeout MIN] [--json]", description: "Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again." }, HelpForm { form: "pdd test --jit [STORY...] [--offline] [--json]", description: "Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the Prompt Interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node). --no-jit forces the ordinary Prompt Interpreter Check, which is also the default." }, HelpForm { form: "pdd test --affected [--base REF] [--cache-clear] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check every affected Story with conservative full fallback and a separate historical baseline report; required full-pass gates still apply. --base REF selects the Git merge base with REF. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test --affected --files [--base REF] [--json]", description: "Dry-run affected Story selection and list the exact upload files and byte sizes for affected Stories; --base REF selects the Git merge base with REF. 0 AI calls, 0 network calls." }, HelpForm { form: "pdd test --journeys [JOURNEY] [--max-calls N]", description: "Check all root product journeys or one journey. Also accepts --fresh and --batch-timeout MIN." }, HelpForm { form: "pdd test [PATH|STORY...] --live-local --command-manifest PATH [--allow-live-writes] [--json] [--details] [--timeout MIN] [--max-calls N]", description: "Check Stories against allow-listed local commands defined in PATH on your machine (read-only by default; --allow-live-writes enables manifest write commands with a fresh terminal yes confirmation per write). Keep the manifest excluded from uploaded Git source." }, HelpForm { form: "pdd test [PATH|STORY...] [--max-total-calls N] [--no-restart-replacement] [--single-request] [--max-calls N] [--timeout MIN] [--json]", description: "Cap logical interpreter calls across all selected Stories and any permitted service-restarted replacement (--max-total-calls 1..999999), decline automatic service-restarted replacement (--no-restart-replacement; saved across --read and --retry), or bound one selected scenario to at most one check submission (--single-request; stops on the first terminal capacity refusal without submitting another request ID). Also accepted with --affected, --journeys and --batch-timeout MIN." }, HelpForm { form: "pdd test --read [BATCH|CALL_ID] [--json] [--details] [--timeout MIN]", description: "Read saved results (--details includes step and check detail, outputs, errors, calls and draft interfaces; also accepts --batch-timeout MIN); a normal Check held for lint may continue its original checks. Other reads send no work." }, HelpForm { form: "pdd test --retry BATCH [--json] [--details] [--timeout MIN]", description: "Retry only confirmed unstarted checks from a saved batch, with the same source and call caps (also accepts --batch-timeout MIN); preserve completed and uncertain runs." }, HelpForm { form: "pdd test --reconcile REQUEST_ID|BATCH [--json]", description: "Read-only reconciliation of a historical CHECK request UUID against the Prompt Interpreter, or reconcile unresolved prior reservations for a saved local batch ID without replaying checks." }, HelpForm { form: "pdd test --reconcile-stale [--json]", description: "Reconcile unresolved stale prior batch reservations for this repository, settling confirmed receipts or expiring reservations past TTL without replaying checks." }, HelpForm { form: "pdd test --explain-bindings [STORY...] [--json]", description: "Explain local resource edges, fixture selection and repairs before any paid call." }, HelpForm { form: "pdd test --files [PATH|STORY...] [--json]", description: "List the exact selected upload files and byte sizes for Stories or individual scenario JSON files (tests/<file>.json); no network." }, HelpForm { form: "pdd test --screen URL --drawing PATH [--look] [--full-page] [--json]", description: "Compare a real page with its drawing at the drawing viewport in installed headless Chrome/Chromium (--look also checks main colors, painted boxes and spacing within tolerance; --full-page includes visible below-the-fold scrollable page content); no AI or interpreter calls." }],
+         hidden_forms: &[],
+     },
+     RouteSpec {
+diff --git a/crates/pdd-core/src/discovery/story_plan.rs b/crates/pdd-core/src/discovery/story_plan.rs
+index 66ef97135..6efa54512 100644
+--- a/crates/pdd-core/src/discovery/story_plan.rs
++++ b/crates/pdd-core/src/discovery/story_plan.rs
+@@ -44,6 +44,24 @@ impl PlannedFile<'_> {
+     pub fn legacy(&self) -> bool {
+         self.inspection.legacy
+     }
++
++    /// Authored criterion IDs such as `AC1`, by the ID the upload carries in their place.
++    /// The service only ever returns the uploaded one.
++    pub fn authored_ids(&self) -> BTreeMap<String, String> {
++        let Some((text, story)) = self.compiled.as_deref().zip(self.test.story_path()) else {
++            return BTreeMap::new();
++        };
++        let doc: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
++        doc["criteria"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter_map(|row| {
++                let wire = crate::scenario::criterion_content_id(row["text"].as_str()?, story);
++                Some((wire, row["id"].as_str()?.to_string()))
++            })
++            .collect()
++    }
+ }
+ 
+ fn scope_wire_document(wire: &str) -> Option<String> {
+diff --git a/crates/pdd-core/src/scenario/exact_json.rs b/crates/pdd-core/src/scenario/exact_json.rs
+index e77d679f1..e7fd4d899 100644
+--- a/crates/pdd-core/src/scenario/exact_json.rs
++++ b/crates/pdd-core/src/scenario/exact_json.rs
+@@ -342,6 +342,17 @@ impl ExactValue {
+         }
+     }
+ 
++    /// Characters in a string, items in a list or keys in an object.
++    pub fn length(&self) -> Option<ExactValue> {
++        let n = match self {
++            ExactValue::String(text) => text.chars().count(),
++            ExactValue::Array(items) => items.len(),
++            ExactValue::Object(fields) => fields.len(),
++            _ => return None,
++        };
++        Some(ExactValue::Int(BigInt::from_u64(n as u64)))
++    }
++
+     pub fn as_str(&self) -> Option<&str> {
+         match self {
+             ExactValue::String(s) => Some(s),
+diff --git a/crates/pdd-runtime/src/bridge.rs b/crates/pdd-runtime/src/bridge.rs
+index 01138d20f..91f6a9b8b 100644
+--- a/crates/pdd-runtime/src/bridge.rs
++++ b/crates/pdd-runtime/src/bridge.rs
+@@ -1118,10 +1118,15 @@ fn run_check_command(
+             final_words.push(w);
+         }
+     }
+-    let cache = !ext.base.scenario_only && !ext.base.fresh && ext.base.steps.is_empty();
++    // A saved pass has no measured values, so a comparison always asks the service.
++    let cache = !ext.base.scenario_only
++        && !ext.base.fresh
++        && ext.base.steps.is_empty()
++        && bridge.measured_output.is_none();
+     let mut partial_tests = BTreeSet::new();
+     let mut compiled_scenarios = Map::new();
+     let mut criterion_names = BTreeMap::new();
++    let mut authored_ids = BTreeMap::new();
+     if let Some(root) = git_root(cwd) {
+         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
+         use pdd_core::discovery::select_tests;
+@@ -1266,6 +1271,8 @@ fn run_check_command(
+             for (path, file) in plan.files {
+                 if !file.legacy() {
+                     criterion_names.extend(file.names_by_id.clone());
++                } else if bridge.measured_output.is_some() {
++                    authored_ids.insert(path.clone(), file.authored_ids());
+                 }
+                 if let Some(compiled) = file.hosted_document() {
+                     compiled_scenarios.insert(
+@@ -1294,6 +1301,7 @@ fn run_check_command(
+         "criterion_names": criterion_names,
+         "report_story_results": bridge.report_plan.is_some(),
+         "report_measured_checks": bridge.measured_output.is_some(),
++        "authored_ids": authored_ids,
+         "runtime_scope": runtime_policy.to_json(),
+         "repo_metadata": repo_metadata,
+         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
+diff --git a/crates/pdd-runtime/src/compiled_test/checks.rs b/crates/pdd-runtime/src/compiled_test/checks.rs
+index 0a25607c1..9dec74a09 100644
+--- a/crates/pdd-runtime/src/compiled_test/checks.rs
++++ b/crates/pdd-runtime/src/compiled_test/checks.rs
+@@ -59,6 +59,8 @@ pub struct CodeCheckResult {
+     pub path: String,
+     pub json_path: Option<String>,
+     pub op: String,
++    /// Set for a length check, whose `actual` is the length and not the value.
++    pub measure: Option<String>,
+     pub status: String,
+     pub expected: ExactValue,
+     pub actual: Option<ExactValue>,
+@@ -84,6 +86,9 @@ impl CodeCheckResult {
+         if self.op != "equals" {
+             entries.push(("op".to_string(), ExactValue::String(self.op.clone())));
+         }
++        if let Some(ref measure) = self.measure {
++            entries.push(("measure".to_string(), ExactValue::String(measure.clone())));
++        }
+         entries.push((
+             "status".to_string(),
+             ExactValue::String(self.status.clone()),
+@@ -314,14 +319,7 @@ fn extract_ref_spec(check: &ExactValue) -> Option<RefSpec<'_>> {
+ 
+ fn measure_value(val: &ExactValue, measure: &str) -> Option<ExactValue> {
+     if measure == "length" {
+-        return match val {
+-            ExactValue::String(s) => {
+-                Some(ExactValue::Int(BigInt::from_u64(s.chars().count() as u64)))
+-            }
+-            ExactValue::Array(a) => Some(ExactValue::Int(BigInt::from_u64(a.len() as u64))),
+-            ExactValue::Object(o) => Some(ExactValue::Int(BigInt::from_u64(o.len() as u64))),
+-            _ => None,
+-        };
++        return val.length();
+     }
+     match val {
+         ExactValue::Int(_) => Some(val.clone()),
+@@ -487,6 +485,11 @@ fn build_result(
+             .and_then(ExactValue::as_str)
+             .unwrap_or("equals")
+             .to_string(),
++        measure: check
++            .get("measure")
++            .and_then(ExactValue::as_str)
++            .filter(|measure| *measure == "length")
++            .map(String::from),
+         status: status.to_string(),
+         expected,
+         actual,
+diff --git a/crates/pdd-runtime/src/compiled_test/target_both.rs b/crates/pdd-runtime/src/compiled_test/target_both.rs
+index dfd35146e..bf5bdbfcf 100644
+--- a/crates/pdd-runtime/src/compiled_test/target_both.rs
++++ b/crates/pdd-runtime/src/compiled_test/target_both.rs
+@@ -72,6 +72,9 @@ fn interpreter_jit_refusal(row: &ExactValue) -> Option<String> {
+     None
+ }
+ 
++/// The service's mark for the number of list items or object keys it left out.
++const CUT: &str = "[TRUNCATED]";
++
+ struct InterpTest {
+     state: String,
+     jit_refusal: Option<String>,
+@@ -101,10 +104,25 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
+         };
+         let jit_refusal = interpreter_jit_refusal(row);
+         let mut failed: HashMap<String, Vec<ExactValue>> = HashMap::new();
+-        let failed_list = row
++        let summary_failures = row
+             .get("failed_checks")
+             .and_then(ExactValue::as_array)
+             .unwrap_or(&[]);
++        // Summary failures name only the path. Prefer the measured ones, which also carry `op` and
++        // `expected`, so a failure is matched to its own check.
++        let measured_failures: Vec<ExactValue> = row
++            .get("all_checks")
++            .and_then(ExactValue::as_array)
++            .unwrap_or(&[])
++            .iter()
++            .filter(|c| c.get("passed").and_then(ExactValue::as_bool) == Some(false))
++            .cloned()
++            .collect();
++        let failed_list = if measured_failures.len() >= summary_failures.len() {
++            &measured_failures[..]
++        } else {
++            summary_failures
++        };
+         for chk in failed_list {
+             let Some(sid) = chk.get("step_id").and_then(ExactValue::as_str) else {
+                 continue;
+@@ -369,6 +387,96 @@ impl Matched {
+     }
+ }
+ 
++fn is_length_check(check: &ExactValue) -> bool {
++    check.get("measure").and_then(ExactValue::as_str) == Some("length")
++}
++
++/// What the interpreter measured. It returns the whole value of a length check, so take the
++/// length here. The length of a shortened or hidden value is not known, so a passing check with
++/// one agrees with any length the code measured.
++fn interpreter_actual(check: &ExactValue, reported: &ExactValue) -> Option<ExactValue> {
++    let actual = reported.get("actual")?;
++    if !is_length_check(check) {
++        return Some(actual.clone());
++    }
++    let cut = actual.get(CUT).is_some()
++        || actual
++            .as_array()
++            .and_then(<[_]>::last)
++            .is_some_and(|last| last.get(CUT).is_some())
++        || actual.as_str().is_some_and(|text| {
++            text == "[REDACTED]" || (text.ends_with('…') && text.chars().count() == 257)
++        });
++    if cut {
++        return check.get("actual").cloned();
++    }
++    Some(actual.length().unwrap_or_else(|| actual.clone()))
++}
++
++/// Whether `reported` is what the service returns for this value. It shortens a string to 256
++/// characters and `…`, a list or object to 32 entries and a `[TRUNCATED]` count, and a value more
++/// than 8 levels deep to `[DEPTH LIMIT]`. It hides private-looking fields and server paths, and
++/// drops control characters. Everything it does show has to match.
++fn same_as_reported(own: &ExactValue, reported: &ExactValue) -> bool {
++    let left_out = |value: &ExactValue| {
++        value
++            .get(CUT)
++            .and_then(ExactValue::as_exact_bigint)
++            .and_then(|n| n.to_decimal_string().parse::<usize>().ok())
++    };
++    match (own, reported) {
++        (_, ExactValue::String(text)) if text == "[REDACTED]" || text == "[DEPTH LIMIT]" => true,
++        (ExactValue::String(own), ExactValue::String(text)) => {
++            own == text || same_text_as_reported(own, text)
++        }
++        (ExactValue::Array(own), ExactValue::Array(items)) => {
++            let cut = items.last().and_then(left_out);
++            let shown = items.len() - usize::from(cut.is_some());
++            own.len() == shown + cut.unwrap_or(0)
++                && own
++                    .iter()
++                    .zip(&items[..shown])
++                    .all(|(a, b)| same_as_reported(a, b))
++        }
++        (ExactValue::Object(fields), ExactValue::Object(items)) => {
++            let cut = left_out(reported);
++            let shown = items.len() - usize::from(cut.is_some());
++            fields.len() == shown + cut.unwrap_or(0)
++                && items
++                    .iter()
++                    .filter(|(name, _)| cut.is_none() || name != CUT)
++                    .all(|(name, b)| own.get(name).is_some_and(|a| same_as_reported(a, b)))
++        }
++        _ => exact_deep_eq(own, reported),
++    }
++}
++
++/// The text half of `same_as_reported`: the hidden parts can be anything, the rest must appear in
++/// order.
++fn same_text_as_reported(own: &str, reported: &str) -> bool {
++    let shown = reported
++        .strip_suffix('…')
++        .filter(|text| text.chars().count() <= 256 && own.chars().count() > 256);
++    let own: String = own
++        .chars()
++        .filter(|c| !c.is_ascii_control() || matches!(c, '\n' | '\r' | '\t'))
++        .collect();
++    let mut parts = shown.unwrap_or(reported).split("[server-path]").peekable();
++    let Some(mut rest) = parts.next().and_then(|first| own.strip_prefix(first)) else {
++        return false;
++    };
++    while let Some(part) = parts.next() {
++        if part.is_empty() && parts.peek().is_none() {
++            return true;
++        }
++        let Some(at) = rest.find(part) else {
++            return false;
++        };
++        rest = &rest[at + part.len()..];
++    }
++    shown.is_some() || rest.is_empty()
++}
++
+ /// Whether an interpreter result can be the result of this code check. The check key
+ /// already agrees on step, criterion, target, path and `json_path`. The `op` and
+ /// `expected` must also agree when the interpreter reports them, so a `contains` result
+@@ -390,9 +498,11 @@ fn match_rank(code: &ExactValue, reported: &ExactValue) -> Option<u8> {
+     }
+     match reported.get("expected") {
+         Some(expected) => {
+-            if !code
+-                .get("expected")
+-                .is_some_and(|own| exact_deep_eq(own, expected))
++            let own = code.get("expected")?;
++            // A length check against another field reports that field's length as `expected`.
++            let own_length = is_length_check(code).then(|| own.length()).flatten();
++            if !same_as_reported(own, expected)
++                && !own_length.is_some_and(|n| exact_deep_eq(&n, expected))
+             {
+                 return None;
+             }
+@@ -464,7 +574,7 @@ fn interpreter_check_view(
+                 let fc = &list[i];
+                 return SideView {
+                     status: "failed".to_string(),
+-                    actual: fc.get("actual").cloned(),
++                    actual: interpreter_actual(check, fc),
+                     reason: None,
+                 };
+             }
+@@ -502,7 +612,7 @@ fn interpreter_check_view(
+         };
+     };
+     // A passed check must carry what it measured. Never borrow `expected` as the actual.
+-    let actual = test.passed[&key][i].get("actual").cloned();
++    let actual = interpreter_actual(check, &test.passed[&key][i]);
+     let reason = actual.is_none().then(|| {
+         "The interpreter passed this check but did not report what it measured.".to_string()
+     });
+@@ -584,7 +694,7 @@ fn group_of(code: &SideView, interp: &SideView) -> (&'static str, Option<Unjudge
+                 reason: missing_actual_reason("interpreter", interp),
+             }),
+         ),
+-        (Some(a), Some(b)) if exact_deep_eq(a, b) => ("agree", None),
++        (Some(a), Some(b)) if same_as_reported(a, b) => ("agree", None),
+         _ => ("disagree", None),
+     }
+ }
+@@ -855,6 +965,27 @@ pub fn compare_targets(
+         ]));
+     }
+ 
++    // The code never runs a prompt-only step, so the interpreter's results for it have no pair.
++    let prompt_only: HashSet<(&str, &str)> = code_report
++        .get("stories")
++        .and_then(ExactValue::as_array)
++        .unwrap_or(&[])
++        .iter()
++        .flat_map(|story| {
++            story
++                .get("steps")
++                .and_then(ExactValue::as_array)
++                .unwrap_or(&[])
++        })
++        .filter(|step| {
++            step.get("status").and_then(ExactValue::as_str) == Some("skipped_prompt_only")
++        })
++        .filter_map(|step| {
++            step.get("scenario")?
++                .as_str()
++                .zip(step.get("step_id")?.as_str())
++        })
++        .collect();
+     let mut surplus = Vec::new();
+     for (scenario, test) in &tests {
+         if !used.contains(scenario)
+@@ -868,7 +999,11 @@ pub fn compare_targets(
+             let took = used_counts
+                 .and_then(|m| m.get(key))
+                 .map_or(0, Matched::count);
+-            if *count <= took {
++            let step_id = sample
++                .get("step_id")
++                .and_then(ExactValue::as_str)
++                .unwrap_or("");
++            if *count <= took || prompt_only.contains(&(scenario.as_str(), step_id)) {
+                 continue;
+             }
+             let more = count - took;
+@@ -992,10 +1127,9 @@ fn show_exact(v: Option<&ExactValue>) -> String {
+         return "missing".to_string();
+     };
+     let text = stringify_exact_json(val);
+-    if text.len() > 200 {
+-        format!("{}…", &text[..200])
+-    } else {
+-        text
++    match text.char_indices().nth(200) {
++        Some((end, _)) => format!("{}…", &text[..end]),
++        None => text,
+     }
+ }
+ 
+@@ -1678,4 +1812,69 @@ mod tests {
+         assert_eq!((r.agree, r.disagree, r.not_compared), (2, 0, 0));
+         assert!(r.all_passed);
+     }
++
++    #[test]
++    fn a_shortened_or_hidden_value_matches_only_what_it_could_have_been() {
++        let long = |tail: &str| format!("{}{tail}", "x".repeat(256));
++        let list = |n: usize, third: usize| -> String {
++            let items: Vec<_> = (0..n)
++                .map(|i| if i == 2 { third } else { i }.to_string())
++                .collect();
++            items.join(",")
++        };
++        let cut_list = format!(r#"[{},{{"[TRUNCATED]":8}}]"#, list(32, 2));
++        for (own, reported, same) in [
++            (
++                format!(r#""{}""#, long("y")),
++                format!(r#""{}""#, long("…")),
++                true,
++            ),
++            (
++                format!(r#""{}""#, long("")),
++                format!(r#""{}""#, long("…")),
++                false,
++            ),
++            (
++                format!(r#""z{}""#, long("")),
++                format!(r#""{}""#, long("…")),
++                false,
++            ),
++            (format!("[{}]", list(40, 2)), cut_list.clone(), true),
++            (format!("[{}]", list(40, 9)), cut_list.clone(), false),
++            (format!("[{}]", list(41, 2)), cut_list, false),
++            (
++                r#"{"a":1,"cookie":"c"}"#.into(),
++                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
++                true,
++            ),
++            (
++                r#"{"a":2,"cookie":"c"}"#.into(),
++                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
++                false,
++            ),
++            (
++                r#"{"a":1}"#.into(),
++                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
++                false,
++            ),
++            (
++                r#""wrote /tmp/a.txt ok""#.into(),
++                r#""wrote [server-path] ok""#.into(),
++                true,
++            ),
++            (
++                r#""wrote /tmp/a.txt no""#.into(),
++                r#""wrote [server-path] ok""#.into(),
++                false,
++            ),
++            (r#""\u001b[31mred""#.into(), r#""[31mred""#.into(), true),
++            (r#""ok\n""#.into(), r#""ok""#.into(), false),
++        ] {
++            assert_eq!(
++                same_as_reported(&exact(&own), &exact(&reported)),
++                same,
++                "{own} / {reported}"
++            );
++        }
++    }
+ }
+diff --git a/docs/cli.md b/docs/cli.md
+index a3a310eca..83c13508a 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -105,7 +105,7 @@ The forms that people use most:
+ | `pdd test <PATH\|STORY> [PATH\|STORY...] --scenario-only [--json] [--fresh]` | Check explicit scenario or Story targets without requiring sibling coverage. Reports omitted criteria and skips the Story pass cache and verification records. |
+ | `pdd test <PATH\|STORY> --step STEP_ID [--step STEP_ID...] [--json] [--verbose] [--details] [--max-calls N] [--max-total-calls N] [--timeout MIN] [--batch-timeout MIN] [--maintenance-timeout SEC] [--fail-fast] [--no-restart-replacement] [--no-open]` | Run only the named step_id subset of one scenario on the Prompt Interpreter without editing files on disk. Strictly diagnostic: disables local .pdd/cache/test/ reads and writes, marks results as a diagnostic subset (not a full Story pass), and never writes .pdd/records/ verification evidence. |
+ | `pdd test --target code [PATH\|STORY...] [--affected [--base REF]] [--verbose] [--json]` | Run Story or individual scenario JSON (tests/<file>.json) cases against declared CLI, HTTP, or MCP code targets without AI calls. With --affected [--base REF], prompt-only diffs skip code execution cleanly (exit 0) and code diffs run only scenarios owned by changed code modules (falling back to full on shared config or unowned code). |
+-| `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the Prompt Interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter run reuses unchanged passing Stories like pdd test unless --fresh is passed. |
++| `pdd test --target both [STORY...] [--fresh] [--max-calls N] [--timeout MIN] [--verbose] [--json]` | Run the same Story cases on declared code, then on the Prompt Interpreter (with --no-jit enforced), and report every step and criterion where the two disagree. The interpreter side always asks the service, because a saved pass does not keep what it measured; --fresh also skips the service's own saved answers. |
+ | `pdd test --blind-build [STORY...] [--builds 1\|2] [--agent NAME] [--timeout MIN] [--json]` | Build CLI or HTTP code from the prompts alone with fresh agents that never see the cases or the code, run the Story cases on it, and with 2 builds compare both builds on every case, decision and probe input. |
+ | `pdd test --blind-build --resume ID [--timeout MIN] [--json]` | Continue the unfinished agents of a blind build run from their checkpoints, then check and compare again. |
+ | `pdd test --jit [STORY...] [--offline] [--json]` | Opt-in Client JIT Check through the local Client JIT host: steps with a validated local artifact run on this machine (0 AI calls), other steps run on the Prompt Interpreter with your gh login, and interpreter compile hints build new local artifacts. --offline runs only local artifacts and makes no network call. Needs Node.js >= 22.16.0 (offline Rust commands such as lint, draw, status, and prove run without Node). --no-jit forces the ordinary Prompt Interpreter Check, which is also the default. |
+diff --git a/prompts/cli/runtime-seam.prompt.md b/prompts/cli/runtime-seam.prompt.md
+index 9eb748db9..a76a53af6 100644
+--- a/prompts/cli/runtime-seam.prompt.md
++++ b/prompts/cli/runtime-seam.prompt.md
+@@ -155,7 +155,7 @@ The runtime client's `openUrl` port accepts `{ direct: true }` to open the valid
+ 
+ The hosted request includes the selected scenarios as in-memory `prompt-runtime.program-scenario.v1` documents. The bridge uses the planner’s mapping to report criterion names in terminal and JSON results. It retains incomplete Story results when a file is selected on its own.
+ 
+-For `pdd test --target both`, the bridge asks the runner for measured checks (`report_measured_checks`). The `--json` rows do not carry what each check measured, so the runner writes one internal `stderr` line, `pdd: internal measured checks <JSON>`, with one row per scenario: `test` and `all_checks`. Each check keeps `step_id`, `criterion_id` (mapped to its name), `target`, `path`, `json_path`, `op`, `expected`, `actual` and `passed`, and nothing else. A check the interpreter reported without a measurement has no `actual` key, which is different from `actual: null`. BigInt values are written as exact digits. The bridge takes that line off `stderr` and hands the raw text to the comparator.
++For `pdd test --target both`, the bridge asks the runner for measured checks (`report_measured_checks`). The `--json` rows do not carry what each check measured, so the runner writes one internal `stderr` line, `pdd: internal measured checks <JSON>`, with one row per scenario: `test` and `all_checks`. Each check keeps `step_id`, `criterion_id` (mapped back to its name, or to the authored ID such as `AC1`), `target`, `path`, `json_path`, `op`, `expected`, `actual` and `passed`, and nothing else. A check the interpreter reported without a measurement has no `actual` key, which is different from `actual: null`. BigInt values are written as exact digits. The bridge takes that line off `stderr` and hands the raw text to the comparator.
+ 
+ When `try_save_case` saves a check for an established Story, it writes grouped Short JSON using the criterion name the author selected. Read the current Story for each save, including promises with no check yet and edits made since MCP started. Ask for a name when it is missing or ambiguous. A draft can propose a new Story criterion with its checks for review. Saving a test does not silently choose a criterion, introduce copied criteria or hashes, or change an approved Story.
+ 
+diff --git a/prompts/cli/target-both.prompt.md b/prompts/cli/target-both.prompt.md
+index 13b29043a..f41a390e4 100644
+--- a/prompts/cli/target-both.prompt.md
++++ b/prompts/cli/target-both.prompt.md
+@@ -48,6 +48,8 @@ Pairs checks from `code_report` and `interpreter_report` and returns `{ stories,
+ 
+ All integer values from serialized interpreter JSON stay exact arbitrary-precision integers without floating-point rounding. Checks pair by `(scenario, step_id, criterion_id, target, path, json_path?)` across all targets (`result`, `world`, `calls`, `error`, and `input`). **Each code check is matched to at most one interpreter result, and each result to at most one check.** On a shared path the result must also have the same `op` (default `equals`) and `expected` when it reports them, so a second `contains` result can never stand in for a missing `equals` check on the same path. A code check left without its own result is `not compared`, and the unused result is an extra. A code-side `not run` check maps to `not compared`. **A side's `actual` is only what that side measured.** The comparator never copies `expected` into a missing `actual`, and two passing checks are not equal unless their measured values are.
+ 
++The service shortens and hides parts of what it reports: strings over 256 characters end in `…`, lists and objects stop at 32 entries with a `[TRUNCATED]` count, values over 8 levels deep become `[DEPTH LIMIT]`, private-looking fields become `[REDACTED]`, server paths become `[server-path]`, and control characters are dropped. The code's value matches when everything the service did show is the same, including the count of what it left out. A `length` check compares lengths, not the values themselves.
++
+ Read these five rules from top to bottom for every check; the first true row decides its group:
+ 
+ | # | Case | Group |
+@@ -55,12 +57,12 @@ Read these five rules from top to bottom for every check; the first true row dec
+ | 1 | Either side did not run the check, or the interpreter row state is neither `passed` nor `failed` | `not compared` |
+ | 2 | One side passed and the other failed | `disagree` |
+ | 3 | Either side has no measured `actual` (a pass that did not report it, or a run or harness failure) | `not compared`, naming that side |
+-| 4 | Both actuals are present and differ exactly | `disagree` |
+-| 5 | Same status and identical exact `actual` values | `agree` |
++| 4 | Both actuals are present and differ in a part the service reported | `disagree` |
++| 5 | Same status, and the `actual` values match | `agree` |
+ 
+ For example: code passes `total > 0` with `actual: 14` and the interpreter passes it with `actual: 15`. Rule 4 marks the check `disagree`. Code passes `stdout` with `"ok\n"` and the interpreter with `"ok"`: also `disagree`. An `actual` of `9007199254740993` never equals `9007199254740992`, and `null` never equals a missing `actual`.
+ 
+-The interpreter's measured values come from the runner's measured checks line (see [Runtime seam](runtime-seam.prompt.md)), parsed with exact integers and placed on each row as `all_checks`. The interpreter reports each check once. Its passed checks are read from the first list present: `passed_checks`, then `all_checks` (or `checks`), then `steps[].checks`, so one check is never counted twice. **Any result the interpreter reports beyond what the code's checks used is `not compared` (`side: "interpreter"`)**: a duplicated check, an extra assertion or an extra step.
++The interpreter's measured values come from the runner's measured checks line (see [Runtime seam](runtime-seam.prompt.md)), parsed with exact integers and placed on each row as `all_checks`. The interpreter reports each check once. Its passed checks are read from the first list present: `passed_checks`, then `all_checks` (or `checks`), then `steps[].checks`, so one check is never counted twice. **Any result the interpreter reports beyond what the code's checks used is `not compared` (`side: "interpreter"`)**: a duplicated check, an extra assertion or an extra step. A prompt-only step (`"target": "prompt"`) has no code side, so its results are left out. A saved pass has no measured values, so the interpreter side never reuses one.
+ 
+ ## Coordinating the two-target run
+ 
+diff --git a/runtime-jit/runtime-runner.mjs b/runtime-jit/runtime-runner.mjs
+index 0c55510c6..29c7bb211 100644
+--- a/runtime-jit/runtime-runner.mjs
++++ b/runtime-jit/runtime-runner.mjs
+@@ -51,14 +51,15 @@ const LOCK_STALE_MS = 10 * 60 * 1000;
+  * The interpreter checks `pdd test --target both` compares, one row per scenario.
+  * Each check keeps only what the interpreter reported: `actual` is left out when the
+  * check carried none, so a missing measurement is never mistaken for `null`.
++ * `authoredIds` holds, per test file, the authored criterion ID for each uploaded one.
+  */
+-export function measuredChecks(rows, criterionNames = {}) {
++export function measuredChecks(rows, criterionNames = {}, authoredIds = {}) {
+   const own = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined;
+   return (Array.isArray(rows) ? rows : []).filter(row => typeof row?.test === 'string').map(row => ({
+     test: row.test,
+     all_checks: (Array.isArray(row.all_checks) ? row.all_checks : []).map(check => ({
+       step_id: check?.step_id ?? null,
+-      criterion_id: criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
++      criterion_id: authoredIds?.[row.test]?.[check?.criterion_id] ?? criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
+       target: check?.target ?? null,
+       path: check?.path ?? null,
+       ...(typeof check?.json_path === 'string' ? { json_path: check.json_path } : {}),
+@@ -2290,7 +2291,7 @@ async function main() {
+     if (payload.report_story_results || payload.report_measured_checks) {
+       const exitFor = ports.exitCodeFor;
+       ports.exitCodeFor = (rows, ...args) => {
+-        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names);
++        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names, payload.authored_ids);
+         if (payload.report_story_results) storyRows = rows.map(row => ({
+           test: row.test,
+           state: row.state,

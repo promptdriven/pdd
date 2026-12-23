@@ -2,6 +2,8 @@
 
 ## `4256-typescript.patch`
 
+> **This patch has a bug.** It passes a left-out argument as `null`, so a default such as `qty = 1` does not apply. Use [`4256-fix.patch`](../2026-12-23-local-code-fixes/README.md) on top of it. #4256 already includes this patch.
+
 For [#4256](https://github.com/promptdriven/pdd/pull/4256), made against `8a49800f8`. Run this from that branch:
 
 ```sh
