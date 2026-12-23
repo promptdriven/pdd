@@ -592,6 +592,9 @@ fn refresh_spec_pins_semver_ceiling_and_validates_hint() {
         "3.2.0-rc.1",
         "2.1.9",
         "1.0.0",
+        "2.06.0",
+        "2.6.0-01",
+        "2.6.0+",
         "latest",
         "2.5.0; rm -rf /",
     ] {

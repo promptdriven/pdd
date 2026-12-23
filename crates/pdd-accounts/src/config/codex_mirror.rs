@@ -4,6 +4,7 @@
 //! matching `src/accounts/codex-mirror.mjs`.
 
 use crate::cloud::state::resolve_home_dir;
+use crate::config::codex_rollout_repair::{is_managed_pane_hook, managed_pane_hook_keys};
 use crate::core::toml_codec::{
     format_toml_key, format_toml_value, parse_codex_toml_quiet, serialize_toml_config,
 };
@@ -605,6 +606,40 @@ fn collect_runtime_writeback_prefixes(
     (resolved_rt, real_rt, prefixes)
 }
 
+fn edit_pane_approvals(
+    content: &str,
+    managed_keys: &[String; 2],
+    durable_key: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut doc = content.parse::<toml_edit::DocumentMut>().ok()?;
+    let state = doc
+        .get_mut("hooks")?
+        .as_table_like_mut()?
+        .get_mut("state")?
+        .as_table_like_mut()?;
+    let keys: Vec<_> = state
+        .iter()
+        .filter(|(key, _)| is_managed_pane_hook(key, managed_keys))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    let personal: Vec<_> = state
+        .iter()
+        .filter(|(key, entry)| entry.is_table_like() && !is_managed_pane_hook(key, managed_keys))
+        .filter_map(|(key, entry)| durable_key(key).map(|key| (key, entry.clone())))
+        .collect();
+    let mut changed = !keys.is_empty();
+    for key in keys {
+        state.remove(&key);
+    }
+    for (key, entry) in personal {
+        if !state.contains_key(&key) {
+            state.insert(&key, entry);
+            changed = true;
+        }
+    }
+    changed.then(|| doc.to_string())
+}
+
 pub fn needs_codex_config_writeback_normalization(
     runtime_codex_home: &Path,
     user_config_path: &Path,
@@ -622,6 +657,11 @@ pub fn needs_codex_config_writeback_normalization(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
+    if managed_pane_hook_keys(runtime_codex_home)
+        .is_some_and(|keys| edit_pane_approvals(&after_content, &keys, |_| None).is_some())
+    {
+        return true;
+    }
     if before_content.is_some_and(|b| b == after_content) {
         return false;
     }
@@ -650,17 +690,41 @@ pub fn normalize_codex_config_writeback(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
-    if before_content.is_some_and(|b| b == after_content) {
-        return false;
-    }
-    if !prefixes
-        .iter()
-        .any(|p| !p.is_empty() && after_content.contains(p.as_str()))
+    let managed_keys = managed_pane_hook_keys(runtime_codex_home);
+    let changed_during_run = !before_content.is_some_and(|before| before == after_content);
+    let before = parse_codex_toml_quiet(before_content);
+    let existing_approvals = before
+        .as_ref()
+        .and_then(|doc| doc.get("hooks"))
+        .and_then(|hooks| hooks.get("state"));
+    let stripped = managed_keys.as_ref().and_then(|keys| {
+        edit_pane_approvals(&after_content, keys, |key| {
+            if !changed_during_run
+                || existing_approvals.is_some_and(|state| state.get(key).is_some())
+            {
+                return None;
+            }
+            let relative = strip_codex_home_prefix(key, &prefixes, env)?;
+            relative.strip_prefix("hooks.json:")?;
+            Some(format!("{}/{relative}", resolved_user.display()))
+        })
+    });
+    let write_path = target.write_path();
+    let write_stripped = || {
+        stripped.as_ref().is_some_and(|content| {
+            write_atomic_private(write_path, content.as_bytes(), 0o700, 0o600).is_ok()
+        })
+    };
+    let after_content = stripped.as_deref().unwrap_or(&after_content);
+    if !changed_during_run
+        || !prefixes
+            .iter()
+            .any(|p| !p.is_empty() && after_content.contains(p.as_str()))
     {
-        return false;
+        return write_stripped();
     }
-    let Some(parsed) = parse_codex_toml_quiet(Some(&after_content)) else {
-        return false;
+    let Some(parsed) = parse_codex_toml_quiet(Some(after_content)) else {
+        return write_stripped();
     };
 
     let mut changed = false;
@@ -699,40 +763,41 @@ pub fn normalize_codex_config_writeback(
         }
     }
 
-    if let Some(hooks) = parsed.get("hooks").and_then(Value::as_object) {
-        if let Some(state_tbl) = hooks.get("state").and_then(Value::as_object) {
-            let mut next_state = Map::new();
-            let mut hooks_changed = false;
-            let user_str = resolved_user.to_string_lossy();
-            for (key, entry) in state_tbl {
-                if let Some(rest) = strip_codex_home_prefix(key, &prefixes, env) {
-                    if entry.is_object()
-                        && is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or(""))
-                    {
-                        next_state.insert(format!("{user_str}/{rest}"), entry.clone());
-                        hooks_changed = true;
-                        continue;
+    if managed_keys.is_none() {
+        if let Some(hooks) = parsed.get("hooks").and_then(Value::as_object) {
+            if let Some(state_tbl) = hooks.get("state").and_then(Value::as_object) {
+                let mut next_state = Map::new();
+                let mut hooks_changed = false;
+                let user_str = resolved_user.to_string_lossy();
+                for (key, entry) in state_tbl {
+                    if let Some(rest) = strip_codex_home_prefix(key, &prefixes, env) {
+                        if entry.is_object()
+                            && is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or(""))
+                        {
+                            next_state.insert(format!("{user_str}/{rest}"), entry.clone());
+                            hooks_changed = true;
+                            continue;
+                        }
+                    }
+                    if !next_state.contains_key(key) {
+                        next_state.insert(key.clone(), entry.clone());
                     }
                 }
-                if !next_state.contains_key(key) {
-                    next_state.insert(key.clone(), entry.clone());
+                if hooks_changed {
+                    let mut next_hooks = hooks.clone();
+                    next_hooks.insert("state".to_string(), Value::Object(next_state));
+                    next.insert("hooks".to_string(), Value::Object(next_hooks));
+                    changed = true;
                 }
-            }
-            if hooks_changed {
-                let mut next_hooks = hooks.clone();
-                next_hooks.insert("state".to_string(), Value::Object(next_state));
-                next.insert("hooks".to_string(), Value::Object(next_hooks));
-                changed = true;
             }
         }
     }
 
     if !changed {
-        return false;
+        return write_stripped();
     }
-    let write_path = target.write_path();
     if let Some(surgical) = surgically_normalize_codex_toml(
-        &after_content,
+        after_content,
         &parsed,
         &next,
         &resolved_user,
@@ -740,6 +805,9 @@ pub fn normalize_codex_config_writeback(
         env,
     ) {
         return write_atomic_private(write_path, surgical.as_bytes(), 0o700, 0o600).is_ok();
+    }
+    if managed_keys.is_some() {
+        return write_stripped();
     }
     let Ok(serialized) = serialize_toml_config(&next, &write_path.to_string_lossy()) else {
         return false;
@@ -957,23 +1025,25 @@ fn surgically_normalize_codex_toml(
         }
     }
 
-    if let Some(state_tbl) = parsed
-        .get("hooks")
-        .and_then(Value::as_object)
-        .and_then(|h| h.get("state"))
-        .and_then(Value::as_object)
-    {
-        for (key, entry) in state_tbl {
-            if !entry.is_object() {
-                continue;
+    if parsed.get("hooks") != expected_next.get("hooks") {
+        if let Some(state_tbl) = parsed
+            .get("hooks")
+            .and_then(Value::as_object)
+            .and_then(|h| h.get("state"))
+            .and_then(Value::as_object)
+        {
+            for (key, entry) in state_tbl {
+                if !entry.is_object() {
+                    continue;
+                }
+                let Some(rest) = strip_codex_home_prefix(key, prefixes, env) else {
+                    continue;
+                };
+                if !is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
+                    continue;
+                }
+                replacements.push((key.clone(), format!("{user_str}/{rest}")));
             }
-            let Some(rest) = strip_codex_home_prefix(key, prefixes, env) else {
-                continue;
-            };
-            if !is_mirrored_codex_relative_path(rest.split(':').next().unwrap_or("")) {
-                continue;
-            }
-            replacements.push((key.clone(), format!("{user_str}/{rest}")));
         }
     }
 

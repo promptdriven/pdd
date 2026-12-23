@@ -11,13 +11,16 @@ const read = rel => readFileSync(join(skills, rel), 'utf8');
 
 const RETIRED_SKILLS = ['pdd-autopilot', 'pdd-setup', 'pdd-bug', 'pdd-feature', 'pdd-graph', 'pdd-product', 'pdd-prompting', 'pdd-small-change'];
 const EXPECTED_PDD_REFERENCES = [
+  'ports-and-native.md',
   'product.md',
   'prompting.md',
   'review.md',
   'stories.md',
+  'story-harnesses.md',
   'ui-and-screens.md',
   'verification.md',
 ];
+const PDD_CORE_REFERENCES = new Set(['prompting.md', 'stories.md']);
 const EXPECTED_AUTOPILOT_FILES = [
   'SKILL.md',
   'playbooks/build-and-ship.md',
@@ -60,20 +63,21 @@ test('SKILLS1: bundled skills are /pdd and /autopilot under line and byte caps, 
   assert.ok(autoBytes <= 6144, `skills/autopilot/SKILL.md should stay <= 6 KB (${autoBytes} bytes <= 6144)`);
 });
 
-test('SKILLS2: skills/pdd (7 files) and skills/autopilot (6 files) stay bounded with zero dead commands or legacy terms', () => {
+test('SKILLS2: skill files stay bounded with zero dead commands or legacy terms', () => {
   assert.deepEqual(readdirSync(join(skills, 'pdd/references')).sort(), EXPECTED_PDD_REFERENCES);
   const pddSkill = read('pdd/SKILL.md');
   for (const ref of EXPECTED_PDD_REFERENCES) {
     assert.ok(pddSkill.includes(`references/${ref}`), `skills/pdd/SKILL.md links references/${ref}`);
     const full = join(skills, 'pdd/references', ref);
     const bytes = statSync(full).size;
+    const maxBytes = PDD_CORE_REFERENCES.has(ref) ? 8192 : 15360;
     const lines = readFileSync(full, 'utf8').trimEnd().split('\n').length;
-    assert.ok(bytes > 200 && bytes <= 16384, `references/${ref} size (${bytes} bytes) within bounds (<= 16 KB)`);
+    assert.ok(bytes > 200 && bytes <= maxBytes, `references/${ref} has ${bytes} bytes, expected 201–${maxBytes}`);
     assert.ok(lines <= 200, `references/${ref} line count (${lines}) must be <= 200`);
   }
 
   const allPddFiles = filesUnder(join(skills, 'pdd'));
-  assert.equal(allPddFiles.length, 7, `skills/pdd must contain exactly 7 files (got ${allPddFiles.length})`);
+  assert.equal(allPddFiles.length, 1 + EXPECTED_PDD_REFERENCES.length, 'skills/pdd contains only SKILL.md and references');
   for (const file of allPddFiles) {
     const text = readFileSync(file, 'utf8');
     assert.doesNotMatch(text, /\bpdd (?:check|try|session|product|workflow)\b/i, `dead/retired command in ${file}`);

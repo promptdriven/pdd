@@ -20,12 +20,12 @@ Reviewers grasp module boundaries much faster from a diagram than from raw Markd
 |---|---|---|---|---|
 | `load_prompt` | `{ path: text }` | `{ outcome: "loaded" \| "skip", model?, reason? }` | `not_prompt_file`, `unclosed_details`, `duplicate_details`, `io_error` | `fs.read` |
 | `render_model` | `{ model, theme: "auto" \| "light" \| "dark" }` | [PromptCardSvg](../../contracts/lint-and-prove.md#promptcardsvg) | `layout_problem` | — |
-| `draw_paths_in` | `{ cwd, paths: text[], check: bool, theme, out_dir? }` | `{ ok, cards, skipped, written, unchanged, fresh, stale, missing, orphan, failed, warnings }` | `path_not_found`, `output_collision`, `io_error` | `directories.walk`, `fs.read`, `fs.write`, `local_files.move`, `git.move`, `git_index.tracked`, `git_ignore.check` |
+| `draw_paths_in` | `{ cwd, paths: text[], check: bool, theme, out_dir? }` | `{ ok, cards, skipped, written, unchanged, fresh, stale, missing, orphan, failed, warnings, sparse_excluded_paths? }` | `path_not_found`, `output_collision`, `io_error` | `directories.walk`, `fs.read`, `fs.write`, `local_files.move`, `git.move`, `git_index.tracked`, `git_ignore.check` |
 | `collect_prompts_in` | `{ cwd, paths: text[] }` | `{ prompts: text[], skipped }` | `path_not_found` | `directories.walk` |
 
 ## External ports
 
-- `directories.walk({ path })` returns `{ paths }` of absolute files under the absolute input path. A file argument returns itself when it exists.
+- `directories.walk({ path })` returns `{ paths, sparse_exclusions? }` of absolute paths under the absolute input path. A file argument returns itself when it exists. In a Git worktree the listing follows the worktree's index and supplies absent skip-worktree paths as sparse exclusions.
 - `fs.read({ path })` returns `{ value }`. A regular file has `value: { kind: "file", content: text }`. An absent path has a null value or `{ kind: "missing" }`.
 - `fs.write({ path, file })` saves `file: { kind: "file", content: text }`.
 - `local_files.move({ from, to, file })` moves an untracked or non-Git sibling card and leaves `file: { kind: "missing" }` at its original path in a simulated file inventory. It moves only the original card; the normal card write supplies the final rendered bytes at `to`.
@@ -76,6 +76,8 @@ Completeness validation checks every structured cell by its parsed parts rather 
 Finds every `.prompt.md` file across explicit paths and walked folders while skipping hidden, fixture, and build trees.
 
 Folder walks honor `.gitignore` and skip symlinks, dot-prefixed folders (such as `.git` and `.pdd`), `fixtures`, `build`, `dist`, `node_modules`, `target`, and `vendor`. Bare `pdd draw` and `pdd draw --check` also skip `examples/`. Name an example prompt or folder explicitly to draw or check it. Explicit files that do not end in `.prompt.md` or live inside hidden, fixture, or build folders go into `skipped`. **An explicit path that does not exist stops the run right away.**
+
+In a Git sparse checkout, omit prompts Git marks `skip-worktree` when their files are absent. Keep selected tracked source deletions as failures under the existing rules. A present card whose prompt is absent because of sparse checkout does not count as an orphan. A selected prompt still needs its card, so `--check` identifies an excluded required card and suggests including it in the checkout. Draw and check report the sparse scope when Git excludes paths and include the count in `sparse_excluded_paths` in JSON. An explicit target excluded by sparse checkout gives guidance to include the path or rerun in a full checkout.
 
 For example: passing `prompts/` skips `prompts/fixtures/demo.prompt.md`, while passing `prompts/missing.prompt.md` says no with `path_not_found`.
 

@@ -3,7 +3,10 @@
 use crate::paths::{join_normalized, normalize_lexical};
 use crate::project_cards::ProjectCards;
 use crate::{check_relative_segments, DrawError, SkippedPath};
-use pdd_infra::git::{git_files, walk_workspace_files_filtered};
+use pdd_infra::git::{
+    git_workspace_files, walk_workspace_files_filtered, GitWorkspaceFiles, SPARSE_PATH_GUIDANCE,
+};
+use pdd_infra::path::rel_posix;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,7 +45,22 @@ pub(crate) struct ProjectScope {
     pub project: ProjectCards,
     pub walked_dirs: Vec<PathBuf>,
     pub legacy_cards: BTreeSet<PathBuf>,
-    files: Option<Vec<String>>,
+    listing: Option<GitWorkspaceFiles>,
+}
+
+impl ProjectScope {
+    pub fn sparse_excluded_count(&self) -> usize {
+        self.listing
+            .as_ref()
+            .map_or(0, |listing| listing.sparse_exclusions.len())
+    }
+
+    pub fn excludes(&self, path: &Path) -> bool {
+        self.listing.as_ref().is_some_and(|listing| {
+            rel_posix(&self.project.root, path)
+                .is_some_and(|rel| listing.sparse_exclusions.contains(&rel))
+        })
+    }
 }
 
 pub(crate) struct DetailedCollect {
@@ -95,11 +113,6 @@ pub(crate) fn collect_detailed(
 
     for raw in targets {
         let abs = join_normalized(cwd, raw);
-        if !abs.exists() {
-            return Err(DrawError {
-                message: format!("path not found: {}", raw.display()),
-            });
-        }
         let project = ProjectCards::for_target(cwd, &abs);
         let root = project.root.clone();
         let abs = if project_mode {
@@ -107,14 +120,44 @@ pub(crate) fn collect_detailed(
         } else {
             abs
         };
-        let scope = projects
-            .entry(root.clone())
-            .or_insert_with(|| ProjectScope {
-                project,
-                walked_dirs: Vec::new(),
-                legacy_cards: BTreeSet::new(),
-                files: None,
+        let scope = match projects.entry(root.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let listing = project
+                    .in_git()
+                    .then(|| git_workspace_files(&root))
+                    .transpose()
+                    .map_err(|message| DrawError { message })?;
+                entry.insert(ProjectScope {
+                    project,
+                    walked_dirs: Vec::new(),
+                    legacy_cards: BTreeSet::new(),
+                    listing,
+                })
+            }
+        };
+        if !abs.exists() {
+            let excluded = scope.listing.as_ref().is_some_and(|listing| {
+                rel_posix(&root, &abs).is_some_and(|rel| {
+                    let prefix = format!("{rel}/");
+                    listing.sparse_exclusions.contains(&rel)
+                        || listing
+                            .sparse_exclusions
+                            .range(prefix.clone()..)
+                            .next()
+                            .is_some_and(|path| path.starts_with(&prefix))
+                })
             });
+            let message = if excluded {
+                format!(
+                    "{} is absent from the sparse checkout. {SPARSE_PATH_GUIDANCE}",
+                    raw.display()
+                )
+            } else {
+                format!("path not found: {}", raw.display())
+            };
+            return Err(DrawError { message });
+        }
 
         if abs.is_dir() {
             let real_dir = if project_mode {
@@ -135,11 +178,8 @@ pub(crate) fn collect_detailed(
             }
             scope.walked_dirs.push(real_dir.clone());
             let local_files;
-            let files = if scope.project.in_git() {
-                if scope.files.is_none() {
-                    scope.files = Some(git_files(&root).map_err(|message| DrawError { message })?);
-                }
-                scope.files.as_deref().unwrap_or_default()
+            let files = if let Some(listing) = &scope.listing {
+                &listing.files
             } else {
                 local_files = walk_workspace_files_filtered(&root, |relative| {
                     let path = root.join(relative);
@@ -166,12 +206,17 @@ pub(crate) fn collect_detailed(
                             .next()
                             .is_some_and(|name| name.eq_ignore_ascii_case("examples")))
                     || check_relative_segments(&root, Path::new(relative), false).is_err()
-                    || !path.is_file()
                 {
                     continue;
                 }
                 let original = abs.join(within_scope);
-                if relative.ends_with(".prompt.md") {
+                if relative.ends_with(".prompt.md")
+                    && (path.is_file()
+                        || (project_mode
+                            && scope.listing.is_some()
+                            && fs::symlink_metadata(&path)
+                                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)))
+                {
                     prompts
                         .entry(original.clone())
                         .or_insert_with(|| CollectedPrompt {
@@ -179,7 +224,7 @@ pub(crate) fn collect_detailed(
                             rel_base: Some(abs.clone()),
                             project_root: root.clone(),
                         });
-                } else {
+                } else if relative.ends_with(".prompt.svg") && path.is_file() {
                     scope.legacy_cards.insert(path);
                 }
             }

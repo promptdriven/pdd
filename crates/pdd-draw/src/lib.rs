@@ -24,6 +24,7 @@ pub use model::{
 use discovery::{collect_detailed, walk_with_suffix};
 pub use discovery::{is_hidden_or_skipped_dir, SKIP_DIRS};
 use paths::{canonicalize, join_normalized, normalize_lexical};
+use pdd_infra::git::SPARSE_PATH_GUIDANCE;
 use pdd_infra::project_ignore::{
     upgrade_project_ignore, IgnoreUpgrade, CUSTOM_PROJECT_IGNORE_WARNING,
 };
@@ -179,6 +180,7 @@ pub struct DrawReport {
     pub missing: usize,
     pub orphan: usize,
     pub failed: usize,
+    pub sparse_excluded_paths: usize,
     pub warnings: Vec<String>,
 }
 
@@ -442,7 +444,8 @@ pub fn draw_paths_in(
     let mut planned = Vec::with_capacity(collected.prompts.len());
     let mut out_owners = HashMap::new();
     for item in collected.prompts {
-        let project = &collected.projects[&item.project_root].project;
+        let scope = &collected.projects[&item.project_root];
+        let project = &scope.project;
         let mapped_project = project_mode.then_some(project);
         let out_svg = if let Some(project) = mapped_project {
             project.path_for(&item.path).ok_or_else(|| DrawError {
@@ -459,6 +462,20 @@ pub fn draw_paths_in(
                 norm_out_dir.as_deref(),
             )
         };
+        if item.rel_base.as_ref().is_some_and(|base| base.is_dir())
+            && fs::symlink_metadata(&item.path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            && ((validate_svg_output_path(&out_svg, None, None, &project.root).is_ok()
+                && out_svg.is_file())
+                || (opts.check && item.path.starts_with(project.prompts_dir()) && {
+                    let legacy = project.legacy_path(&item.path);
+                    validate_svg_output_path(&legacy, None, None, &project.root).is_ok()
+                        && legacy.is_file()
+                }))
+        {
+            // The existing card will report the deletion as an orphan below.
+            continue;
+        }
         let outcome = load_prompt(&item.path);
         if matches!(outcome, Ok(LoadOutcome::Loaded(_))) {
             if let Some(previous) =
@@ -481,7 +498,15 @@ pub fn draw_paths_in(
                 }
             }
         }
-        planned.push((item.path, out_svg, item.rel_base, mapped_project, outcome));
+        let card_excluded = scope.excludes(&out_svg);
+        planned.push((
+            item.path,
+            out_svg,
+            item.rel_base,
+            mapped_project,
+            outcome,
+            card_excluded,
+        ));
     }
 
     let mut warnings = Vec::new();
@@ -500,7 +525,7 @@ pub fn draw_paths_in(
 
     let mut drawable_prompts = HashSet::new();
     let mut existing_svgs = BTreeSet::new();
-    for (prompt_path, out_svg, rel_base, mapped_project, outcome) in planned {
+    for (prompt_path, out_svg, rel_base, mapped_project, outcome, card_excluded) in planned {
         match outcome {
             Ok(LoadOutcome::Skip(reason)) => {
                 if opts.check {
@@ -607,6 +632,9 @@ pub fn draw_paths_in(
                         },
                     ) {
                         Ok(status) => {
+                            if status == CardStatus::Missing && card_excluded {
+                                problems.push(format!("Required card {} is absent from the sparse checkout. {SPARSE_PATH_GUIDANCE}", out_svg.display()));
+                            }
                             if matches!(status, CardStatus::Stale | CardStatus::Missing)
                                 && mapped_project.is_some_and(|project| {
                                     project.legacy_path(&prompt_path).is_file()
@@ -686,6 +714,8 @@ pub fn draw_paths_in(
                     }) && !candidates
                         .iter()
                         .any(|prompt| prompt.is_file() && !selected.contains(prompt))
+                        && (candidates.iter().any(|prompt| selected.contains(prompt))
+                            || !candidates.iter().any(|prompt| scope.excludes(prompt)))
                 }));
             }
             if opts.check {
@@ -695,8 +725,10 @@ pub fn draw_paths_in(
                         .legacy_cards
                         .iter()
                         .filter(|card| {
+                            let prompt = card.with_extension("md");
                             card.starts_with(&prompts)
-                                && !drawable_prompts.contains(&card.with_extension("md"))
+                                && !drawable_prompts.contains(&prompt)
+                                && !scope.excludes(&prompt)
                         })
                         .cloned(),
                 );
@@ -753,6 +785,11 @@ pub fn draw_paths_in(
         missing,
         orphan,
         failed,
+        sparse_excluded_paths: collected
+            .projects
+            .values()
+            .map(|scope| scope.sparse_excluded_count())
+            .sum(),
         warnings,
     })
 }
