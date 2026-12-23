@@ -515,14 +515,15 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     let aff_json: Value = serde_json::from_slice(&aff.stdout).unwrap();
     assert!(aff_json.get("files").is_some());
 
-    // 4. `--live-local` CLI guardrails match 0.1.54 exit code 2
+    // 4. `--live-local` CLI guardrails: manifest without --live-local exits 2;
+    //    bare --live-local with no declared live clauses or manifest reports Not proved (exit 3).
     assert_eq!(
         run_pdd(&["test", "--command-manifest", "m.json"])
             .status
             .code(),
         Some(2)
     );
-    assert_eq!(run_pdd(&["test", "--live-local"]).status.code(), Some(2));
+    assert_eq!(run_pdd(&["test", "--live-local"]).status.code(), Some(3));
     assert_eq!(
         run_pdd(&[
             "prompts/calc.prompt.md",

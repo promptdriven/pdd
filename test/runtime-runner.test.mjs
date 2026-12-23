@@ -1456,6 +1456,127 @@ test('Save as Test reloads names on each save, even when MCP started empty', asy
   assert.deepEqual(text.trim().split('\n').map(line => JSON.parse(line).params.arguments.criterion_id), ['blue-1','blue-2']);
 });
 
+test('live-local host routes resolveExecutable and execute through SandboxExecBridge UDS with token auth', async t => {
+  const { createServer } = await import('node:net');
+  const tmp = makeTmp(t);
+  const sockPath = join(tmp, 'exec.sock');
+  const token = 'a'.repeat(64);
+  const seen = [];
+  const server = createServer(conn => {
+    let buf = '';
+    conn.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      if (!buf.includes('\n')) return;
+      const req = JSON.parse(buf.split('\n', 1)[0]);
+      seen.push(req);
+      if (req.token !== token) {
+        conn.end(JSON.stringify({ ok: false, error: 'unauthorized' }) + '\n');
+        return;
+      }
+      if (req.action === 'resolve') {
+        conn.end(JSON.stringify({ ok: true, path: '/pdd-tools/' + req.executable }) + '\n');
+      } else if (req.action === 'execute') {
+        conn.end(JSON.stringify({
+          ok: true,
+          stdout: 'sandbox-main\n',
+          stderr: '',
+          exit_code: 0,
+          timed_out: false,
+          stdout_truncated: false,
+          stderr_truncated: false,
+        }) + '\n');
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(sockPath, resolve));
+  t.after(() => server.close());
+
+  const { liveLocal } = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: {
+      PATH: '/usr/bin:/bin',
+      PDD_LIVE_LOCAL_SANDBOX_SOCK: sockPath,
+      PDD_LIVE_LOCAL_SANDBOX_TOKEN: token,
+      SAFE_FLAG: 'hello',
+    },
+  });
+
+  const resolved = await liveLocal.resolveExecutable({ executable: 'git' });
+  assert.equal(resolved, '/pdd-tools/git');
+
+  const envMap = liveLocal.environment({ names: ['SAFE_FLAG', 'GH_TOKEN', 'PDD_LIVE_LOCAL_SANDBOX_TOKEN'] });
+  assert.deepEqual({ ...envMap }, {});
+
+  const redacted = liveLocal.redact({ text: 'ok output' });
+  assert.deepEqual(redacted, { text: 'ok output' });
+
+  const outcome = await liveLocal.execute({
+    request: {
+      resource: 'git',
+      operation: 'branch',
+      argv: ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+      cwd: '.',
+      stdin: '',
+      timeout_ms: 5000,
+      stdout_limit_bytes: 1024,
+      stderr_limit_bytes: 1024,
+    },
+    resolvedExecutable: resolved,
+    environment: envMap,
+    root: tmp,
+  });
+  assert.deepEqual(outcome, {
+    stdout: 'sandbox-main\n',
+    stderr: '',
+    exit_code: 0,
+    timed_out: false,
+    stdout_truncated: false,
+    stderr_truncated: false,
+  });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].action, 'resolve');
+  assert.equal(seen[1].action, 'execute');
+  assert.equal(seen[1].resource, 'git');
+  assert.equal(seen[1].operation, 'branch');
+
+  // Missing PDD_LIVE_LOCAL_SANDBOX_SOCK must fail closed (never execute on host).
+  const unbridged = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: { PATH: '/usr/bin:/bin' },
+  }).liveLocal;
+  await assert.rejects(
+    () => unbridged.execute({ request: { argv: ['git', '--version'] } }),
+    /sandbox bridge is required/i,
+  );
+
+  // Sleep must abort promptly on AbortSignal.
+  const ac = new AbortController();
+  const sleepPromise = liveLocal.sleep(60_000, ac.signal);
+  ac.abort();
+  await assert.rejects(sleepPromise, { name: 'AbortError' });
+
+  // Bridge socket without valid token fails closed (never falls back to host execution).
+  const badHost = buildHostPorts({
+    liveLocal: true,
+    terminalOutput: false,
+    env: {
+      PDD_LIVE_LOCAL_SANDBOX_SOCK: sockPath,
+      PDD_LIVE_LOCAL_SANDBOX_TOKEN: 'wrong-token',
+    },
+  }).liveLocal;
+  assert.equal(await badHost.resolveExecutable({ executable: 'git' }), null);
+  await assert.rejects(
+    badHost.execute({
+      request: { argv: ['git', 'status'], cwd: '.', stdin: '', timeout_ms: 1000, stdout_limit_bytes: 1024, stderr_limit_bytes: 1024 },
+      resolvedExecutable: '/pdd-tools/git',
+      environment: {},
+      root: tmp,
+    }),
+  );
+});
+
 test('live-local declines a write without an interactive terminal', async () => {
   const { liveLocal } = buildHostPorts({liveLocal:true, terminalOutput:false});
   assert.equal(liveLocal.terminal, false);

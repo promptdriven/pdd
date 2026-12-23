@@ -18,6 +18,11 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--live-local",
     "--command-manifest",
     "--allow-live-writes",
+    "--unsafe-no-sandbox",
+    "--dangerously-skip-permissions",
+    "--real",
+    "--sandbox",
+    "--agent-sandbox",
     "--page",
     "--cli",
     "--shell",
@@ -1079,8 +1084,89 @@ fn parse_route(
 ) -> Result<ParsedPlan, CommandInputError> {
     static ISSUE_RE: OnceLock<Regex> = OnceLock::new();
     if route.passthrough {
-        let forwarded = if route.local != "tool" && words.first().map(String::as_str) == Some("--")
-        {
+        if route.local == "tool" {
+            // Scan leading PDD wrapper flags in ANY order; commit them into `options`
+            // ONLY when `--agent-sandbox` appears among the leading tokens (otherwise
+            // forward every original token verbatim so stock `codex --sandbox ...` stays intact!).
+            let mut saw_agent_sandbox = false;
+            let mut tentative_options = BTreeMap::new();
+            let mut tentative_missing_sandbox_val = false;
+            let mut idx = 0usize;
+            while idx < words.len() {
+                match words[idx].as_str() {
+                    "--agent-sandbox" => {
+                        saw_agent_sandbox = true;
+                        tentative_options.insert("--agent-sandbox".to_string(), OptionValue::Flag);
+                        idx += 1;
+                    }
+                    "--unsafe-no-sandbox" => {
+                        tentative_options
+                            .insert("--unsafe-no-sandbox".to_string(), OptionValue::Flag);
+                        idx += 1;
+                    }
+                    "--sandbox" => {
+                        if let Some(val) = words.get(idx + 1) {
+                            tentative_options
+                                .insert("--sandbox".to_string(), OptionValue::Text(val.clone()));
+                            idx += 2;
+                        } else {
+                            tentative_missing_sandbox_val = true;
+                            idx += 1;
+                            break;
+                        }
+                    }
+                    w if w.starts_with("--sandbox=") => {
+                        let val = &w["--sandbox=".len()..];
+                        tentative_options
+                            .insert("--sandbox".to_string(), OptionValue::Text(val.to_string()));
+                        idx += 1;
+                    }
+                    "--account" => {
+                        if let Some(val) = words.get(idx + 1) {
+                            tentative_options
+                                .insert("--account".to_string(), OptionValue::Text(val.clone()));
+                            idx += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    w if w.starts_with("--account=") => {
+                        let val = &w["--account=".len()..];
+                        tentative_options
+                            .insert("--account".to_string(), OptionValue::Text(val.to_string()));
+                        idx += 1;
+                    }
+                    "--pdd-help" => {
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if saw_agent_sandbox {
+                if tentative_missing_sandbox_val {
+                    return Err(CommandInputError::new("--sandbox requires os or vm."));
+                }
+                return Ok(ParsedPlan {
+                    command_id: route.id.to_string(),
+                    local: route.local.to_string(),
+                    operands: words[idx..].to_vec(),
+                    options: tentative_options,
+                    help_prefix: Vec::new(),
+                    topic: None,
+                    show_all: false,
+                });
+            }
+            return Ok(ParsedPlan {
+                command_id: route.id.to_string(),
+                local: route.local.to_string(),
+                operands: words.to_vec(),
+                options: BTreeMap::new(),
+                help_prefix: Vec::new(),
+                topic: None,
+                show_all: false,
+            });
+        }
+        let forwarded = if words.first().map(String::as_str) == Some("--") {
             words[1..].to_vec()
         } else {
             words.to_vec()

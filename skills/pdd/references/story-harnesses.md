@@ -106,9 +106,26 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 }
 ```
 
-## Owner-local runs
+## Live-local proof (`pdd.json`)
 
-Run `pdd test <STORY> --live-local --command-manifest <path>` for allow-listed local commands. Keep the manifest outside Git. Add `--allow-live-writes` for confirmed writes. See `pdd test --help --all`.
+**Draft and maintain `pdd.json` automatically from the user's request or PRD—never ask the user to edit `pdd.json` by hand.** Run `pdd doctor` to check readiness and surface any required `You need to do once:` action (repo approval, missing tool install, Linux `bwrap` AppArmor fix, `pdd connect <need>` for human credentials/limits) or manual `--real <need>` step.
+
+```json
+{
+  "runtime_parts": ["app", "worker"],
+  "needs": {
+    "postgres": {"kind": "spawn", "image": "postgres"},
+    "git": {"kind": "tool", "binary": "git"},
+    "api-test": {"kind": "test-api", "hosts": ["api.example.com"], "limits": {"max_calls_per_run": 10, "max_calls_per_24h": 50}, "human": "Create a test-mode API key."},
+    "device": {"kind": "real", "target": "test-device-01", "limits": {"max_calls_per_run": 1, "max_calls_per_24h": 5}}
+  },
+  "proof_clauses": {"sync": {"parts": ["app", "worker"], "level": "Live-local", "needs": ["postgres", "git"]}}
+}
+```
+
+- Built-in catalog `spawn` images: `postgres`, `redis`, `mailpit`, `localstack` (or repo-local `{"kind": "spawn", "program": "scripts/svc.py", "args": [...], "ports": {"http": 18080}}`). Never put secrets, mounts, `privileged`, or `must_match` in `pdd.json`.
+- `pdd test <STORY> --live-local` and `pdd <STORY|.> --live-local` work directly in pure Prompt Space (zero implementation code, zero manual `--command-manifest`): PDD auto-synthesizes local bindings from eligible `needs` and `.prompt.md` `## External ports`, running every call inside its throwaway sandbox with spawned services and the outside-sandbox `test-api` proxy.
+- `--command-manifest <path>` (outside Git) stays optional as a strict narrowing filter (add `--allow-live-writes` for confirmed writes). `pdd prove` runs Code Space `verify.checks` inside the same sandbox. See `pdd test --help --all`.
 
 ## Cross-space changes and CI
 
