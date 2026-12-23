@@ -1,0 +1,262 @@
+{
+  "entry_path": "prompts/cli/agy-launch-policy.prompt.md",
+  "steps": [
+    {
+      "id": "offline-version-and-mcp-pass",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["mcp", "list"],
+        "has_wrapper_session_flag": false
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", true],
+          ["result", "/matched_token", "=", "mcp"],
+          ["result", "/reason", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "offline-version-flag-passes",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["--version"]
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", true],
+          ["result", "/matched_token", "=", "--version"],
+          ["result", "/reason", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "offline-blocked-by-inference-flag",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["--help", "--model", "gemini-2.5-pro"]
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", false],
+          ["result", "/matched_token", "=", null],
+          ["result", "/reason", "=", "inference_flag_present"]
+        ]
+      }
+    },
+    {
+      "id": "offline-blocked-by-wrapper-account-flag",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["--version"],
+        "has_wrapper_session_flag": true
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", false],
+          ["result", "/matched_token", "=", null],
+          ["result", "/reason", "=", "wrapper_session_flag"]
+        ]
+      }
+    },
+    {
+      "id": "resume-stat-unchanged-skips-read",
+      "op": "should_read_resume_index",
+      "input": {
+        "previous_fingerprint": {"dev": 1, "ino": 500, "mtime_sec": 1700000000, "mtime_nsec": 123, "ctime_sec": 1700000000, "ctime_nsec": 123, "len": 398000},
+        "current_fingerprint": {"dev": 1, "ino": 500, "mtime_sec": 1700000000, "mtime_nsec": 123, "ctime_sec": 1700000000, "ctime_nsec": 123, "len": 398000},
+        "force_final_check": false
+      },
+      "checks": {
+        "stat-fingerprint-skips-idle-resume-reads": [
+          ["result", "/should_read", "=", false],
+          ["result", "/reason", "=", "unchanged"]
+        ]
+      }
+    },
+    {
+      "id": "resume-stat-changed-inode-reads",
+      "op": "should_read_resume_index",
+      "input": {
+        "previous_fingerprint": {"dev": 1, "ino": 500, "mtime_sec": 1700000000, "mtime_nsec": 123, "ctime_sec": 1700000000, "ctime_nsec": 123, "len": 398000},
+        "current_fingerprint": {"dev": 1, "ino": 501, "mtime_sec": 1700000001, "mtime_nsec": 456, "ctime_sec": 1700000001, "ctime_nsec": 456, "len": 398120},
+        "force_final_check": false
+      },
+      "checks": {
+        "stat-fingerprint-skips-idle-resume-reads": [
+          ["result", "/should_read", "=", true],
+          ["result", "/reason", "=", "changed"]
+        ]
+      }
+    },
+    {
+      "id": "resume-stat-forced-final-reads",
+      "op": "should_read_resume_index",
+      "input": {
+        "previous_fingerprint": {"dev": 1, "ino": 500, "mtime_sec": 1700000000, "mtime_nsec": 123, "ctime_sec": 1700000000, "ctime_nsec": 123, "len": 398000},
+        "current_fingerprint": {"dev": 1, "ino": 500, "mtime_sec": 1700000000, "mtime_nsec": 123, "ctime_sec": 1700000000, "ctime_nsec": 123, "len": 398000},
+        "force_final_check": true
+      },
+      "checks": {
+        "stat-fingerprint-skips-idle-resume-reads": [
+          ["result", "/should_read", "=", true],
+          ["result", "/reason", "=", "forced_final"]
+        ]
+      }
+    },
+    {
+      "id": "warm-shared-lease-fast-reuses",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": false,
+        "account_id": "acc_a",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 12000,
+        "warm_window_ms": 60000,
+        "requested_pool": null,
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false,
+        "cached_claude_gpt_depleted": false,
+        "cached_used_gemini_fallback": false,
+        "pinned_default_id": null
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "fast_reuse"],
+          ["result", "/reason", "=", "warm_local_match"]
+        ]
+      }
+    },
+    {
+      "id": "stale-heartbeat-falls-back-to-cloud-probe",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": false,
+        "account_id": "acc_a",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 75000,
+        "warm_window_ms": 60000,
+        "requested_pool": null,
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false,
+        "cached_claude_gpt_depleted": false
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "probe_cloud"],
+          ["result", "/reason", "=", "heartbeat_stale"]
+        ]
+      }
+    },
+    {
+      "id": "claude-request-against-gemini-lease-probes-cloud",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": false,
+        "account_id": "acc_a",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 5000,
+        "warm_window_ms": 60000,
+        "requested_pool": "claude_gpt",
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false,
+        "cached_claude_gpt_depleted": false
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "probe_cloud"],
+          ["result", "/reason", "=", "pool_mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "invalidated-lease-returns-invalid-local",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": true,
+        "account_id": "acc_a",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 5000,
+        "warm_window_ms": 60000,
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "invalid_local"],
+          ["result", "/reason", "=", "not_reusable_locally"]
+        ]
+      }
+    },
+    {
+      "id": "sweep-stale-metadata-less-orphan",
+      "op": "should_sweep_session_dir",
+      "input": {
+        "valid_session_name": true,
+        "is_current_session": false,
+        "is_safe_dir": true,
+        "recorded_pids_count": 0,
+        "any_pid_alive": false,
+        "dir_age_ms": 600000,
+        "grace_window_ms": 600000
+      },
+      "checks": {
+        "sweep-metadata-less-orphans-past-grace-window": [
+          ["result", "/sweep", "=", true],
+          ["result", "/reason", "=", "stale_metadata_less_orphan"]
+        ]
+      }
+    },
+    {
+      "id": "keep-recent-metadata-less-and-unsafe-dirs",
+      "op": "should_sweep_session_dir",
+      "input": {
+        "valid_session_name": true,
+        "is_current_session": false,
+        "is_safe_dir": true,
+        "recorded_pids_count": 0,
+        "any_pid_alive": false,
+        "dir_age_ms": 30000,
+        "grace_window_ms": 600000
+      },
+      "checks": {
+        "sweep-metadata-less-orphans-past-grace-window": [
+          ["result", "/sweep", "=", false],
+          ["result", "/reason", "=", "within_grace_window"]
+        ]
+      }
+    },
+    {
+      "id": "capture-short-r-flag",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": ["-r", "conv-7", "hello"]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          ["result", "/conversation_id", "=", "conv-7"]
+        ]
+      }
+    },
+    {
+      "id": "ignore-resume-flag-after-double-dash",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": ["--", "--resume=conv-8"]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          ["result", "/conversation_id", "=", null]
+        ]
+      }
+    }
+  ]
+}
