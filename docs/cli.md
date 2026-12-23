@@ -236,7 +236,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD uses a saved usage reset only with the owner's permission: when a person runs `pdd accounts reset LABEL`, or when the owner has set the reset mode of that account to `expiring` or `auto`. The mode is `manual` until the owner changes it.
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD Cloud uses the saved usage resets of Codex accounts by itself, because a reset that nobody uses is lost at its end date. The reset mode of an account is `auto` until its owner changes it. To turn this off for all your accounts, run `pdd accounts policy --all --reset-credits manual`. The owner can also use a saved reset at any time with `pdd accounts reset LABEL`.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |

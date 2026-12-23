@@ -125,9 +125,9 @@ Set 2 of 2 owned Codex accounts to auto. Skipped 1 shared account.
 - With no owned Codex seat it sends no policy request, says `No owned codex Cloud accounts found.` and exits with `1`.
 - `--all` works only with `--reset-credits` and `--json`. With a label, it says `Specify either LABEL or --all on pdd accounts policy, not both.` With neither, it says the same. With any other flag, or without `--reset-credits`, it says `--all works only with --reset-credits auto|expiring|manual and --json.` Each of these exits with `2` before any request.
 
-The mode is the owner's permission for PDD Cloud, and the help and the docs explain all three:
+The mode says when PDD Cloud may use the saved resets of a seat. It is `auto` until the owner changes it, because a reset that nobody uses is lost at its end date. The help and the docs explain all three:
 
-- `manual`: PDD never uses a saved reset by itself. The mode stays `manual` until the owner changes it.
+- `manual`: PDD never uses a saved reset by itself.
 - `expiring`: PDD Cloud may use a saved reset shortly before it expires.
 - `auto`: PDD Cloud may also use a saved reset when a seat has no weekly quota left.
 

@@ -208,15 +208,15 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 ## Cloud accounts
 
-`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD uses a saved usage reset only with the owner's permission.
+`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD Cloud uses the saved usage resets of Codex accounts by itself, until the owner turns that off.
 
-`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
+`pdd accounts policy LABEL --reset-credits MODE` sets the mode for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
 
 | Mode | What it allows |
 |---|---|
-| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. This is the mode until the owner changes it. |
+| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. |
 | `expiring` | PDD Cloud may use a saved reset shortly before it expires. |
-| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. |
+| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. This is the mode until the owner changes it. |
 
 With `--json`, the report of `--all` always goes to stdout. The exit code is `1` when an account could not be changed.
 
