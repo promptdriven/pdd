@@ -28,6 +28,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `parse_product_world_writers` | `{ world_text: text }` | `{ writers: { key: text, writer: text, line: int }[] }` | — | — |
 | `resolve_authored_line_count` | `{ path: text, root: text, forwarded_counts?: object, pre_overlay_counts?: object }` | `{ count: int or null }` | — | — |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
+| `plan_runtime_state_dir` | `{ explicit_state_dir?: text, home?: text, tmpdir?: text, uid?: text, explicit_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir" \| "inside_repo", default_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir", fallback_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir" \| "inside_repo" \| "absent", needs_write: bool, quiet?: bool }` | `{ ok: bool, state_dir?: text, used_fallback: bool, warning?: text, error_code?: text, exit_code: int, hint?: text }` | — | — |
 
 ## Shared state
 
@@ -169,7 +170,7 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 - `pdd <STORY|PROMPT.md> --call <operation>` reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd --no-open prompts/calc.prompt.md add 1 2` leaves it out.
 
-When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
+Before spawning the runtime bridge (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd --call`, `pdd lint --remote`, `pdd jobs`, `pdd mcp`, or saved-evidence reads), the bridge resolves the state directory through `plan_runtime_state_dir` and sets `PDD_STATE_DIR` in the child environment so `@promptdriven/runtime-client` never attempts a raw `mkdir` under a read-only `$HOME`. When `PDD_STATE_DIR` is explicitly set and writable, it is used unchanged with no warning. When `~/.pdd/runtime` is read-only in a sandbox (`EACCES`, `EPERM`, `EROFS`, `ENOENT`, or `ENOTDIR`), the bridge falls back to a private `0700` non-symlink `<tmpdir>/pdd-runtime-<uid>` folder outside the repository and prints a one-line `PDD_STATE_DIR` note to `stderr` (when writing and not quiet). When an explicit `PDD_STATE_DIR` is unwritable, or when both `~/.pdd/runtime` and `$TMPDIR` are unwritable during a write operation, it fails closed with exit `2` and actionable `PDD_STATE_DIR` recovery guidance instead of a raw `EACCES` or `ENOENT` error. Embedded runner materialization and local `runtime-jit` helpers (`runtime-runner.mjs`, `cache.mjs`, `headless-call.mjs`) honor the same `TMPDIR` fallback on read-only `HOME`.
 
 When `pdd <PROMPT.md|STORY|.>` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default it opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, it prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
 
@@ -262,3 +263,47 @@ Resolves the authored line count for a scenario path from forwarded root-relativ
 - If neither lookup yields a non-negative integer, return `{ count: null }` so `@promptdriven/runtime-client` falls back to counting the scenario text itself.
 
 For example: `path: "./tests/app.json"`, `root: "/repo"`, and `forwarded_counts: { "tests/app.json": 103 }` returns `{ count: 103 }`; omitting `forwarded_counts` with `pre_overlay_counts: { "/repo/tests/app.json": 1004 }` returns `{ count: 1004 }`; and `path: "../outside.json"` returns `{ count: null }`.
+
+## Runtime state directory fallback
+
+### `plan_runtime_state_dir`
+
+Chooses the runtime state directory for a bridge command before Node starts, preserving an explicit `PDD_STATE_DIR` override and falling back to a private temporary directory outside the repository when `$HOME` is read-only.
+
+**An explicit `PDD_STATE_DIR` never falls back silently, and a read-only `$HOME` falls back only to a writable user-owned directory outside the repository.**
+
+```mermaid
+flowchart TD
+    start["Check explicit PDD_STATE_DIR"] --> has_explicit{"Override set?"}
+    has_explicit -->|Yes| check_exp["Verify override directory"]
+    has_explicit -->|No| check_home["Verify default home runtime dir"]
+    check_exp -->|Writable| ok_exp["Use explicit directory"]
+    check_exp -->|Invalid or unwritable| fail_exp["Fail closed with guidance"]
+    check_home -->|Writable| ok_home["Use default directory"]
+    check_home -->|Unwritable| try_tmp["Check private tmpdir fallback"]
+    try_tmp -->|Writable outside repo| ok_tmp["Use fallback and warn"]
+    try_tmp -->|Unavailable| fail_or_read["Fail on write or keep default on read"]
+```
+
+Evaluate these rules in order (trimming `explicit_state_dir`, `home`, `tmpdir`, and `uid`; treat blank strings as omitted, and default `quiet` to `false` and `uid` to `"user"`):
+
+1. When `explicit_state_dir` is set:
+   - `explicit_state == "symlink"` → `{ ok: false, used_fallback: false, error_code: "symlink_refused", exit_code: 5, hint: "Set PDD_STATE_DIR to a real directory (not a symlink) outside the repository." }`
+   - `explicit_state == "not_dir"` → `{ ok: false, used_fallback: false, error_code: "not_a_directory", exit_code: 5, hint: "Set PDD_STATE_DIR to a directory outside the repository." }`
+   - `explicit_state == "inside_repo"` → `{ ok: false, used_fallback: false, error_code: "state_dir_inside_repo", exit_code: 2, hint: "Set PDD_STATE_DIR to a writable folder outside this repository and rerun." }`
+   - `needs_write == true` and `explicit_state == "unwritable"` → `{ ok: false, used_fallback: false, error_code: "explicit_state_dir_unwritable", exit_code: 2, hint: "Point PDD_STATE_DIR to a writable folder outside this repository and rerun." }`
+   - Otherwise → `{ ok: true, state_dir: explicit_state_dir, used_fallback: false, exit_code: 0 }` (omitting `warning`, `error_code`, and `hint`).
+2. When `explicit_state_dir` is omitted:
+   - If `home` is omitted → `{ ok: false, used_fallback: false, error_code: "home_missing", exit_code: 5, hint: "Set HOME or PDD_STATE_DIR to a writable folder outside this repository." }`.
+   - Compute `default_dir` as `<home>/.pdd/runtime` (without duplicate slashes).
+   - `default_state == "symlink"` → `{ ok: false, used_fallback: false, error_code: "symlink_refused", exit_code: 5, hint: "Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository." }`
+   - `default_state == "not_dir"` → `{ ok: false, used_fallback: false, error_code: "not_a_directory", exit_code: 5, hint: "Set PDD_STATE_DIR to a directory outside the repository." }`
+   - `default_state == "writable"` (or omitted) → `{ ok: true, state_dir: default_dir, used_fallback: false, exit_code: 0 }`.
+   - When `default_state == "unwritable"`:
+     - Candidate fallback path is `<tmpdir>/pdd-runtime-<uid>` when `tmpdir` is provided.
+     - If `tmpdir` is provided and `fallback_state == "writable"` (an existing writable private directory on read-only calls, or creatable/writable on write calls):
+       - Return `{ ok: true, state_dir: "<tmpdir>/pdd-runtime-<uid>", used_fallback: true, exit_code: 0 }`, including `warning: "Note: <default_dir> is not writable; using <fallback_dir> for PDD runtime state (override with PDD_STATE_DIR)."` only when `needs_write == true` and `quiet == false` (omit `warning` when `needs_write == false` or `quiet == true`).
+     - Otherwise, if `needs_write == false` → return `{ ok: true, state_dir: default_dir, used_fallback: false, exit_code: 0 }` (read-only commands like `pdd jobs` or `pdd test --read` exit cleanly without creating directories).
+     - Otherwise (`needs_write == true` and fallback is missing, unwritable, symlinked, not a directory, or inside the repository) → `{ ok: false, used_fallback: false, error_code: "state_dir_unwritable", exit_code: 2, hint: "Set PDD_STATE_DIR to a writable folder outside this repository and rerun." }`.
+
+For example: inside a sandbox where `home: "/sandbox/home"` has `default_state: "unwritable"`, `tmpdir: "/tmp/rw"`, `uid: "1000"`, `fallback_state: "writable"`, and `needs_write: true`, `plan_runtime_state_dir` returns `{ ok: true, state_dir: "/tmp/rw/pdd-runtime-1000", used_fallback: true, warning: "Note: /sandbox/home/.pdd/runtime is not writable; using /tmp/rw/pdd-runtime-1000 for PDD runtime state (override with PDD_STATE_DIR).", exit_code: 0 }`.

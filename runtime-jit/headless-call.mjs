@@ -2,7 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 
 const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:s|t|r)\/[^\s"'`<>]+/gi;
@@ -142,6 +142,11 @@ export function resolveRuntimeStateDirs(env = process.env) {
   if (explicit) dirs.push(resolve(explicit));
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   if (home) dirs.push(join(resolve(home), '.pdd', 'runtime'));
+  if (!explicit) {
+    const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    const tmpBase = env.TMPDIR?.trim() || tmpdir();
+    if (tmpBase) dirs.push(join(resolve(tmpBase), `pdd-runtime-${uid}`));
+  }
   return [...new Set(dirs)];
 }
 

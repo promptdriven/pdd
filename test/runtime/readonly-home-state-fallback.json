@@ -1,0 +1,367 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "explicit-control",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "explicit_state_dir": "/var/pdd-state",
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/rw",
+        "uid": "1000",
+        "explicit_state": "writable",
+        "default_state": "unwritable",
+        "fallback_state": "writable",
+        "needs_write": true
+      },
+      "checks": {
+        "explicit-override-control": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state_dir",
+            "=",
+            "/var/pdd-state"
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/warning",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ro-home-rw-tmp",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/rw",
+        "uid": "1000",
+        "default_state": "unwritable",
+        "fallback_state": "writable",
+        "needs_write": true
+      },
+      "checks": {
+        "readonly-home-tmpdir-fallback": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state_dir",
+            "=",
+            "/tmp/rw/pdd-runtime-1000"
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/warning",
+            "contains",
+            "PDD_STATE_DIR"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "both-unwritable",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/ro",
+        "uid": "1000",
+        "default_state": "unwritable",
+        "fallback_state": "unwritable",
+        "needs_write": true
+      },
+      "checks": {
+        "both-unwritable-actionable-error": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "state_dir_unwritable"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/hint",
+            "contains",
+            "PDD_STATE_DIR"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "explicit-unwritable",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "explicit_state_dir": "/readonly/state",
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/rw",
+        "uid": "1000",
+        "explicit_state": "unwritable",
+        "fallback_state": "writable",
+        "needs_write": true
+      },
+      "checks": {
+        "explicit-unwritable-no-fallback": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "explicit_state_dir_unwritable"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/hint",
+            "contains",
+            "PDD_STATE_DIR"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "symlink-refused",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "explicit_state_dir": "/tmp/link-state",
+        "explicit_state": "symlink",
+        "needs_write": true
+      },
+      "checks": {
+        "symlink-and-in-repo-refused": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "symlink_refused"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            5
+          ]
+        ]
+      }
+    },
+    {
+      "id": "fallback-inside-repo-refused",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/work/repo/tmp",
+        "uid": "1000",
+        "default_state": "unwritable",
+        "fallback_state": "inside_repo",
+        "needs_write": true
+      },
+      "checks": {
+        "symlink-and-in-repo-refused": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "state_dir_unwritable"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/hint",
+            "contains",
+            "PDD_STATE_DIR"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "readonly-reuse-existing",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/rw",
+        "uid": "1000",
+        "default_state": "unwritable",
+        "fallback_state": "writable",
+        "needs_write": false
+      },
+      "checks": {
+        "readonly-command-reuse-and-quiet": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state_dir",
+            "=",
+            "/tmp/rw/pdd-runtime-1000"
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/warning",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "readonly-absent-fallback",
+      "op": "plan_runtime_state_dir",
+      "input": {
+        "home": "/sandbox/ro-home",
+        "tmpdir": "/tmp/rw",
+        "uid": "1000",
+        "default_state": "unwritable",
+        "fallback_state": "absent",
+        "needs_write": false
+      },
+      "checks": {
+        "readonly-command-reuse-and-quiet": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state_dir",
+            "=",
+            "/sandbox/ro-home/.pdd/runtime"
+          ],
+          [
+            "result",
+            "/used_fallback",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/warning",
+            "=",
+            null
+          ]
+        ]
+      }
+    }
+  ]
+}

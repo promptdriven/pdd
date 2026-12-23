@@ -215,7 +215,7 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         return emit_call_scope_error(&err, req.json);
     }
 
-    let mut bridge = match prepare_bridge(cwd, env, true) {
+    let mut bridge = match prepare_bridge(cwd, env, true, true, req.quiet) {
         Ok(b) => b,
         Err((code, msg)) => {
             let safe = redact_secrets(&msg, &[]);

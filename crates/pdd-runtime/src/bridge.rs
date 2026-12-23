@@ -22,7 +22,7 @@ pub use metadata::{
     RepoMetadataHeaders,
 };
 
-use crate::client::auth::CLIENT_VERSION;
+use crate::client::auth::{resolve_runtime_state_dir_info, CLIENT_VERSION};
 use crate::jit::{check_node, NodeCheck, NODE_EXEC_PATH_ENV};
 use crate::manager::{
     resolve_runtime_client, ResolveOptions, RESOLVED_RUNTIME_CLIENT_DIR_ENV,
@@ -318,6 +318,8 @@ fn prepare_bridge(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     allow_first_run_install: bool,
+    needs_write: bool,
+    quiet: bool,
 ) -> Result<BridgeEnv, (i32, String)> {
     let mut lookup_env = env.clone();
     for key in [
@@ -384,6 +386,18 @@ fn prepare_bridge(
         RESOLVED_RUNTIME_CLIENT_SOURCE_ENV.to_string(),
         resolved.source.as_str().to_string(),
     );
+    let resolved_state =
+        resolve_runtime_state_dir_info(&lookup_env, Some(cwd), needs_write, quiet)?;
+    let has_explicit_state_dir = lookup_env
+        .get("PDD_STATE_DIR")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_explicit_state_dir && resolved_state.used_fallback {
+        child_env.insert(
+            "PDD_STATE_DIR".to_string(),
+            resolved_state.path.to_string_lossy().into_owned(),
+        );
+    }
     Ok(BridgeEnv {
         node,
         runner,
@@ -683,15 +697,25 @@ fn write_private_payload_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.flush()
 }
 
-fn attach_payload_env(cmd: &mut Command, payload_str: String) -> Option<PayloadTempFile> {
+fn attach_payload_env(
+    cmd: &mut Command,
+    child_env: &BTreeMap<String, String>,
+    payload_str: String,
+) -> Option<PayloadTempFile> {
     // Linux limits any single env var to MAX_ARG_STRLEN (128 KiB) and Windows to ~32 KiB.
     // Pass larger payloads via PDD_RUNTIME_PAYLOAD_FILE (read by runtime-runner.mjs).
     if payload_str.len() <= INLINE_PAYLOAD_ENV_LIMIT_BYTES {
         cmd.env("PDD_RUNTIME_PAYLOAD", payload_str);
         return None;
     }
-    let path =
-        std::env::temp_dir().join(format!("pdd-runtime-payload-{}.json", uuid::Uuid::new_v4()));
+    let tmp_dir = child_env
+        .get("TMPDIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = tmp_dir.join(format!("pdd-runtime-payload-{}.json", uuid::Uuid::new_v4()));
     if write_private_payload_file(&path, payload_str.as_bytes()).is_ok() {
         cmd.env("PDD_RUNTIME_PAYLOAD_FILE", &path);
         return Some(PayloadTempFile(path));
@@ -768,7 +792,7 @@ fn spawn_runner(
     let (payload_reader, payload_writer): (Option<io::PipeReader>, Option<io::PipeWriter>) =
         (None, None);
     let _payload_guard = if payload_writer.is_none() {
-        attach_payload_env(&mut cmd, payload_str.clone())
+        attach_payload_env(&mut cmd, &bridge.child_env, payload_str.clone())
     } else {
         None
     };
@@ -1122,7 +1146,9 @@ fn run_check_command(
             return write_runtime_scope_error(&err, ext.base.json);
         }
     }
-    let mut bridge = match prepare_bridge(cwd, env, true) {
+    let state_needs_write =
+        !(ext.base.files || ext.base.explain_bindings || ext.base.read.is_some());
+    let mut bridge = match prepare_bridge(cwd, env, true, state_needs_write, !state_needs_write) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -1366,7 +1392,7 @@ pub fn run_request_mode(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> i32 {
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let bridge = match prepare_bridge(cwd, env, true, false, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -1430,7 +1456,7 @@ pub fn run_try_ext(
             return write_runtime_scope_error(&err, false);
         }
     }
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let bridge = match prepare_bridge(cwd, env, true, true, ext.base.quiet) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -1493,7 +1519,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
             1
         };
     }
-    let bridge = match prepare_bridge(cwd, env, true) {
+    let bridge = match prepare_bridge(cwd, env, true, true, false) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -1517,7 +1543,7 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
 
 pub fn run_jobs(env: &BTreeMap<String, String>) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let bridge = match prepare_bridge(&cwd, env, true) {
+    let bridge = match prepare_bridge(&cwd, env, true, false, true) {
         Ok(b) => b,
         Err((code, msg)) => {
             write_err(&format!("{msg}\n"));
@@ -1535,7 +1561,7 @@ pub fn read_saved_story_evidence(
     input: &SavedStoryEvidenceInput<'_>,
     env: &BTreeMap<String, String>,
 ) -> SavedStoryEvidenceReply {
-    let bridge = match prepare_bridge(input.root, env, true) {
+    let bridge = match prepare_bridge(input.root, env, true, false, true) {
         Ok(b) => b,
         Err((_, msg)) => {
             return SavedStoryEvidenceReply {
@@ -1575,7 +1601,7 @@ pub fn read_saved_story_evidence(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    let _payload_guard = attach_payload_env(&mut cmd, &BTreeMap::new(), payload_str);
     let output = cmd.output();
     match output {
         Ok(out) if out.status.success() => {
@@ -1623,7 +1649,7 @@ pub fn capture_source_summary(
         )
         .map_err(|e| e.message().to_string())?;
     }
-    let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
+    let bridge = prepare_bridge(root, env, true, false, true).map_err(|(_, msg)| msg)?;
     let overlay = collect_scenario_overlay(root);
     let payload = json!({
         "root": root.to_string_lossy(),
@@ -1643,7 +1669,7 @@ pub fn capture_source_summary(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let _payload_guard = attach_payload_env(&mut cmd, payload_str);
+    let _payload_guard = attach_payload_env(&mut cmd, &BTreeMap::new(), payload_str);
     let output = cmd
         .output()
         .map_err(|e| format!("Could not start capture-source bridge: {e}"))?;
@@ -1662,7 +1688,7 @@ mod payload_file_tests {
     fn large_runtime_payload_spills_to_private_temp_file_and_cleans_up() {
         let large = format!(r#"{{"blob":"{}"}}"#, "x".repeat(200 * 1024));
         let mut cmd = Command::new("node");
-        let guard = attach_payload_env(&mut cmd, large.clone());
+        let guard = attach_payload_env(&mut cmd, &BTreeMap::new(), large.clone());
         let guard = guard.expect("expected >16 KiB payload to spill to temp file");
         let path = guard.0.clone();
         assert!(
@@ -1733,7 +1759,8 @@ mod payload_file_tests {
             runner.to_string_lossy().into_owned(),
         );
 
-        let bridge = prepare_bridge(tmp.path(), &env, false).expect("bridge should resolve node");
+        let bridge = prepare_bridge(tmp.path(), &env, false, false, true)
+            .expect("bridge should resolve node");
         assert_eq!(bridge.node, fake_node);
         assert_eq!(
             bridge.child_env.get("Path").map(String::as_str),
@@ -1755,7 +1782,7 @@ mod payload_file_tests {
             empty_path_dir.to_string_lossy().into_owned(),
         );
         missing_env.insert(NODE_EXEC_PATH_ENV.to_string(), String::new());
-        let (code, msg) = match prepare_bridge(tmp.path(), &missing_env, false) {
+        let (code, msg) = match prepare_bridge(tmp.path(), &missing_env, false, false, true) {
             Ok(_) => panic!("expected prepare_bridge to fail when Node is missing"),
             Err(err) => err,
         };
@@ -1764,6 +1791,83 @@ mod payload_file_tests {
         assert!(!msg.contains("Client JIT"));
         assert!(!msg.contains("regular pdd commands"));
         assert!(msg.contains("22.16.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_bridge_injects_tmpdir_fallback_state_dir_on_readonly_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_home = tmp.path().join("ro-home");
+        let rw_tmp = tmp.path().join("rw-tmp");
+        let ro_tmp = tmp.path().join("ro-tmp");
+        let node_dir = tmp.path().join("node");
+        let client_dir = tmp.path().join("runtime-client");
+        let runner = tmp.path().join("runtime-runner.mjs");
+        fs::create_dir_all(&ro_home).unwrap();
+        fs::create_dir_all(&rw_tmp).unwrap();
+        fs::create_dir_all(&ro_tmp).unwrap();
+        fs::create_dir_all(&node_dir).unwrap();
+        fs::create_dir_all(client_dir.join("src/runtime")).unwrap();
+        fs::write(
+            client_dir.join("package.json"),
+            r#"{"name":"@promptdriven/runtime-client","version":"2.6.0"}"#,
+        )
+        .unwrap();
+        fs::write(client_dir.join("src/index.mjs"), "export {};\n").unwrap();
+        fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
+        fs::write(&runner, "// runner\n").unwrap();
+        let fake_node = node_dir.join("node");
+        fs::write(&fake_node, "#!/bin/sh\necho v22.20.0\n").unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&ro_tmp, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_string(), ro_home.to_string_lossy().into_owned());
+        env.insert("TMPDIR".to_string(), rw_tmp.to_string_lossy().into_owned());
+        env.insert(
+            NODE_EXEC_PATH_ENV.to_string(),
+            fake_node.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "PDD_RUNTIME_CLIENT_PATH".to_string(),
+            client_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.to_string_lossy().into_owned(),
+        );
+
+        let bridge = prepare_bridge(tmp.path(), &env, false, true, true)
+            .expect("prepare_bridge should fall back to writable TMPDIR");
+        let injected = PathBuf::from(
+            bridge
+                .child_env
+                .get("PDD_STATE_DIR")
+                .expect("prepare_bridge must inject PDD_STATE_DIR"),
+        );
+        assert!(
+            injected.starts_with(fs::canonicalize(&rw_tmp).unwrap()),
+            "expected fallback inside {}, got {}",
+            rw_tmp.display(),
+            injected.display()
+        );
+
+        // Both HOME and TMPDIR read-only -> exit 2 with PDD_STATE_DIR guidance
+        let mut both_ro = env.clone();
+        both_ro.insert("TMPDIR".to_string(), ro_tmp.to_string_lossy().into_owned());
+        let (code, msg) = match prepare_bridge(tmp.path(), &both_ro, false, true, true) {
+            Ok(_) => {
+                panic!("expected prepare_bridge to fail when both HOME and TMPDIR are read-only")
+            }
+            Err(err) => err,
+        };
+        assert_eq!(code, 2);
+        assert!(msg.contains("PDD_STATE_DIR"), "got: {msg}");
+
+        let _ = fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&ro_tmp, fs::Permissions::from_mode(0o755));
     }
 }
 

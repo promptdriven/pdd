@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -3032,4 +3032,59 @@ test("runtime-runner forwards authored Story line counts and binds localLintSour
   assert.equal(controlWarnings.length, 1, JSON.stringify(controlDoc.warnings));
   assert.match(controlWarnings[0], new RegExp(`${compiledLines} lines \\(limit: 1000\\)`));
   assert.equal(measurePreOverlayAuthoredLineCounts({ [testAbs]: compiledV1 }).get(testAbs), compiledLines);
+});
+
+test('resolveSandboxStateDir and cache defaultStateDir handle read-only HOME safely (#3743)', async t => {
+  const { resolveSandboxStateDir } = await import('../runtime-jit/runtime-runner.mjs');
+  const { defaultStateDir } = await import('../runtime-jit/cache.mjs');
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-3743-js-'));
+  const roHome = join(tmp, 'ro-home');
+  const rwTmp = join(tmp, 'rw-tmp');
+  const roTmp = join(tmp, 'ro-tmp');
+  const explicit = join(tmp, 'explicit');
+  mkdirSync(roHome);
+  mkdirSync(rwTmp);
+  mkdirSync(roTmp);
+  mkdirSync(explicit);
+  chmodSync(roHome, 0o555);
+  chmodSync(roTmp, 0o555);
+  t.after(() => {
+    try { chmodSync(roHome, 0o755); } catch {}
+    try { chmodSync(roTmp, 0o755); } catch {}
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Read-only HOME + writable TMPDIR -> fallback with PDD_STATE_DIR note
+  let errText = '';
+  const r1 = resolveSandboxStateDir(
+    { HOME: roHome, TMPDIR: rwTmp },
+    tmp,
+    { needsWrite: true, quiet: false, stderr: { write(s) { errText += String(s); } } },
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r1.usedFallback, true);
+  assert.ok(r1.stateDir.startsWith(realpathSync(rwTmp)));
+  assert.match(errText, /PDD_STATE_DIR/);
+
+  // 2. Explicit writable PDD_STATE_DIR control
+  const r2 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: rwTmp, PDD_STATE_DIR: explicit }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.usedFallback, false);
+  assert.equal(r2.stateDir, resolve(explicit));
+
+  // 3. Both read-only -> fail closed with exit 2 + PDD_STATE_DIR hint
+  const r3 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: roTmp }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.exitCode, 2);
+  assert.match(r3.message, /PDD_STATE_DIR/);
+
+  // 4. Explicit unwritable -> fail closed with exit 2 (never falls back!)
+  const r4 = resolveSandboxStateDir({ HOME: roHome, TMPDIR: rwTmp, PDD_STATE_DIR: join(roHome, 'child') }, tmp, { needsWrite: true, quiet: true });
+  assert.equal(r4.ok, false);
+  assert.equal(r4.exitCode, 2);
+  assert.match(r4.message, /PDD_STATE_DIR/);
+
+  // 5. cache.mjs defaultStateDir falls back to writable TMPDIR when HOME is read-only
+  const cacheDir = defaultStateDir({ HOME: roHome, TMPDIR: rwTmp });
+  assert.ok(cacheDir.startsWith(resolve(rwTmp)), `expected cacheDir under ${rwTmp}, got ${cacheDir}`);
 });
