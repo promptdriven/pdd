@@ -15,6 +15,16 @@
       "id": "unrelated", "op": "describe_check",
       "input": {"home": "/home/maya", "failure": {"syscall": "mkdir", "path": "/work/output", "code": "EACCES"}},
       "checks": {"other-directory": [["result", "/exit_code", "=", 5], ["result", "/guidance", "=", ""]]}
+    },
+    {
+      "id": "blocked-mkdir", "op": "describe_check",
+      "input": {"home": "/home/maya", "failure": {"syscall": "mkdir", "path": "/home/maya/.pdd/runtime/batches", "code": "EROFS"}},
+      "checks": {"existing-state": [["result", "/exit_code", "=", 5], ["result", "/submitted", "=", false], ["result", "/guidance", "=", "Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun."]]}
+    },
+    {
+      "id": "blocked-chmod", "op": "describe_check",
+      "input": {"home": "/home/maya", "failure": {"syscall": "chmod", "path": "/home/maya/.pdd/runtime", "code": "EPERM"}},
+      "checks": {"existing-state": [["result", "/exit_code", "=", 5], ["result", "/submitted", "=", false], ["result", "/guidance", "=", "Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun."]]}
     }
   ]
 }
