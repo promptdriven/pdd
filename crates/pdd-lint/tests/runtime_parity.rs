@@ -763,3 +763,237 @@ fn supplemental_checks_do_not_replace_required_companion_checks() {
     );
     assert!(result.1["problems"].to_string().contains("omitted"));
 }
+
+#[test]
+fn missing_simulation_binding_hint_explains_zero_call_assertions_and_all_four_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prompt = "# Lookup\n\nReturns a preset value immediately or reads a saved value from `store.read`.\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `resolve` | `{ mode: text }` | `{ value: text }` | `store.read` |\n\n## External ports\n\n- `store.read`\n";
+    let story = "# Resolve value\n\n## Acceptance criteria\n\n1. **resolve-value** Resolves the requested value.\n";
+    write(root, "prompts/lookup.prompt.md", prompt);
+    write(root, "user_stories/lookup.md", story);
+
+    // 1. Preset branch, output checked, binding omitted, no zero-call assertion -> rejected with hint.
+    let preset_missing = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "steps": [{
+            "id": "preset-branch",
+            "op": "resolve",
+            "input": {"mode": "preset"},
+            "checks": {"resolve-value": [["result", "/value", "=", "default"]]}
+        }]
+    });
+    write(root, "tests/lookup.json", &preset_missing.to_string());
+    let out1 = lint(root);
+    assert_finding(
+        "preset branch without binding or zero-call assertion",
+        &out1,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let f1 = out1.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .expect("missing binding finding");
+    let formatted1 = f1["formatted"].as_str().unwrap();
+    for needle in [
+        "Missing simulation binding(s) for store.read.",
+        "simulation",
+        "simulation_overrides",
+        r#"["calls", "store.read", "=", 0]"#,
+        "use only when the Story forbids the call",
+        "stories.md#checks-and-transitions",
+    ] {
+        assert!(
+            formatted1.contains(needle),
+            "expected {needle:?} in formatted diagnostic:
+{formatted1}"
+        );
+    }
+
+    // 2. Preset branch, declaration kept, binding omitted, explicit zero-call assertion -> accepted.
+    let preset_zero_call = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "steps": [{
+            "id": "preset-branch",
+            "op": "resolve",
+            "input": {"mode": "preset"},
+            "checks": {
+                "resolve-value": [
+                    ["result", "/value", "=", "default"],
+                    ["calls", "store.read", "=", 0]
+                ]
+            }
+        }]
+    });
+    write(root, "tests/lookup.json", &preset_zero_call.to_string());
+    assert_finding(
+        "preset branch with explicit zero-call assertion",
+        &lint(root),
+        None,
+    );
+
+    // 3. Saved-value branch requiring one read, binding omitted -> rejected (even if conflicting 0 check added).
+    for checks in [
+        json!([
+            ["result", "/value", "=", "saved"],
+            ["calls", "store.read", "=", 1]
+        ]),
+        json!([
+            ["result", "/value", "=", "saved"],
+            ["calls", "store.read", "=", 1],
+            ["calls", "store.read", "=", 0]
+        ]),
+    ] {
+        let saved_missing = json!({
+            "entry_path": "prompts/lookup.prompt.md",
+            "steps": [{
+                "id": "saved-branch",
+                "op": "resolve",
+                "input": {"mode": "saved"},
+                "checks": {"resolve-value": checks}
+            }]
+        });
+        write(root, "tests/lookup.json", &saved_missing.to_string());
+        let out3 = lint(root);
+        assert_finding(
+            "saved-value branch requiring read without binding",
+            &out3,
+            Some(("invalid-simulation-binding", "error")),
+        );
+        let fmt3 = out3.1["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == "invalid-simulation-binding")
+            .unwrap()["formatted"]
+            .as_str()
+            .unwrap();
+        assert!(
+            fmt3.contains(r#"["calls", "store.read", "=", 0]"#),
+            "{fmt3}"
+        );
+        assert!(fmt3.contains("stories.md#checks-and-transitions"), "{fmt3}");
+    }
+
+    // 4. Saved-value branch requiring one read, valid binding supplied -> accepted.
+    let saved_bound = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "initial_world": {"kv": {"saved": "saved"}},
+        "simulation": {"store.read": "kv.get(/kv, key=/key)"},
+        "steps": [{
+            "id": "saved-branch",
+            "op": "resolve",
+            "input": {"mode": "saved"},
+            "checks": {
+                "resolve-value": [
+                    ["result", "/value", "=", "saved"],
+                    ["calls", "store.read", "=", 1]
+                ]
+            }
+        }]
+    });
+    write(root, "tests/lookup.json", &saved_bound.to_string());
+    assert_finding("saved-value branch with valid binding", &lint(root), None);
+
+    // 5. Transitive peer port missing binding suggests <peer_stem>.<port>.<op>, and asserting it passes.
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_root = peer_dir.path();
+    let entry_prompt = "# Entry\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `peer.fetch` |\n\n### Peer calls from run\n\n- `peer.fetch`\n\n## Dependencies\n\n- [Peer](peer.prompt.md)\n";
+    let peer_prompt = "# Peer\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `fetch` | Object | Object | `remote.read` |\n\n## External ports\n\n- `remote.read`\n";
+    write(peer_root, "prompts/entry.prompt.md", entry_prompt);
+    write(peer_root, "prompts/peer.prompt.md", peer_prompt);
+    write(
+        peer_root,
+        "user_stories/entry.md",
+        "# Entry\n\n## Acceptance criteria\n\n1. **done** Done.\n",
+    );
+    let peer_missing = json!({
+        "entry_path": "prompts/entry.prompt.md",
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"done": [["result", "/ok", "=", true]]}
+        }]
+    });
+    write(peer_root, "tests/entry.json", &peer_missing.to_string());
+    let peer_out = lint(peer_root);
+    assert_finding(
+        "peer missing binding",
+        &peer_out,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let peer_fmt = peer_out.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .unwrap()["formatted"]
+        .as_str()
+        .unwrap();
+    assert!(
+        peer_fmt.contains(r#"["calls", "peer.remote.read", "=", 0]"#),
+        "peer port hint should use peer_stem.port.op:
+{peer_fmt}"
+    );
+    let peer_zero = json!({
+        "entry_path": "prompts/entry.prompt.md",
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"done": [["result", "/ok", "=", true], ["calls", "peer.remote.read", "=", 0]]}
+        }]
+    });
+    write(peer_root, "tests/entry.json", &peer_zero.to_string());
+    assert_finding("peer zero-call assertion accepted", &lint(peer_root), None);
+
+    // 6. Multi-port missing bindings show the generic zero-call form with a concrete example.
+    let multi_dir = tempfile::tempdir().unwrap();
+    let multi_root = multi_dir.path();
+    write(
+        multi_root,
+        "prompts/multi.prompt.md",
+        "# Multi\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `audit.append`, `storage.save` |\n\n### Calls from run\n\n- `audit.append`\n- `storage.save`\n\n## External ports\n\n- `audit.append`\n- `storage.save`\n",
+    );
+    write(
+        multi_root,
+        "user_stories/multi.md",
+        "# Multi\n\n## Acceptance criteria\n\n1. **done** Done.\n",
+    );
+    write(
+        multi_root,
+        "tests/multi.json",
+        &json!({
+            "entry_path": "prompts/multi.prompt.md",
+            "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"done": [["result", "/ok", "=", true]]}}]
+        })
+        .to_string(),
+    );
+    let multi_out = lint(multi_root);
+    assert_finding(
+        "multi missing bindings",
+        &multi_out,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let multi_fmt = multi_out.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .unwrap()["formatted"]
+        .as_str()
+        .unwrap();
+    assert!(
+        multi_fmt.contains(
+            r#"["calls", "<port>.<op>", "=", 0] (for example ["calls", "audit.append", "=", 0])"#
+        ),
+        "multi-port hint mismatch:\n{multi_fmt}"
+    );
+    assert!(
+        multi_fmt.contains("stories.md#checks-and-transitions"),
+        "{multi_fmt}"
+    );
+}
