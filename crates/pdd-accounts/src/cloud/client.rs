@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -155,6 +156,64 @@ pub(in crate::cloud) enum CloudTokenSource {
 pub(in crate::cloud) struct ResolvedCloudToken {
     pub token: String,
     pub source: CloudTokenSource,
+    pub from_cache: bool,
+}
+
+type GhTokenCacheKey = (String, String, String, String, String);
+
+fn gh_token_cache() -> &'static Mutex<BTreeMap<GhTokenCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<GhTokenCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn gh_token_cache_key(env: &BTreeMap<String, String>) -> GhTokenCacheKey {
+    let get = |k: &str| env.get(k).cloned().unwrap_or_default();
+    (
+        get("PATH"),
+        get("HOME"),
+        get("XDG_CONFIG_HOME"),
+        get("GH_CONFIG_DIR"),
+        get("GH_HOST"),
+    )
+}
+
+fn read_cached_gh_auth_token(env: &BTreeMap<String, String>) -> Option<String> {
+    let key = gh_token_cache_key(env);
+    gh_token_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+}
+
+fn store_cached_gh_auth_token(env: &BTreeMap<String, String>, token: &str) {
+    let key = gh_token_cache_key(env);
+    if let Ok(mut guard) = gh_token_cache().lock() {
+        guard.insert(key, token.to_string());
+    }
+}
+
+pub(in crate::cloud) fn invalidate_cached_gh_auth_token(env: &BTreeMap<String, String>) {
+    let key = gh_token_cache_key(env);
+    if let Ok(mut guard) = gh_token_cache().lock() {
+        guard.remove(&key);
+    }
+}
+
+fn fetch_fresh_gh_auth_token(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> Option<String> {
+    let args = vec!["auth".to_string(), "token".to_string()];
+    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
+    if res.spawn_error().is_none() && res.exit_code() == Some(0) {
+        let tok = res.stdout().trim();
+        if !tok.is_empty() {
+            remember_secret(tok);
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
 fn format_unauthorized_hint(source: CloudTokenSource) -> String {
@@ -190,6 +249,7 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
             return Ok(ResolvedCloudToken {
                 token: val.to_string(),
                 source: CloudTokenSource::EnvVar(key),
+                from_cache: false,
             });
         }
     }
@@ -198,19 +258,24 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
         return Ok(ResolvedCloudToken {
             token: tok.to_string(),
             source: CloudTokenSource::Override,
+            from_cache: false,
         });
     }
-    let args = vec!["auth".to_string(), "token".to_string()];
-    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
-    if res.spawn_error().is_none() && res.exit_code() == Some(0) {
-        let tok = res.stdout().trim();
-        if !tok.is_empty() {
-            remember_secret(tok);
-            return Ok(ResolvedCloudToken {
-                token: tok.to_string(),
-                source: CloudTokenSource::GhAuth,
-            });
-        }
+    if let Some(cached) = read_cached_gh_auth_token(env) {
+        remember_secret(&cached);
+        return Ok(ResolvedCloudToken {
+            token: cached,
+            source: CloudTokenSource::GhAuth,
+            from_cache: true,
+        });
+    }
+    if let Some(tok) = fetch_fresh_gh_auth_token(cwd, env, timeout_ms) {
+        store_cached_gh_auth_token(env, &tok);
+        return Ok(ResolvedCloudToken {
+            token: tok,
+            source: CloudTokenSource::GhAuth,
+            from_cache: false,
+        });
     }
     Err(CloudAccountsError::new(
         "Sign in with gh auth login or set PDD_TOKEN before using Cloud Accounts.",
@@ -598,8 +663,9 @@ pub(crate) fn cloud_accounts_request_with_status(
             "timeout",
         ));
     }
-    let resolved_token =
+    let mut resolved_token =
         resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
+    let mut refreshed_gh_token_once = false;
     let identity = resolve_machine_identity(opts.env, None);
 
     if let Some(body) = opts.body {
@@ -623,10 +689,14 @@ pub(crate) fn cloud_accounts_request_with_status(
         )
     })?;
     let full_url = format!("{base_url}{normalized_path}");
+    let client = pdd_infra::http::shared_cloud_client().map_err(|e| {
+        CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
+    })?;
 
     let timeout_retryable =
         should_retry_cloud_failure(&upper_method, &normalized_path, None, None, Some("timeout"));
-    for attempt in 0..=retries {
+    let mut attempt = 0usize;
+    while attempt <= retries {
         let remaining_ms = effective_deadline - now_epoch_ms();
         if remaining_ms <= 0 {
             return Err(CloudAccountsError::new(
@@ -641,16 +711,9 @@ pub(crate) fn cloud_accounts_request_with_status(
             remaining_ms.max(1) as u64
         };
 
-        let client = pdd_infra::http::no_redirect_client_builder()
-            .timeout(Duration::from_millis(attempt_limit))
-            .no_proxy()
-            .build()
-            .map_err(|e| {
-                CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
-            })?;
-
         let mut req = client
             .request(req_method.clone(), &full_url)
+            .timeout(Duration::from_millis(attempt_limit))
             .header("Authorization", format!("Bearer {}", resolved_token.token))
             .header("X-PDD-Machine-Id", identity.machine_id())
             .header("Accept", "application/json");
@@ -723,6 +786,31 @@ pub(crate) fn cloud_accounts_request_with_status(
                         if ok {
                             return Ok((status, parsed.unwrap_or_else(|| json!({}))));
                         }
+                        if status == 401 && resolved_token.source == CloudTokenSource::GhAuth {
+                            invalidate_cached_gh_auth_token(opts.env);
+                            if resolved_token.from_cache && !refreshed_gh_token_once {
+                                refreshed_gh_token_once = true;
+                                let refresh_budget =
+                                    (effective_deadline - now_epoch_ms()).max(0) as u64;
+                                if refresh_budget > 0 {
+                                    if let Some(fresh) = fetch_fresh_gh_auth_token(
+                                        opts.cwd,
+                                        opts.env,
+                                        refresh_budget.min(10_000),
+                                    ) {
+                                        if fresh != resolved_token.token {
+                                            store_cached_gh_auth_token(opts.env, &fresh);
+                                            resolved_token = ResolvedCloudToken {
+                                                token: fresh,
+                                                source: CloudTokenSource::GhAuth,
+                                                from_cache: false,
+                                            };
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let (code, message, payload) =
                             extract_cloud_error_info(parsed.as_ref(), status);
                         let base_message = format!(
@@ -787,6 +875,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         if wait_ms > 0 {
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
+        attempt += 1;
     }
     Err(CloudAccountsError::new(
         "Cloud Accounts request timed out.",

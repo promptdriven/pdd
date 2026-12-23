@@ -11,6 +11,9 @@ use super::format::{
     format_seat_access, format_status_quota, format_utc_timestamp, sanitize_status_text,
     with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
 };
+use super::listing::sessions::{
+    collect_live_local_sessions_with_checker, format_live_local_sessions_section, LiveLocalSession,
+};
 use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
     AccountBillingStatus, ResetStatusSummary,
@@ -637,6 +640,7 @@ struct StatusRenderContext<'a> {
     pending_invites: &'a [Value],
     cloud_reachable: bool,
     active_auto_profiles: &'a [String],
+    live_local_sessions: &'a [LiveLocalSession],
     codex_runtime_lines: &'a [String],
     reauth_required: &'a [Value],
     reset_summary: &'a ResetStatusSummary,
@@ -888,6 +892,10 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         format!("  {:<12}  {status_value}", "Status:"),
         format!("  {:<12}  {auto_switch_value}", "Auto-switch:"),
     ]];
+
+    if let Some(live_section) = format_live_local_sessions_section(ctx.live_local_sessions) {
+        sections.push(live_section);
+    }
 
     if !ctx.codex_runtime_lines.is_empty() {
         let mut rt_section = vec!["Running pdd-codex".to_string()];
@@ -1318,6 +1326,12 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
     });
     let runtime_summary =
         summarize_codex_runtime_status(&runtime_leases, &accessible, current.active().get("codex"));
+    let live_local_sessions = collect_live_local_sessions_with_checker(
+        opts.env,
+        now,
+        opts.is_pid_alive
+            .unwrap_or(&crate::wrappers::session::default_is_pid_alive),
+    );
 
     let mut reauth_required: Vec<Value> = Vec::new();
     for acc in &accessible {
@@ -1439,6 +1453,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "profiles": active_auto_profiles,
             },
             "codex_runtime": runtime_summary.codex_runtime(),
+            "live_sessions": live_local_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
             "active": with_left_percent_active_map(current.active(), &[]),
             "cooling": current.cooling(),
             "reauth_required": reauth_required,
@@ -1460,6 +1475,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         pending_invites: &pending_invites,
         cloud_reachable,
         active_auto_profiles: &active_auto_profiles,
+        live_local_sessions: &live_local_sessions,
         codex_runtime_lines: runtime_summary.lines(),
         reauth_required: &reauth_required,
         reset_summary: &reset_summary,
