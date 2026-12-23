@@ -5,28 +5,31 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pdd-cli"
 version = "0.2.9"
-description = "Prompt Driven Development (PDD) CLI — test and run Markdown prompts before coding, then prove real code with your coding agent"
+description = "Run prompts in Prompt Space before code exists. Optimize and securely share your own Codex, Claude Code, and Antigravity plans via PDD Accounts."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
 authors = [{ name = "PromptDriven" }]
 dependencies = []
 keywords = [
-  "pdd",
   "prompt-driven-development",
-  "spec-driven-development",
-  "prompts",
-  "prompt-interpreter",
-  "cli",
-  "ai",
+  "pdd",
+  "prompt-space",
+  "pdd-accounts",
+  "ai-coding",
   "coding-agent",
-  "claude-code",
   "codex",
-  "gemini",
+  "claude-code",
+  "gemini-cli",
   "antigravity",
+  "usage-limits",
+  "prompt-interpreter",
+  "spec-driven-development",
   "autopilot",
   "mcp",
   "testing",
+  "cli",
+  "developer-tools",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",

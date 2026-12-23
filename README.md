@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Run your prompts before code exists.</strong><br>
-  PDD runs inside Claude Code, Codex, and Antigravity — program and verify behavior in plain English prompts before generating code.
+  Use Prompt Space in Claude Code, Codex, or Antigravity to program and verify behavior in plain English.
 </p>
 
 <p align="center">
@@ -83,6 +83,33 @@ pdd setup --yes --agent codex,claude
 ```
 
 Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI, Codex, Claude Code, the `/pdd` skills, and the MCP tools. It also writes the Prompt Space notes for detected agents even while access is unavailable. Then your agent works through GitHub sign-in, Prompt Interpreter access, and PDD Cloud accounts with you, one step at a time. It shows you each code and link, asks you to agree to the Terms of Service before it requests access, and `pdd doctor` checks local setup.
+
+## PDD Accounts
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-light.png">
+    <img alt="PDD Accounts: about $100 (+11%) of extra work each month from the same bill using expiry-first seat optimization, automatic switching at limits, and isolated revocable team access" src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-light.png" width="890">
+  </picture>
+</p>
+
+<p align="center"><sub>Example model of 10 seats ($900/mo) with expiry-first scheduling and saved resets. Not a guarantee — your results will differ.</sub></p>
+
+PDD Accounts helps you get more from the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat, and PDD shows the usage left on each one.
+
+- **Use first what you lose first:** PDD starts new Codex sessions on the seat whose weekly quota, free credits, or saved usage reset expires soonest. It never spends saved resets or paid credits unless the seat's owner allows it.
+- **Switch at the limit:** When a seat hits its 5-hour or weekly limit, PDD picks another ready seat for the same agent. Codex can resume the same session; Claude Code and Antigravity switch the next time you open them.
+- **Share access, not your login:** Teammates use your seat through PDD, so they never get your password, OAuth token, or sign-in email. Revoke access or check the audit log anytime.
+- **Keep seats isolated:** Each seat stays separate from your personal agent logins, and PDD redacts secrets from terminal output.
+
+```sh
+pdd accounts add --provider codex
+pdd accounts
+pdd codex
+```
+
+<sub>Open your agent with <code>pdd codex</code>, <code>pdd claude</code>, or <code>pdd agy</code> (Antigravity) so PDD can pick the seat. Run <code>pdd accounts --help</code> for sharing and other options.</sub>
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>
