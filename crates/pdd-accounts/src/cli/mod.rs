@@ -40,7 +40,8 @@ use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
     apply_share_payloads_to_accounts, build_unshare_payloads, fetch_accounts_list,
-    is_owned_account, parse_with_targets, resolve_account, resolve_share_payloads,
+    is_non_owner_account, is_owned_account, parse_with_targets, resolve_account,
+    resolve_share_payloads,
 };
 use status_sync::{
     accessible_accounts, reconcile_listed_state, run_status_command, run_sync_command,
@@ -61,11 +62,14 @@ use crate::cloud::state::{
     write_cloud_accounts_state, write_locked_cloud_accounts_state, SaveLeaseMetadataOptions,
     StateUpdate,
 };
+use crate::codex_proxy::purge_codex_catalog_cache_for_account;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
-use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
+use crate::core::types::{
+    now_epoch_ms, parse_iso_to_epoch_ms, sanitize_inline_text, CloudAccountsError,
+};
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use crate::wrappers::agy::invalidate_shared_agy_lease;
+use crate::wrappers::agy::{invalidate_shared_agy_lease, purge_idle_agy_leases_for_account};
 use crate::wrappers::claude::invalidate_shared_claude_lease;
 use crate::wrappers::codex_session::invalidate_shared_codex_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -166,6 +170,122 @@ fn invalidate_all_seat_runtimes(env: &BTreeMap<String, String>) {
     for provider in crate::core::types::CLOUD_PROVIDERS {
         invalidate_seat_runtime(provider, env);
     }
+}
+
+fn cleanup_local_state_after_account_removal(
+    account: &Value,
+    accounts: &[Value],
+    env: &BTreeMap<String, String>,
+) {
+    sync_state_after_account_removal(account, accounts, env);
+    let provider = account["provider"].as_str().unwrap_or("");
+    let acc_id = account["account_id"].as_str().unwrap_or("");
+    invalidate_seat_runtime(provider, env);
+    match provider {
+        "codex" => purge_codex_catalog_cache_for_account(env, acc_id),
+        "agy" => {
+            let _ = purge_idle_agy_leases_for_account(env, acc_id);
+        }
+        _ => {}
+    }
+}
+
+fn is_non_owner_delete_error(err: &CloudAccountsError) -> bool {
+    let code = err.code().trim().to_ascii_lowercase();
+    if matches!(
+        code.as_str(),
+        "not_owner"
+            | "owner_only"
+            | "account_owner_only"
+            | "cannot_delete_shared_account"
+            | "shared_account_remove_forbidden"
+    ) {
+        return true;
+    }
+    if err.status() != 403 {
+        return false;
+    }
+    let msg = err.message().to_ascii_lowercase();
+    let is_account_access_gate = matches!(
+        code.as_str(),
+        "access_denied"
+            | "waitlist"
+            | "not_approved"
+            | "beta_access_required"
+            | "terms_not_accepted"
+            | "account_suspended"
+            | "reauth_required"
+    ) && !msg.contains("owner")
+        && !msg.contains("shared")
+        && !msg.contains("leave");
+    !is_account_access_gate
+}
+
+fn format_non_owner_remove_hint(
+    account: &Value,
+    accounts: &[Value],
+    provider_filter: Option<&str>,
+) -> String {
+    let acc_id = account
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_label = account
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(acc_id);
+    let clean_label = sanitize_inline_text(Some(raw_label));
+    let display_label = if clean_label.is_empty() {
+        sanitize_inline_text(Some(acc_id))
+    } else {
+        clean_label
+    };
+    let acc_provider = account
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let lower_label = raw_label.to_ascii_lowercase();
+    let mut same_provider_matches = 0usize;
+    let mut other_provider_match = false;
+    for candidate in accounts {
+        if candidate.get("revoked").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let cand_label = candidate.get("label").and_then(Value::as_str).unwrap_or("");
+        if cand_label.to_ascii_lowercase() != lower_label {
+            continue;
+        }
+        if candidate.get("provider").and_then(Value::as_str) == acc_provider {
+            same_provider_matches += 1;
+        } else {
+            other_provider_match = true;
+        }
+    }
+
+    let raw_target = if same_provider_matches > 1 && !acc_id.trim().is_empty() {
+        sanitize_inline_text(Some(acc_id))
+    } else {
+        display_label.clone()
+    };
+    let quoted_target = quote_shell_arg_portable(&raw_target);
+    let effective_provider =
+        provider_filter.or_else(|| other_provider_match.then_some(acc_provider).flatten());
+    let leave_cmd = match effective_provider {
+        Some(p) => format!(
+            "pdd accounts leave {quoted_target} --provider {}",
+            sanitize_inline_text(Some(p))
+        ),
+        None => format!("pdd accounts leave {quoted_target}"),
+    };
+    redact_secrets(
+        &format!(
+            "Cannot remove shared account \"{display_label}\" because only the seat owner can delete it. To remove it from your pool, run: {leave_cmd}"
+        ),
+        &[],
+    )
 }
 
 fn opt_str<'a>(options: &'a BTreeMap<String, AccountsOptionValue>, key: &str) -> Option<&'a str> {
@@ -1610,8 +1730,7 @@ fn dispatch_accounts_inner(
                     deadline_ms: None,
                 },
             )?;
-            sync_state_after_account_removal(account, resolved.accounts(), input.env);
-            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
+            cleanup_local_state_after_account_removal(account, resolved.accounts(), input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Left shared account \"{lbl}\"."),
@@ -1626,6 +1745,12 @@ fn dispatch_accounts_inner(
                 provider_filter,
             )?;
             let account = resolved.account();
+            if is_non_owner_account(account) {
+                return Ok(AccountsCliResult::new(
+                    1,
+                    format_non_owner_remove_hint(account, resolved.accounts(), provider_filter),
+                ));
+            }
             let acc_id = account
                 .get("account_id")
                 .and_then(Value::as_str)
@@ -1634,7 +1759,7 @@ fn dispatch_accounts_inner(
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or(acc_id);
-            cloud_accounts_request(
+            if let Err(err) = cloud_accounts_request(
                 "DELETE",
                 &format!("/v1/accounts/{}", encode_path_segment(acc_id)),
                 &CloudRequestOptions {
@@ -1645,9 +1770,16 @@ fn dispatch_accounts_inner(
                     max_retries: None,
                     deadline_ms: None,
                 },
-            )?;
-            sync_state_after_account_removal(account, resolved.accounts(), input.env);
-            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
+            ) {
+                if is_non_owner_delete_error(&err) {
+                    return Ok(AccountsCliResult::new(
+                        1,
+                        format_non_owner_remove_hint(account, resolved.accounts(), provider_filter),
+                    ));
+                }
+                return Err(err);
+            }
+            cleanup_local_state_after_account_removal(account, resolved.accounts(), input.env);
             Ok(AccountsCliResult::new(
                 0,
                 format!("Removed account \"{lbl}\"."),

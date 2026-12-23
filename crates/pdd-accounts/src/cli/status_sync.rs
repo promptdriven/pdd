@@ -27,7 +27,8 @@ use crate::cloud::state::{
     is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
     managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
     read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
-    write_locked_cloud_accounts_state, CloudAccountsState, StateUpdate,
+    write_locked_cloud_accounts_state, write_locked_cloud_accounts_state_pruning_clearances,
+    CloudAccountsState, StateUpdate,
 };
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
@@ -1489,9 +1490,14 @@ pub fn sync_state_after_account_removal(
     accounts: &[Value],
     env: &BTreeMap<String, String>,
 ) {
+    let lock = lock_cloud_accounts_state(env);
     let current = read_cloud_accounts_state(env);
     let removed_id = account
         .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let removed_provider = account
+        .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("");
     let remaining: Vec<&Value> = accounts
@@ -1527,21 +1533,20 @@ pub fn sync_state_after_account_removal(
         }
     }
 
-    if let Some(prev_codex) = current.active_for("codex") {
-        let next_codex = next_active.get("codex").and_then(Value::as_object);
-        let prev_gw = prev_codex
-            .get("managed_codex_gateway")
-            .and_then(Value::as_bool)
-            == Some(true);
-        let next_gw = next_codex
-            .and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
-            == Some(true);
-        if next_codex.is_none() || (prev_gw && !next_gw) {
-            let prev_prov = prev_codex
-                .get("previous_codex_model_provider")
-                .and_then(Value::as_str);
-            let _ = restore_local_codex_gateway_config(env, prev_prov, next_codex.is_none());
-        }
+    let prev_codex = current.active_for("codex");
+    let next_codex = next_active.get("codex").and_then(Value::as_object);
+    let prev_gw = prev_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
+        == Some(true);
+    let next_gw = next_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
+        == Some(true);
+    if (next_codex.is_none() && (prev_codex.is_some() || removed_provider == "codex"))
+        || (prev_gw && !next_gw)
+    {
+        let prev_prov = prev_codex.and_then(|c| {
+            c.get("previous_codex_model_provider")
+                .and_then(Value::as_str)
+        });
+        let _ = restore_local_codex_gateway_config(env, prev_prov, next_codex.is_none());
     }
     let _ = restore_local_claude_gateway_config(env, None, !next_active.contains_key("claude"));
 
@@ -1558,16 +1563,22 @@ pub fn sync_state_after_account_removal(
         }
     }
 
-    let _ = write_cloud_accounts_state(
-        &StateUpdate {
-            enrolled: !remaining.is_empty(),
-            providers: next_providers,
-            active: next_active,
-            cooling: next_cooling,
-            reauth: Some(next_reauth),
-            managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
-        },
-        env,
-        None,
-    );
+    let update = StateUpdate {
+        enrolled: !remaining.is_empty(),
+        providers: next_providers,
+        active: next_active,
+        cooling: next_cooling,
+        reauth: Some(next_reauth),
+        managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
+    };
+    if let Ok(lock) = lock {
+        let _ = write_locked_cloud_accounts_state_pruning_clearances(
+            &lock,
+            &update,
+            env,
+            &remaining_ids,
+        );
+    } else {
+        let _ = write_cloud_accounts_state(&update, env, None);
+    }
 }

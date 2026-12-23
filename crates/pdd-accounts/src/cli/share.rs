@@ -92,14 +92,46 @@ fn listed_from(data: &Value) -> ListedAccounts {
     }
 }
 
+pub fn is_non_owner_account(acc: &Value) -> bool {
+    let Some(obj) = acc.as_object() else {
+        return false;
+    };
+    if let Some(owner) = obj.get("is_owner").and_then(Value::as_bool) {
+        return !owner;
+    }
+    if obj.get("shared").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(role) = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !role.eq_ignore_ascii_case("owner") {
+            return true;
+        }
+    }
+    for key in ["access_type", "share_type", "share_kind"] {
+        if let Some(kind) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !kind.eq_ignore_ascii_case("owner") && !kind.eq_ignore_ascii_case("owned") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_owned_account(acc: &Value) -> bool {
     if !acc.is_object() || acc.get("revoked").and_then(Value::as_bool) == Some(true) {
         return false;
     }
-    match acc.get("is_owner").and_then(Value::as_bool) {
-        Some(owner) => owner,
-        None => acc.get("shared").and_then(Value::as_bool) != Some(true),
-    }
+    !is_non_owner_account(acc)
 }
 
 pub fn resolve_github_user(
@@ -951,4 +983,50 @@ pub fn resolve_account(
         format!("Account \"{target}\"{prov_note} was not found. Run pdd accounts list."),
         "not_found",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_non_owner_account, is_owned_account};
+    use serde_json::json;
+
+    #[test]
+    fn ownership_classification_handles_direct_org_team_and_owner_seats() {
+        assert!(!is_non_owner_account(
+            &json!({ "is_owner": true, "shared": true })
+        ));
+        assert!(is_owned_account(
+            &json!({ "is_owner": true, "shared": true })
+        ));
+
+        assert!(!is_non_owner_account(
+            &json!({ "account_id": "acc_1", "label": "minimal" })
+        ));
+        assert!(is_owned_account(
+            &json!({ "account_id": "acc_1", "label": "minimal" })
+        ));
+
+        for shared in [
+            json!({ "is_owner": false }),
+            json!({ "is_owner": false, "shared": true }),
+            json!({ "shared": true }),
+            json!({ "role": "member" }),
+            json!({ "access_type": "org_share" }),
+            json!({ "share_type": "team_share" }),
+            json!({ "share_kind": "direct" }),
+        ] {
+            assert!(
+                is_non_owner_account(&shared),
+                "expected non-owner: {shared}"
+            );
+            assert!(!is_owned_account(&shared), "expected not owned: {shared}");
+        }
+
+        assert!(!is_non_owner_account(
+            &json!({ "role": "owner", "access_type": "owned" })
+        ));
+        assert!(is_owned_account(
+            &json!({ "role": "owner", "access_type": "owned" })
+        ));
+    }
 }

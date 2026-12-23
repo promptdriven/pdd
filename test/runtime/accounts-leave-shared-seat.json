@@ -1,0 +1,262 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "side_effects": [],
+    "unlinked_leases": [],
+    "state": {
+      "enrolled": true,
+      "providers": ["codex", "claude", "agy"],
+      "active": {
+        "codex": {
+          "account_id": "acc_team_codex",
+          "label": "team-codex",
+          "provider": "codex",
+          "state": "cooling",
+          "auto_rotate": false,
+          "pinned_while_cooling": true
+        },
+        "claude": {
+          "account_id": "acc_team_claude",
+          "label": "team-claude",
+          "provider": "claude",
+          "state": "ready",
+          "auto_rotate": true
+        },
+        "agy": {
+          "account_id": "acc_org_agy",
+          "label": "org-agy",
+          "provider": "agy",
+          "state": "ready",
+          "auto_rotate": false,
+          "pinned_while_cooling": true
+        }
+      },
+      "cooling": {},
+      "reauth": {
+        "acc_team_codex": { "marked_at": "2026-12-14T11:00:00.000Z" }
+      },
+      "sign_in_clearances": {
+        "acc_team_codex": 1797249500000
+      }
+    }
+  },
+  "simulation": {
+    "credentials.read_bundle": "port.write(/side_effects)",
+    "fs.clear_reauth": "port.write(/side_effects)",
+    "fs.lock": "port.write(/side_effects)",
+    "fs.unlink_shared_lease": "port.write(/unlinked_leases)",
+    "fs.read": "port.write(/side_effects)",
+    "fs.write": "port.write(/side_effects)",
+    "process.spawn": "port.write(/side_effects)",
+    "agy.sign_in": "port.write(/side_effects)",
+    "accounts_cloud.list": "port.write(/side_effects)",
+    "accounts_cloud.upload": "port.write(/side_effects)",
+    "clock.now": {
+      "action": "port.write",
+      "world_pointer": "/side_effects",
+      "result_template": { "now_ms": 1797249600000 }
+    },
+    "accounts_state.read": "world.read(/state, result=/state)",
+    "accounts_state.write": "world.write(/state, value=/state, result=/state)",
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/direct-remove" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_codex", "label": "team-codex", "provider": "codex", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_org_agy", "label": "org-agy", "provider": "agy", "is_owner": false, "shared": true, "access_type": "org_share", "owner_login": "owner-b", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/org-remove-403" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_codex", "label": "team-codex", "provider": "codex", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_org_agy", "label": "org-agy", "provider": "agy", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "DELETE", "path": "/v1/accounts/acc_org_agy", "env": { "PDD_STATE_DIR": "/state/org-remove-403" } },
+          "result": {
+            "status": 403,
+            "data": { "error": { "code": "owner_only", "message": "Only the seat owner can delete this account." } }
+          }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-codex" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_codex", "label": "team-codex", "provider": "codex", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_org_agy", "label": "org-agy", "provider": "agy", "is_owner": false, "shared": true, "access_type": "org_share", "owner_login": "owner-b", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "POST", "path": "/v1/accounts/acc_team_codex/leave", "body": {}, "env": { "PDD_STATE_DIR": "/state/leave-codex" } },
+          "result": { "status": 200, "data": { "ok": true } }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-agy" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false },
+                { "account_id": "acc_org_agy", "label": "org-agy", "provider": "agy", "is_owner": false, "shared": true, "access_type": "org_share", "owner_login": "owner-b", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "POST", "path": "/v1/accounts/acc_org_agy/leave", "body": {}, "env": { "PDD_STATE_DIR": "/state/leave-agy" } },
+          "result": { "status": 200, "data": { "ok": true } }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-claude-fail" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "POST", "path": "/v1/accounts/acc_team_claude/leave", "body": {}, "env": { "PDD_STATE_DIR": "/state/leave-claude-fail" } },
+          "result": { "status": 500, "data": { "error": { "code": "internal_error", "message": "Service error" } } }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "remove-direct-shared-refused-preflight",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.remove",
+        "operands": ["team-codex"],
+        "options": {},
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/direct-remove" }
+      },
+      "checks": {
+        "remove-direct-shared-hint": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "pdd accounts leave team-codex"],
+          ["calls", "http.accounts_request", "=", 1],
+          ["calls", "accounts_state.write", "=", 0],
+          ["calls", "fs.unlink_shared_lease", "=", 0],
+          ["world", "/state/active/codex/account_id", "=", "acc_team_codex"]
+        ]
+      }
+    },
+    {
+      "id": "remove-org-shared-refused-on-403",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.remove",
+        "operands": ["org-agy"],
+        "options": { "--provider": "agy" },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/org-remove-403" }
+      },
+      "checks": {
+        "remove-org-shared-403-hint": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "pdd accounts leave org-agy --provider agy"],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 0],
+          ["calls", "fs.unlink_shared_lease", "=", 0],
+          ["world", "/state/active/agy/account_id", "=", "acc_org_agy"]
+        ]
+      }
+    },
+    {
+      "id": "leave-direct-shared-codex",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["team-codex"],
+        "options": {},
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/leave-codex" }
+      },
+      "checks": {
+        "leave-direct-clears-local-state": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Left shared account \"team-codex\"."],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 1],
+          ["calls", "fs.unlink_shared_lease", "=", 1],
+          ["world", "/state/active/claude/account_id", "=", "acc_team_claude"],
+          ["world", "/state/active/agy/account_id", "=", "acc_org_agy"],
+          ["world", "/state/reauth", "=", {}],
+          ["world", "/state/sign_in_clearances", "=", {}]
+        ]
+      }
+    },
+    {
+      "id": "leave-org-shared-agy",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["org-agy"],
+        "options": { "--provider": "agy" },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/leave-agy" }
+      },
+      "checks": {
+        "leave-org-share-clears-agy-state": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "=", "Left shared account \"org-agy\"."],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 1],
+          ["calls", "fs.unlink_shared_lease", "=", 1],
+          ["world", "/state/active/claude/account_id", "=", "acc_team_claude"]
+        ]
+      }
+    },
+    {
+      "id": "leave-failure-leaves-state-intact",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["team-claude"],
+        "options": { "--provider": "claude" },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/leave-claude-fail" }
+      },
+      "checks": {
+        "leave-failure-preserves-local-state": [
+          ["result", "/exit_code", "=", 1],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 0],
+          ["calls", "fs.unlink_shared_lease", "=", 0],
+          ["world", "/state/active/claude/account_id", "=", "acc_team_claude"]
+        ]
+      }
+    }
+  ]
+}

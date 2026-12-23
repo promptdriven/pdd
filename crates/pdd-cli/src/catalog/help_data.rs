@@ -588,6 +588,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  pdd accounts share LABEL --with TARGET  Share a seat with user/team/@org\n",
             "  pdd accounts unshare LABEL --with TGT   Revoke shared access\n",
             "  pdd accounts accept INVITE              Accept a pending share invite\n",
+            "  pdd accounts leave LABEL                Leave a shared seat\n",
             "  pdd accounts interpreter on|off LABEL   Toggle Prompt Interpreter (Codex)\n",
             "  pdd accounts reset|pause|remove|log     Reset credits, pause, remove, log\n",
             "\n",

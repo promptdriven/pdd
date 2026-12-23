@@ -161,7 +161,8 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
         "accounts leave" => Some(concat!(
             "Usage: pdd accounts leave LABEL [--provider codex|claude|agy]\n",
             "\n",
-            "Leave a shared PDD Cloud seat without affecting the seat owner.\n",
+            "Leave a shared PDD Cloud seat (direct or org/team share) without\n",
+            "affecting the seat owner.\n",
             "\n",
             "Options:\n",
             "  --provider P  Disambiguate provider: codex, claude, or agy.\n",
@@ -173,7 +174,8 @@ pub(super) fn focused_accounts_subcommand_help(key: &str) -> Option<&'static str
         "accounts remove" => Some(concat!(
             "Usage: pdd accounts remove LABEL [--provider codex|claude|agy]\n",
             "\n",
-            "Delete LABEL from PDD Cloud and revoke all active leases.\n",
+            "Delete an owned seat from PDD Cloud and revoke all active leases.\n",
+            "For shared seats, run `pdd accounts leave LABEL` instead.\n",
             "\n",
             "Options:\n",
             "  --provider P  Disambiguate provider: codex, claude, or agy.\n",

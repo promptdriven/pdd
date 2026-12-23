@@ -157,6 +157,55 @@ pub(crate) fn invalidate_shared_agy_lease(
     })
 }
 
+pub(crate) fn purge_idle_agy_leases_for_account(
+    env: &BTreeMap<String, String>,
+    account_id: &str,
+) -> Result<(), CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let root = root(env);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
+    }
+    locked(&root, || {
+        let Ok(entries) = fs::read_dir(&root) else {
+            return Ok(());
+        };
+        let uid = Some(current_uid());
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("lease-") {
+                continue;
+            }
+            let dir = entry.path();
+            if !is_safe_readable_dir(&dir, uid) {
+                continue;
+            }
+            let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), uid) else {
+                continue;
+            };
+            if meta
+                .get("account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                != Some(trimmed)
+            {
+                continue;
+            }
+            if sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        Ok(())
+    })
+}
+
 fn locked<T>(
     root: &Path,
     operation: impl FnOnce() -> Result<T, CloudAccountsError>,
