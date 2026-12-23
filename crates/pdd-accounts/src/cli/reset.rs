@@ -92,12 +92,13 @@ fn read_confirmation_answer(question: &str, stdin_text: Option<&str>) -> Option<
 fn count_credits_array(credits: &[Value]) -> i64 {
     credits
         .iter()
-        .map(|item| {
-            item.get("resets_left")
-                .and_then(Value::as_i64)
-                .filter(|n| *n > 0)
-                .unwrap_or(1)
-        })
+        .filter(|item| item.get("paused").and_then(Value::as_bool) != Some(true))
+        .map(
+            |item| match item.get("resets_left").filter(|v| !v.is_null()) {
+                Some(v) => v.as_i64().filter(|n| *n > 0).unwrap_or(0),
+                None => 1,
+            },
+        )
         .sum()
 }
 
@@ -254,6 +255,7 @@ pub fn run_reset_command(
             });
         let exp_part = sel
             .and_then(|s| s.get("expires_at").and_then(Value::as_str))
+            .map(|e| sanitize_status_text(Some(e)))
             .filter(|s| !s.is_empty())
             .map(|e| format!(", earliest expires {e}"))
             .unwrap_or_default();
@@ -268,6 +270,7 @@ pub fn run_reset_command(
         };
         let id_part = sel
             .and_then(|s| s.get("id").and_then(Value::as_str))
+            .map(|id| sanitize_status_text(Some(id)))
             .filter(|s| !s.is_empty())
             .map(|id| format!(" ({id})"))
             .unwrap_or_default();
@@ -277,8 +280,9 @@ pub fn run_reset_command(
                     .or_else(|| s.get("label"))
                     .and_then(Value::as_str)
             })
+            .map(|t| sanitize_status_text(Some(t)))
             .filter(|s| !s.is_empty())
-            .unwrap_or("usage limit reset");
+            .unwrap_or_else(|| "usage limit reset".to_string());
         let plural = if count == 1 { "" } else { "s" };
         let mut msg = format!(
             "Account \"{acc_label}\" has {count} reset credit{plural} available{exp_part}; next selected: {title}{type_part}{id_part}."

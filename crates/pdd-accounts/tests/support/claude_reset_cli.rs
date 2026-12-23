@@ -219,6 +219,7 @@ fn claude_reset_advisory_handles_full_reset_2612_resets_left_paused_future_and_u
                     {
                         "id": "future-grant",
                         "label": "Future grant",
+                        "granted_at": iso_from_epoch_ms(now - 3_600_000),
                         "starts_at": iso_from_epoch_ms(now + 3_600_000),
                         "ends_at": iso_from_epoch_ms(now + 10 * 3_600_000),
                         "resets_left": 2,

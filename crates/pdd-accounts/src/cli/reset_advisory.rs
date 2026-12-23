@@ -272,8 +272,9 @@ fn sanitize_credit_entry(raw: &Value, now_ms: i64) -> Option<(Option<i64>, Value
     } else {
         None
     };
-    let start_ms = parse_timestamp_ms(obj.get("granted_at").or_else(|| obj.get("starts_at")));
-    if start_ms.is_some_and(|ms| ms > now_ms) {
+    if parse_timestamp_ms(obj.get("starts_at")).is_some_and(|ms| ms > now_ms)
+        || parse_timestamp_ms(obj.get("granted_at")).is_some_and(|ms| ms > now_ms)
+    {
         return None;
     }
 
