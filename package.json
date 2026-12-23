@@ -1,7 +1,7 @@
 {
   "name": "@promptdriven/pdd",
   "version": "0.2.9",
-  "description": "Run and test prompts in Prompt Space before code exists. Switch between your own Codex, Claude Code, and Antigravity plans with PDD Accounts.",
+  "description": "Run prompts in Prompt Space before code exists. Optimize and securely share your own Codex, Claude Code, and Antigravity plans via PDD Accounts.",
   "keywords": [
     "prompt-driven-development",
     "pdd",

@@ -86,11 +86,12 @@ Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI,
 
 ## PDD Accounts
 
-PDD Accounts works with the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat.
+PDD Accounts helps you get more from the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat, and PDD shows the usage left on each one.
 
-- **See what's left:** Check the remaining usage on every seat before you start.
+- **Use first what you lose first:** PDD starts new Codex sessions on the seat whose weekly quota, free credits, or saved usage reset expires soonest. It never spends saved resets or paid credits unless the seat's owner allows it.
 - **Switch at the limit:** When a seat hits its 5-hour or weekly limit, PDD picks another ready seat for the same agent. Codex can resume the same session; Claude Code and Antigravity switch the next time you open them.
-- **Share with a teammate:** Let them use a seat without giving them your password.
+- **Share access, not your login:** Teammates use your seat through PDD, so they never get your password, OAuth token, or sign-in email. Revoke access or check the audit log anytime.
+- **Keep seats isolated:** Each seat stays separate from your personal agent logins, and PDD redacts secrets from terminal output.
 
 ```sh
 pdd accounts add --provider codex
