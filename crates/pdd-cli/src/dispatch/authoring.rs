@@ -1539,6 +1539,7 @@ const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--no-wait",
     "--data",
     "--show-data",
+    "--auto-rollover",
 ];
 
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1560,6 +1561,10 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     };
 
     let try_opts = build_try_options(plan);
+    if has_flag(&plan.options, "--auto-rollover") && try_opts.serve.is_none() {
+        write_stderr_safe("--auto-rollover requires --serve.\n");
+        return 2;
+    }
     let ext = TryOptionsExt {
         base: try_opts,
         serve_options: ServeOptions {
@@ -1568,6 +1573,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
             serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
             explicit_port: opt_str(&plan.options, "--serve").is_some(),
+            auto_rollover: has_flag(&plan.options, "--auto-rollover"),
         },
         live_local,
     };
@@ -1644,7 +1650,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             "invalid_prompt_path" => {
                 "--prompt must be a clean repository-relative path without '..' segments."
             }
-            "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
+            "invalid_max_calls" => "--max-calls must be an integer from 1 to 10000.",
             _ => "Invalid arguments for pdd --call. Run pdd . --help.",
         };
         return emit_call_input_error(json, code, message);

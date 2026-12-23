@@ -26,6 +26,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--trust-proxy",
     "--serve-token",
     "--serve-header",
+    "--auto-rollover",
     "--max-calls",
     "--maintenance-timeout",
     "--fail-fast",

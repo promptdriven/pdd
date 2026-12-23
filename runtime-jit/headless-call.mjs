@@ -119,7 +119,7 @@ export function planHeadlessCall(req = {}) {
     }
   }
   if (req.max_calls !== undefined && req.max_calls !== null) {
-    if (!Number.isInteger(req.max_calls) || req.max_calls < 1 || req.max_calls > 1000) {
+    if (!Number.isInteger(req.max_calls) || req.max_calls < 1 || req.max_calls > 10000) {
       return { ok: false, error_code: 'invalid_max_calls', exit_code: 2 };
     }
   }
