@@ -20,8 +20,13 @@ use crate::cloud::classify::{
 };
 use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::state::mark_local_account_reauth_required;
+use crate::codex_proxy::{
+    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
+    CodexCatalogProxy, CodexCatalogProxyConfig,
+};
 use crate::config::codex_gateway::{
-    build_codex_gateway_cli_args, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
+    build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
+    strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
 use crate::config::codex_rollout_repair::{resolve_codex_sqlite_home_dir, CodexHistory};
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
@@ -406,7 +411,35 @@ pub(super) fn run_codex_exec_with_failover(
         }
 
         let output_snapshot = OutputFileSnapshot::capture(output_file.clone());
-        let mut hb = start_codex_heartbeat(&session, ctx.cwd, ctx.env, ctx.codex_bin);
+        let owner_solo_mode = session.is_owner() == Some(true) && !session.auto_rotate();
+        let catalog_proxy = if is_codex_catalog_cache_enabled(ctx.env) {
+            CodexCatalogProxy::start(
+                CodexCatalogProxyConfig {
+                    upstream_backend_api_url: session.backend_api_url().to_string(),
+                    lease_id: session.lease_id().map(str::to_string),
+                    account_id: session.account_id().map(str::to_string),
+                    plan_type: session.plan_type().map(str::to_string),
+                    owner_solo_mode,
+                    grant_token: session.grant_token().to_string(),
+                    runtime_dir: Some(session.runtime_dir().to_path_buf()),
+                    env: ctx.env.clone(),
+                },
+                stderr,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let proxy_invalidate_hook = catalog_proxy
+            .as_ref()
+            .map(CodexCatalogProxy::invalidate_lease_hook);
+        let mut hb = start_codex_heartbeat(
+            &session,
+            ctx.cwd,
+            ctx.env,
+            ctx.codex_bin,
+            proxy_invalidate_hook,
+        );
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
         let is_json_output = has_codex_json_flag(ctx.codex_args);
         let has_user_color_flag = has_codex_color_flag(ctx.codex_args);
@@ -420,8 +453,11 @@ pub(super) fn run_codex_exec_with_failover(
             gateway_base_url: session.gateway_base_url(),
             lease_id: session.lease_id().unwrap_or_default().to_string(),
         });
+        let effective_backend_api_url = catalog_proxy
+            .as_ref()
+            .map_or(session.backend_api_url(), |p| p.local_backend_api_url());
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
-            backend_api_url: session.backend_api_url(),
+            backend_api_url: effective_backend_api_url,
             user_codex_home: Some(session.user_codex_home()),
             runtime_codex_home: Some(session.runtime_dir()),
             empty_subshell_codex_home: None,
@@ -432,6 +468,17 @@ pub(super) fn run_codex_exec_with_failover(
             cwd: Some(ctx.cwd),
             env: ctx.env,
         });
+        let config_analytics_enabled = resolve_effective_codex_analytics_enabled(
+            Some(&user_cfg_text),
+            Some(session.user_codex_home()),
+            ctx.codex_args,
+            Some(ctx.cwd),
+        );
+        let analytics = resolve_codex_analytics_flag(
+            ctx.codex_args,
+            ctx.env.get("PDD_CODEX_ANALYTICS").map(String::as_str),
+            config_analytics_enabled,
+        );
         let no_color_set = ctx.env.get("NO_COLOR").is_some_and(|v| !v.is_empty());
         let mut forwarded = strip_codex_cli_env_exclude_args(ctx.codex_args);
         if launch_policy.color_mode == "always"
@@ -441,6 +488,10 @@ pub(super) fn run_codex_exec_with_failover(
             forwarded = inject_exec_color_always(&forwarded);
         }
         let mut full_args = cli_flags;
+        if let Some(cli_override) = analytics.cli_override {
+            full_args.push("-c".to_string());
+            full_args.push(cli_override);
+        }
         full_args.extend(forwarded);
         let mut child_env = build_clean_codex_child_env_with_refresh(
             ctx.env,
@@ -448,6 +499,15 @@ pub(super) fn run_codex_exec_with_failover(
             Some(session.grant_token()),
             launch_policy.refresh_token_url_override.as_deref(),
         );
+        if let Some(proxy) = catalog_proxy.as_ref() {
+            ensure_loopback_no_proxy(&mut child_env);
+            if let Some(ca_path) = proxy.ca_cert_path() {
+                child_env.insert(
+                    "CODEX_CA_CERTIFICATE".to_string(),
+                    ca_path.to_string_lossy().into_owned(),
+                );
+            }
+        }
         if launch_policy.color_mode == "always"
             && ctx.subcommand == "review"
             && !no_color_set
@@ -499,6 +559,7 @@ pub(super) fn run_codex_exec_with_failover(
         );
         history.repair(&active_runtime_dirs);
         hb.stop();
+        drop(catalog_proxy);
 
         if let Some(err) = res.spawn_error() {
             let _ = writeln!(

@@ -565,6 +565,69 @@ fn collect_project_codex_config_docs(
     docs
 }
 
+pub fn resolve_effective_codex_analytics_enabled(
+    user_config_text: Option<&str>,
+    user_codex_home: Option<&Path>,
+    codex_args: &[String],
+    cwd: Option<&Path>,
+) -> Option<bool> {
+    let extract_enabled = |doc: &Map<String, Value>| -> Option<bool> {
+        doc.get("analytics")
+            .and_then(Value::as_object)
+            .and_then(|t| t.get("enabled"))
+            .and_then(Value::as_bool)
+    };
+    let parsed_user = parse_codex_toml_quiet(user_config_text);
+    let flags = extract_codex_cli_profile_and_flags(codex_args);
+    let active_profile = flags.profile.or_else(|| {
+        parsed_user
+            .as_ref()
+            .and_then(|p| p.get("profile"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let mut effective: Option<bool> = parsed_user.as_ref().and_then(extract_enabled);
+
+    if let Some(ref prof) = active_profile {
+        if let Some(prof_enabled) = parsed_user
+            .as_ref()
+            .and_then(|u| u.get("profiles"))
+            .and_then(|ps| ps.get(prof))
+            .and_then(Value::as_object)
+            .and_then(extract_enabled)
+        {
+            effective = Some(prof_enabled);
+        }
+        if let Some(u_home) = user_codex_home {
+            if let Some(prof_doc) =
+                read_codex_toml_quiet(&resolve_absolute(u_home).join(format!("{prof}.config.toml")))
+            {
+                if let Some(v) = extract_enabled(&prof_doc) {
+                    effective = Some(v);
+                }
+            }
+        }
+    }
+
+    let effective_start = match (&flags.cd_dir, cwd) {
+        (Some(cd), Some(base)) => Some(resolve_absolute(&base.join(cd))),
+        (Some(cd), None) => Some(resolve_absolute(Path::new(cd))),
+        (None, Some(base)) => Some(resolve_absolute(base)),
+        (None, None) => None,
+    };
+    if let Some(start_dir) = effective_start {
+        for repo_doc in collect_project_codex_config_docs(&start_dir, user_codex_home) {
+            if let Some(v) = extract_enabled(&repo_doc) {
+                effective = Some(v);
+            }
+        }
+    }
+
+    effective
+}
+
 pub fn resolve_effective_sqlite_home(
     user_codex_home: Option<&Path>,
     user_config_text: Option<&str>,
