@@ -1,0 +1,169 @@
+{
+  "entry_path": "prompts/cli/scenario-hygiene.prompt.md",
+  "steps": [
+    {
+      "id": "compact-103-expanded-1365",
+      "op": "check_scenario_size",
+      "input": {
+        "path": "tests/compact.json",
+        "step_count": 1,
+        "authored_lines": 103,
+        "compiled_lines": 1365
+      },
+      "checks": {
+        "compact-under-limit-stays-quiet": [
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "exact-boundary-15-and-1000",
+      "op": "check_scenario_size",
+      "input": {
+        "path": "tests/boundary.json",
+        "step_count": 15,
+        "authored_lines": 1000,
+        "compiled_lines": 1365
+      },
+      "checks": {
+        "compact-under-limit-stays-quiet": [
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "oversized-1004-authored",
+      "op": "check_scenario_size",
+      "input": {
+        "path": "tests/oversized.json",
+        "step_count": 1,
+        "authored_lines": 1004,
+        "compiled_lines": 1365
+      },
+      "checks": {
+        "oversized-authored-lines-warns": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "scenario-oversized"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/path", "=", "tests/oversized.json"],
+          ["result", "/findings/0/line", "=", 1],
+          ["result", "/findings/0/message", "=", "Scenario tests/oversized.json has 1004 lines (advisory limit: 1000)."],
+          ["result", "/findings/0/fix", "contains", "<slug>.<variant>.json"]
+        ]
+      }
+    },
+    {
+      "id": "oversized-1001-boundary",
+      "op": "check_scenario_size",
+      "input": {
+        "path": "tests/just-over.json",
+        "step_count": 1,
+        "authored_lines": 1001,
+        "compiled_lines": 1365
+      },
+      "checks": {
+        "oversized-authored-lines-warns": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "scenario-oversized"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/message", "=", "Scenario tests/just-over.json has 1001 lines (advisory limit: 1000)."]
+        ]
+      }
+    },
+    {
+      "id": "oversized-both-steps-and-lines",
+      "op": "check_scenario_size",
+      "input": {
+        "path": "tests/huge.json",
+        "step_count": 16,
+        "authored_lines": 1004,
+        "compiled_lines": 1800
+      },
+      "checks": {
+        "combined-steps-and-lines-single-warning": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "scenario-oversized"],
+          ["result", "/findings/0/severity", "=", "warn"],
+          ["result", "/findings/0/message", "=", "Scenario tests/huge.json has 16 steps (advisory limit: 15) and 1004 lines (advisory limit: 1000)."]
+        ]
+      }
+    },
+    {
+      "id": "resolve-forwarded-plain",
+      "entry_path": "prompts/cli/runtime-seam.prompt.md",
+      "op": "resolve_authored_line_count",
+      "input": {
+        "path": "tests/app.json",
+        "root": "/repo",
+        "forwarded_counts": { "tests/app.json": 103 },
+        "pre_overlay_counts": { "/repo/tests/app.json": 1365 }
+      },
+      "checks": {
+        "forward-root-relative-counts": [
+          ["result", "/count", "=", 103]
+        ]
+      }
+    },
+    {
+      "id": "resolve-forwarded-dot-slash",
+      "entry_path": "prompts/cli/runtime-seam.prompt.md",
+      "op": "resolve_authored_line_count",
+      "input": {
+        "path": "./tests/app.json",
+        "root": "/repo",
+        "forwarded_counts": { "tests/app.json": 103 }
+      },
+      "checks": {
+        "forward-root-relative-counts": [
+          ["result", "/count", "=", 103]
+        ]
+      }
+    },
+    {
+      "id": "resolve-pre-overlay-fallback",
+      "entry_path": "prompts/cli/runtime-seam.prompt.md",
+      "op": "resolve_authored_line_count",
+      "input": {
+        "path": "tests/app.json",
+        "root": "/repo/",
+        "pre_overlay_counts": { "/repo/tests/app.json": 1004 }
+      },
+      "checks": {
+        "pre-overlay-fallback-and-invalid-rejection": [
+          ["result", "/count", "=", 1004]
+        ]
+      }
+    },
+    {
+      "id": "reject-traversal-and-negative",
+      "entry_path": "prompts/cli/runtime-seam.prompt.md",
+      "op": "resolve_authored_line_count",
+      "input": {
+        "path": "../outside.json",
+        "root": "/repo",
+        "forwarded_counts": { "../outside.json": 50 },
+        "pre_overlay_counts": { "/repo/../outside.json": 50 }
+      },
+      "checks": {
+        "pre-overlay-fallback-and-invalid-rejection": [
+          ["result", "/count", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "reject-negative-count",
+      "entry_path": "prompts/cli/runtime-seam.prompt.md",
+      "op": "resolve_authored_line_count",
+      "input": {
+        "path": "tests/app.json",
+        "root": "/repo",
+        "forwarded_counts": { "tests/app.json": -1 }
+      },
+      "checks": {
+        "pre-overlay-fallback-and-invalid-rejection": [
+          ["result", "/count", "=", null]
+        ]
+      }
+    }
+  ]
+}

@@ -48,6 +48,8 @@ Only `pdd test`, `pdd lint --remote`, `pdd run <PROMPT.md|STORY|.>` (and shortha
 
 `pdd setup [--yes] [--agent LIST] [--prompt-space] [--skills-dir PATH] [--skip-repo]` embeds `skills/pdd/` and `skills/autopilot/` directly into `crates/pdd-setup/src/skills/bundled.rs` via `include_str!` and copies them to user-global skill folders: `~/.agents/skills` (Codex and Gemini CLI), `~/.claude/skills` (or absolute `$CLAUDE_CONFIG_DIR/skills`, skipping duplicate copies when the Claude Code plugin is detected in `installed_plugins.json`), and `~/.gemini/skills` + `~/.gemini/config/skills` when Antigravity (`agy` on `PATH`, `~/.gemini/antigravity-cli`, `~/.gemini/config/mcp_config.json`, or existing PDD skills in either Antigravity skill folder) is detected. Pass `--skills-dir PATH` to target a custom skill folder. Setup also syncs existing PDD-managed folders in `~/.codex/skills` and `$CODEX_HOME/skills`.
 
+The bundle includes the [ports and native code guide](../skills/pdd/references/ports-and-native.md) and the [Story harness guide](../skills/pdd/references/story-harnesses.md) under `pdd/references/`. CI caps `skills/pdd/SKILL.md` at 6,144 bytes, the prompting and Story guides at 8,192 bytes each, and other PDD references at 15,360 bytes each.
+
 Normal setup applies the machine-wide Prompt Space block for detected agents with terminal confirmation or `--yes`, at any access status. For dotfile symlinks, setup preserves the link and updates the regular file it points to when you own that file. A failure reports the affected path and its fix while setup continues with the other agents. The access status check retries connection errors up to three attempts and leaves `pdd request-access --status` under Next if it still cannot connect.
 
 `pdd setup`, `pdd update`, and the once-per-version automatic sync on normal CLI commands recognize real PDD-managed folders carrying `.pdd-skill.json` or `pdd-skills:` frontmatter, replacing older or same-version differing copies with a `.pdd-skill.json`-marked copy, adding missing bundled skills, removing PDD-managed retired split skills, and unlinking dangling retired symlinks or retired symlinks pointing into another user agent skill directory. Do not hand-edit PDD-managed folders; unrelated custom skills, unmarked folders without `pdd-skills:` frontmatter, and symlinks pointing into developer git checkouts are never touched.
@@ -150,7 +152,7 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 - `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), ignore paths (`ignore_paths`), and allow cross-root non-dependency navigation links (`allowed_external_link_prefixes`). Offline lint validates `lint`, `verify`, and `runtime` settings.
   - For `kind: native-only` prompts, `native-only-stale-path` checks only explicit repository artifact declarations: frontmatter `owns:` entries (YAML list or single path), ``Own `path` `` lines, and relative Markdown links (`[label](path)`) to repository files (honoring exact letter case, workspace/lint exclusions, external/URL skips, and `lint.allowed_external_link_prefixes`). Plain backticked strings in prose or tables — such as generated build outputs (`site/dist/docs/page.html`) or published browser URLs (`./docs/page.html`) — are not treated as repository paths.
-- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root.
+- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"], "include": ["runtime/data/menu.json"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths and declares extra Git-visible upload files under `runtime.include`, while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root. Root `pdd.json` is optional for standard repositories.
 - `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
 
 `pdd prove` and `pdd prove --trust-base` read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. Use `--trust-worktree` to try local recipes or an explicit `--focused CMD`. Changes outside Prompt Space need at least one proof command even when `verify.test_paths` excludes the full suite. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
@@ -201,7 +203,24 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 ## Cloud accounts
 
-`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD never spends or triggers usage-reset credits automatically.
+`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD uses a saved usage reset only with the owner's permission.
+
+`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
+
+| Mode | What it allows |
+|---|---|
+| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. This is the mode until the owner changes it. |
+| `expiring` | PDD Cloud may use a saved reset shortly before it expires. |
+| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. |
+
+With `--json`, the report of `--all` always goes to stdout. The exit code is `1` when an account could not be changed.
+
+`pdd accounts policy LABEL --free-credits-until WHEN` saves when the free credits of a Codex account expire. `WHEN` is one of these:
+
+- A time from now in months, days and hours, such as `2mo`, `18d`, `36h` or `1d6h`. A month is 30 days.
+- An ISO date, such as `2027-01-01`. It means 00:00 UTC at the start of that day.
+- An ISO time, such as `2027-01-01T12:00Z` or `2027-01-01T12:00+02:00`. A time without a zone is UTC.
+- `off`, to remove the time.
 
 | Command | What it does |
 |---|---|
@@ -227,13 +246,13 @@ The upload closure follows each test's entry prompts and their call targets, tes
 
 For repositories that keep application source code or internal docs alongside PDD specs, configure `"runtime": { "root": "...", "upload_allowlist": [...] }` in root `pdd.json` to restrict hosted uploads fail-closed to matching regular non-symlink paths (auditable with `pdd test --files`). Symlinks, symlink ancestors, secret paths, `.git/`, `.pdd/`, and any path outside the allowlist fail closed with exit `4` before bytes leave the machine.
 
-For extra Git-visible files outside automatic discovery, add `pdd-source.json` at the repository root:
+For extra Git-visible files outside automatic discovery, add `"runtime": { "include": [...] }` in root `pdd.json`:
 
 ```json
-{"include": ["docs/shared-policy.md", "data/menu.json"]}
+{"runtime": {"include": ["docs/shared-policy.md", "data/menu.json"]}}
 ```
 
-`include` is the only key, and entries must be exact repository-relative file paths. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
+Each entry must be an exact safe repository-relative file path. Root `pdd.json` remains optional for standard repositories that need zero configuration. Existing root `pdd-source.json` files (`{"include": [...]}`) remain readable with a soft deprecation warning when `pdd.json` omits `runtime.include`, and are ignored with a deprecation warning when `pdd.json` defines `runtime.include`. Legacy `pdd-bindings.json` stays separate as a migration-only input removed by `pdd migrate` in favor of file-level `Prompt:` comment headers. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
 
 ## Tests on the Prompt Interpreter
 
@@ -279,6 +298,8 @@ After the summary table, `pdd test` prints one `Prompt tests` line per Story sui
 ### Lint rules and screen checks
 
 Offline `pdd lint` checks repository files with zero AI or network calls.
+
+In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the selected scope and the number of tracked paths that Git left unmaterialized. They include unignored local files. Lint reports missing required dependencies with instructions to include them. Run the checks in a full checkout to verify the entire repository. `pdd lint --fix` syncs prompt cards in the selected scope and reports the lint result from the same run.
 
 - Prompts and Stories need valid UTF-8 and closed Markdown fences. Lint checks conflicts, exact-case dependencies, relative links to PDD artifacts, and owner headers in the first 4 KiB.
 - All selected prompts get frontmatter checks and checkable prompts get the 64 KiB referenced contract check. Lint also checks contract anchors, dependency cycles, dependency direction, and declared Calls.

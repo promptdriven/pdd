@@ -18,12 +18,13 @@ Developers run `pdd status` constantly to check what is tracked and whether code
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `inspect_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool }` | `{ schema_version: "pdd.status.v1", root, has_pdd_block: bool, counts, prompts, stories, tests, orphans, verify, staleness, changed_map? }` | `git_required`, `invalid_flags`, `path_outside_repo` | `changed-map.evaluate_changed_map`, `file-owner.resolve_owners`, `verification-records.inspect_staleness`, `git.root`, `fs.read` |
+| `inspect_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool }` | `{ schema_version: "pdd.status.v1", root, has_pdd_block: bool, counts, prompts, stories, tests, orphans, verify, staleness, discovery_warnings, sparse_excluded_paths?, changed_map? }` | `git_required`, `invalid_flags`, `path_outside_repo` | `changed-map.evaluate_changed_map`, `file-owner.resolve_owners`, `verification-records.inspect_staleness`, `git.root`, `git_files.list`, `fs.read` |
 | `run_status` | `{ cwd: text, paths?: text[], files: bool, changed: bool, from?: text, branch: bool, all: bool, check: bool, json: bool }` | `{ exit_code: int, stdout, stderr }` | `git_required`, `invalid_flags` | `inspect_status` |
 
 ## External ports
 
 - `git.root`
+- `git_files.list` takes `{ root }` and returns `{ files, sparse_exclusions }` relative to the Git root.
 - `fs.read`
 
 ## Dependencies
@@ -62,6 +63,8 @@ It says no in this order:
 For example: passing `--files --branch` says no with `invalid_flags`, and passing `../other-repo` says no with `path_outside_repo`.
 
 In overview mode, `has_pdd_block` checks repo-root `CLAUDE.md` and `AGENTS.md` (including in-repo symlinks resolving to regular files). It loads `pdd.json` `verify` safely and preserves the full `discovery_warnings` list in the returned payload. In changed mode, it delegates directly to `evaluate_changed_map` and includes `changed`, `changed_map`, and optional `check: { ok, exit_code, drifted, reminders }`.
+
+The overview and file inventory omit absent tracked paths that Git marks `skip-worktree`, preserve unignored untracked documents, and keep discovery diagnostics for genuine missing sources. If a materialized Story requires an excluded prompt or test, its discovery diagnostic explains how to include the required path. The text and JSON views disclose the sparse checkout scope and the count of excluded tracked paths. JSON reports the count in `sparse_excluded_paths` when paths are excluded.
 
 For overview status, including `--json`, compare the current files with verification records for the discovered prompts in scope. Return `staleness: []` when there are no warnings. Sort warnings by prompt path and emit each prompt's warnings in the order defined by the verification records prompt.
 

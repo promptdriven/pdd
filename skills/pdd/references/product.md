@@ -42,6 +42,7 @@ Start with `# <Product name>: plan` (optional `Through: prompt-pr|code` before t
 | `## Prompts` | List each part's checkable `.prompt.md` files and `kind: native-only` boundary specs, plus how parts start and wire together |
 
 - Describe what crosses each boundary in plain words (such as orders, status updates, or auth tokens) and link the shared topic contract in `Contract` so `pdd lint` checks cross-part boundaries and contract symmetry.
+- When both sides have runnable prompts, link the real target prompt from the caller under `## Dependencies` so it runs live. Reserve `## External ports` for systems outside the repository. Lint warns with `boundary-unlinked-prompts` when a built boundary has no dependency link.
 - Write each `## Boundaries` row in the direction the connection opens (clients behind NAT dial the server; the server cannot dial them). Put message shapes for every cross-part socket, HTTP stream, or SSE channel in one shared topic contract that both parts link.
 - Split code generation along part and build boundaries. A single-part run writes code only inside its own part's build module. Journey runs with `Part: all` wire parts together through their contracts.
 - Planned-run issues carry `<!-- pdd-product: run=RUN -->` on its own line (case-sensitive).
@@ -87,3 +88,11 @@ Describe the product's architecture in concise, diagram-first Markdown (most pro
 For a brand-new multi-part repo with no `README.md`, write a concise root `README.md` (~30–50 lines): `# <Product>` + one-sentence pitch; one horizontal row of 2–4 hero `.ui.svg` screens via `<p><img src="..." width="180" alt="..."></p>` (or `width="360"` for 2 desktop screens, or a 5–10 line CLI/API example for non-UI products); `## What it does` (3–5 user bullets); `## How it is built` (parts table + links to `product/architecture.md`, `product/map.md`, `product/plan.md`, `contracts/world.md` — never copy diagrams here); and `## Work on it with PDD` (exact runnable commands). Multi-screen UI products (2+ screens) keep a short `product/design.md` (see [ui-and-screens.md](ui-and-screens.md)); UI screen prompts that reference `.ui.svg` mockups under `## Appearance` link `product/design.md` under `## Dependencies` so it stays in the runtime upload closure, while non-UI prompts and contracts never link `README.md` or `product/*.md`.
 
 PDD never overwrites `product/architecture.md`. Use `pdd lint --ai product/architecture.md` for advisory semantic review.
+
+## Whole-product PRD execution (Stage 0 -> Parallel Slices)
+
+When asked to build an entire product from a PRD:
+
+1. **Map 100% across every real runtime part:** Separate each independent runtime tier the PRD requires (for example client/UI, server/relay, local CLI/daemon/worker) in `product/map.md`. Never collapse a stateful server or local daemon into a single shallow stub prompt. List every PRD capability, screen state, safety/failure rule, `CORE` Story, and cross-part Journey; finish 100% of `product/map.md`, not just Slice 1.
+2. **Stage 0 (1 turn — lock and freeze shared contracts):** Author `product/{map,plan,architecture,design}.md` and shared `contracts/*.md` locking exact file paths per slice, routes, operations, `Returns` keys, uniform refusal/error shapes, ports, `Tag#id`s, and `state.*` keys. Freeze Stage 0 files so slice workers never collide.
+3. **Stage 1 (next turn — parallel slices):** Spawn one parallel subagent per capability slice (3–4 simultaneously) with strict exclusive paths, the frozen Stage 0 contract, and guides to read so each slice builds full-depth prompts across all required runtime parts, `.ui.svg` mockups, Stories, and scenarios in parallel. For small edits or unavailable workers, draft directly.

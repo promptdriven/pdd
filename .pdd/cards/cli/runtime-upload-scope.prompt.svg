@@ -1,121 +1,147 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="610" viewBox="0 0 920 610" role="img"><title>Inputs, outputs and dependencies of cli/runtime-upload-scope</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1b{fill:#CBD5E1}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1k{fill:#EEF3F9}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.f1n{fill:#F4F7FB}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1b{fill:#3D444D}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1k{fill:#19202A}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.f1n{fill:#181F28}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="609" rx="12" class="f14 s1a"/>
-<rect x="301" y="23" width="308" height="490.5" rx="10" class="f10" opacity="0.07"/>
-<rect x="300" y="20" width="310" height="490.5" rx="10" class="f1g s1b"/>
-<path d="M300 72V30A10 10 0 0 1 310 20H600A10 10 0 0 1 610 30V72Z" class="f10"/>
-<line x1="300" y1="185" x2="610" y2="185" class="s1a"/>
-<line x1="300" y1="317" x2="610" y2="317" class="s1a"/>
-<rect x="34" y="104" width="228" height="49" rx="7" class="f1h"/>
-<path d="M34 128V111A7 7 0 0 1 41 104H255A7 7 0 0 1 262 111V128Z" class="f1j"/>
-<line x1="34" y1="128" x2="262" y2="128" class="s1b"/>
-<path d="M34 128H262V146A7 7 0 0 1 255 153H41A7 7 0 0 1 34 146Z" class="f1h"/>
-<rect x="219" y="131" width="33" height="16" rx="4" class="fe sf"/>
-<rect x="34" y="104" width="228" height="49" rx="7" fill="none" class="s1b"/>
-<rect x="34" y="195" width="228" height="112" rx="7" class="f1h"/>
-<path d="M34 219V202A7 7 0 0 1 41 195H255A7 7 0 0 1 262 202V219Z" class="f1j"/>
-<line x1="34" y1="219" x2="262" y2="219" class="s1b"/>
-<rect x="34" y="219" width="228" height="22" class="f1h"/>
-<rect x="34" y="241" width="228" height="22" class="f1i"/>
-<rect x="219" y="244" width="33" height="16" rx="4" class="fe sf"/>
-<rect x="34" y="263" width="228" height="19" class="f1j"/>
-<line x1="34" y1="263" x2="262" y2="263" class="s1b"/>
-<line x1="34" y1="282" x2="262" y2="282" class="s1a"/>
-<path d="M34 282H262V300A7 7 0 0 1 255 307H41A7 7 0 0 1 34 300Z" class="f1h"/>
-<rect x="207" y="285" width="45" height="16" rx="4" class="fe sf"/>
-<rect x="34" y="195" width="228" height="112" rx="7" fill="none" class="s1b"/>
-<rect x="34" y="327" width="228" height="173.5" rx="7" class="f1h"/>
-<path d="M34 351V334A7 7 0 0 1 41 327H255A7 7 0 0 1 262 334V351Z" class="f1j"/>
-<line x1="34" y1="351" x2="262" y2="351" class="s1b"/>
-<rect x="34" y="351" width="228" height="22" class="f1h"/>
-<rect x="34" y="373" width="228" height="22" class="f1i"/>
-<rect x="156" y="376" width="96" height="16" rx="4" class="fq sr"/>
-<rect x="34" y="395" width="228" height="20.5" class="f1k"/>
-<rect x="46" y="395" width="2" height="20.5" class="f1b"/>
-<rect x="220" y="398" width="32" height="14.5" rx="4" class="fe sf"/>
-<rect x="34" y="415.5" width="228" height="20.5" class="f1k"/>
-<rect x="46" y="415.5" width="2" height="20.5" class="f1b"/>
-<rect x="214" y="418.5" width="38" height="14.5" rx="4" class="f2 s3"/>
-<rect x="34" y="436" width="228" height="20.5" class="f1k"/>
-<rect x="46" y="436" width="2" height="20.5" class="f1b"/>
-<rect x="214" y="439" width="38" height="14.5" rx="4" class="f2 s3"/>
-<rect x="34" y="456.5" width="228" height="19" class="f1j"/>
-<line x1="34" y1="456.5" x2="262" y2="456.5" class="s1b"/>
-<line x1="34" y1="475.5" x2="262" y2="475.5" class="s1a"/>
-<path d="M34 475.5H262V493.5A7 7 0 0 1 255 500.5H41A7 7 0 0 1 34 493.5Z" class="f1h"/>
-<rect x="207" y="478.5" width="45" height="16" rx="4" class="fe sf"/>
-<rect x="34" y="327" width="228" height="173.5" rx="7" fill="none" class="s1b"/>
-<rect x="648" y="82" width="238" height="93" rx="7" class="f1g"/>
-<path d="M648 106V89A7 7 0 0 1 655 82H879A7 7 0 0 1 886 89V106Z" class="f1m"/>
-<line x1="648" y1="106" x2="886" y2="106" class="s1b"/>
-<rect x="648" y="106" width="238" height="22" class="f1g"/>
-<rect x="837" y="109" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="648" y="128" width="238" height="22" class="f1l"/>
-<rect x="793" y="131" width="83" height="16" rx="4" class="fe sf"/>
-<path d="M648 150H886V168A7 7 0 0 1 879 175H655A7 7 0 0 1 648 168Z" class="f1g"/>
-<rect x="780" y="153" width="96" height="16" rx="4" class="fe sf"/>
-<rect x="648" y="82" width="238" height="93" rx="7" fill="none" class="s1b"/>
-<rect x="648" y="206" width="238" height="90" rx="7" class="f1g"/>
-<path d="M648 230V213A7 7 0 0 1 655 206H879A7 7 0 0 1 886 213V230Z" class="f1m"/>
-<line x1="648" y1="230" x2="886" y2="230" class="s1b"/>
-<rect x="648" y="230" width="238" height="22" class="f1g"/>
-<rect x="837" y="233" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="648" y="252" width="238" height="19" class="f1m"/>
-<line x1="648" y1="252" x2="886" y2="252" class="s1b"/>
-<line x1="648" y1="271" x2="886" y2="271" class="s1a"/>
-<path d="M648 271H886V289A7 7 0 0 1 879 296H655A7 7 0 0 1 648 289Z" class="f1g"/>
-<rect x="843" y="274" width="33" height="16" rx="4" class="fe sf"/>
-<rect x="648" y="206" width="238" height="90" rx="7" fill="none" class="s1b"/>
-<rect x="648" y="346.75" width="238" height="134" rx="7" class="f1g"/>
-<path d="M648 370.75V353.75A7 7 0 0 1 655 346.75H879A7 7 0 0 1 886 353.75V370.75Z" class="f1m"/>
-<line x1="648" y1="370.75" x2="886" y2="370.75" class="s1b"/>
-<rect x="648" y="370.75" width="238" height="22" class="f1g"/>
-<rect x="837" y="373.75" width="39" height="16" rx="4" class="f2 s3"/>
-<rect x="648" y="392.75" width="238" height="22" class="f1l"/>
-<rect x="831" y="395.75" width="45" height="16" rx="4" class="fe sf"/>
-<rect x="648" y="414.75" width="238" height="22" class="f1g"/>
-<rect x="780" y="417.75" width="96" height="16" rx="4" class="fq sr"/>
-<rect x="648" y="436.75" width="238" height="20.5" class="f1n"/>
-<rect x="660" y="436.75" width="2" height="20.5" class="f1b"/>
-<rect x="844" y="439.75" width="32" height="14.5" rx="4" class="fe sf"/>
-<path d="M648 457.25H886V473.75A7 7 0 0 1 879 480.75H655A7 7 0 0 1 648 473.75Z" class="f1n"/>
-<rect x="660" y="457.25" width="2" height="23.5" class="f1b"/>
-<rect x="844" y="460.25" width="32" height="14.5" rx="4" class="fe sf"/>
-<rect x="648" y="346.75" width="238" height="134" rx="7" fill="none" class="s1b"/>
-<rect x="255" y="540.5" width="400" height="50" rx="10" class="f1g s1b"/>
-<rect x="377.3" y="552.5" width="159.04" height="26" rx="13" class="f2 s3"/>
-<circle cx="391.3" cy="565.5" r="8" class="f1"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="988" height="746" viewBox="0 0 988 746" role="img"><title>Inputs, outputs and dependencies of cli/runtime-upload-scope</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1b{fill:#CBD5E1}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1k{fill:#EEF3F9}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.f1n{fill:#F4F7FB}.s3{stroke:#99F6E4}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1b{fill:#3D444D}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1k{fill:#19202A}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.f1n{fill:#181F28}.s3{stroke:#115E59}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="987" height="745" rx="12" class="f14 s1a"/>
+<rect x="287" y="23" width="308" height="625.5" rx="10" class="f10" opacity="0.07"/>
+<rect x="286" y="20" width="310" height="625.5" rx="10" class="f1g s1b"/>
+<path d="M286 72V30A10 10 0 0 1 296 20H586A10 10 0 0 1 596 30V72Z" class="f10"/>
+<line x1="286" y1="207" x2="596" y2="207" class="s1a"/>
+<line x1="286" y1="320" x2="596" y2="320" class="s1a"/>
+<line x1="286" y1="452" x2="596" y2="452" class="s1a"/>
+<rect x="20" y="115" width="228" height="49" rx="7" class="f1h"/>
+<path d="M20 139V122A7 7 0 0 1 27 115H241A7 7 0 0 1 248 122V139Z" class="f1j"/>
+<line x1="20" y1="139" x2="248" y2="139" class="s1b"/>
+<path d="M20 139H248V157A7 7 0 0 1 241 164H27A7 7 0 0 1 20 157Z" class="f1h"/>
+<rect x="205" y="142" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="115" width="228" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="218.5" width="228" height="90" rx="7" class="f1h"/>
+<path d="M20 242.5V225.5A7 7 0 0 1 27 218.5H241A7 7 0 0 1 248 225.5V242.5Z" class="f1j"/>
+<line x1="20" y1="242.5" x2="248" y2="242.5" class="s1b"/>
+<rect x="20" y="242.5" width="228" height="22" class="f1h"/>
+<rect x="20" y="264.5" width="228" height="19" class="f1j"/>
+<line x1="20" y1="264.5" x2="248" y2="264.5" class="s1b"/>
+<line x1="20" y1="283.5" x2="248" y2="283.5" class="s1a"/>
+<path d="M20 283.5H248V301.5A7 7 0 0 1 241 308.5H27A7 7 0 0 1 20 301.5Z" class="f1h"/>
+<rect x="205" y="286.5" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="218.5" width="228" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="330" width="228" height="112" rx="7" class="f1h"/>
+<path d="M20 354V337A7 7 0 0 1 27 330H241A7 7 0 0 1 248 337V354Z" class="f1j"/>
+<line x1="20" y1="354" x2="248" y2="354" class="s1b"/>
+<rect x="20" y="354" width="228" height="22" class="f1h"/>
+<rect x="20" y="376" width="228" height="22" class="f1i"/>
+<rect x="205" y="379" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="398" width="228" height="19" class="f1j"/>
+<line x1="20" y1="398" x2="248" y2="398" class="s1b"/>
+<line x1="20" y1="417" x2="248" y2="417" class="s1a"/>
+<path d="M20 417H248V435A7 7 0 0 1 241 442H27A7 7 0 0 1 20 435Z" class="f1h"/>
+<rect x="193" y="420" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="330" width="228" height="112" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="462" width="228" height="173.5" rx="7" class="f1h"/>
+<path d="M20 486V469A7 7 0 0 1 27 462H241A7 7 0 0 1 248 469V486Z" class="f1j"/>
+<line x1="20" y1="486" x2="248" y2="486" class="s1b"/>
+<rect x="20" y="486" width="228" height="22" class="f1h"/>
+<rect x="20" y="508" width="228" height="22" class="f1i"/>
+<rect x="142" y="511" width="96" height="16" rx="4" class="fq sr"/>
+<rect x="20" y="530" width="228" height="20.5" class="f1k"/>
+<rect x="32" y="530" width="2" height="20.5" class="f1b"/>
+<rect x="206" y="533" width="32" height="14.5" rx="4" class="fe sf"/>
+<rect x="20" y="550.5" width="228" height="20.5" class="f1k"/>
+<rect x="32" y="550.5" width="2" height="20.5" class="f1b"/>
+<rect x="200" y="553.5" width="38" height="14.5" rx="4" class="f2 s3"/>
+<rect x="20" y="571" width="228" height="20.5" class="f1k"/>
+<rect x="32" y="571" width="2" height="20.5" class="f1b"/>
+<rect x="200" y="574" width="38" height="14.5" rx="4" class="f2 s3"/>
+<rect x="20" y="591.5" width="228" height="19" class="f1j"/>
+<line x1="20" y1="591.5" x2="248" y2="591.5" class="s1b"/>
+<line x1="20" y1="610.5" x2="248" y2="610.5" class="s1a"/>
+<path d="M20 610.5H248V628.5A7 7 0 0 1 241 635.5H27A7 7 0 0 1 20 628.5Z" class="f1h"/>
+<rect x="193" y="613.5" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="20" y="462" width="228" height="173.5" rx="7" fill="none" class="s1b"/>
+<rect x="634" y="82" width="334" height="115" rx="7" class="f1g"/>
+<path d="M634 106V89A7 7 0 0 1 641 82H961A7 7 0 0 1 968 89V106Z" class="f1m"/>
+<line x1="634" y1="106" x2="968" y2="106" class="s1b"/>
+<rect x="634" y="106" width="334" height="22" class="f1g"/>
+<rect x="919" y="109" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="634" y="128" width="334" height="22" class="f1l"/>
+<rect x="875" y="131" width="83" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="150" width="334" height="22" class="f1g"/>
+<rect x="862" y="153" width="96" height="16" rx="4" class="fe sf"/>
+<path d="M634 172H968V190A7 7 0 0 1 961 197H641A7 7 0 0 1 634 190Z" class="f1l"/>
+<rect x="862" y="175" width="96" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="82" width="334" height="115" rx="7" fill="none" class="s1b"/>
+<rect x="634" y="217" width="334" height="93" rx="7" class="f1g"/>
+<path d="M634 241V224A7 7 0 0 1 641 217H961A7 7 0 0 1 968 224V241Z" class="f1m"/>
+<line x1="634" y1="241" x2="968" y2="241" class="s1b"/>
+<rect x="634" y="241" width="334" height="22" class="f1g"/>
+<rect x="862" y="244" width="96" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="263" width="334" height="22" class="f1l"/>
+<rect x="697" y="266" width="261" height="16" rx="4" class="fw sx"/>
+<path d="M634 285H968V303A7 7 0 0 1 961 310H641A7 7 0 0 1 634 303Z" class="f1g"/>
+<rect x="875" y="288" width="83" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="217" width="334" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="634" y="341" width="334" height="90" rx="7" class="f1g"/>
+<path d="M634 365V348A7 7 0 0 1 641 341H961A7 7 0 0 1 968 348V365Z" class="f1m"/>
+<line x1="634" y1="365" x2="968" y2="365" class="s1b"/>
+<rect x="634" y="365" width="334" height="22" class="f1g"/>
+<rect x="919" y="368" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="634" y="387" width="334" height="19" class="f1m"/>
+<line x1="634" y1="387" x2="968" y2="387" class="s1b"/>
+<line x1="634" y1="406" x2="968" y2="406" class="s1a"/>
+<path d="M634 406H968V424A7 7 0 0 1 961 431H641A7 7 0 0 1 634 424Z" class="f1g"/>
+<rect x="925" y="409" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="341" width="334" height="90" rx="7" fill="none" class="s1b"/>
+<rect x="634" y="481.75" width="334" height="134" rx="7" class="f1g"/>
+<path d="M634 505.75V488.75A7 7 0 0 1 641 481.75H961A7 7 0 0 1 968 488.75V505.75Z" class="f1m"/>
+<line x1="634" y1="505.75" x2="968" y2="505.75" class="s1b"/>
+<rect x="634" y="505.75" width="334" height="22" class="f1g"/>
+<rect x="919" y="508.75" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="634" y="527.75" width="334" height="22" class="f1l"/>
+<rect x="913" y="530.75" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="634" y="549.75" width="334" height="22" class="f1g"/>
+<rect x="862" y="552.75" width="96" height="16" rx="4" class="fq sr"/>
+<rect x="634" y="571.75" width="334" height="20.5" class="f1n"/>
+<rect x="646" y="571.75" width="2" height="20.5" class="f1b"/>
+<rect x="926" y="574.75" width="32" height="14.5" rx="4" class="fe sf"/>
+<path d="M634 592.25H968V608.75A7 7 0 0 1 961 615.75H641A7 7 0 0 1 634 608.75Z" class="f1n"/>
+<rect x="646" y="592.25" width="2" height="23.5" class="f1b"/>
+<rect x="926" y="595.25" width="32" height="14.5" rx="4" class="fe sf"/>
+<rect x="634" y="481.75" width="334" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="241" y="675.5" width="400" height="50" rx="10" class="f1g s1b"/>
+<rect x="363.3" y="687.5" width="159.04" height="26" rx="13" class="f2 s3"/>
+<circle cx="377.3" cy="700.5" r="8" class="f1"/>
 <g fill="none" stroke-width="1.5">
-<path d="M262 128.5H292M262 251H292M262 413.75H292M610 128.5H640M610 251H640M610 413.75H640M455 510.5V532.5" class="s1d"/>
+<path d="M248 139.5H278M248 263.5H278M248 386H278M248 548.75H278M596 139.5H626M596 263.5H626M596 386H626M596 548.75H626M441 645.5V667.5" class="s1d"/>
 </g>
-<path d="M299 128.5l-8 -5v10zM299 251l-8 -5v10zM299 413.75l-8 -5v10zM455 539.5l-5 -8h10zM647 128.5l-8 -5v10zM647 251l-8 -5v10zM647 413.75l-8 -5v10z" class="f1d"/>
-<circle cx="262" cy="128.5" r="3" class="f1d"/>
-<circle cx="262" cy="251" r="3" class="f1d"/>
-<circle cx="262" cy="413.75" r="3" class="f1d"/>
-<circle cx="610" cy="128.5" r="3" class="f1d"/>
-<circle cx="610" cy="251" r="3" class="f1d"/>
-<circle cx="610" cy="413.75" r="3" class="f1d"/>
-<circle cx="455" cy="510.5" r="3" class="f1d"/>
+<path d="M285 139.5l-8 -5v10zM285 263.5l-8 -5v10zM285 386l-8 -5v10zM285 548.75l-8 -5v10zM441 674.5l-5 -8h10zM633 139.5l-8 -5v10zM633 263.5l-8 -5v10zM633 386l-8 -5v10zM633 548.75l-8 -5v10z" class="f1d"/>
+<circle cx="248" cy="139.5" r="3" class="f1d"/>
+<circle cx="248" cy="263.5" r="3" class="f1d"/>
+<circle cx="248" cy="386" r="3" class="f1d"/>
+<circle cx="248" cy="548.75" r="3" class="f1d"/>
+<circle cx="596" cy="139.5" r="3" class="f1d"/>
+<circle cx="596" cy="263.5" r="3" class="f1d"/>
+<circle cx="596" cy="386" r="3" class="f1d"/>
+<circle cx="596" cy="548.75" r="3" class="f1d"/>
+<circle cx="441" cy="645.5" r="3" class="f1d"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" class="f12"><text x="316" y="58">3 operations</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="314" y="133">1</text><text x="314" y="255.5">2</text><text x="314" y="418.25">3</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="34" y="43">INPUTS</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="648" y="43">OUTPUTS</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="252" y="119.5">1 req</text><text x="252" y="210.5">2 req · 1 opt</text><text x="252" y="342.5">2 req · 1 opt</text><text x="876" y="97.5">3 req</text><text x="876" y="221.5">1 req · 1 opt</text><text x="876" y="362.25">3 req</text></g>
-<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="45" y="275.8">OPTIONAL (1)</text><text x="45" y="469.3">OPTIONAL (1)</text><text x="659" y="264.8">OPTIONAL (1)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="271" y="569.5">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="391.3" y="569">C</text></g>
+<g font-size="11.5" class="f12"><text x="302" y="58">4 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="300" y="144">1</text><text x="300" y="268">2</text><text x="300" y="390.5">3</text><text x="300" y="553.25">4</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="20" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="634" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="238" y="130.5">1 req</text><text x="238" y="234">1 req · 1 opt</text><text x="238" y="345.5">2 req · 1 opt</text><text x="238" y="477.5">2 req · 1 opt</text><text x="958" y="97.5">4 req</text><text x="958" y="232.5">3 req</text><text x="958" y="356.5">1 req · 1 opt</text><text x="958" y="497.25">3 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="31" y="277.3">OPTIONAL (1)</text><text x="31" y="410.8">OPTIONAL (1)</text><text x="31" y="604.3">OPTIONAL (1)</text><text x="645" y="399.8">OPTIONAL (1)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="257" y="704.5">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="377.3" y="704">C</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
-<g font-size="13.5" font-weight="700" class="f11"><text x="316" y="42">cli/runtime-upload-scope</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="336" y="133">parse_runtime_upload_policy</text><text x="336" y="255.5">allows_upload_path</text><text x="336" y="418.25">validate_upload_entries</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="235.5" y="142.7">str</text><text x="235.5" y="255.7">str</text><text x="229.5" y="296.7">str[]</text><text x="229.5" y="490.2">str[]</text><text x="834.5" y="142.7">str or null</text><text x="828" y="164.7">str[] or null</text><text x="859.5" y="285.7">str</text><text x="853.5" y="407.45">str[]</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="45" y="143">config_json</text><text x="45" y="234">policy</text><text x="45" y="256">path</text><text x="45" y="366">policy</text><text x="45" y="388">entries</text><text x="659" y="121">configured</text><text x="659" y="143">root</text><text x="659" y="165">upload_allowlist</text><text x="659" y="245">allowed</text><text x="659" y="385.75">ok</text><text x="659" y="407.75">allowed_paths</text><text x="659" y="429.75">rejected</text></g>
-<g font-size="10.3" class="f1c"><text x="45" y="297">workspace_allowed_paths</text><text x="45" y="490.5">workspace_allowed_paths</text><text x="659" y="286">reason</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="204" y="387.7">array&lt;object&gt;</text><text x="828" y="429.45">array&lt;object&gt;</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="middle" class="fh"><text x="236" y="408.5">str</text><text x="860" y="450.25">str</text><text x="860" y="470.75">str</text></g>
-<g font-size="10" class="f18"><text x="53" y="408">↳ <tspan class="f13">path</tspan></text><text x="53" y="428.5">↳ <tspan class="f13">is_symlink</tspan></text><text x="53" y="449">↳ <tspan class="f13">has_symlink_ancestor</tspan></text><text x="667" y="449.75">↳ <tspan class="f13">path</tspan></text><text x="667" y="470.25">↳ <tspan class="f13">code</tspan></text></g>
-<g font-size="9.2" font-weight="700" text-anchor="middle" class="f5"><text x="233" y="429">bool</text><text x="233" y="449.5">bool</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="856.5" y="120.7">bool</text><text x="856.5" y="244.7">bool</text><text x="856.5" y="385.45">bool</text></g>
-<g font-size="11.5" class="f5"><text x="405.3" y="569.5">RuntimeBinding</text></g>
+<g font-size="13.5" font-weight="700" class="f11"><text x="302" y="42">cli/runtime-upload-scope</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="322" y="144">parse_runtime_upload_policy</text><text x="322" y="268">resolve_runtime_include</text><text x="322" y="390.5">allows_upload_path</text><text x="322" y="553.25">validate_upload_entries</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="221.5" y="153.7">str</text><text x="221.5" y="298.2">str</text><text x="221.5" y="390.7">str</text><text x="215.5" y="431.7">str[]</text><text x="215.5" y="625.2">str[]</text><text x="916.5" y="142.7">str or null</text><text x="910" y="164.7">str[] or null</text><text x="910" y="186.7">str[] or null</text><text x="910" y="255.7">str[] or null</text><text x="916.5" y="299.7">str or null</text><text x="941.5" y="420.7">str</text><text x="935.5" y="542.45">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="31" y="154">config_json</text><text x="31" y="257.5">policy</text><text x="31" y="369">policy</text><text x="31" y="391">path</text><text x="31" y="501">policy</text><text x="31" y="523">entries</text><text x="645" y="121">configured</text><text x="645" y="143">root</text><text x="645" y="165">upload_allowlist</text><text x="645" y="187">include</text><text x="645" y="256">include</text><text x="645" y="278">source</text><text x="645" y="300">warning</text><text x="645" y="380">allowed</text><text x="645" y="520.75">ok</text><text x="645" y="542.75">allowed_paths</text><text x="645" y="564.75">rejected</text></g>
+<g font-size="10.3" class="f1c"><text x="31" y="298.5">legacy_source_json</text><text x="31" y="432">workspace_allowed_paths</text><text x="31" y="625.5">workspace_allowed_paths</text><text x="645" y="421">reason</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="190" y="522.7">array&lt;object&gt;</text><text x="910" y="564.45">array&lt;object&gt;</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="middle" class="fh"><text x="222" y="543.5">str</text><text x="942" y="585.25">str</text><text x="942" y="605.75">str</text></g>
+<g font-size="10" class="f18"><text x="39" y="543">↳ <tspan class="f13">path</tspan></text><text x="39" y="563.5">↳ <tspan class="f13">is_symlink</tspan></text><text x="39" y="584">↳ <tspan class="f13">has_symlink_ancestor</tspan></text><text x="653" y="584.75">↳ <tspan class="f13">path</tspan></text><text x="653" y="605.25">↳ <tspan class="f13">code</tspan></text></g>
+<g font-size="9.2" font-weight="700" text-anchor="middle" class="f5"><text x="219" y="564">bool</text><text x="219" y="584.5">bool</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="938.5" y="120.7">bool</text><text x="938.5" y="379.7">bool</text><text x="938.5" y="520.45">bool</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="827.5" y="277.7">&quot;pdd.json&quot; | &quot;pdd-source.json&quot; | &quot;none&quot;</text></g>
+<g font-size="11.5" class="f5"><text x="391.3" y="704.5">RuntimeBinding</text></g>
 </g>
 </svg>

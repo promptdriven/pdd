@@ -478,6 +478,43 @@ fn push_compiled_html_selector_findings(
     }
 }
 
+pub(crate) const ADVISORY_STORY_STEP_LIMIT: usize = 15;
+pub(crate) const ADVISORY_STORY_LINE_LIMIT: usize = 1000;
+
+pub(crate) fn check_scenario_size(
+    path: &str,
+    step_count: usize,
+    authored_lines: usize,
+) -> Option<RawFinding> {
+    let mut reasons = Vec::new();
+    if step_count > ADVISORY_STORY_STEP_LIMIT {
+        reasons.push(format!(
+            "{step_count} steps (advisory limit: {ADVISORY_STORY_STEP_LIMIT})"
+        ));
+    }
+    if authored_lines > ADVISORY_STORY_LINE_LIMIT {
+        reasons.push(format!(
+            "{authored_lines} lines (advisory limit: {ADVISORY_STORY_LINE_LIMIT})"
+        ));
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    Some(
+        RawFinding::with_fix(
+            path,
+            1,
+            12,
+            "scenario-oversized",
+            "scenario",
+            "warn",
+            format!("Scenario {path} has {}.", reasons.join(" and ")),
+            "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
+        )
+        .with_rerun("pdd lint"),
+    )
+}
+
 pub(crate) fn collect_planned_scenario_findings(
     file: &PlannedFile<'_>,
     visible: &HashSet<String>,
@@ -534,25 +571,17 @@ pub(crate) fn collect_planned_scenario_findings(
         push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_simulation_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_compiled_html_selector_findings(&doc, path, &mut findings);
-        if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
-            if steps.len() > 15 {
-                findings.push(
-                    RawFinding::with_fix(
-                        path,
-                        1,
-                        12,
-                        "scenario-oversized",
-                        "scenario",
-                        "warn",
-                        format!(
-                            "Scenario {path} has {} steps (advisory limit: 15).",
-                            steps.len()
-                        ),
-                        "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
+        let step_count = doc
+            .get("steps")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let authored_lines = file
+            .authored
+            .as_deref()
+            .map(pdd_core::discovery::count_text_lines)
+            .unwrap_or_else(|| file.test.raw_line_count());
+        if let Some(finding) = check_scenario_size(path, step_count, authored_lines) {
+            findings.push(finding);
         }
     }
     findings

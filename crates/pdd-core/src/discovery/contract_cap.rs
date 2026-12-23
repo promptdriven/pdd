@@ -1,6 +1,7 @@
 // Prompt: prompts/cli/referenced-contract-cap.prompt.md
 
 use super::contract_sections::{format_bytes, MarkdownSections};
+use super::markdown_refs::is_navigation_screen;
 use super::PreflightProblem;
 use crate::prompt_meta::interface_blocks;
 use crate::workspace::WorkspacePolicy;
@@ -431,7 +432,9 @@ impl<'a> Budget<'a> {
         } else {
             raw.trim().to_owned()
         };
-        if clean.is_empty() || (is_prompt && !is_inline_policy(&raw, &clean)) {
+        if clean.is_empty()
+            || (is_prompt && (is_navigation_screen(&raw) || !is_inline_policy(&raw, &clean)))
+        {
             return;
         }
         let selectors = if selection.selectors.is_empty() && self.used + clean.len() > CAP {
@@ -570,6 +573,39 @@ mod tests {
             "Introductory text.\n".repeat(3700),
             "Required parent rule.\n".repeat(390),
         )
+    }
+
+    #[test]
+    fn screen_links_cost_no_contract_bytes_or_transitive_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("prompts")).unwrap();
+        fs::create_dir(root.join("contracts")).unwrap();
+        let contract = "contracts/large.md";
+        let screen = "prompts/screen.prompt.md";
+        let source = "prompts/home.prompt.md";
+        let text = "# Home\n\n[Screen](screen.prompt.md)\n";
+        fs::write(root.join(contract), "Contract content.\n".repeat(4_000)).unwrap();
+        let visible = [screen.to_owned(), contract.to_owned()]
+            .into_iter()
+            .collect();
+        let workspace = WorkspacePolicy::default();
+
+        let content = "# Screen\n\n[Contract](../contracts/large.md)\n";
+        for marker in [
+            "---\nkind: screen\n---\n",
+            "## Appearance\n\n![Screen](screen.ui.svg)\n\n",
+            "",
+        ] {
+            fs::write(root.join(screen), format!("{marker}{content}")).unwrap();
+            let mut cache = ContractCapCache::default();
+            let result = cache.problem(root, &visible, &workspace, source, text);
+            assert_eq!(
+                result.is_none(),
+                !marker.is_empty(),
+                "{marker:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
