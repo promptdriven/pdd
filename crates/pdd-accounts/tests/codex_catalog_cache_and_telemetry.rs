@@ -178,7 +178,10 @@ fn handle_mock_http(
             let lid = format!("lse_{}", st.next_lease);
             st.next_lease += 1;
             let lbl = acc.get("label").and_then(Value::as_str).unwrap_or("seat");
-            let plan = acc.get("plan_type").and_then(Value::as_str).unwrap_or("pro");
+            let plan = acc
+                .get("plan_type")
+                .and_then(Value::as_str)
+                .unwrap_or("pro");
             let resp = json!({
                 "state": "leased",
                 "account": acc,
@@ -314,7 +317,13 @@ fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     p
 }
 
-fn base_env(home: &Path, state: &Path, rt_root: &Path, origin: &str, fake_codex: &Path) -> BTreeMap<String, String> {
+fn base_env(
+    home: &Path,
+    state: &Path,
+    rt_root: &Path,
+    origin: &str,
+    fake_codex: &Path,
+) -> BTreeMap<String, String> {
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::create_dir_all(state).unwrap();
     fs::create_dir_all(rt_root).unwrap();
@@ -404,14 +413,26 @@ exit 0
         .envs(&env)
         .output()
         .unwrap();
-    assert_eq!(run1.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&run1.stderr));
+    assert_eq!(
+        run1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
     let out1 = String::from_utf8_lossy(&run1.stdout);
     assert!(out1.contains("BASE_URL=http://127.0.0.1:"), "{out1}");
     assert!(out1.contains("/__pdd_cx/"), "{out1}");
-    assert!(out1.contains("NO_PROXY=.corp.example,127.0.0.1,localhost"), "{out1}");
+    assert!(
+        out1.contains("NO_PROXY=.corp.example,127.0.0.1,localhost"),
+        "{out1}"
+    );
     assert!(out1.contains("no_proxy=127.0.0.1,localhost"), "{out1}");
     assert!(out1.contains("-c analytics.enabled=false exec"), "{out1}");
-    assert!(out1.contains(r#"MODELS={"models":[{"seat":0,"slug":"gpt-5.4"}]}"#) || out1.contains(r#"MODELS={"models":[{"slug":"gpt-5.4","seat":0}]}"#), "{out1}");
+    assert!(
+        out1.contains(r#"MODELS={"models":[{"seat":0,"slug":"gpt-5.4"}]}"#)
+            || out1.contains(r#"MODELS={"models":[{"slug":"gpt-5.4","seat":0}]}"#),
+        "{out1}"
+    );
     assert!(out1.contains(r#"ANALYTICS={"accepted":true}"#), "{out1}");
 
     {
@@ -424,7 +445,9 @@ exit 0
         let safe_plugins_count = st
             .gateway_reqs
             .iter()
-            .filter(|r| r.path.contains("/ps/plugins/installed") && !r.path.contains("includeDownloadUrls"))
+            .filter(|r| {
+                r.path.contains("/ps/plugins/installed") && !r.path.contains("includeDownloadUrls")
+            })
             .count();
         let signed_plugins_count = st
             .gateway_reqs
@@ -468,7 +491,9 @@ exit 0
         let safe_plugins_count = st
             .gateway_reqs
             .iter()
-            .filter(|r| r.path.contains("/ps/plugins/installed") && !r.path.contains("includeDownloadUrls"))
+            .filter(|r| {
+                r.path.contains("/ps/plugins/installed") && !r.path.contains("includeDownloadUrls")
+            })
             .count();
         let signed_plugins_count = st
             .gateway_reqs
@@ -481,9 +506,18 @@ exit 0
             .filter(|r| r.path.contains("/codex/analytics-events/events"))
             .count();
         assert_eq!(models_count, 1, "Run 2 must reuse cached /codex/models");
-        assert_eq!(safe_plugins_count, 1, "Run 2 must reuse cached safe /ps/plugins/installed");
-        assert_eq!(signed_plugins_count, 2, "signed plugin query must bypass cache");
-        assert_eq!(analytics_count, 2, "analytics POST must pass through upstream");
+        assert_eq!(
+            safe_plugins_count, 1,
+            "Run 2 must reuse cached safe /ps/plugins/installed"
+        );
+        assert_eq!(
+            signed_plugins_count, 2,
+            "signed plugin query must bypass cache"
+        );
+        assert_eq!(
+            analytics_count, 2,
+            "analytics POST must pass through upstream"
+        );
     }
 
     // Run 3: switch active seat to acc_beta (same pro plan!) -> MUST NOT reuse acc_alpha cache!
@@ -497,7 +531,10 @@ exit 0
         .unwrap();
     assert_eq!(run3.status.code(), Some(0));
     let out3 = String::from_utf8_lossy(&run3.stdout);
-    assert!(out3.contains("\"seat\":1"), "expected fresh beta catalog: {out3}");
+    assert!(
+        out3.contains("\"seat\":1"),
+        "expected fresh beta catalog: {out3}"
+    );
     assert_eq!(
         server
             .state
@@ -524,7 +561,10 @@ exit 0
     assert_eq!(run4.status.code(), Some(0));
     let out4 = String::from_utf8_lossy(&run4.stdout);
     assert!(
-        out4.contains(&format!("BASE_URL={}/v1/codex-gateway/backend-api", server.origin)),
+        out4.contains(&format!(
+            "BASE_URL={}/v1/codex-gateway/backend-api",
+            server.origin
+        )),
         "{out4}"
     );
     assert!(!out4.contains("/__pdd_cx/"), "{out4}");
@@ -605,7 +645,10 @@ fn refreshed_auth_grant_accepted_on_same_lease_and_rotation_disables_cache() {
         .no_gzip()
         .build()
         .unwrap();
-    let models_url = format!("{}/codex/models?client_version=0.179.0", proxy.local_backend_api_url());
+    let models_url = format!(
+        "{}/codex/models?client_version=0.179.0",
+        proxy.local_backend_api_url()
+    );
 
     // 1. Prime cache with initial grant.
     let r1 = client
@@ -648,7 +691,11 @@ fn refreshed_auth_grant_accepted_on_same_lease_and_rotation_disables_cache() {
         .bearer_auth("pddg_other_lease_grant")
         .send()
         .unwrap();
-    assert_eq!(r_other.status(), 403, "grant from rotated lease must be rejected");
+    assert_eq!(
+        r_other.status(),
+        403,
+        "grant from rotated lease must be rejected"
+    );
 
     let r_passthrough = client
         .get(&models_url)
@@ -708,9 +755,28 @@ fn unsafe_symlink_cache_dir_warns_and_disables_disk_caching_without_failing_laun
         .no_gzip()
         .build()
         .unwrap();
-    let url = format!("{}/codex/models?client_version=0.179.0", proxy.local_backend_api_url());
-    assert_eq!(client.get(&url).bearer_auth("pddg_safe_warn").send().unwrap().status(), 200);
-    assert_eq!(client.get(&url).bearer_auth("pddg_safe_warn").send().unwrap().status(), 200);
+    let url = format!(
+        "{}/codex/models?client_version=0.179.0",
+        proxy.local_backend_api_url()
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("pddg_safe_warn")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("pddg_safe_warn")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(server.state.lock().unwrap().gateway_reqs.len(), 2);
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
 }
@@ -748,31 +814,102 @@ fn plugins_mutation_purges_cache_and_unsafe_responses_never_cache() {
         .no_gzip()
         .build()
         .unwrap();
-    let plugins_url = format!("{}/ps/plugins/installed?limit=200", proxy.local_backend_api_url());
+    let plugins_url = format!(
+        "{}/ps/plugins/installed?limit=200",
+        proxy.local_backend_api_url()
+    );
 
     // 1. Safe plugins cached on first GET, reused on second GET.
-    assert_eq!(client.get(&plugins_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
-    assert_eq!(client.get(&plugins_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
+    assert_eq!(
+        client
+            .get(&plugins_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&plugins_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(server.state.lock().unwrap().gateway_reqs.len(), 1);
 
     // 2. POST /ps/plugins/install purges plugins cache -> next GET hits upstream again!
     let install_url = format!("{}/ps/plugins/install", proxy.local_backend_api_url());
-    assert_eq!(client.post(&install_url).bearer_auth("pddg_mut_test").body("{}").send().unwrap().status(), 200);
-    assert_eq!(client.get(&plugins_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
+    assert_eq!(
+        client
+            .post(&install_url)
+            .bearer_auth("pddg_mut_test")
+            .body("{}")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&plugins_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(server.state.lock().unwrap().gateway_reqs.len(), 3);
 
     // 3. Purge and return signed URL body -> MUST NOT cache (two GETs hit upstream twice).
     purge_codex_catalog_cache_for_account(&env, "acc_alpha");
     server.state.lock().unwrap().return_signed_plugin_body = true;
-    assert_eq!(client.get(&plugins_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
-    assert_eq!(client.get(&plugins_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
+    assert_eq!(
+        client
+            .get(&plugins_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&plugins_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(server.state.lock().unwrap().gateway_reqs.len(), 5);
 
     // 4. Return secret-bearing models body -> MUST NOT cache.
     server.state.lock().unwrap().return_secret_model_body = true;
-    let models_url = format!("{}/codex/models?client_version=0.179.0", proxy.local_backend_api_url());
-    assert_eq!(client.get(&models_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
-    assert_eq!(client.get(&models_url).bearer_auth("pddg_mut_test").send().unwrap().status(), 200);
+    let models_url = format!(
+        "{}/codex/models?client_version=0.179.0",
+        proxy.local_backend_api_url()
+    );
+    assert_eq!(
+        client
+            .get(&models_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(&models_url)
+            .bearer_auth("pddg_mut_test")
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
     assert_eq!(server.state.lock().unwrap().gateway_reqs.len(), 7);
 }
 
@@ -814,7 +951,15 @@ fn lru_cache_eviction_respects_32_entry_cap() {
             "{}/codex/models?client_version=0.179.{i}",
             proxy.local_backend_api_url()
         );
-        assert_eq!(client.get(&url).bearer_auth("pddg_lru_tok").send().unwrap().status(), 200);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth("pddg_lru_tok")
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
     }
     let cache_dir = codex_cache_dir_path(&env);
     let entry_count = fs::read_dir(&cache_dir)
@@ -993,6 +1138,11 @@ fn property_check_catalog_cache_isolation_auth_and_safety_invariants_256_worlds(
     }
 
     // Invariant 8: Signed URL & secret detectors catch hostile payloads cleanly.
-    assert!(has_signed_download_urls(&json!({"url": "https://gcs.example/x?X-Goog-Signature=abc"})));
-    assert!(has_secret_content(&json!({"models": [{"x": "sk-proj-1234567890123456789012"}]}), &[]));
+    assert!(has_signed_download_urls(
+        &json!({"url": "https://gcs.example/x?X-Goog-Signature=abc"})
+    ));
+    assert!(has_secret_content(
+        &json!({"models": [{"x": "sk-proj-1234567890123456789012"}]}),
+        &[]
+    ));
 }

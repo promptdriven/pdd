@@ -358,8 +358,14 @@ fn split_etag_list(raw: &str) -> Vec<&str> {
     parts.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
-pub fn if_none_match_weak_matches(client_if_none_match: Option<&str>, cached_etag: Option<&str>) -> bool {
-    let Some(header) = client_if_none_match.map(str::trim).filter(|s| !s.is_empty()) else {
+pub fn if_none_match_weak_matches(
+    client_if_none_match: Option<&str>,
+    cached_etag: Option<&str>,
+) -> bool {
+    let Some(header) = client_if_none_match
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return false;
     };
     if header == "*" {
@@ -878,8 +884,7 @@ pub fn is_json_content_type(content_type: Option<&str>) -> bool {
     if media == "application/problem+json" {
         return false;
     }
-    media == "application/json"
-        || (media.starts_with("application/") && media.ends_with("+json"))
+    media == "application/json" || (media.starts_with("application/") && media.ends_with("+json"))
 }
 
 fn is_streaming_content_type(content_type: Option<&str>) -> bool {
@@ -1233,8 +1238,9 @@ fn enforce_cache_lru_unlocked(cache_dir: &Path) {
 
 fn is_existing_safe_cache_dir(cache_dir: &Path) -> bool {
     match fs::symlink_metadata(cache_dir) {
-        Ok(_) => assert_safe_private_dir(cache_dir, true, Some(current_uid()), "PDD Codex cache")
-            .is_ok(),
+        Ok(_) => {
+            assert_safe_private_dir(cache_dir, true, Some(current_uid()), "PDD Codex cache").is_ok()
+        }
         Err(_) => false,
     }
 }
@@ -1314,11 +1320,7 @@ fn purge_plugins_in_dir(cache_dir: &Path, account_id: &str) {
 fn purge_all_in_dir(cache_dir: &Path) {
     let _ = with_cache_lock(cache_dir, || {
         let mut epochs = read_epochs_unlocked(cache_dir);
-        let next = epochs
-            .get("__all__")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + 1;
+        let next = epochs.get("__all__").and_then(Value::as_u64).unwrap_or(0) + 1;
         epochs.insert("__all__".to_string(), json!(next));
         write_epochs_unlocked(cache_dir, &epochs);
 
@@ -1421,6 +1423,7 @@ fn store_entry_if_epoch_unchanged(
     .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_entry_on_304_if_epoch_unchanged(
     cache_dir: &Path,
     account_id: &str,
@@ -1688,13 +1691,11 @@ pub struct CodexCatalogProxy {
 }
 
 impl CodexCatalogProxy {
-    pub fn start(
-        cfg: CodexCatalogProxyConfig,
-        stderr: &mut impl Write,
-    ) -> io::Result<Self> {
+    pub fn start(cfg: CodexCatalogProxyConfig, stderr: &mut impl Write) -> io::Result<Self> {
         let trimmed_backend = cfg.upstream_backend_api_url.trim().trim_end_matches('/');
-        let parsed_backend = Url::parse(trimmed_backend)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid url: {e}")))?;
+        let parsed_backend = Url::parse(trimmed_backend).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid url: {e}"))
+        })?;
         let upstream_origin = parsed_backend
             .origin()
             .ascii_serialization()
@@ -1712,22 +1713,19 @@ impl CodexCatalogProxy {
 
         let uid = current_uid();
         let candidate_cache_dir = codex_cache_dir_path(&cfg.env);
-        let cache_dir = match assert_safe_private_dir(
-            &candidate_cache_dir,
-            true,
-            Some(uid),
-            "PDD Codex cache",
-        ) {
-            Ok(safe_dir) => Some(safe_dir),
-            Err(err) => {
-                let _ = writeln!(
-                    stderr,
-                    "pdd-codex: disabling catalog cache ({})",
-                    redact_secrets(&err, &[])
-                );
-                None
-            }
-        };
+        let cache_dir =
+            match assert_safe_private_dir(&candidate_cache_dir, true, Some(uid), "PDD Codex cache")
+            {
+                Ok(safe_dir) => Some(safe_dir),
+                Err(err) => {
+                    let _ = writeln!(
+                        stderr,
+                        "pdd-codex: disabling catalog cache ({})",
+                        redact_secrets(&err, &[])
+                    );
+                    None
+                }
+            };
 
         let proxy_env = UpstreamProxyEnv::from_env(&cfg.env);
         let upstream = proxy_env
@@ -1896,7 +1894,10 @@ fn find_cached_models_etag(cache_dir: &Path, account_id: &str) -> Option<String>
                 if entry.account_id == account_id && entry.canonical_path == "/codex/models" {
                     let tag = entry.x_models_etag.or(entry.etag);
                     if let Some(t) = tag {
-                        if best.as_ref().is_none_or(|(ts, _)| entry.fetched_at_unix_s >= *ts) {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(ts, _)| entry.fetched_at_unix_s >= *ts)
+                        {
                             best = Some((entry.fetched_at_unix_s, t));
                         }
                     }
@@ -2011,8 +2012,7 @@ fn extract_incoming_grant(headers: &HeaderMap) -> Option<String> {
         }
         return Some(token.to_string());
     }
-    let legacy_values: Vec<&HeaderValue> =
-        headers.get_all("x-pdd-gateway-grant").iter().collect();
+    let legacy_values: Vec<&HeaderValue> = headers.get_all("x-pdd-gateway-grant").iter().collect();
     if legacy_values.len() == 1 {
         let tok = legacy_values[0].to_str().ok()?.trim();
         if !tok.is_empty() {
@@ -2257,11 +2257,7 @@ impl ProxyState {
         headers: &HeaderMap,
     ) {
         let upstream_x_models_etag = header_str(headers, "x-models-etag");
-        let cached_models_etag = self
-            .cached_models_etag
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let cached_models_etag = self.cached_models_etag.read().ok().and_then(|g| g.clone());
         let status_u16 = status.as_u16();
         let eval_status = if status == StatusCode::SWITCHING_PROTOCOLS {
             // Inspect pre-101 WebSocket upgrade X-Models-Etag drift through the same predicate.
@@ -2474,44 +2470,37 @@ impl ProxyState {
 
         let leader_guard = match leader_or_waiter {
             Ok(guard) => guard,
-            Err(waiter_slot) => {
-                match waiter_slot.wait().await {
-                    LeaderOutcome::SharedSafe200 {
-                        body,
-                        headers,
-                        etag,
-                    } => {
-                        if if_none_match_weak_matches(
-                            client_if_none_match.as_deref(),
-                            etag.as_deref(),
-                        ) {
-                            let hdrs: Vec<(String, String)> = headers
-                                .into_iter()
-                                .filter(|(k, _)| {
-                                    matches!(
-                                        k.as_str(),
-                                        "etag" | "x-models-etag" | "last-modified"
-                                    )
-                                })
-                                .collect();
-                            return bytes_response(StatusCode::NOT_MODIFIED, &hdrs, Bytes::new());
-                        }
-                        return bytes_response(StatusCode::OK, &headers, body);
+            Err(waiter_slot) => match waiter_slot.wait().await {
+                LeaderOutcome::SharedSafe200 {
+                    body,
+                    headers,
+                    etag,
+                } => {
+                    if if_none_match_weak_matches(client_if_none_match.as_deref(), etag.as_deref())
+                    {
+                        let hdrs: Vec<(String, String)> = headers
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                matches!(k.as_str(), "etag" | "x-models-etag" | "last-modified")
+                            })
+                            .collect();
+                        return bytes_response(StatusCode::NOT_MODIFIED, &hdrs, Bytes::new());
                     }
-                    LeaderOutcome::AuthFailed {
-                        status,
-                        body,
-                        headers,
-                    } => {
-                        return bytes_response(status, &headers, body);
-                    }
-                    LeaderOutcome::ForwardDirectly => {
-                        return self
-                            .forward_passthrough(req, &rel_path, req_query.as_deref())
-                            .await;
-                    }
+                    return bytes_response(StatusCode::OK, &headers, body);
                 }
-            }
+                LeaderOutcome::AuthFailed {
+                    status,
+                    body,
+                    headers,
+                } => {
+                    return bytes_response(status, &headers, body);
+                }
+                LeaderOutcome::ForwardDirectly => {
+                    return self
+                        .forward_passthrough(req, &rel_path, req_query.as_deref())
+                        .await;
+                }
+            },
         };
 
         // We are the singleflight leader: execute upstream catalog fetch or conditional revalidation.
@@ -2582,7 +2571,8 @@ impl ProxyState {
         if matches!(status_u16, 401 | 403) {
             self.invalidate_and_purge_async().await;
             let body = upstream.bytes().await.unwrap_or_default();
-            let resp_headers = header_map_to_pairs(&filtered_hop_by_hop_headers(&up_headers, false));
+            let resp_headers =
+                header_map_to_pairs(&filtered_hop_by_hop_headers(&up_headers, false));
             leader_guard.complete(LeaderOutcome::AuthFailed {
                 status,
                 body: body.clone(),
@@ -2789,11 +2779,7 @@ impl ProxyState {
             None => (false, false, false, false),
         };
 
-        let cached_models_etag = self
-            .cached_models_etag
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
+        let cached_models_etag = self.cached_models_etag.read().ok().and_then(|g| g.clone());
         let decision = apply_codex_catalog_response(&ApplyCodexCatalogResponseInput {
             upstream_status: 200,
             cache_eligible: true,
@@ -3037,9 +3023,8 @@ mod tests {
                     "resolve_codex_analytics_flag" => {
                         let codex_args: Vec<String> =
                             serde_json::from_value(resolved_input["codex_args"].clone()).unwrap();
-                        let env_analytics = resolved_input
-                            .get("env_analytics")
-                            .and_then(Value::as_str);
+                        let env_analytics =
+                            resolved_input.get("env_analytics").and_then(Value::as_str);
                         let cfg_enabled = resolved_input
                             .get("config_analytics_enabled")
                             .and_then(Value::as_bool);
@@ -3235,15 +3220,17 @@ mod tests {
                                                 if let Ok(upgraded) = upg.await {
                                                     let mut io = TokioIo::new(upgraded);
                                                     let mut buf = [0u8; 64];
-                                                    if let Ok(n) =
-                                                        tokio::io::AsyncReadExt::read(&mut io, &mut buf)
-                                                            .await
+                                                    if let Ok(n) = tokio::io::AsyncReadExt::read(
+                                                        &mut io, &mut buf,
+                                                    )
+                                                    .await
                                                     {
-                                                        let _ = tokio::io::AsyncWriteExt::write_all(
-                                                            &mut io,
-                                                            &buf[..n],
-                                                        )
-                                                        .await;
+                                                        let _ =
+                                                            tokio::io::AsyncWriteExt::write_all(
+                                                                &mut io,
+                                                                &buf[..n],
+                                                            )
+                                                            .await;
                                                     }
                                                 }
                                             });
@@ -3293,7 +3280,10 @@ mod tests {
                                             return Ok(bytes_response(
                                                 StatusCode::OK,
                                                 &[
-                                                    ("content-type".into(), "application/json".into()),
+                                                    (
+                                                        "content-type".into(),
+                                                        "application/json".into(),
+                                                    ),
                                                     ("content-encoding".into(), "gzip".into()),
                                                     ("etag".into(), "W/\"m-v1\"".into()),
                                                     ("x-models-etag".into(), "W/\"m-v1\"".into()),
@@ -3335,7 +3325,11 @@ mod tests {
             &mut stderr,
         )
         .unwrap();
-        assert!(stderr.is_empty(), "stderr={}", String::from_utf8_lossy(&stderr));
+        assert!(
+            stderr.is_empty(),
+            "stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
 
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -3374,8 +3368,14 @@ mod tests {
         assert_eq!(resp1.status(), 200);
         assert_eq!(resp2.status(), 200);
         assert!(resp1.headers().get(CONTENT_ENCODING).is_none());
-        assert_eq!(resp1.text().unwrap(), r#"{"models":[{"slug":"gpt-5.4","name":"GPT"}]}"#);
-        assert_eq!(resp2.text().unwrap(), r#"{"models":[{"slug":"gpt-5.4","name":"GPT"}]}"#);
+        assert_eq!(
+            resp1.text().unwrap(),
+            r#"{"models":[{"slug":"gpt-5.4","name":"GPT"}]}"#
+        );
+        assert_eq!(
+            resp2.text().unwrap(),
+            r#"{"models":[{"slug":"gpt-5.4","name":"GPT"}]}"#
+        );
         assert_eq!(models_hits.load(Ordering::SeqCst), 1);
 
         // 3. Follow-up request serves fresh local disk cache (0 additional upstream hits).
@@ -3425,7 +3425,7 @@ mod tests {
         // 6. Upstream 401 immediately purges account cache & disables caching while keeping passthrough working.
         force_401.store(true, Ordering::SeqCst);
         let resp5 = client
-            .get(&format!("{}/wham/usage", proxy.local_backend_api_url()))
+            .get(format!("{}/wham/usage", proxy.local_backend_api_url()))
             .bearer_auth(grant)
             .send()
             .unwrap();

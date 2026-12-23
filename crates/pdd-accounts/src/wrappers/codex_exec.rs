@@ -12,7 +12,8 @@ use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
     release_shared_codex_session_for_lease, release_shared_codex_session_pid,
-    start_codex_heartbeat, CodexRuntimeSession,
+    repair_and_sweep_codex_panes, resolve_codex_runtime_root, start_codex_heartbeat,
+    CodexRuntimeSession,
 };
 use super::session::{
     is_auto_fail_open_lease_error, spawn_wrapped_binary_tee, write_misplaced_wrapper_flag_hint,
@@ -27,6 +28,7 @@ use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
     strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
+use crate::config::codex_rollout_repair::{resolve_codex_sqlite_home_dir, CodexHistory};
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
 use crate::wrappers::session::signal_to_exit_code;
@@ -526,6 +528,20 @@ pub(super) fn run_codex_exec_with_failover(
             }
         };
 
+        let root = resolve_absolute(&resolve_codex_runtime_root(ctx.env, None));
+        let active_runtime_dirs = [session.runtime_dir().to_path_buf()];
+        let history = CodexHistory {
+            user_home: session.user_codex_home(),
+            runtime_root: &root,
+            sqlite_home: resolve_codex_sqlite_home_dir(
+                session.user_codex_home(),
+                Some(&user_cfg_text),
+                ctx.codex_args,
+                ctx.cwd,
+                ctx.env,
+            ),
+        };
+        repair_and_sweep_codex_panes(&history, &active_runtime_dirs, None, ctx.env, ctx.codex_bin);
         let res =
             spawn_wrapped_binary_tee(ctx.codex_bin, &full_args, ctx.cwd, &child_env, stdin_mode);
         normalize_writeback_under_lock(
@@ -535,6 +551,7 @@ pub(super) fn run_codex_exec_with_failover(
             Some(&user_cfg_text),
             ctx.env,
         );
+        history.repair(&active_runtime_dirs);
         hb.stop();
         drop(catalog_proxy);
 

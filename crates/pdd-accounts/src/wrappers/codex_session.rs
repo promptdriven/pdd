@@ -28,6 +28,9 @@ use crate::config::codex_mirror::{
     ensure_user_codex_home_baseline, needs_codex_config_writeback_normalization,
     normalize_codex_config_writeback, write_back_new_codex_runtime_entries,
 };
+use crate::config::codex_rollout_repair::{
+    pane_process_is_alive, sweep_orphaned_codex_pane_dirs_with, CodexHistory,
+};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -357,13 +360,14 @@ pub(crate) fn invalidate_shared_codex_lease(
         return Ok(());
     }
     with_codex_runtime_lock(&shared, || {
-        let existing_account_id = read_safe_json_regular_file(&shared.join("lease.json"), Some(uid))
-            .and_then(|m| {
-                m.get("account_id")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-            })
-            .filter(|s| !s.is_empty());
+        let existing_account_id =
+            read_safe_json_regular_file(&shared.join("lease.json"), Some(uid))
+                .and_then(|m| {
+                    m.get("account_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
         unlink_shared_codex_file(&shared.join("lease.json"), uid)?;
         if let Some(ref aid) = existing_account_id {
             purge_codex_catalog_cache_for_account(env, aid);
@@ -741,7 +745,10 @@ fn write_codex_lease_files(
         lease_id,
         account_id,
         label,
-        plan_type: plan_type.map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        plan_type: plan_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         is_owner,
         owner_login,
         auto_rotate,
@@ -1447,6 +1454,52 @@ pub(crate) fn build_clean_codex_child_env_with_refresh(
         next.remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
     }
     next
+}
+
+pub(super) fn repair_and_sweep_codex_panes(
+    history: &CodexHistory<'_>,
+    active_dirs: &[PathBuf],
+    current_pane: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    codex_bin: &str,
+) {
+    let Some(sqlite_home) = history.sqlite_home.as_deref() else {
+        return;
+    };
+    let canonical_index = fs::canonicalize(sqlite_home).ok();
+    let repair = || history.repair(active_dirs);
+    let same_index = |recorded: &Path| {
+        recorded == sqlite_home
+            || canonical_index.as_ref().is_some_and(|index| {
+                fs::canonicalize(recorded).is_ok_and(|recorded| &recorded == index)
+            })
+    };
+    sweep_orphaned_codex_pane_dirs_with(
+        history.runtime_root,
+        current_pane,
+        same_index,
+        pane_process_is_alive,
+        repair,
+        |pane, has_daemon| {
+            if has_daemon
+                && (!stop_codex_app_server_daemon(pane, env, Some(codex_bin))
+                    || !repair().can_remove_pane(pane))
+            {
+                return false;
+            }
+
+            let config_path = history.user_home.join("config.toml");
+            let before = fs::read_to_string(&config_path).ok();
+            normalize_writeback_under_lock(
+                history.user_home,
+                pane,
+                &config_path,
+                before.as_deref(),
+                env,
+            );
+            true
+        },
+    );
 }
 
 pub(super) fn normalize_writeback_under_lock(

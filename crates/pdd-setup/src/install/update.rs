@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod preview;
+pub use preview::preview_cli_update;
+
 fn skip_label(kind: &str) -> &'static str {
     match kind {
         "git-checkout" => "a Git checkout",
@@ -864,7 +867,7 @@ fn write_skill_sync_report(
     }
 }
 
-/// Read-only release check (`pdd update --check`) that works cleanly for both native Rust
+/// Read-only CLI release check (`pdd update --dry-run`) for both native Rust
 /// binaries and global npm/Volta installs without ever modifying the installation or suggesting
 /// `npm install -g` for a native binary.
 pub fn check_cli_update<WOut: Write, WErr: Write>(
@@ -1909,7 +1912,7 @@ pub fn run_cli_update_with_owner_uid<WOut: Write, WErr: Write>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_executable::write_executable;
 
     #[test]
     fn npm_native_requires_a_matching_platform_package() {
@@ -1922,12 +1925,8 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let package = temp.path().join("pdd");
-        let write_executable = |path: &Path| {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        write_executable(&package.join("bin/native").join(platform).join("pdd"));
+        let write_stub = |path: &Path| write_executable(path, b"#!/bin/sh\nexit 0\n", 0o755);
+        write_stub(&package.join("bin/native").join(platform).join("pdd"));
         fs::write(package.join("package.json"), r#"{"version":"0.1.64"}"#).unwrap();
         assert_eq!(npm_native_installed(&package), Some(false));
 
@@ -1936,7 +1935,7 @@ mod tests {
             temp.path().join(&native_name),
             package.join("node_modules/@promptdriven").join(native_name),
         ] {
-            write_executable(&native.join("bin/pdd"));
+            write_stub(&native.join("bin/pdd"));
             let manifest = native.join("package.json");
             for invalid in [r#"{}"#, r#"{"version":"0.1.63"}"#] {
                 fs::write(&manifest, invalid).unwrap();
@@ -1952,13 +1951,11 @@ mod tests {
     fn delegated_setup_update_spawns_new_native_binary_and_parses_output() {
         let temp = tempfile::tempdir().unwrap();
         let fake_new_bin = temp.path().join("bin/pdd");
-        fs::create_dir_all(fake_new_bin.parent().unwrap()).unwrap();
-        fs::write(
+        write_executable(
             &fake_new_bin,
             "#!/bin/sh\nif [ \"$1\" = \"setup\" ] && [ \"$2\" = \"--update\" ]; then\n  echo \"Updated 2 PDD skills in ~/.agents/skills: pdd, autopilot\"\n  echo \"Updated PDD MCP tools for Codex in ~/.codex/config.toml.\"\n  exit 0\nfi\nexit 9\n",
-        )
-        .unwrap();
-        fs::set_permissions(&fake_new_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let mut child_env = BTreeMap::new();
         child_env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());

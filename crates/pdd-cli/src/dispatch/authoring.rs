@@ -16,7 +16,9 @@ use pdd_core::ownership::{find_owners, run_owner};
 use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
-use pdd_infra::git::{git_exec, git_root, merge_base, resolve_default_base_ref, split_null_tokens};
+use pdd_infra::git::{
+    git_exec, git_root, merge_base, resolve_default_base_ref, sparse_scope_note, split_null_tokens,
+};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::cause_text;
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -219,8 +221,10 @@ fn opt_minutes_to_secs(options: &BTreeMap<String, OptionValue>, key: &str) -> Op
 pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
     CheckOptions {
         lint_only: true,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
+        details: has_flag(&plan.options, "--details"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),
@@ -244,6 +248,7 @@ pub fn build_test_check_options(plan: &ParsedPlan) -> CheckOptions {
 
     CheckOptions {
         lint_only: false,
+        scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: false,
         affected: has_flag(&plan.options, "--affected"),
@@ -379,7 +384,88 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
     run_prove_with_options(&req, &prove_opts).exit_code
 }
 
+pub(crate) fn validate_scenario_only(
+    plan: &ParsedPlan,
+    cwd: &Path,
+    lint: bool,
+) -> Result<(), String> {
+    if !has_flag(&plan.options, "--scenario-only") {
+        return Ok(());
+    }
+    if lint && !has_flag(&plan.options, "--remote") {
+        return Err("--scenario-only requires pdd lint --remote.".into());
+    }
+    const COMMON_CONFLICTS: &[&str] = &[
+        "--affected",
+        "--full",
+        "--dry-run",
+        "--files",
+        "--read",
+        "--retry",
+        "--reconcile",
+        "--reconcile-stale",
+        "--request",
+        "--explain-bindings",
+        "--local",
+        "--lf",
+        "--step",
+        "--journeys",
+        "--journey",
+        "--parts",
+        "--samples",
+        "--screen",
+        "--drawing",
+        "--look",
+        "--live",
+        "--live-local",
+        "--target",
+    ];
+    let route_conflicts = if lint {
+        &[
+            "--ai",
+            "--graph",
+            "--diff",
+            "--base",
+            "--no-git",
+            "--fix",
+            "--fail-on-warning",
+            "--max-warnings",
+        ][..]
+    } else {
+        &["--offline", "--blind-build", "--jit", "--retry-unresolved"][..]
+    };
+    if let Some(flag) = COMMON_CONFLICTS
+        .iter()
+        .chain(route_conflicts)
+        .find(|flag| plan.options.contains_key(**flag))
+    {
+        return Err(format!("--scenario-only cannot be combined with {flag}."));
+    }
+    if plan.operands.is_empty() {
+        return Err("--scenario-only requires explicit Story or scenario targets.".into());
+    }
+    let root = git_root(cwd);
+    if plan.operands.iter().any(|operand| {
+        let target = operand.trim();
+        matches!(target, "" | "." | "..")
+            || target.ends_with(['/', '\\'])
+            || cwd.join(target).is_dir()
+            || root.as_ref().is_some_and(|root| root.join(target).is_dir())
+    }) {
+        return Err("--scenario-only requires Story or scenario targets. Directory operands are unsupported.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if let Err(message) = validate_scenario_only(plan, opts.cwd, true) {
+        write_stderr_safe(&format!("{message}\n"));
+        return 2;
+    }
+    if has_flag(&plan.options, "--details") && !has_flag(&plan.options, "--scenario-only") {
+        write_stderr_safe("Use --details with pdd lint --remote --scenario-only.\n");
+        return 2;
+    }
     if LINT_FORBIDDEN_TEST_FLAGS
         .iter()
         .any(|f| plan.options.contains_key(*f))
@@ -1671,8 +1757,14 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         write_stderr_safe(&format!("{warning}\n"));
     }
 
+    let sparse_scope = if targets.is_empty() {
+        "processed cards in the selected worktree"
+    } else {
+        "processed cards for the requested targets"
+    };
+    let sparse_note = sparse_scope_note(report.sparse_excluded_paths, sparse_scope);
     if json {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema_version": "pdd.draw.v1",
             "ok": report.ok,
             "check": report.check,
@@ -1686,8 +1778,15 @@ pub(crate) fn dispatch_draw(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             "cards": report.cards,
             "skipped": report.skipped,
         });
+        if let Some(note) = sparse_note {
+            payload["sparse_excluded_paths"] = report.sparse_excluded_paths.into();
+            payload["notes"] = serde_json::json!([note]);
+        }
         let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
         return if report.ok { 0 } else { 1 };
+    }
+    if let Some(note) = sparse_note {
+        let _ = write_stdout_epipe_safe(&format!("{note}\n"));
     }
 
     let card_id = |card: &pdd_draw::CardReport| -> String {
