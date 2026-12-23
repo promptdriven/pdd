@@ -1683,15 +1683,19 @@ pub fn collect_scenario_parity_findings<F>(
 
         // (c) Deterministic `Takes` argument-key parity check for `fixture.lookup` `cases[].args`
         //     across top-level `simulation` and step `simulation_overrides`.
-        let mut fixture_arg_checks: Vec<(String, String, Vec<serde_json::Map<String, Value>>)> =
-            Vec::new();
+        struct FixtureArgCheck {
+            scope_label: String,
+            port_name: String,
+            arg_objects: Vec<serde_json::Map<String, Value>>,
+        }
+        let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
         for (port_name, pb) in &top_parsed {
             if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
-                fixture_arg_checks.push((
-                    format!("simulation.{port_name}"),
-                    port_name.clone(),
-                    pb.mock_arg_objects.clone(),
-                ));
+                fixture_arg_checks.push(FixtureArgCheck {
+                    scope_label: format!("simulation.{port_name}"),
+                    port_name: port_name.clone(),
+                    arg_objects: pb.mock_arg_objects.clone(),
+                });
             }
         }
         for (idx, step) in steps.iter().enumerate() {
@@ -1703,11 +1707,13 @@ pub fn collect_scenario_parity_findings<F>(
             for (port_name, val) in collect_step_overrides(step) {
                 if let Some(pb) = parse_binding(&val) {
                     if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
-                        fixture_arg_checks.push((
-                            format!("steps.{step_id}.simulation_overrides.{port_name}"),
+                        fixture_arg_checks.push(FixtureArgCheck {
+                            scope_label: format!(
+                                "steps.{step_id}.simulation_overrides.{port_name}"
+                            ),
                             port_name,
-                            pb.mock_arg_objects,
-                        ));
+                            arg_objects: pb.mock_arg_objects,
+                        });
                     }
                 }
             }
@@ -1734,7 +1740,12 @@ pub fn collect_scenario_parity_findings<F>(
             let mut prompt_text_cache: HashMap<String, Option<String>> = HashMap::new();
             let mut reported_takes_ports: HashSet<String> = HashSet::new();
 
-            for (scope_label, port_name, arg_objects) in fixture_arg_checks {
+            for FixtureArgCheck {
+                scope_label,
+                port_name,
+                arg_objects,
+            } in fixture_arg_checks
+            {
                 if reported_shadow_ports.contains(&port_name)
                     || reported_takes_ports.contains(&port_name)
                 {
