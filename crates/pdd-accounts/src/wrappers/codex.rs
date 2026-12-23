@@ -6,13 +6,6 @@
 //! routing via `-c` flags, and cleans up `auth.json` + lease on last exit without touching
 //! personal `~/.codex/auth.json`.
 
-#[path = "codex_proxy.rs"]
-pub mod codex_proxy;
-
-use self::codex_proxy::{
-    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
-    CodexCatalogProxy, CodexCatalogProxyConfig,
-};
 use super::codex_exec::{
     format_codex_lease_error, is_codex_exec_subcommand, run_codex_exec_with_failover,
     CodexExecRunContext,
@@ -40,6 +33,10 @@ use super::session::{
 #[cfg(test)]
 use super::session::{launch_pin_label, pinned_cooling_label_from_active};
 use crate::cloud::state::{is_cloud_accounts_active, local_codex_home};
+use crate::codex_proxy::{
+    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
+    CodexCatalogProxy, CodexCatalogProxyConfig,
+};
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
     resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,

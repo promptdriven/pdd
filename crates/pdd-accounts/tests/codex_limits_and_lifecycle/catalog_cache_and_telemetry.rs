@@ -6,7 +6,7 @@
 //! - `NO_PROXY`/`no_proxy` loopback protection, `PDD_CODEX_CATALOG_CACHE=0` bypass, unsafe cache dir fail-open
 //! - `PDD_CODEX_ANALYTICS` precedence (`CLI -c` > env > `config.toml` > native default) without faking telemetry
 
-use pdd_accounts::wrappers::codex::codex_proxy::{
+use pdd_accounts::codex_proxy::{
     apply_codex_catalog_response, codex_cache_dir_path, ensure_loopback_no_proxy,
     has_secret_content, has_signed_download_urls, plan_codex_catalog_request,
     purge_codex_catalog_cache_for_account, resolve_codex_analytics_flag,

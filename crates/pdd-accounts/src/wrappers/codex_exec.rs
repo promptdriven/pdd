@@ -4,10 +4,6 @@
 //! immediate stale-lease eviction, cloud depletion reporting, bounded failover
 //! rotation, stdin replay, and structured `pdd-codex: [<code>]` stderr errors.
 
-use super::codex::codex_proxy::{
-    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
-    CodexCatalogProxy, CodexCatalogProxyConfig,
-};
 use super::codex_session::{
     acquire_shared_codex_session_with_options, build_clean_codex_child_env_with_refresh,
     evict_shared_codex_lease, normalize_writeback_under_lock, release_pinned_codex_session,
@@ -24,6 +20,10 @@ use crate::cloud::classify::{
 };
 use crate::cloud::client::report_cloud_account_usage;
 use crate::cloud::state::mark_local_account_reauth_required;
+use crate::codex_proxy::{
+    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
+    CodexCatalogProxy, CodexCatalogProxyConfig,
+};
 use crate::config::codex_gateway::{
     build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
     strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,

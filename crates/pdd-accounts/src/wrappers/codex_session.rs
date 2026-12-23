@@ -6,9 +6,6 @@
 //! routing via `-c` flags, and cleans up `auth.json` + lease on last exit without touching
 //! personal `~/.codex/auth.json`.
 
-use super::codex::codex_proxy::{
-    purge_all_codex_catalog_cache, purge_codex_catalog_cache_for_account,
-};
 use super::session::{
     assert_safe_runtime_dir, metadata_uid, parse_wrapper_leading_args, read_safe_json_regular_file,
     strip_pdd_env, sweep_live_pids, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
@@ -20,6 +17,7 @@ use crate::cloud::client::release_cloud_lease;
 use crate::cloud::state::{
     local_codex_home, read_cloud_accounts_state, write_cloud_accounts_state, StateUpdate,
 };
+use crate::codex_proxy::{purge_all_codex_catalog_cache, purge_codex_catalog_cache_for_account};
 use crate::config::codex_gateway::{
     build_gateway_auth_json, resolve_codex_gateway_endpoints, stop_codex_app_server_daemon,
     sync_managed_codex_home_links,
