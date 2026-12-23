@@ -126,5 +126,5 @@ fn check_fixture_indices(cwd: &std::path::Path, words: &[String], json: bool) ->
     let found = discover_project_with_runtime_policy(&root, words.is_empty(), &policy).ok()?;
     let words = normalize_selection_words(words, cwd, &root, &found);
     let selection = select_tests(&found, &words);
-    super::authoring::refuse_missing_index(selection.selected(), json, |_| true)
+    super::affected_test::refuse_missing_index(selection.selected(), json, |_| true)
 }

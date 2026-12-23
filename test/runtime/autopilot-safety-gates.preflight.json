@@ -1,0 +1,71 @@
+{
+  "entry_path": "prompts/cli/autopilot-preflight.prompt.md",
+  "initial_world": { "events": [] },
+  "simulation": {
+    "worktrees.reclaim": {
+      "action": "port.write",
+      "world_pointer": "/events",
+      "result_template": { "reclaimed": ["../wt-example-issue-17"] }
+    },
+    "host.measure": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "destination": "../large-drive" },
+          "result": { "available_bytes": 5000000000, "load_average": 9, "cpu_count": 8 }
+        },
+        {
+          "args": { "destination": "../at-limit" },
+          "result": { "available_bytes": 2000000000, "load_average": 1, "cpu_count": 8 }
+        },
+        {
+          "args": { "destination": "../below-limit" },
+          "result": { "available_bytes": 1999999999 }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "room-on-large-drive",
+      "op": "worker_preflight",
+      "input": { "destination": "../large-drive", "retired_worktrees": ["../wt-example-issue-17"] },
+      "checks": {
+        "worker-emergency-guard": [
+          ["result", "/ok", "=", true],
+          ["result", "/code", "=", "ready"],
+          ["result", "/free_bytes", "=", 5000000000],
+          ["result", "/reclaimed", "=", ["../wt-example-issue-17"]],
+          ["result", "/concurrency_limit", "=", 1],
+          ["calls", "worktrees.reclaim", "=", 1],
+          ["calls", "host.measure", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "at-emergency-limit",
+      "op": "worker_preflight",
+      "input": { "destination": "../at-limit", "retired_worktrees": ["../wt-example-issue-17"] },
+      "checks": {
+        "worker-emergency-guard": [
+          ["result", "/ok", "=", false],
+          ["result", "/code", "=", "emergency_disk_low"],
+          ["result", "/free_bytes", "=", 2000000000],
+          ["result", "/reclaimed", "=", ["../wt-example-issue-17"]]
+        ]
+      }
+    },
+    {
+      "id": "below-emergency-limit",
+      "op": "worker_preflight",
+      "input": { "destination": "../below-limit", "retired_worktrees": ["../wt-example-issue-17"] },
+      "checks": {
+        "worker-emergency-guard": [
+          ["result", "/ok", "=", false],
+          ["result", "/code", "=", "emergency_disk_low"],
+          ["result", "/free_bytes", "=", 1999999999]
+        ]
+      }
+    }
+  ]
+}

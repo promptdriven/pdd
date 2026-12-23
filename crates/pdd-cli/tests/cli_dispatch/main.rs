@@ -1,7 +1,7 @@
 //! CLI parser, direct target resolution, and end-to-end `pdd` binary smoke tests
 //! covering M1 + M2 + M3 commands.
 
-#[path = "parity/mock_lint.rs"]
+#[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::dispatch::{
@@ -515,14 +515,15 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     let aff_json: Value = serde_json::from_slice(&aff.stdout).unwrap();
     assert!(aff_json.get("files").is_some());
 
-    // 4. `--live-local` CLI guardrails match 0.1.54 exit code 2
+    // 4. `--live-local` CLI guardrails: manifest without --live-local exits 2;
+    //    bare --live-local with no declared live clauses or manifest reports Not proved (exit 3).
     assert_eq!(
         run_pdd(&["test", "--command-manifest", "m.json"])
             .status
             .code(),
         Some(2)
     );
-    assert_eq!(run_pdd(&["test", "--live-local"]).status.code(), Some(2));
+    assert_eq!(run_pdd(&["test", "--live-local"]).status.code(), Some(3));
     assert_eq!(
         run_pdd(&[
             "prompts/calc.prompt.md",
@@ -545,7 +546,7 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     );
     assert!(
         String::from_utf8_lossy(&pr_out.stderr)
-            .contains("Unexpected argument \"pr\" for pdd autopilot"),
+            .contains("Unknown subcommand \"pr\" for pdd autopilot"),
         "stderr={}",
         String::from_utf8_lossy(&pr_out.stderr)
     );
@@ -1114,6 +1115,51 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
 }
 
 #[test]
+fn autopilot_uses_only_the_explicit_profile_and_preserves_its_values() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("work");
+    let default = home.join(".config/pdd-autopilot/profile.md");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(&default, "mode: auto\nreviewer_cli: default-reviewer\n").unwrap();
+    fs::write(
+        cwd.join("observe.md"),
+        "---\r\nmode: 'observe' # comment\r\nreviewer_cli: pdd-claude\r\nstate_root: \"~/state # local\"\r\nrunner: exec\r\n---\r\nmode: auto\r\n",
+    ).unwrap();
+    let run = |profile: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(["autopilot", "--json"])
+            .current_dir(&cwd)
+            .env("HOME", &home)
+            .env("PDD_STATE_DIR", temp.path().join("pdd-state"))
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_AUTOPILOT_PROFILE", profile)
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    let (code, guide) = run("observe.md");
+    assert_eq!(code, Some(0));
+    assert_eq!(guide["profile_mode"], "observe");
+    assert_eq!(guide["reviewer_cli"], "pdd-claude");
+    assert_eq!(guide["active_runner"], "exec");
+    assert_eq!(
+        guide["state_root"],
+        home.join("state # local").to_str().unwrap()
+    );
+    assert!(!home.join("state # local").exists());
+    let (code, guide) = run("absent.md");
+    assert_eq!(code, Some(1));
+    assert_eq!(guide["code"], "invalid_profile");
+    assert!(guide.get("active_runner").is_none());
+}
+
+#[test]
 fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     let tmp = tempdir().unwrap();
     let home = tempdir().unwrap();
@@ -1142,7 +1188,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
     assert_eq!(
         String::from_utf8_lossy(&pr_out.stderr).trim(),
-        "Unexpected argument \"pr\" for pdd autopilot. Run pdd autopilot --help."
+        "Unknown subcommand \"pr\" for pdd autopilot. Valid subcommands: check-policy, verify-receipt, ship-check, preflight, watch. Run pdd autopilot --help."
     );
     for sub in [
         "start",
@@ -1185,7 +1231,8 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(with_herdr.status.code(), Some(0));
     let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
     assert_eq!(with_herdr_json["herdr_detected"], true);
-    assert_eq!(with_herdr_json["active_runner"], "herdr");
+    assert_eq!(with_herdr_json["herdr_session_active"], false);
+    assert_eq!(with_herdr_json["active_runner"], "subagents");
 
     let empty_bin = tempdir().unwrap();
     let without_herdr = Command::new(pdd_bin)
@@ -1225,7 +1272,8 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
         assert_eq!(with_local_herdr.status.code(), Some(0));
         let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
         assert_eq!(local_json["herdr_detected"], true);
-        assert_eq!(local_json["active_runner"], "herdr");
+        assert_eq!(local_json["herdr_session_active"], false);
+        assert_eq!(local_json["active_runner"], "subagents");
     }
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.
@@ -1875,109 +1923,6 @@ fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty
     }
 }
 
-#[test]
-fn affected_checks_refuse_only_selected_missing_fixture_indices() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    init_git_repo(root);
-    write_demo_repo(root);
-    let cases: Value =
-        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
-    let input = &cases["steps"][1]["input"];
-    fs::write(
-        root.join("prompts/worker.prompt.md"),
-        "# Worker\n\n## Operations\n\n- `run`: read clock.\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("user_stories/worker.md"),
-        input["storySource"].as_str().unwrap(),
-    )
-    .unwrap();
-    let file = root.join("tests/worker.json");
-    fs::write(&file, input["doc"].to_string()).unwrap();
-    commit_all(root);
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_pdd"))
-            .current_dir(root)
-            .args(["test", "--affected", "--base", "HEAD"])
-            .args(args)
-            .env("PDD_RUNTIME_CLIENT_PATH", root.join("absent"))
-            .output()
-            .unwrap()
-    };
-    fs::write(
-        root.join("prompts/calc.prompt.md"),
-        "# Calculator\n\nAdd integers.\n",
-    )
-    .unwrap();
-    let preview = run(&["--files"]);
-    assert!(preview.status.success());
-    assert!(String::from_utf8_lossy(&preview.stdout).contains("tests/calc.json"));
-    fs::write(
-        root.join("prompts/worker.prompt.md"),
-        "# Worker\n\nRead clock.\n",
-    )
-    .unwrap();
-    assert_eq!(run(&["--files"]).status.code(), Some(4));
-    commit_all(root);
-    fs::write(&file, input["doc"].to_string() + "\n").unwrap();
-    for flags in [
-        vec!["--files"],
-        vec![],
-        vec!["--files", "--json"],
-        vec!["--json"],
-    ] {
-        let out = run(&flags);
-        assert_eq!(out.status.code(), Some(4), "{out:?}");
-        let message = if flags.contains(&"--json") {
-            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(report["problems"][0]["code"], "invalid-simulation-binding");
-            report["problems"][0]["message"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        } else {
-            String::from_utf8(out.stderr).unwrap()
-        };
-        assert!(message.contains("simulation.clock.now_ms.cases[1].call_index"));
-        assert!(message.contains("world_pointer"));
-    }
-}
-
-#[test]
-fn explicit_jit_and_last_failed_checks_keep_fixture_diagnostics() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    init_git_repo(root);
-    write_demo_repo(root);
-    let cases: Value =
-        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
-    let input = &cases["steps"][0]["input"];
-    fs::write(root.join("tests/worker.json"), input["doc"].to_string()).unwrap();
-    fs::write(
-        root.join("user_stories/worker.md"),
-        input["storySource"].as_str().unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        root.join("prompts/worker.prompt.md"),
-        "# Worker\n\n## Operations\n\n- `run`: read clock.\n",
-    )
-    .unwrap();
-    for flags in [vec!["--jit", "--offline"], vec!["--jit"], vec!["--lf"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
-            .current_dir(root)
-            .args(["test", "worker", "--json"])
-            .args(flags)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(4), "{output:?}");
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["problems"][0]["code"], "invalid-simulation-binding");
-        assert!(report["problems"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("cases[0].call_index"));
-    }
-}
+mod autopilot_watch_chaos;
+mod autopilot_watch_chaos_security;
+mod indexed_fixture_refusals;

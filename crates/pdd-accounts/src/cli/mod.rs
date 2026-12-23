@@ -30,7 +30,11 @@ use format::{
     quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
     with_left_percent_fields, SeatCheckAges,
 };
-use listing::render_accounts_table;
+use listing::render_accounts_table_with_usage;
+use listing::sessions::{
+    collect_live_local_sessions, run_whoami_command, selection_state_for_seat,
+    summarize_live_seats, LiveLocalSession,
+};
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
@@ -1131,19 +1135,19 @@ fn dispatch_accounts_inner(
             } else {
                 reconcile_listed_state(&accounts, input.env, now_ms, Some(fetch_started_ms))
             };
+            let live_sessions = collect_live_local_sessions(input.env, now_ms);
+            let live_usage = summarize_live_seats(&live_sessions);
             let normalized_accounts: Vec<Value> = accessible
                 .iter()
                 .map(|acc| {
                     let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
-                    let mut obj = acc.as_object().cloned().unwrap_or_default();
-                    obj.insert(
-                        "state".to_string(),
-                        Value::String(account_display_state_with_saved_marks(
-                            acc,
-                            updated.active_for(prov),
-                            Some(updated.reauth()),
-                        )),
+                    let disp_state = account_display_state_with_saved_marks(
+                        acc,
+                        updated.active_for(prov),
+                        Some(updated.reauth()),
                     );
+                    let mut obj = acc.as_object().cloned().unwrap_or_default();
+                    obj.insert("state".to_string(), Value::String(disp_state.clone()));
                     if let Some(email) = account_email_metadata(acc) {
                         obj.insert("provider_email".to_string(), email);
                     }
@@ -1157,6 +1161,22 @@ fn dispatch_accounts_inner(
                     );
                     if json_output {
                         SeatCheckAges::of(acc, now_ms).insert_json_fields(&mut obj);
+                        let acc_id = acc
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let usage = acc_id.and_then(|id| live_usage.get(prov)?.get(id));
+                        let active_count = usage.map_or(0, |u| u.count);
+                        let active_pids: Vec<u32> = usage.map_or_else(Vec::new, |u| u.pids.clone());
+                        let active_entry = updated.active().get(prov).filter(|entry| {
+                            acc_id.is_some()
+                                && entry.get("account_id").and_then(Value::as_str) == acc_id
+                        });
+                        let sel_state =
+                            selection_state_for_seat(&disp_state, active_entry, active_count);
+                        obj.insert("active_sessions".to_string(), json!(active_count));
+                        obj.insert("active_pids".to_string(), json!(active_pids));
+                        obj.insert("selection_state".to_string(), json!(sel_state));
                     }
                     with_left_percent_fields(&Value::Object(obj))
                 })
@@ -1169,16 +1189,17 @@ fn dispatch_accounts_inner(
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
+                    "live_sessions": live_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
                     "list_source": if stale { "saved" } else { "live" },
                 });
                 serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
                     .unwrap_or_else(|_| "{}".to_string())
             } else {
-                render_accounts_table(
+                render_accounts_table_with_usage(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
-                    &crate::wrappers::live_seats::live_session_seats(input.env, now_ms),
+                    &live_usage,
                     now_ms,
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
@@ -1198,6 +1219,12 @@ fn dispatch_accounts_inner(
             );
             Ok(AccountsCliResult::new(code, msg))
         }
+        "whoami" | "current" => Ok(run_whoami_command(
+            opt_str(input.options, "--provider"),
+            opt_flag(input.options, "--json"),
+            input.env,
+            now_epoch_ms(),
+        )),
         "add" => {
             let provider_opt = opt_str(input.options, "--provider");
             let device_auth = opt_flag(input.options, "--device-auth");

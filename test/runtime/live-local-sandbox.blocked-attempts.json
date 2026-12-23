@@ -1,0 +1,81 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "prepare": {"state": "ready"},
+    "run": {
+      "evidence": [],
+      "attempts": [{"kind": "tool", "target": "ffmpeg", "disposition": "undeclared", "clauses": ["check"]}]
+    },
+    "release": {"ok": true},
+    "events": []
+  },
+  "simulation": {
+    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "explain-missing-tool-need",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready", "ffmpeg": "ready"}}
+      },
+      "checks": {
+        "missing-need": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/stderr", "=", "PDD blocked tool ffmpeg: no need covers this attempt.\n"],
+          ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Not proved"],
+          ["calls", "sandbox.run", "=", 1],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "keep-host-database-blocked-with-manifest",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}, "manifest": "valid", "manifestNeeds": ["git"]}
+      },
+      "simulation_overrides": [
+        {
+          "operation": "sandbox.run",
+          "criterion_id": "host-refusal",
+          "failure_quote": "host database access fails",
+          "reason": "The sandbox blocks a host connection even with a compatibility manifest present.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/events",
+            "result_template": {
+              "evidence": [{"clause": "check", "part": "app", "status": "passed"}],
+              "attempts": [{"kind": "host", "target": "localhost:5432", "disposition": "denied", "clauses": ["check"]}]
+            }
+          }
+        }
+      ],
+      "checks": {
+        "host-refusal": [
+          ["result", "/exit_code", "=", 3],
+          ["result", "/stderr", "=", "PDD blocked host localhost:5432: prohibited by the sandbox.\n"],
+          ["result", "/stdout#json:/live_local/coverage/check/status", "=", "Not proved"],
+          ["calls", "sandbox.run", "=", 1],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    }
+  ]
+}

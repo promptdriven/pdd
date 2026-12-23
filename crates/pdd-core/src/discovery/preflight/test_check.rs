@@ -29,6 +29,7 @@ const TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
+    "app_maps",
 ];
 
 const REQUIRED_KEYS: &[&str] = &["schema_version", "criteria", "initial_world", "steps"];
@@ -400,6 +401,60 @@ impl StoryCoverage {
             .with_hint("Add exact checks for the uncovered criteria in the Story's test suite."),
         )
     }
+}
+
+fn preflight_app_maps(
+    maps: &Value,
+    test_path: &str,
+    available: impl Fn(&str) -> bool,
+) -> Option<PreflightProblem> {
+    let Some(entries) = maps.as_array() else {
+        return Some(PreflightProblem::new(
+            test_path,
+            "invalid-app-maps",
+            "app_maps",
+            "app_maps must be a list of repository-relative paths.",
+        ));
+    };
+    // Validate the complete declaration before touching any named file.
+    let mut seen = HashSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let invalid = |message: &str| {
+            PreflightProblem::new(
+                test_path,
+                "invalid-app-maps",
+                format!("app_maps[{index}]"),
+                message,
+            )
+        };
+        let Some(path) = entry.as_str().filter(|path| {
+            !matches!(path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
+                && !path.contains('\\')
+                && !path.chars().any(char::is_control)
+                && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        }) else {
+            return Some(invalid(
+                "Each app map must be a safe repository-relative path.",
+            ));
+        };
+        if !seen.insert(path) {
+            return Some(invalid(&format!(
+                "{test_path}: app_maps[{index}] repeats {path:?}."
+            )));
+        }
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let path = entry.as_str().expect("validated map path");
+        if !available(path) {
+            return Some(PreflightProblem::new(
+                test_path,
+                "source-unavailable",
+                format!("app_maps[{index}]"),
+                format!("{test_path}: app_maps[{index}] cannot read {path:?} in this workspace."),
+            ));
+        }
+    }
+    None
 }
 
 pub fn document_refusal(
@@ -940,6 +995,15 @@ fn check_test_inner(
         return vec![shape];
     }
     let doc = doc_val.as_object().expect("checked object");
+    if let Some(maps) = doc.get("app_maps") {
+        if let Some(problem) = preflight_app_maps(maps, test_path, |path| {
+            visible_set.contains(path)
+                && workspace.allows(path)
+                && read_text_file(root, path).is_ok()
+        }) {
+            return vec![problem];
+        }
+    }
     let Some(story_path) = doc
         .get("story_path")
         .and_then(Value::as_str)
