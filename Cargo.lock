@@ -973,7 +973,10 @@ dependencies = [
 name = "pdd-cli"
 version = "0.2.9"
 dependencies = [
+ "chrono",
  "dirs",
+ "hex",
+ "libc",
  "pdd-accounts",
  "pdd-core",
  "pdd-draw",
@@ -987,6 +990,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

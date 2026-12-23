@@ -1206,6 +1206,11 @@ fn parse_route(
         if !literal && word.starts_with('-') {
             index = consume_option(route, &mut options, words, index, false)?.ok_or_else(fail)? + 1;
         } else {
+            if !literal && route.id == "autopilot.preflight" {
+                return Err(CommandInputError::new(
+                    "Use -- before the worker command. Run pdd autopilot preflight --help.",
+                ));
+            }
             operands.push(word.clone());
             index += 1;
         }

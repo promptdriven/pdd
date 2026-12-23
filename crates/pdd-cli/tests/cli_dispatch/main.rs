@@ -1,7 +1,7 @@
 //! CLI parser, direct target resolution, and end-to-end `pdd` binary smoke tests
 //! covering M1 + M2 + M3 commands.
 
-#[path = "parity/mock_lint.rs"]
+#[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
 use pdd_cli::dispatch::{
@@ -546,7 +546,7 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     );
     assert!(
         String::from_utf8_lossy(&pr_out.stderr)
-            .contains("Unexpected argument \"pr\" for pdd autopilot"),
+            .contains("Unknown subcommand \"pr\" for pdd autopilot"),
         "stderr={}",
         String::from_utf8_lossy(&pr_out.stderr)
     );
@@ -1115,6 +1115,51 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
 }
 
 #[test]
+fn autopilot_uses_only_the_explicit_profile_and_preserves_its_values() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("work");
+    let default = home.join(".config/pdd-autopilot/profile.md");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(&default, "mode: auto\nreviewer_cli: default-reviewer\n").unwrap();
+    fs::write(
+        cwd.join("observe.md"),
+        "---\r\nmode: 'observe' # comment\r\nreviewer_cli: pdd-claude\r\nstate_root: \"~/state # local\"\r\nrunner: exec\r\n---\r\nmode: auto\r\n",
+    ).unwrap();
+    let run = |profile: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .args(["autopilot", "--json"])
+            .current_dir(&cwd)
+            .env("HOME", &home)
+            .env("PDD_STATE_DIR", temp.path().join("pdd-state"))
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_AUTOPILOT_PROFILE", profile)
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        (
+            output.status.code(),
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        )
+    };
+    let (code, guide) = run("observe.md");
+    assert_eq!(code, Some(0));
+    assert_eq!(guide["profile_mode"], "observe");
+    assert_eq!(guide["reviewer_cli"], "pdd-claude");
+    assert_eq!(guide["active_runner"], "exec");
+    assert_eq!(
+        guide["state_root"],
+        home.join("state # local").to_str().unwrap()
+    );
+    assert!(!home.join("state # local").exists());
+    let (code, guide) = run("absent.md");
+    assert_eq!(code, Some(1));
+    assert_eq!(guide["code"], "invalid_profile");
+    assert!(guide.get("active_runner").is_none());
+}
+
+#[test]
 fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     let tmp = tempdir().unwrap();
     let home = tempdir().unwrap();
@@ -1143,7 +1188,7 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert!(String::from_utf8_lossy(&pr_out.stdout).is_empty());
     assert_eq!(
         String::from_utf8_lossy(&pr_out.stderr).trim(),
-        "Unexpected argument \"pr\" for pdd autopilot. Run pdd autopilot --help."
+        "Unknown subcommand \"pr\" for pdd autopilot. Valid subcommands: check-policy, verify-receipt, ship-check, preflight, watch. Run pdd autopilot --help."
     );
     for sub in [
         "start",
@@ -1186,7 +1231,8 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     assert_eq!(with_herdr.status.code(), Some(0));
     let with_herdr_json: Value = serde_json::from_slice(&with_herdr.stdout).unwrap();
     assert_eq!(with_herdr_json["herdr_detected"], true);
-    assert_eq!(with_herdr_json["active_runner"], "herdr");
+    assert_eq!(with_herdr_json["herdr_session_active"], false);
+    assert_eq!(with_herdr_json["active_runner"], "subagents");
 
     let empty_bin = tempdir().unwrap();
     let without_herdr = Command::new(pdd_bin)
@@ -1226,7 +1272,8 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
         assert_eq!(with_local_herdr.status.code(), Some(0));
         let local_json: Value = serde_json::from_slice(&with_local_herdr.stdout).unwrap();
         assert_eq!(local_json["herdr_detected"], true);
-        assert_eq!(local_json["active_runner"], "herdr");
+        assert_eq!(local_json["herdr_session_active"], false);
+        assert_eq!(local_json["active_runner"], "subagents");
     }
 
     // 3. `pdd <STORY|PROMPT|.> --no-open` forwards `no_open: true` cleanly in both leading & trailing positions.
@@ -1875,3 +1922,6 @@ fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty
         );
     }
 }
+
+mod autopilot_watch_chaos;
+mod autopilot_watch_chaos_security;

@@ -97,3 +97,5 @@ Every refusal returns one clean, actionable line on `stderr` with exit `2` (neve
 It says no when:
 
 - `argv` contains a non-string entry, a NUL byte, a retired command, an unknown command, an unknown option, an unexpected `=value` on a flag, a duplicate non-repeating option, a bad or missing typed value, an unknown subcommand, or missing or extra operands → `command_input_error`
+
+`pdd autopilot preflight` accepts a child command only after the explicit `--` separator. A positional argument before it exits `2` before launching any process.
