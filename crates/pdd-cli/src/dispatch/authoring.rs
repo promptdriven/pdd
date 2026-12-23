@@ -13,7 +13,10 @@ use pdd_core::discovery::{
     MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
-use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
+use pdd_core::runtime_scope::{
+    ensure_no_allowlisted_symlinks, load_runtime_include, load_runtime_upload_policy,
+    parse_runtime_upload_policy_json, validate_runtime_include_paths, RuntimeScopeError,
+};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{
@@ -1029,11 +1032,15 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let changed = if let Some(base_ref) = explicit_base {
-            let result = explicit_affected_anchor(&real_root, base_ref)
-                .and_then(|anchor| collect_changed_files(&real_root, &anchor));
-            match result {
-                Ok(changed) => changed,
+        let (base_anchor, changed) = if let Some(base_ref) = explicit_base {
+            match explicit_affected_anchor(&real_root, base_ref) {
+                Ok(anchor) => match collect_changed_files(&real_root, &anchor) {
+                    Ok(changed) => (Some(anchor), changed),
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                },
                 Err(message) => {
                     write_stderr_safe(&format!("{message}\n"));
                     return 2;
@@ -1042,44 +1049,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         } else {
             let base_ref =
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-            collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+            let anchor = merge_base(&real_root, "HEAD", &base_ref).unwrap_or(base_ref.clone());
+            let changed =
+                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+            (Some(anchor), changed)
         };
-        let runtime_policy = match load_runtime_upload_policy(&real_root) {
-            Ok(p) => p,
-            Err(e) => {
-                if has_flag(&plan.options, "--json") {
-                    let payload = serde_json::json!({
-                        "repo": real_root.to_string_lossy(),
-                        "exit_code": e.exit_code(),
-                        "ok": false,
-                        "rows": [],
-                        "problems": [{
-                            "path": "pdd.json",
-                            "code": e.code(),
-                            "section": "runtime",
-                            "message": e.message(),
-                        }],
-                    });
-                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-                } else {
-                    write_stderr_safe(&format!("{}\n", e.message()));
-                }
-                return e.exit_code();
-            }
-        };
-        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
-            Ok(f) => f,
-            Err(e) => {
-                write_stderr_safe(&format!("{}\n", e.message()));
-                return e.exit_code();
-            }
-        };
-        if let Err(e) = ensure_no_allowlisted_symlinks(
-            &real_root,
-            found.visible(),
-            &runtime_policy,
-            Some(found.workspace()),
-        ) {
+        let emit_scope_err = |e: &RuntimeScopeError| -> i32 {
             if has_flag(&plan.options, "--json") {
                 let payload = serde_json::json!({
                     "repo": real_root.to_string_lossy(),
@@ -1097,10 +1072,53 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             } else {
                 write_stderr_safe(&format!("{}\n", e.message()));
             }
-            return e.exit_code();
+            e.exit_code()
+        };
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let include_res = match load_runtime_include(&real_root, &runtime_policy) {
+            Ok(res) => res,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
+            Ok(f) => f,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            return emit_scope_err(&e);
         }
-        let selected_paths =
-            select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+        if let Some(ref include_paths) = include_res.include {
+            let ws = found
+                .workspace()
+                .is_configured()
+                .then_some(found.workspace());
+            if let Err(e) =
+                validate_runtime_include_paths(&real_root, &runtime_policy, ws, include_paths)
+            {
+                return emit_scope_err(&e);
+            }
+        }
+        if let Some(ref warning) = include_res.warning {
+            write_stderr_safe(&format!("Warning: {warning}\n"));
+        }
+        let selected_paths = select_tests_affected_by_paths(
+            &real_root,
+            &found,
+            found.tests(),
+            &changed,
+            include_res.include.as_deref(),
+            base_anchor.as_deref(),
+        );
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -1370,14 +1388,27 @@ fn select_tests_affected_by_paths(
     found: &DiscoveredProject,
     candidates: &[MatchedTest],
     changed: &[String],
+    resolved_include: Option<&[String]>,
+    base_anchor: Option<&str>,
 ) -> Vec<String> {
     if changed.is_empty() {
         return Vec::new();
     }
     let pdd_json_runtime_changed = changed.iter().any(|p| p == "pdd.json")
-        && pdd_core::runtime_scope::load_runtime_upload_policy(root)
-            .is_ok_and(|p| p.is_configured() || p.include().is_some());
+        && (load_runtime_upload_policy(root)
+            .is_ok_and(|p| p.is_configured() || p.include().is_some())
+            || base_anchor.is_some_and(|anchor| {
+                pdd_infra::git::git_show(root, &format!("{anchor}:pdd.json"))
+                    .ok()
+                    .and_then(|raw| parse_runtime_upload_policy_json(&raw).ok())
+                    .is_some_and(|p| p.is_configured() || p.include().is_some())
+            }));
+    let included_file_changed = resolved_include.is_some_and(|inc| {
+        let inc_set: HashSet<&str> = inc.iter().map(String::as_str).collect();
+        changed.iter().any(|p| inc_set.contains(p.as_str()))
+    });
     if pdd_json_runtime_changed
+        || included_file_changed
         || changed.iter().any(|p| {
             matches!(
                 p.as_str(),

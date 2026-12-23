@@ -294,6 +294,36 @@ impl ConfigAccumulator {
             ));
             return;
         }
+        if !meta.file_type().is_file() {
+            self.push_config_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "pdd-config-invalid",
+                "project config",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} must be a regular file."),
+                Some(format!(
+                    "Remove {LEGACY_SOURCE_CONFIG_FILE} and configure \"runtime.include\" in pdd.json instead"
+                )),
+            ));
+            return;
+        }
+        if meta.len() as usize > DEFAULT_MAX_FILE_BYTES {
+            self.push_config_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "pdd-config-invalid",
+                "project config",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} exceeds the maximum size limit."),
+                Some(format!(
+                    "Remove {LEGACY_SOURCE_CONFIG_FILE} and configure \"runtime.include\" in pdd.json instead"
+                )),
+            ));
+            return;
+        }
         let (detail, fix) = if has_runtime_include {
             (
                 DEPRECATED_SOURCE_IGNORED_WARNING.to_string(),
@@ -317,25 +347,30 @@ impl ConfigAccumulator {
             detail,
             Some(fix),
         ));
-        if let Some(raw_text) =
+        let Some(raw_text) =
             read_safe_utf8(real_root, LEGACY_SOURCE_CONFIG_FILE, DEFAULT_MAX_FILE_BYTES)
-        {
-            if serde_json::from_str::<Value>(&raw_text).is_err() {
-                self.push_json_error(RawFinding::new(
-                    LEGACY_SOURCE_CONFIG_FILE,
-                    1,
-                    0,
-                    "invalid-json",
-                    "json syntax",
-                    "error",
-                    format!("{LEGACY_SOURCE_CONFIG_FILE} contains invalid JSON."),
-                    Some(format!(
-                        "Repair or remove {LEGACY_SOURCE_CONFIG_FILE} and move \"include\" into \"runtime.include\" in pdd.json"
-                    )),
-                ));
-            } else if let Err(err) = parse_legacy_source_config_json(&raw_text) {
-                self.add_config_error(LEGACY_SOURCE_CONFIG_FILE, err.message().to_string());
-            }
+        else {
+            self.add_config_error(
+                LEGACY_SOURCE_CONFIG_FILE,
+                format!("{LEGACY_SOURCE_CONFIG_FILE} cannot be read as valid UTF-8 text."),
+            );
+            return;
+        };
+        if serde_json::from_str::<Value>(&raw_text).is_err() {
+            self.push_json_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "invalid-json",
+                "json syntax",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} contains invalid JSON."),
+                Some(format!(
+                    "Repair or remove {LEGACY_SOURCE_CONFIG_FILE} and move \"include\" into \"runtime.include\" in pdd.json"
+                )),
+            ));
+        } else if let Err(err) = parse_legacy_source_config_json(&raw_text) {
+            self.add_config_error(LEGACY_SOURCE_CONFIG_FILE, err.message().to_string());
         }
     }
 

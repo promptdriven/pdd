@@ -489,6 +489,79 @@ test('runtime.include replaces pdd-source.json via virtual overlay with backward
     assert.ok(!files3.includes('data/menu.json'), JSON.stringify(files3));
   }
 
+  // 4b. Combined runtime.root + runtime.upload_allowlist + in-scope runtime.include happy path
+  rmSync(join(root, 'pdd-source.json'), { force: true });
+  writeRel(
+    root,
+    'runtime/prompts/app.prompt.md',
+    '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'runtime/user_stories/app.md',
+    '# Scoped ping\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'runtime/tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'runtime/user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'runtime/prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'runtime/data/menu.json', '{"items":["chai"]}\n');
+  writeRel(root, 'src/secret.py', 'PRIVATE = True\n');
+  writeRel(root, 'pdd.json', JSON.stringify({
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: ['runtime/**'],
+      include: ['runtime/data/menu.json'],
+    },
+  }));
+  const scopedJitPaths = captureRepository(root).sources.map(s => s.path).sort();
+  assert.ok(scopedJitPaths.includes('runtime/data/menu.json'), `expected runtime/data/menu.json in ${scopedJitPaths}`);
+  assert.ok(!scopedJitPaths.includes('src/secret.py'), `src/secret.py must be excluded: ${scopedJitPaths}`);
+  if (located) {
+    const mod = await import(`file://${join(located.dir, 'src', 'runtime', 'index.mjs')}`);
+    const warnScoped = [];
+    const ov = installRuntimeScopeOverlay(root, { onWarning: w => warnScoped.push(w) });
+    try {
+      let stdout = '';
+      let stderr = '';
+      const ports = {
+        ...buildHostPorts({
+          env: process.env,
+          activeVersion: located.version,
+          runtimeMod: mod,
+          payloadCwd: root,
+          runtimeScope: { ...ov, root },
+        }),
+        stdout: { isTTY: false, write: chunk => { stdout += String(chunk); return true; } },
+        stderr: { isTTY: false, write: chunk => { stderr += String(chunk); return true; } },
+      };
+      const code = await mod.runCheck({ cwd: root, words: [], options: { '--files': true, '--json': true } }, ports);
+      assert.equal(code, 0, `combined scoped runtime.include failed: ${stdout}\n${stderr}`);
+      assert.deepEqual(warnScoped, []);
+      const filesScoped = (JSON.parse(stdout).files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+      assert.ok(filesScoped.includes('runtime/data/menu.json'), JSON.stringify(filesScoped));
+      assert.ok(!filesScoped.includes('src/secret.py'), JSON.stringify(filesScoped));
+      assert.ok(!filesScoped.includes('data/menu.json'), JSON.stringify(filesScoped));
+    } finally {
+      ov.cleanup();
+    }
+    assert.equal(existsSync(join(root, 'pdd-source.json')), false);
+    assert.equal(existsSync(join(root, 'pdd-workspace.json')), false);
+  }
+
   // 5. runtime.include combined with runtime.root/upload_allowlist rejects out-of-scope include fail-closed
   rmSync(join(root, 'pdd-source.json'), { force: true });
   writeRel(root, 'pdd.json', JSON.stringify({
