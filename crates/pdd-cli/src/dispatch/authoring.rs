@@ -5,6 +5,12 @@
 use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
+use crate::live_local::cli_bridge::{
+    build_prove_live_local_hook_for_plan, maybe_emit_stage1_live_hint,
+    maybe_run_prove_mutation_check, run_live_local_cli_invocation_with_prompt_bridge,
+    validate_live_local_plan, validate_prove_live_local_flags,
+};
+use crate::live_local::prompt_bridge::{PromptSpaceBridgeConfig, PromptSpaceLiveKind};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::{
     discover_project, discover_project_with_runtime_policy, is_non_code_pdd_or_doc_path,
@@ -13,7 +19,10 @@ use pdd_core::discovery::{
     MatchedTest,
 };
 use pdd_core::ownership::{find_owners, run_owner};
-use pdd_core::runtime_scope::{ensure_no_allowlisted_symlinks, load_runtime_upload_policy};
+use pdd_core::runtime_scope::{
+    ensure_no_allowlisted_symlinks, load_runtime_include, load_runtime_upload_policy,
+    parse_runtime_upload_policy_json, validate_runtime_include_paths, RuntimeScopeError,
+};
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
 use pdd_infra::git::{
@@ -30,9 +39,9 @@ use pdd_runtime::{
     is_valid_uuid, plan_headless_call, run_blind_build, run_call, run_check, run_check_ext,
     run_compiled_test_with_options, run_compiled_test_with_verbose, run_request_mode,
     run_target_both, run_try_ext, BlindBuildOptions, CallRequest, CheckOptions, CheckOptionsExt,
-    CodeTestOptions, HeadlessCallPlanRequest, LiveLocalOptions, ServeOptions, TargetBothOptions,
-    TryOptions, TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED,
-    STEP_MODE_UNSUPPORTED, STEP_TARGET_REQUIRED,
+    CodeTestOptions, HeadlessCallPlanRequest, ServeOptions, TargetBothOptions, TryOptions,
+    TryOptionsExt, LF_CACHE_RESET_UNSUPPORTED, RETRY_UNRESOLVED_UNSUPPORTED, STEP_MODE_UNSUPPORTED,
+    STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -44,6 +53,7 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--live-local",
     "--command-manifest",
     "--allow-live-writes",
+    "--unsafe-no-sandbox",
     "--affected",
     "--journeys",
     "--lf",
@@ -72,126 +82,6 @@ const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
     "--request",
     "--step",
 ];
-
-const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
-    "--target",
-    "--ports",
-    "--blind-build",
-    "--builds",
-    "--agent",
-    "--resume",
-    "--read",
-    "--retry",
-    "--retry-unresolved",
-    "--reconcile",
-    "--reconcile-stale",
-    "--files",
-    "--explain-bindings",
-    "--screen",
-    "--drawing",
-    "--look",
-    "--full-page",
-    "--affected",
-    "--journeys",
-    "--lf",
-    "--cache-clear",
-    "--request",
-    "--step",
-];
-
-const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
-    "--product",
-    "--parts",
-    "--journey",
-    "--stop",
-    "--save-last",
-    "--no-wait",
-    "--cli",
-    "--shell",
-    "--serve",
-    "--allow-origins",
-    "--trust-proxy",
-    "--serve-token",
-    "--serve-header",
-    "--data",
-    "--show-data",
-    "--quiet",
-    "-q",
-];
-
-fn is_standalone_program_target(word: &str) -> bool {
-    word.to_ascii_lowercase().ends_with(".prompt.md")
-}
-
-fn validate_live_local_plan(
-    plan: &ParsedPlan,
-    cwd: &Path,
-    is_check: bool,
-) -> Result<LiveLocalOptions, i32> {
-    let enabled = has_flag(&plan.options, "--live-local");
-    let manifest = opt_str(&plan.options, "--command-manifest").map(String::from);
-    let allow_live_writes = has_flag(&plan.options, "--allow-live-writes");
-    if !enabled {
-        if plan.options.contains_key("--command-manifest")
-            || plan.options.contains_key("--allow-live-writes")
-        {
-            write_stderr_safe("--command-manifest and --allow-live-writes require --live-local.\n");
-            return Err(2);
-        }
-        return Ok(LiveLocalOptions::default());
-    }
-    if manifest.as_deref().is_none_or(|s| s.trim().is_empty()) {
-        write_stderr_safe(
-            "--live-local requires an explicit --command-manifest path and Boolean write flag.\n",
-        );
-        return Err(2);
-    }
-    let incompatible = if is_check {
-        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
-    } else {
-        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
-    };
-    if incompatible.iter().any(|f| plan.options.contains_key(*f)) {
-        if is_check {
-            write_stderr_safe(&format!(
-                "This option combination is unavailable with --live-local. Run pdd {NAME_TEST} --help.\n"
-            ));
-        } else {
-            write_stderr_safe(
-                "This option combination is unavailable with --live-local. Live Prompt Interpreter sessions must stay in the foreground.\n",
-            );
-        }
-        return Err(2);
-    }
-    if !is_check {
-        let standalone_arg = plan
-            .operands
-            .iter()
-            .any(|w| is_standalone_program_target(w));
-        let solo_no_stories = plan.operands.is_empty()
-            && git_root(cwd).is_some_and(|r| {
-                discover_project(&r, false).is_ok_and(|proj| proj.tests().is_empty())
-            });
-        if standalone_arg || solo_no_stories {
-            write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
-            );
-            return Err(2);
-        }
-    }
-    if let Some(ref mpath) = manifest {
-        let p = Path::new(mpath);
-        if p.is_absolute() && !p.is_file() {
-            write_stderr_safe("live-local-manifest-invalid\n");
-            return Err(2);
-        }
-    }
-    Ok(LiveLocalOptions {
-        enabled: true,
-        command_manifest: manifest,
-        allow_live_writes,
-    })
-}
 
 fn has_flag(options: &BTreeMap<String, OptionValue>, key: &str) -> bool {
     options.get(key).is_some_and(OptionValue::is_flag)
@@ -317,6 +207,7 @@ pub(crate) fn dispatch_status(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         cwd: opts.cwd,
         paths: &plan.operands,
         files: has_flag(&plan.options, "--files"),
+        slices: has_flag(&plan.options, "--slices"),
         changed: has_flag(&plan.options, "--changed"),
         from: opt_str(&plan.options, "--from"),
         branch: has_flag(&plan.options, "--branch"),
@@ -350,6 +241,12 @@ pub(crate) fn dispatch_vector_export(plan: &ParsedPlan, opts: &RunCliOptions<'_>
 }
 
 pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
+    if let Err(code) = validate_prove_live_local_flags(plan, opts.cwd, opts.env) {
+        return code;
+    }
+    if let Some(code) = maybe_run_prove_mutation_check(plan, opts.cwd, opts.env) {
+        return code;
+    }
     let explicit_timeout_minutes =
         opt_str(&plan.options, "--timeout").and_then(|s| s.parse::<i32>().ok());
     let focused_command = opt_str(&plan.options, "--focused").map(String::from);
@@ -380,6 +277,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
         timeout_ms_override: None,
+        live_local_hook: Some(build_prove_live_local_hook_for_plan(plan)),
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
@@ -664,6 +562,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             metrics: has_flag(&plan.options, "--metrics"),
             max_warnings,
             fix: has_flag(&plan.options, "--fix"),
+            contracts_only: has_flag(&plan.options, "--contracts"),
         },
     )
 }
@@ -1029,11 +928,15 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         };
         let real_root = fs::canonicalize(&root).unwrap_or(root);
-        let changed = if let Some(base_ref) = explicit_base {
-            let result = explicit_affected_anchor(&real_root, base_ref)
-                .and_then(|anchor| collect_changed_files(&real_root, &anchor));
-            match result {
-                Ok(changed) => changed,
+        let (base_anchor, changed) = if let Some(base_ref) = explicit_base {
+            match explicit_affected_anchor(&real_root, base_ref) {
+                Ok(anchor) => match collect_changed_files(&real_root, &anchor) {
+                    Ok(changed) => (Some(anchor), changed),
+                    Err(message) => {
+                        write_stderr_safe(&format!("{message}\n"));
+                        return 2;
+                    }
+                },
                 Err(message) => {
                     write_stderr_safe(&format!("{message}\n"));
                     return 2;
@@ -1042,44 +945,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         } else {
             let base_ref =
                 resolve_default_base_ref(&real_root).unwrap_or_else(|| "HEAD".to_string());
-            collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default()
+            let anchor = merge_base(&real_root, "HEAD", &base_ref).unwrap_or(base_ref.clone());
+            let changed =
+                collect_changed_files_from_base(&real_root, &base_ref).unwrap_or_default();
+            (Some(anchor), changed)
         };
-        let runtime_policy = match load_runtime_upload_policy(&real_root) {
-            Ok(p) => p,
-            Err(e) => {
-                if has_flag(&plan.options, "--json") {
-                    let payload = serde_json::json!({
-                        "repo": real_root.to_string_lossy(),
-                        "exit_code": e.exit_code(),
-                        "ok": false,
-                        "rows": [],
-                        "problems": [{
-                            "path": "pdd.json",
-                            "code": e.code(),
-                            "section": "runtime",
-                            "message": e.message(),
-                        }],
-                    });
-                    let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
-                } else {
-                    write_stderr_safe(&format!("{}\n", e.message()));
-                }
-                return e.exit_code();
-            }
-        };
-        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
-            Ok(f) => f,
-            Err(e) => {
-                write_stderr_safe(&format!("{}\n", e.message()));
-                return e.exit_code();
-            }
-        };
-        if let Err(e) = ensure_no_allowlisted_symlinks(
-            &real_root,
-            found.visible(),
-            &runtime_policy,
-            Some(found.workspace()),
-        ) {
+        let emit_scope_err = |e: &RuntimeScopeError| -> i32 {
             if has_flag(&plan.options, "--json") {
                 let payload = serde_json::json!({
                     "repo": real_root.to_string_lossy(),
@@ -1097,10 +968,53 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             } else {
                 write_stderr_safe(&format!("{}\n", e.message()));
             }
-            return e.exit_code();
+            e.exit_code()
+        };
+        let runtime_policy = match load_runtime_upload_policy(&real_root) {
+            Ok(p) => p,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let include_res = match load_runtime_include(&real_root, &runtime_policy) {
+            Ok(res) => res,
+            Err(e) => return emit_scope_err(&e),
+        };
+        let found = match discover_project_with_runtime_policy(&real_root, true, &runtime_policy) {
+            Ok(f) => f,
+            Err(e) => {
+                write_stderr_safe(&format!("{}\n", e.message()));
+                return e.exit_code();
+            }
+        };
+        if let Err(e) = ensure_no_allowlisted_symlinks(
+            &real_root,
+            found.visible(),
+            &runtime_policy,
+            Some(found.workspace()),
+        ) {
+            return emit_scope_err(&e);
         }
-        let selected_paths =
-            select_tests_affected_by_paths(&real_root, &found, found.tests(), &changed);
+        if let Some(ref include_paths) = include_res.include {
+            let ws = found
+                .workspace()
+                .is_configured()
+                .then_some(found.workspace());
+            if let Err(e) =
+                validate_runtime_include_paths(&real_root, &runtime_policy, ws, include_paths)
+            {
+                return emit_scope_err(&e);
+            }
+        }
+        if let Some(ref warning) = include_res.warning {
+            write_stderr_safe(&format!("Warning: {warning}\n"));
+        }
+        let selected_paths = select_tests_affected_by_paths(
+            &real_root,
+            &found,
+            found.tests(),
+            &changed,
+            include_res.include.as_deref(),
+            base_anchor.as_deref(),
+        );
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -1153,6 +1067,45 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             }
         }
     }
+    if live_local.enabled {
+        let timeout_ms = check_opts.timeout_secs.map(|s| s.saturating_mul(1000));
+        let json_flag = check_opts.json;
+        let run_prompt_check = |manifest_path: &Path,
+                                scoped_operands: &[String],
+                                bridge_env: &BTreeMap<String, String>|
+         -> i32 {
+            let mut ll = live_local.clone();
+            ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
+            let ext = CheckOptionsExt {
+                base: check_opts.clone(),
+                retry_unresolved: None,
+                live_local: ll,
+                skip_auto_reconcile: false,
+                suppress_stdout: json_flag,
+            };
+            run_check_ext(opts.cwd, scoped_operands, &ext, bridge_env)
+        };
+        return run_live_local_cli_invocation_with_prompt_bridge(
+            plan,
+            opts.cwd,
+            opts.env,
+            &live_local,
+            timeout_ms,
+            Some(PromptSpaceBridgeConfig {
+                kind: PromptSpaceLiveKind::Check,
+                operands: &plan.operands,
+                run_fn: &run_prompt_check,
+            }),
+        );
+    }
+
+    let json_flag = check_opts.json;
+    let is_diagnostic = has_flag(&plan.options, "--read")
+        || has_flag(&plan.options, "--files")
+        || check_opts.explain_bindings
+        || check_opts.reconcile.is_some()
+        || check_opts.reconcile_stale
+        || check_opts.lint_only;
     let ext = CheckOptionsExt {
         base: check_opts,
         retry_unresolved: None,
@@ -1160,7 +1113,11 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         skip_auto_reconcile: false,
         suppress_stdout: false,
     };
-    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
+    if exit_code == 0 && !json_flag && !is_diagnostic {
+        maybe_emit_stage1_live_hint(opts.cwd, opts.env);
+    }
+    exit_code
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
@@ -1370,16 +1327,34 @@ fn select_tests_affected_by_paths(
     found: &DiscoveredProject,
     candidates: &[MatchedTest],
     changed: &[String],
+    resolved_include: Option<&[String]>,
+    base_anchor: Option<&str>,
 ) -> Vec<String> {
     if changed.is_empty() {
         return Vec::new();
     }
-    if changed.iter().any(|p| {
-        matches!(
-            p.as_str(),
-            "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
-        )
-    }) {
+    let pdd_json_runtime_changed = changed.iter().any(|p| p == "pdd.json")
+        && (load_runtime_upload_policy(root)
+            .is_ok_and(|p| p.is_configured() || p.include().is_some())
+            || base_anchor.is_some_and(|anchor| {
+                pdd_infra::git::git_show(root, &format!("{anchor}:pdd.json"))
+                    .ok()
+                    .and_then(|raw| parse_runtime_upload_policy_json(&raw).ok())
+                    .is_some_and(|p| p.is_configured() || p.include().is_some())
+            }));
+    let included_file_changed = resolved_include.is_some_and(|inc| {
+        let inc_set: HashSet<&str> = inc.iter().map(String::as_str).collect();
+        changed.iter().any(|p| inc_set.contains(p.as_str()))
+    });
+    if pdd_json_runtime_changed
+        || included_file_changed
+        || changed.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
+            )
+        })
+    {
         return candidates.iter().map(|t| t.path().to_string()).collect();
     }
 
@@ -1503,6 +1478,7 @@ const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--no-wait",
     "--data",
     "--show-data",
+    "--auto-rollover",
 ];
 
 pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
@@ -1524,15 +1500,50 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     };
 
     let try_opts = build_try_options(plan);
+    if has_flag(&plan.options, "--auto-rollover") && try_opts.serve.is_none() {
+        write_stderr_safe("--auto-rollover requires --serve.\n");
+        return 2;
+    }
+    let serve_options = ServeOptions {
+        allow_origins: opt_str(&plan.options, "--allow-origins").map(String::from),
+        trust_proxy: has_flag(&plan.options, "--trust-proxy"),
+        serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
+        serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
+        explicit_port: opt_str(&plan.options, "--serve").is_some(),
+        auto_rollover: has_flag(&plan.options, "--auto-rollover"),
+    };
+
+    if live_local.enabled {
+        let run_prompt_try = |manifest_path: &Path,
+                              scoped_operands: &[String],
+                              bridge_env: &BTreeMap<String, String>|
+         -> i32 {
+            let mut ll = live_local.clone();
+            ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
+            let ext = TryOptionsExt {
+                base: try_opts.clone(),
+                serve_options: serve_options.clone(),
+                live_local: ll,
+            };
+            run_try_ext(opts.cwd, scoped_operands, &ext, bridge_env)
+        };
+        return run_live_local_cli_invocation_with_prompt_bridge(
+            plan,
+            opts.cwd,
+            opts.env,
+            &live_local,
+            None,
+            Some(PromptSpaceBridgeConfig {
+                kind: PromptSpaceLiveKind::Try,
+                operands: &plan.operands,
+                run_fn: &run_prompt_try,
+            }),
+        );
+    }
+
     let ext = TryOptionsExt {
         base: try_opts,
-        serve_options: ServeOptions {
-            allow_origins: opt_str(&plan.options, "--allow-origins").map(String::from),
-            trust_proxy: has_flag(&plan.options, "--trust-proxy"),
-            serve_token: opt_str(&plan.options, "--serve-token").map(String::from),
-            serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
-            explicit_port: opt_str(&plan.options, "--serve").is_some(),
-        },
+        serve_options,
         live_local,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
@@ -1608,7 +1619,7 @@ fn dispatch_try_call(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             "invalid_prompt_path" => {
                 "--prompt must be a clean repository-relative path without '..' segments."
             }
-            "invalid_max_calls" => "--max-calls must be an integer from 1 to 1000.",
+            "invalid_max_calls" => "--max-calls must be an integer from 1 to 10000.",
             _ => "Invalid arguments for pdd --call. Run pdd . --help.",
         };
         return emit_call_input_error(json, code, message);

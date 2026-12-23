@@ -315,3 +315,209 @@ fn discover_project_with_runtime_policy_scopes_hosted_without_affecting_local_di
     let hosted_tests: Vec<&str> = hosted.tests().iter().map(|t| t.path()).collect();
     assert_eq!(hosted_tests, vec!["runtime/tests/app.json"]);
 }
+
+#[test]
+fn runtime_include_parse_precedence_legacy_fallback_and_validation() {
+    use pdd_core::runtime_scope::{
+        load_runtime_include, resolve_runtime_include_from_json, validate_runtime_include_paths,
+        RuntimeIncludeSource, DEPRECATED_SOURCE_IGNORED_WARNING, DEPRECATED_SOURCE_WARNING,
+    };
+
+    // 1. parse-runtime-include: include-only keeps configured=false (unscoped)
+    let policy = parse_runtime_upload_policy_json(
+        r#"{"runtime":{"include":["docs/shared-policy.md","data/menu.json","docs/shared-policy.md"]}}"#,
+    )
+    .unwrap();
+    assert!(!policy.is_configured());
+    assert_eq!(policy.root(), None);
+    assert_eq!(policy.upload_allowlist(), None);
+    assert_eq!(
+        policy.include(),
+        Some(
+            &[
+                "docs/shared-policy.md".to_string(),
+                "data/menu.json".to_string()
+            ][..]
+        )
+    );
+    let res = resolve_runtime_include_from_json(&policy, None).unwrap();
+    assert_eq!(res.source, RuntimeIncludeSource::PddJson);
+    assert_eq!(res.warning, None);
+    assert_eq!(
+        res.include,
+        Some(vec![
+            "docs/shared-policy.md".to_string(),
+            "data/menu.json".to_string()
+        ])
+    );
+
+    // 2. reject-unsafe-runtime-include
+    for bad in [
+        r#"{"runtime":{"include":["../secret.txt"]}}"#,
+        r#"{"runtime":{"include":["docs/*.md"]}}"#,
+        r#"{"runtime":{"include":["docs/?a.md"]}}"#,
+        r#"{"runtime":{"include":[".env"]}}"#,
+        r#"{"runtime":{"include":[".git/config"]}}"#,
+        r#"{"runtime":{"include":[".pdd/cache/test/run.json"]}}"#,
+        r#"{"runtime":{"include":["pdd-source.json"]}}"#,
+        r#"{"runtime":{"include":["pdd-workspace.json"]}}"#,
+        r#"{"runtime":{"include":["docs/"]}}"#,
+        r#"{"runtime":{"include":["/etc/passwd"]}}"#,
+        r#"{"runtime":{"include":["./docs/shared-policy.md"]}}"#,
+        r#"{"runtime":{"include":"docs/shared-policy.md"}}"#,
+        r#"{"runtime":{"include":[123]}}"#,
+    ] {
+        let err = parse_runtime_upload_policy_json(bad).unwrap_err();
+        assert_eq!(err.code(), "runtime-config-invalid", "bad={bad}");
+        assert_eq!(err.exit_code(), 4);
+    }
+
+    // 3. fallback-legacy-pdd-source
+    let empty_policy = parse_runtime_upload_policy_json("{}").unwrap();
+    let legacy = resolve_runtime_include_from_json(
+        &empty_policy,
+        Some(r#"{"include":["./docs/shared-policy.md","data/menu.json"]}"#),
+    )
+    .unwrap();
+    assert_eq!(legacy.source, RuntimeIncludeSource::PddSourceJson);
+    assert_eq!(
+        legacy.include,
+        Some(vec![
+            "docs/shared-policy.md".to_string(),
+            "data/menu.json".to_string()
+        ])
+    );
+    assert_eq!(legacy.warning.as_deref(), Some(DEPRECATED_SOURCE_WARNING));
+
+    // Malformed legacy pdd-source.json fails closed
+    for bad_legacy in [
+        "{not-json",
+        r#"{"include":["docs/a.md"],"extra":1}"#,
+        r#"{"include":["../escape.md"]}"#,
+        r#"{"include":[".env"]}"#,
+        r#"{"include":"docs/a.md"}"#,
+    ] {
+        let err = resolve_runtime_include_from_json(&empty_policy, Some(bad_legacy)).unwrap_err();
+        assert_eq!(err.code(), "runtime-config-invalid", "legacy={bad_legacy}");
+    }
+
+    // 4. prefer-pdd-json-over-legacy (including explicit empty [])
+    let override_policy =
+        parse_runtime_upload_policy_json(r#"{"runtime":{"include":["data/menu.json"]}}"#).unwrap();
+    let pref =
+        resolve_runtime_include_from_json(&override_policy, Some(r#"{"include":["docs/old.md"]}"#))
+            .unwrap();
+    assert_eq!(pref.source, RuntimeIncludeSource::PddJson);
+    assert_eq!(pref.include, Some(vec!["data/menu.json".to_string()]));
+    assert_eq!(
+        pref.warning.as_deref(),
+        Some(DEPRECATED_SOURCE_IGNORED_WARNING)
+    );
+
+    let empty_override = parse_runtime_upload_policy_json(r#"{"runtime":{"include":[]}}"#).unwrap();
+    let pref_empty =
+        resolve_runtime_include_from_json(&empty_override, Some(r#"{"include":["docs/old.md"]}"#))
+            .unwrap();
+    assert_eq!(pref_empty.source, RuntimeIncludeSource::PddJson);
+    assert_eq!(pref_empty.include, Some(vec![]));
+    assert_eq!(
+        pref_empty.warning.as_deref(),
+        Some(DEPRECATED_SOURCE_IGNORED_WARNING)
+    );
+
+    // 5. keep-pdd-json-optional
+    let none = resolve_runtime_include_from_json(&empty_policy, None).unwrap();
+    assert_eq!(none.source, RuntimeIncludeSource::None);
+    assert_eq!(none.include, None);
+    assert_eq!(none.warning, None);
+
+    // 6. On-disk load_runtime_include + scoped validate_runtime_include_paths
+    let tmp = tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    write_file(&root, "runtime/data/menu.json", "{}\n");
+    write_file(&root, "src/secret.py", "SECRET=1\n");
+    let scoped = parse_runtime_upload_policy_json(
+        r#"{"runtime":{"root":"runtime","upload_allowlist":["runtime/**"],"include":["runtime/data/menu.json"]}}"#,
+    )
+    .unwrap();
+    assert!(scoped.is_configured());
+    let loaded = load_runtime_include(&root, &scoped).unwrap();
+    assert_eq!(loaded.source, RuntimeIncludeSource::PddJson);
+    assert_eq!(loaded.warning, None);
+    validate_runtime_include_paths(&root, &scoped, None, loaded.include.as_deref().unwrap())
+        .unwrap();
+
+    // Include outside runtime.root fails closed
+    let outside_err =
+        validate_runtime_include_paths(&root, &scoped, None, &["src/secret.py".to_string()])
+            .unwrap_err();
+    assert_eq!(outside_err.code(), "runtime-upload-outside-allowlist");
+    assert_eq!(outside_err.exit_code(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_legacy_pdd_source_and_symlinked_include_target_fail_closed() {
+    use pdd_core::runtime_scope::{
+        load_runtime_include, validate_runtime_include_paths, RuntimeUploadPolicy,
+    };
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let outside = tempdir().unwrap();
+    write_file(outside.path(), "real-source.json", r#"{"include":[]}"#);
+    symlink(
+        outside.path().join("real-source.json"),
+        root.join("pdd-source.json"),
+    )
+    .unwrap();
+
+    let empty_policy = RuntimeUploadPolicy::unconfigured();
+    let err = load_runtime_include(&root, &empty_policy).unwrap_err();
+    assert_eq!(err.code(), "runtime-config-unsafe");
+    assert_eq!(err.exit_code(), 4);
+
+    // Symlinked included file inside allowlisted runtime root fails closed
+    write_file(&root, "src/secret.py", "SECRET=1\n");
+    fs::create_dir_all(root.join("runtime/data")).unwrap();
+    symlink(
+        root.join("src/secret.py"),
+        root.join("runtime/data/leak.json"),
+    )
+    .unwrap();
+    let scoped = parse_runtime_upload_policy_json(
+        r#"{"runtime":{"root":"runtime","upload_allowlist":["runtime/**"],"include":["runtime/data/leak.json"]}}"#,
+    )
+    .unwrap();
+    let err = validate_runtime_include_paths(&root, &scoped, None, scoped.include().unwrap())
+        .unwrap_err();
+    assert_eq!(err.code(), "runtime-upload-symlink");
+    assert_eq!(err.exit_code(), 4);
+
+    // Unscoped (configured: false) runtime.include ALSO fails closed on symlinked file and symlinked ancestor!
+    let include_only =
+        parse_runtime_upload_policy_json(r#"{"runtime":{"include":["runtime/data/leak.json"]}}"#)
+            .unwrap();
+    assert!(!include_only.is_configured());
+    let err =
+        validate_runtime_include_paths(&root, &include_only, None, include_only.include().unwrap())
+            .unwrap_err();
+    assert_eq!(err.code(), "runtime-upload-symlink");
+    assert_eq!(err.exit_code(), 4);
+
+    symlink(outside.path(), root.join("linked_outside")).unwrap();
+    let ancestor_only = parse_runtime_upload_policy_json(
+        r#"{"runtime":{"include":["linked_outside/real-source.json"]}}"#,
+    )
+    .unwrap();
+    let err = validate_runtime_include_paths(
+        &root,
+        &ancestor_only,
+        None,
+        ancestor_only.include().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "runtime-upload-symlink");
+    assert_eq!(err.exit_code(), 4);
+}
