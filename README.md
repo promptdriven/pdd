@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Run your prompts before code exists.</strong><br>
-  Build in plain English with Prompt Space inside Claude Code, Codex, and Antigravity, and get more from your AI plans with Free PDD Accounts.
+  Use Prompt Space in Claude Code, Codex, or Antigravity to program and verify behavior in plain English.
 </p>
 
 <p align="center">
@@ -84,13 +84,13 @@ pdd setup --yes --agent codex,claude
 
 Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI, Codex, Claude Code, the `/pdd` skills, and the MCP tools. It also writes the Prompt Space notes for detected agents even while access is unavailable. Then your agent works through GitHub sign-in, Prompt Interpreter access, and PDD Cloud accounts with you, one step at a time. It shows you each code and link, asks you to agree to the Terms of Service before it requests access, and `pdd doctor` checks local setup.
 
-## Free PDD Accounts
+## PDD Accounts
 
-Get more from the AI coding plans you already pay for. It is free to start at [promptdriven.ai](https://promptdriven.ai).
+PDD Accounts works with the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat.
 
-- **Keep working at the limit:** In Codex, Claude Code, and Antigravity, PDD switches to another seat when a 5-hour or weekly quota hits 100%.
-- **Keep your own logins separate:** Each seat runs in its own managed home, so your personal `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched.
-- **Share and stay in control:** Check live quotas with `pdd accounts --verify`, share seats with teammates or your org without raw credentials, and let owners decide when to spend reset credits (`manual` by default).
+- **See what's left:** Check the remaining usage on every seat before you start.
+- **Switch at the limit:** When a seat hits its 5-hour or weekly limit, PDD picks another ready seat for the same agent. Codex can resume the same session; Claude Code and Antigravity switch the next time you open them.
+- **Share with a teammate:** Let them use a seat without giving them your password.
 
 ```sh
 pdd accounts add --provider codex
@@ -98,7 +98,7 @@ pdd accounts
 pdd codex
 ```
 
-<sub>Use <code>pdd claude</code> or <code>pdd agy</code> the same way. See the <a href="https://github.com/promptdriven/pdd/blob/main/docs/cli.md#advanced">CLI reference</a> for sharing, policies, and resets.</sub>
+<sub>Open your agent with <code>pdd codex</code>, <code>pdd claude</code>, or <code>pdd agy</code> (Antigravity) so PDD can pick the seat. Run <code>pdd accounts --help</code> for sharing and other options.</sub>
 
 <a id="autopilot-on-your-own-repository"></a>
 <a id="when-something-goes-wrong"></a>

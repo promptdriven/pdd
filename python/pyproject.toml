@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pdd-cli"
 version = "0.2.9"
-description = "Prompt Driven Development: run and test prompts in Prompt Space before code. Free PDD Accounts rotate Codex, Claude Code, and Antigravity seats."
+description = "Run and test prompts in Prompt Space before code exists. Switch between your own Codex, Claude Code, and Antigravity plans with PDD Accounts."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
@@ -20,15 +20,15 @@ keywords = [
   "coding-agent",
   "codex",
   "claude-code",
-  "antigravity",
   "gemini-cli",
-  "account-rotation",
+  "antigravity",
+  "usage-limits",
   "prompt-interpreter",
   "spec-driven-development",
   "autopilot",
   "mcp",
-  "cli",
   "testing",
+  "cli",
   "developer-tools",
 ]
 classifiers = [

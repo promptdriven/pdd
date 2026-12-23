@@ -1,7 +1,7 @@
 {
   "name": "@promptdriven/pdd",
   "version": "0.2.9",
-  "description": "Prompt Driven Development: run and test prompts in Prompt Space before code. Free PDD Accounts rotate Codex, Claude Code, and Antigravity seats.",
+  "description": "Run and test prompts in Prompt Space before code exists. Switch between your own Codex, Claude Code, and Antigravity plans with PDD Accounts.",
   "keywords": [
     "prompt-driven-development",
     "pdd",
@@ -12,12 +12,12 @@
     "codex",
     "claude-code",
     "antigravity",
-    "gemini-cli",
-    "account-rotation",
+    "usage-limits",
     "prompt-interpreter",
     "spec-driven-development",
     "autopilot",
     "mcp",
+    "testing",
     "cli",
     "developer-tools"
   ],
