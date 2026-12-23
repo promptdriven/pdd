@@ -16,6 +16,8 @@ mod wrapper_flag_ordering_hint;
 #[path = "parity/accounts/accounts_verify.rs"]
 mod accounts_verify;
 
+#[path = "parity/accounts/accounts_claude_reset.rs"]
+mod accounts_claude_reset;
 #[path = "parity/accounts/accounts_policy_switches.rs"]
 mod accounts_policy_switches;
 

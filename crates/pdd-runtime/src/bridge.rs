@@ -30,7 +30,8 @@ use crate::manager::{
     RESOLVED_RUNTIME_CLIENT_SOURCE_ENV,
 };
 use crate::runners::{
-    collect_compiled_scenarios_for_root, materialize_embedded_runner, RUNNER_RUNTIME_RUNNER,
+    collect_scenario_overlay_for_root, materialize_embedded_runner, ScenarioOverlay,
+    RUNNER_RUNTIME_RUNNER,
 };
 use comparison::capture_story_results;
 pub(crate) use comparison::run_check_for_comparison;
@@ -311,11 +312,11 @@ struct BridgeEnv {
     report_plan: Option<ReportingPlan>,
 }
 
-fn collect_compiled_scenarios(cwd: &Path) -> Map<String, Value> {
+pub(crate) fn collect_scenario_overlay(cwd: &Path) -> ScenarioOverlay {
     let Some(root) = git_root(cwd) else {
-        return Map::new();
+        return ScenarioOverlay::default();
     };
-    collect_compiled_scenarios_for_root(&root)
+    collect_scenario_overlay_for_root(&root, false)
 }
 
 fn prepare_bridge(
@@ -1125,6 +1126,7 @@ fn run_check_command(
         && bridge.measured_output.is_none();
     let mut partial_tests = BTreeSet::new();
     let mut compiled_scenarios = Map::new();
+    let mut authored_line_counts = Map::new();
     let mut criterion_names = BTreeMap::new();
     let mut authored_ids = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
@@ -1269,6 +1271,12 @@ fn run_check_command(
                 }
             }
             for (path, file) in plan.files {
+                let lines = file
+                    .authored
+                    .as_deref()
+                    .map(pdd_core::discovery::count_text_lines)
+                    .unwrap_or_else(|| file.test.raw_line_count());
+                authored_line_counts.insert(path.clone(), Value::from(lines));
                 if !file.legacy() {
                     criterion_names.extend(file.names_by_id.clone());
                 } else if bridge.measured_output.is_some() {
@@ -1297,6 +1305,7 @@ fn run_check_command(
         "partial_story_tests": partial_tests,
         "client_version": CLIENT_VERSION,
         "compiled_scenarios": compiled_scenarios,
+        "authored_line_counts": authored_line_counts,
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
@@ -1420,7 +1429,7 @@ pub fn run_try_ext(
         }
     };
     let options_map = build_try_options_json(ext, words, env);
-    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let overlay = collect_scenario_overlay(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);
     let arch_graph_path = if arch_graph::should_attach_try_arch_graph(&ext.base) {
         arch_graph::prepare_arch_graph(cwd, &runtime_policy)
@@ -1432,7 +1441,8 @@ pub fn run_try_ext(
         "words": words,
         "options": options_map,
         "client_version": CLIENT_VERSION,
-        "compiled_scenarios": compiled_scenarios,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": overlay.authored_line_counts,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
@@ -1459,16 +1469,16 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         Err(err) => return write_runtime_scope_error(&err, false),
     };
     let root = git_root(cwd);
-    let compiled_scenarios = root
+    let overlay = root
         .as_deref()
-        .map(|path| crate::runners::scenario_overlay(path, true))
+        .map(|path| collect_scenario_overlay_for_root(path, true))
         .unwrap_or_default();
     // The running MCP host requests a fresh offline snapshot before saving.
     if env
         .get("PDD_INTERNAL_MCP_SNAPSHOT")
         .is_some_and(|v| v == "1")
     {
-        return if serde_json::to_writer(io::stdout().lock(), &compiled_scenarios).is_ok() {
+        return if serde_json::to_writer(io::stdout().lock(), &overlay.compiled_scenarios).is_ok() {
             0
         } else {
             1
@@ -1488,7 +1498,8 @@ pub fn run_mcp(cwd: &Path, env: &BTreeMap<String, String>) -> i32 {
         "root": root,
         "words": [],
         "client_version": CLIENT_VERSION,
-        "compiled_scenarios": compiled_scenarios,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": overlay.authored_line_counts,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
     });
@@ -1524,19 +1535,26 @@ pub fn read_saved_story_evidence(
             };
         }
     };
-    let mut compiled_scenarios = collect_compiled_scenarios(input.root);
-    if let Some(cmp_root) = input.comparison_root {
-        for (k, v) in collect_compiled_scenarios(cmp_root) {
-            compiled_scenarios.insert(k, v);
+    let mut overlay = collect_scenario_overlay(input.root);
+    let authored_line_counts = if let Some(cmp_root) = input.comparison_root {
+        let cmp = collect_scenario_overlay(cmp_root);
+        for (k, v) in cmp.compiled_scenarios {
+            overlay.compiled_scenarios.insert(k, v);
         }
-    }
+        // Two roots can share identical repo-relative paths; let pre-overlay
+        // canonical-path measurement distinguish primary vs comparison_root.
+        Map::new()
+    } else {
+        overlay.authored_line_counts
+    };
     let payload = json!({
         "root": input.root.to_string_lossy(),
         "comparison_root": input.comparison_root.map(|p| p.to_string_lossy().into_owned()),
         "any_root": input.any_root,
         "limit": input.limit,
         "client_version": CLIENT_VERSION,
-        "compiled_scenarios": compiled_scenarios,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": authored_line_counts,
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);
@@ -1597,12 +1615,13 @@ pub fn capture_source_summary(
         .map_err(|e| e.message().to_string())?;
     }
     let bridge = prepare_bridge(root, env, true).map_err(|(_, msg)| msg)?;
-    let compiled_scenarios = collect_compiled_scenarios(root);
+    let overlay = collect_scenario_overlay(root);
     let payload = json!({
         "root": root.to_string_lossy(),
         "tests": tests,
         "client_version": CLIENT_VERSION,
-        "compiled_scenarios": compiled_scenarios,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": overlay.authored_line_counts,
         "runtime_scope": runtime_policy.to_json(),
     });
     let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());

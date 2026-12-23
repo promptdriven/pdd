@@ -246,7 +246,7 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts next [--provider codex\|claude]` | Skip the active login and switch to the next ready account sorted by soonest weekly reset. |
 | `pdd accounts policy LABEL [--provider codex\|claude\|agy] [--extra-credits on\|off] [--shared-extra-credits on\|off] [--reset-credits auto\|expiring\|manual] [--daily-cap AMOUNT] [--balance-floor AMOUNT] [--free-credits-until WHEN] [--json]` | View or update extra-credits and reset-credits policy for LABEL. |
 | `pdd accounts policy --all --reset-credits auto\|expiring\|manual [--json]` | Set the saved-reset mode once for every Codex account that you own. |
-| `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats). |
+| `pdd accounts reset LABEL [--provider codex\|claude] [--credit-id ID] [--reset-type general\|fable_opus\|fable\|opus] [--dry-run] [--yes] [--json]` | Inspect (--dry-run) or spend a Codex or Claude usage-limit reset credit for LABEL (works on cooling seats). |
 | `pdd accounts codex [ARGS...]` | Launch an interactive Codex session with live Cloud account quota monitoring and automatic mid-session resume rotation. |
 | `pdd accounts sync [--provider codex\|claude] [--quiet] [--timeout-ms MS]` | Refresh the PDD-managed login from PDD Cloud when near expiry or at 100% usage; no-op when cached and healthy; fail-open when offline. |
 | `pdd accounts auto off\|status` | Remove any shell auto-switch block from ~/.zshrc, ~/.bashrc, and ~/.config/fish/config.fish, or check whether one is present. |

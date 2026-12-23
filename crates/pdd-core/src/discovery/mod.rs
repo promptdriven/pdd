@@ -1182,7 +1182,7 @@ fn extract_story_title(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn count_text_lines(text: &str) -> usize {
+pub fn count_text_lines(text: &str) -> usize {
     let trimmed = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))

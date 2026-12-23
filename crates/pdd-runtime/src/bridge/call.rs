@@ -8,7 +8,7 @@ use super::scope::{
     load_runtime_policy_for_cwd, validate_explicit_words_against_runtime_policy,
     write_runtime_scope_error,
 };
-use super::{collect_compiled_scenarios, prepare_bridge, spawn_runner, write_err};
+use super::{collect_scenario_overlay, prepare_bridge, spawn_runner, write_err};
 use crate::client::auth::CLIENT_VERSION;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::write_stdout_epipe_safe;
@@ -239,7 +239,7 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
             .child_env
             .insert("PDD_CALL_JSON_MODE".to_string(), "1".to_string());
     }
-    let compiled_scenarios = collect_compiled_scenarios(cwd);
+    let overlay = collect_scenario_overlay(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, req.no_repo_metadata);
     let payload = json!({
         "cwd": cwd.to_string_lossy(),
@@ -253,7 +253,8 @@ pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -
         "json": req.json,
         "quiet": req.quiet,
         "client_version": CLIENT_VERSION,
-        "compiled_scenarios": compiled_scenarios,
+        "compiled_scenarios": overlay.compiled_scenarios,
+        "authored_line_counts": overlay.authored_line_counts,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
     });

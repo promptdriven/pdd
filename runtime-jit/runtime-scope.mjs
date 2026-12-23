@@ -8,6 +8,11 @@ import { dirname, join, posix, resolve, sep } from 'node:path';
 import { tarPaths } from './hosted-context.mjs';
 
 export const RUNTIME_CONFIG_FILE = 'pdd.json';
+export const LEGACY_SOURCE_CONFIG_FILE = 'pdd-source.json';
+export const DEPRECATED_SOURCE_WARNING =
+  'pdd-source.json is deprecated; move "include" into "runtime.include" in pdd.json and remove pdd-source.json.';
+export const DEPRECATED_SOURCE_IGNORED_WARNING =
+  'pdd-source.json is deprecated and ignored because pdd.json defines "runtime.include"; remove pdd-source.json.';
 const WORKSPACE_CONTROL_FILE = 'pdd-workspace.json';
 const MAX_POLICY_BYTES = 10_485_760;
 const MAX_ALLOWLIST_PATTERN_LEN = 256;
@@ -228,22 +233,125 @@ function parseAllowlistEntry(raw) {
   return { raw, kind: 'exact', matches: path => path === raw };
 }
 
+export function normalizeRuntimeIncludeEntry(raw) {
+  if (typeof raw !== 'string' || !raw || raw.trim() !== raw || raw.length > MAX_ALLOWLIST_PATTERN_LEN) {
+    return null;
+  }
+  if (raw.startsWith('/') || raw.startsWith('~') || raw.endsWith('/') || hasWindowsDrivePrefix(raw)) {
+    return null;
+  }
+  if (hasForbiddenRootChars(raw) || hasInvalidSegment(raw)) return null;
+  if (isProtectedUploadPath(raw) || raw === LEGACY_SOURCE_CONFIG_FILE) return null;
+  return raw;
+}
+
+function normalizeLegacySourceIncludeEntry(raw) {
+  if (typeof raw !== 'string' || !raw || raw.trim() !== raw || raw.length > MAX_ALLOWLIST_PATTERN_LEN) {
+    return null;
+  }
+  const stripped = raw.startsWith('./') ? raw.slice(2) : raw;
+  if (
+    !stripped
+    || stripped.trim() !== stripped
+    || stripped.startsWith('/')
+    || stripped.startsWith('~')
+    || stripped.endsWith('/')
+    || hasWindowsDrivePrefix(stripped)
+  ) {
+    return null;
+  }
+  if (/[\x00-\x1f\x7f\\]/.test(stripped)) return null;
+  if (hasInvalidSegment(stripped) || isProtectedUploadPath(stripped) || stripped === LEGACY_SOURCE_CONFIG_FILE) {
+    return null;
+  }
+  return stripped;
+}
+
+export function parseLegacySourceConfig(text) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new RuntimeScopeError('runtime-config-invalid', `${LEGACY_SOURCE_CONFIG_FILE} contains invalid JSON.`);
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new RuntimeScopeError(
+      'runtime-config-invalid',
+      `${LEGACY_SOURCE_CONFIG_FILE} must be a JSON object with only an "include" array.`,
+    );
+  }
+  const keys = Object.keys(doc);
+  if (keys.length !== 1 || keys[0] !== 'include') {
+    throw new RuntimeScopeError(
+      'runtime-config-invalid',
+      `${LEGACY_SOURCE_CONFIG_FILE} must contain only an "include" array of repository-relative file paths.`,
+    );
+  }
+  if (!Array.isArray(doc.include)) {
+    throw new RuntimeScopeError(
+      'runtime-config-invalid',
+      `"include" in ${LEGACY_SOURCE_CONFIG_FILE} must be an array of exact repository-relative file paths.`,
+    );
+  }
+  const seen = new Set();
+  const ordered = [];
+  for (const item of doc.include) {
+    if (typeof item !== 'string') {
+      throw new RuntimeScopeError(
+        'runtime-config-invalid',
+        `"include" in ${LEGACY_SOURCE_CONFIG_FILE} must be an array of exact repository-relative file paths.`,
+      );
+    }
+    const norm = normalizeLegacySourceIncludeEntry(item);
+    if (!norm) {
+      throw new RuntimeScopeError(
+        'runtime-config-invalid',
+        `Invalid "include" path "${item}" in ${LEGACY_SOURCE_CONFIG_FILE}: must be a safe repository-relative file path.`,
+      );
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      ordered.push(norm);
+    }
+  }
+  return Object.freeze(ordered);
+}
+
+export function resolveRuntimeIncludeFromJson(policy, legacySourceJson = null) {
+  if (Array.isArray(policy?.include)) {
+    return Object.freeze({
+      include: Object.freeze([...policy.include]),
+      source: 'pdd.json',
+      warning: legacySourceJson !== null && legacySourceJson !== undefined ? DEPRECATED_SOURCE_IGNORED_WARNING : null,
+    });
+  }
+  if (legacySourceJson === null || legacySourceJson === undefined) {
+    return Object.freeze({ include: null, source: 'none', warning: null });
+  }
+  const include = parseLegacySourceConfig(legacySourceJson);
+  return Object.freeze({
+    include,
+    source: 'pdd-source.json',
+    warning: DEPRECATED_SOURCE_WARNING,
+  });
+}
+
 export function parseRuntimeUploadPolicyObject(doc) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new RuntimeScopeError('runtime-config-invalid', `${RUNTIME_CONFIG_FILE} must be a JSON object.`);
   }
   if (!Object.hasOwn(doc, 'runtime') || doc.runtime === null || doc.runtime === undefined) {
-    return Object.freeze({ configured: false, root: null, upload_allowlist: null, _entries: null });
+    return Object.freeze({ configured: false, root: null, upload_allowlist: null, include: null, _entries: null });
   }
   const rt = doc.runtime;
   if (typeof rt !== 'object' || Array.isArray(rt)) {
     throw new RuntimeScopeError('runtime-config-invalid', `"runtime" in ${RUNTIME_CONFIG_FILE} must be a JSON object.`);
   }
   for (const key of Object.keys(rt)) {
-    if (key !== 'root' && key !== 'upload_allowlist') {
+    if (key !== 'root' && key !== 'upload_allowlist' && key !== 'include') {
       throw new RuntimeScopeError(
         'runtime-config-invalid',
-        `Unknown key "runtime.${key}" in ${RUNTIME_CONFIG_FILE}; allowed keys are "root" and "upload_allowlist".`,
+        `Unknown key "runtime.${key}" in ${RUNTIME_CONFIG_FILE}; allowed keys are "root", "upload_allowlist", and "include".`,
       );
     }
   }
@@ -290,16 +398,47 @@ export function parseRuntimeUploadPolicyObject(doc) {
       }
     }
   }
-  if (root === null && entries === null) {
+  let include = null;
+  if (Object.hasOwn(rt, 'include') && rt.include !== null && rt.include !== undefined) {
+    if (!Array.isArray(rt.include)) {
+      throw new RuntimeScopeError(
+        'runtime-config-invalid',
+        `"runtime.include" in ${RUNTIME_CONFIG_FILE} must be an array of exact repository-relative file paths.`,
+      );
+    }
+    include = [];
+    const seen = new Set();
+    for (const item of rt.include) {
+      if (typeof item !== 'string') {
+        throw new RuntimeScopeError(
+          'runtime-config-invalid',
+          `"runtime.include" in ${RUNTIME_CONFIG_FILE} must be an array of exact repository-relative file paths.`,
+        );
+      }
+      const norm = normalizeRuntimeIncludeEntry(item);
+      if (!norm) {
+        throw new RuntimeScopeError(
+          'runtime-config-invalid',
+          `Invalid "runtime.include" path "${item}" in ${RUNTIME_CONFIG_FILE}: must be an exact safe repository-relative file path.`,
+        );
+      }
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        include.push(norm);
+      }
+    }
+  }
+  if (root === null && entries === null && include === null) {
     throw new RuntimeScopeError(
       'runtime-config-invalid',
-      `"runtime" in ${RUNTIME_CONFIG_FILE} must specify "root" and/or "upload_allowlist".`,
+      `"runtime" in ${RUNTIME_CONFIG_FILE} must specify "root", "upload_allowlist", and/or "include".`,
     );
   }
   return Object.freeze({
-    configured: true,
+    configured: root !== null || entries !== null,
     root,
     upload_allowlist: rawList ? Object.freeze(rawList) : null,
+    include: include ? Object.freeze(include) : null,
     _entries: entries ? Object.freeze(entries) : null,
   });
 }
@@ -366,9 +505,36 @@ export function loadRuntimeUploadPolicy(root, ioOverrides = {}) {
   const io = defaultIo(ioOverrides);
   const text = readRegularPolicyFile(root, RUNTIME_CONFIG_FILE, io);
   if (text === null) {
-    return Object.freeze({ configured: false, root: null, upload_allowlist: null, _entries: null });
+    return Object.freeze({ configured: false, root: null, upload_allowlist: null, include: null, _entries: null });
   }
   return parseRuntimeUploadPolicy(text);
+}
+
+export function loadRuntimeInclude(root, policy, ioOverrides = {}) {
+  const io = defaultIo(ioOverrides);
+  const realRoot = io.realpathSync(resolve(root));
+  const legacyFull = join(realRoot, LEGACY_SOURCE_CONFIG_FILE);
+  if (Array.isArray(policy?.include)) {
+    let legacyExists = false;
+    try {
+      io.lstatSync(legacyFull);
+      legacyExists = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        throw new RuntimeScopeError(
+          'runtime-config-unsafe',
+          `${LEGACY_SOURCE_CONFIG_FILE}: cannot safely inspect configuration file.`,
+        );
+      }
+    }
+    return Object.freeze({
+      include: Object.freeze([...policy.include]),
+      source: 'pdd.json',
+      warning: legacyExists ? DEPRECATED_SOURCE_IGNORED_WARNING : null,
+    });
+  }
+  const text = readRegularPolicyFile(realRoot, LEGACY_SOURCE_CONFIG_FILE, io);
+  return resolveRuntimeIncludeFromJson(policy, text);
 }
 
 const isValidWorkspaceAllowedPath = p =>
@@ -691,6 +857,56 @@ export function withRuntimeScopeFetchGuard(fetchFn, {
 
 // Active per-root overlays so nested callers (main + buildHostPorts) stay idempotent.
 const activeOverlays = new Map();
+const warnedLegacySourceRoots = new Set();
+
+export function emitLegacySourceWarningOnce(root, warning, options = {}) {
+  if (!warning) return;
+  const key = `${resolve(root)}\0${warning}`;
+  if (typeof options.onWarning === 'function') {
+    warnedLegacySourceRoots.add(key);
+    options.onWarning(warning);
+    return;
+  }
+  if (options.emitWarning === false) {
+    warnedLegacySourceRoots.add(key);
+    return;
+  }
+  if (warnedLegacySourceRoots.has(key)) return;
+  warnedLegacySourceRoots.add(key);
+  try {
+    process.stderr.write(`Warning: ${warning}\n`);
+  } catch { /* ignore */ }
+}
+
+function appendVirtualGitFile(res, fileName) {
+  if (!res || res.status !== 0 || res.stdout === null || res.stdout === undefined) return res;
+  const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
+  const existing = new Set(rawText.split('\0').filter(Boolean));
+  if (existing.has(fileName)) return res;
+  const suffix = (rawText.length > 0 && !rawText.endsWith('\0') ? '\0' : '') + fileName + '\0';
+  const nextStdout = Buffer.isBuffer(res.stdout)
+    ? Buffer.concat([res.stdout, Buffer.from(suffix, 'utf8')])
+    : rawText + suffix;
+  res.stdout = nextStdout;
+  if (Array.isArray(res.output) && res.output.length > 1) {
+    res.output[1] = nextStdout;
+  }
+  return res;
+}
+
+function makeSyntheticGitLsFiles(fileName, encoding) {
+  const out = `${fileName}\0`;
+  const payload = encoding ? out : Buffer.from(out, 'utf8');
+  return {
+    pid: 0,
+    output: [null, payload, encoding ? '' : Buffer.alloc(0)],
+    stdout: payload,
+    stderr: encoding ? '' : Buffer.alloc(0),
+    status: 0,
+    signal: null,
+    error: undefined,
+  };
+}
 
 function collectAllowlistedExcludedSvgPaths(rootAbs, allowlistedFiles, io) {
   const svgPaths = new Set();
@@ -722,12 +938,15 @@ function collectAllowlistedExcludedSvgPaths(rootAbs, allowlistedFiles, io) {
   return [...svgPaths];
 }
 
-export function installRuntimeScopeOverlay(root) {
+export function installRuntimeScopeOverlay(root, options = {}) {
   if (typeof root !== 'string' || !root || !fs.existsSync(root)) {
     return {
       configured: false,
-      policy: Object.freeze({ configured: false, root: null, upload_allowlist: null, _entries: null }),
+      policy: Object.freeze({ configured: false, root: null, upload_allowlist: null, include: null, _entries: null }),
       workspaceAllowedPaths: null,
+      include: null,
+      includeSource: 'none',
+      deprecationWarning: null,
       cleanup: () => {},
     };
   }
@@ -737,12 +956,41 @@ export function installRuntimeScopeOverlay(root) {
 
   const existing = activeOverlays.get(rootReal);
   if (existing) {
-    // Re-validate pdd.json against disk using raw original I/O so live tampering fails closed.
-    loadRuntimeUploadPolicy(rootReal, existing.origIo);
+    // Re-validate pdd.json and legacy pdd-source.json against disk using raw original I/O so live tampering fails closed.
+    const livePolicy = loadRuntimeUploadPolicy(rootReal, existing.origIo);
+    const liveInclude = loadRuntimeInclude(rootReal, livePolicy, existing.origIo);
+    if (
+      livePolicy.configured !== existing.policy.configured
+      || livePolicy.root !== existing.policy.root
+      || JSON.stringify(livePolicy.upload_allowlist) !== JSON.stringify(existing.policy.upload_allowlist)
+      || JSON.stringify(liveInclude.include) !== JSON.stringify(existing.include)
+    ) {
+      throw new RuntimeScopeError(
+        'runtime-config-unsafe',
+        'pdd.json or pdd-source.json changed during hosted execution; retry the command.',
+      );
+    }
+    if (Array.isArray(liveInclude.include)) {
+      for (const incPath of liveInclude.include) {
+        if (livePolicy.configured) {
+          const decision = allowsUploadPath(livePolicy, incPath, existing.workspaceAllowedPaths);
+          if (!decision.allowed) {
+            throw new RuntimeScopeError(
+              'runtime-upload-outside-allowlist',
+              `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
+            );
+          }
+        }
+        checkRegularNoSymlink(rootReal, incPath, existing.origIo);
+      }
+    }
     return {
-      configured: true,
+      configured: existing.configured,
       policy: existing.policy,
       workspaceAllowedPaths: existing.workspaceAllowedPaths,
+      include: existing.include,
+      includeSource: existing.includeSource,
+      deprecationWarning: existing.deprecationWarning,
       origIo: existing.origIo,
       cleanup: () => {},
     };
@@ -761,51 +1009,97 @@ export function installRuntimeScopeOverlay(root) {
 
   const policy = loadRuntimeUploadPolicy(rootReal, origIo);
   const workspaceAllowedPaths = loadPhysicalWorkspaceAllowedPaths(rootReal, origIo);
-  if (!policy.configured) {
+  const includeInfo = loadRuntimeInclude(rootReal, policy, origIo);
+
+  if (includeInfo.warning) {
+    emitLegacySourceWarningOnce(rootReal, includeInfo.warning, options);
+  }
+
+  if (Array.isArray(includeInfo.include)) {
+    for (const incPath of includeInfo.include) {
+      if (policy.configured) {
+        const decision = allowsUploadPath(policy, incPath, workspaceAllowedPaths);
+        if (!decision.allowed) {
+          throw new RuntimeScopeError(
+            'runtime-upload-outside-allowlist',
+            `${incPath}: included path is blocked by pdd.json runtime upload policy (${decision.reason}).`,
+          );
+        }
+      }
+      checkRegularNoSymlink(rootReal, incPath, origIo);
+    }
+  }
+
+  const needsWorkspaceOverlay = policy.configured;
+  const needsSourceOverlay = includeInfo.source === 'pdd.json';
+  if (!needsWorkspaceOverlay && !needsSourceOverlay) {
     return {
       configured: false,
       policy,
       workspaceAllowedPaths,
+      include: includeInfo.include,
+      includeSource: includeInfo.source,
+      deprecationWarning: includeInfo.warning,
       origIo,
       cleanup: () => {},
     };
   }
 
-  const listed = origIo.spawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
-    cwd: rootReal,
-    maxBuffer: 512 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (listed.status !== 0 || !listed.stdout) {
-    throw new RuntimeScopeError(
-      'runtime-config-unsafe',
-      'Could not enumerate Git-visible files to enforce pdd.json runtime upload policy.',
-    );
+  let materialized = null;
+  if (needsWorkspaceOverlay) {
+    const listed = origIo.spawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
+      cwd: rootReal,
+      maxBuffer: 512 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (listed.status !== 0 || !listed.stdout) {
+      throw new RuntimeScopeError(
+        'runtime-config-unsafe',
+        'Could not enumerate Git-visible files to enforce pdd.json runtime upload policy.',
+      );
+    }
+    const gitVisible = listed.stdout.toString('utf8').split('\0').filter(Boolean);
+    const allowlistedRegular = [];
+    for (const rel of gitVisible) {
+      if (!allowsUploadPath(policy, rel, workspaceAllowedPaths).allowed) continue;
+      const checked = checkRegularNoSymlink(rootReal, rel, origIo);
+      if (!checked.exists) continue;
+      if (!isValidWorkspaceAllowedPath(rel)) continue;
+      allowlistedRegular.push(rel);
+    }
+    // Include 0-byte excluded *.prompt.svg / *.arch.svg card references from allowlisted prompts so
+    // runtime-client's pre-strip capture does not fail on generated cards; withExcludedPromptSvgOverlay
+    // serves 0 bytes and stripExcludedPromptSvgsFromCapture strips them before Layer 2/3 verification.
+    const virtualCardPaths = collectAllowlistedExcludedSvgPaths(rootReal, allowlistedRegular, origIo);
+    materialized = [...new Set([...allowlistedRegular, ...virtualCardPaths])].sort();
   }
-  const gitVisible = listed.stdout.toString('utf8').split('\0').filter(Boolean);
-  const allowlistedRegular = [];
-  for (const rel of gitVisible) {
-    if (!allowsUploadPath(policy, rel, workspaceAllowedPaths).allowed) continue;
-    const checked = checkRegularNoSymlink(rootReal, rel, origIo);
-    if (!checked.exists) continue;
-    if (!isValidWorkspaceAllowedPath(rel)) continue;
-    allowlistedRegular.push(rel);
-  }
-  // Include 0-byte excluded *.prompt.svg / *.arch.svg card references from allowlisted prompts so
-  // runtime-client's pre-strip capture does not fail on generated cards; withExcludedPromptSvgOverlay
-  // serves 0 bytes and stripExcludedPromptSvgsFromCapture strips them before Layer 2/3 verification.
-  const virtualCardPaths = collectAllowlistedExcludedSvgPaths(rootReal, allowlistedRegular, origIo);
-  const materialized = [...new Set([...allowlistedRegular, ...virtualCardPaths])].sort();
 
   const tmpDir = fs.mkdtempSync(join(tmpdir(), 'pdd-runtime-scope-'));
-  const virtualPolicyFile = join(tmpDir, WORKSPACE_CONTROL_FILE);
-  fs.writeFileSync(virtualPolicyFile, JSON.stringify({ allowed_paths: materialized }), { mode: 0o600 });
+  const virtualPolicyFile = needsWorkspaceOverlay ? join(tmpDir, WORKSPACE_CONTROL_FILE) : null;
+  if (virtualPolicyFile) {
+    fs.writeFileSync(virtualPolicyFile, JSON.stringify({ allowed_paths: materialized }), { mode: 0o600 });
+  }
+  const virtualSourceFile = needsSourceOverlay ? join(tmpDir, LEGACY_SOURCE_CONFIG_FILE) : null;
+  if (virtualSourceFile) {
+    fs.writeFileSync(virtualSourceFile, JSON.stringify({ include: includeInfo.include ?? [] }), { mode: 0o600 });
+  }
 
   const roots = rootReal === rootAbs ? [rootAbs] : [rootAbs, rootReal];
   const rootSet = new Set(roots);
-  const targetPaths = new Set(roots.map(r => join(r, WORKSPACE_CONTROL_FILE)));
+  const workspaceTargetPaths = needsWorkspaceOverlay
+    ? new Set(roots.map(r => join(r, WORKSPACE_CONTROL_FILE)))
+    : null;
+  const sourceTargetPaths = needsSourceOverlay
+    ? new Set(roots.map(r => join(r, LEGACY_SOURCE_CONFIG_FILE)))
+    : null;
 
-  const isTargetWorkspaceFile = p => typeof p === 'string' && targetPaths.has(resolve(p));
+  const mapVirtualPath = p => {
+    if (typeof p !== 'string') return p;
+    const abs = resolve(p);
+    if (workspaceTargetPaths?.has(abs)) return virtualPolicyFile;
+    if (sourceTargetPaths?.has(abs)) return virtualSourceFile;
+    return p;
+  };
   const isReadOnlyOpen = flags => {
     if (flags === undefined || flags === null) return true;
     if (typeof flags === 'string') return flags === 'r' || flags === 'rs' || flags === 'sr';
@@ -821,47 +1115,40 @@ export function installRuntimeScopeOverlay(root) {
   };
 
   fs.lstatSync = function (p, opts) {
-    const mapped = isTargetWorkspaceFile(p) ? virtualPolicyFile : p;
+    const mapped = mapVirtualPath(p);
     return arguments.length > 1 ? origIo.lstatSync.call(this, mapped, opts) : origIo.lstatSync.call(this, mapped);
   };
   fs.statSync = function (p, opts) {
-    const mapped = isTargetWorkspaceFile(p) ? virtualPolicyFile : p;
+    const mapped = mapVirtualPath(p);
     return arguments.length > 1 ? origIo.statSync.call(this, mapped, opts) : origIo.statSync.call(this, mapped);
   };
   fs.openSync = function (p, flags, mode) {
-    const mapped = isReadOnlyOpen(flags) && isTargetWorkspaceFile(p) ? virtualPolicyFile : p;
+    const mapped = isReadOnlyOpen(flags) ? mapVirtualPath(p) : p;
     if (arguments.length === 1) return origIo.openSync.call(this, mapped);
     if (arguments.length === 2) return origIo.openSync.call(this, mapped, flags);
     return origIo.openSync.call(this, mapped, flags, mode);
   };
   fs.readFileSync = function (p, opts) {
-    const mapped = isTargetWorkspaceFile(p) ? virtualPolicyFile : p;
+    const mapped = mapVirtualPath(p);
     return arguments.length > 1 ? origIo.readFileSync.call(this, mapped, opts) : origIo.readFileSync.call(this, mapped);
   };
   childProcess.spawnSync = function (cmd, args, opts) {
-    if (
-      cmd === 'git'
-      && Array.isArray(args)
-      && args[0] === 'ls-files'
-      && args.includes('-z')
-      && args.at(-1) === WORKSPACE_CONTROL_FILE
-      && args.includes('--')
-    ) {
+    if (cmd === 'git' && Array.isArray(args) && args[0] === 'ls-files' && args.includes('-z')) {
       const cwdAbs = resolve(opts?.cwd ?? process.cwd());
       let cwdReal = cwdAbs;
       try { cwdReal = origIo.realpathSync(cwdAbs); } catch { /* keep */ }
       if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
-        const encoding = opts?.encoding;
-        const out = `${WORKSPACE_CONTROL_FILE}\0`;
-        return {
-          pid: 0,
-          output: [null, encoding ? out : Buffer.from(out, 'utf8'), encoding ? '' : Buffer.alloc(0)],
-          stdout: encoding ? out : Buffer.from(out, 'utf8'),
-          stderr: encoding ? '' : Buffer.alloc(0),
-          status: 0,
-          signal: null,
-          error: undefined,
-        };
+        if (args.includes('--')) {
+          if (needsWorkspaceOverlay && args.at(-1) === WORKSPACE_CONTROL_FILE) {
+            return makeSyntheticGitLsFiles(WORKSPACE_CONTROL_FILE, opts?.encoding);
+          }
+          if (needsSourceOverlay && args.at(-1) === LEGACY_SOURCE_CONFIG_FILE) {
+            return makeSyntheticGitLsFiles(LEGACY_SOURCE_CONFIG_FILE, opts?.encoding);
+          }
+        } else if (needsSourceOverlay && args.includes('-co')) {
+          const res = origIo.spawnSync.apply(this, arguments);
+          return appendVirtualGitFile(res, LEGACY_SOURCE_CONFIG_FILE);
+        }
       }
     }
     return origIo.spawnSync.apply(this, arguments);
@@ -884,7 +1171,16 @@ export function installRuntimeScopeOverlay(root) {
   };
   process.once('exit', cleanup);
 
-  const handle = { configured: true, policy, workspaceAllowedPaths, origIo, cleanup };
+  const handle = {
+    configured: policy.configured,
+    policy,
+    workspaceAllowedPaths,
+    include: includeInfo.include,
+    includeSource: includeInfo.source,
+    deprecationWarning: includeInfo.warning,
+    origIo,
+    cleanup,
+  };
   activeOverlays.set(rootReal, handle);
   return handle;
 }
