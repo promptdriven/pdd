@@ -44,6 +44,24 @@ impl PlannedFile<'_> {
     pub fn legacy(&self) -> bool {
         self.inspection.legacy
     }
+
+    /// Authored criterion IDs such as `AC1`, by the ID the upload carries in their place.
+    /// The service only ever returns the uploaded one.
+    pub fn authored_ids(&self) -> BTreeMap<String, String> {
+        let Some((text, story)) = self.compiled.as_deref().zip(self.test.story_path()) else {
+            return BTreeMap::new();
+        };
+        let doc: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        doc["criteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let wire = crate::scenario::criterion_content_id(row["text"].as_str()?, story);
+                Some((wire, row["id"].as_str()?.to_string()))
+            })
+            .collect()
+    }
 }
 
 fn scope_wire_document(wire: &str) -> Option<String> {

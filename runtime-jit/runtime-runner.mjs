@@ -51,14 +51,15 @@ const LOCK_STALE_MS = 10 * 60 * 1000;
  * The interpreter checks `pdd test --target both` compares, one row per scenario.
  * Each check keeps only what the interpreter reported: `actual` is left out when the
  * check carried none, so a missing measurement is never mistaken for `null`.
+ * `authoredIds` holds, per test file, the authored criterion ID for each uploaded one.
  */
-export function measuredChecks(rows, criterionNames = {}) {
+export function measuredChecks(rows, criterionNames = {}, authoredIds = {}) {
   const own = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined;
   return (Array.isArray(rows) ? rows : []).filter(row => typeof row?.test === 'string').map(row => ({
     test: row.test,
     all_checks: (Array.isArray(row.all_checks) ? row.all_checks : []).map(check => ({
       step_id: check?.step_id ?? null,
-      criterion_id: criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
+      criterion_id: authoredIds?.[row.test]?.[check?.criterion_id] ?? criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
       target: check?.target ?? null,
       path: check?.path ?? null,
       ...(typeof check?.json_path === 'string' ? { json_path: check.json_path } : {}),
@@ -2290,7 +2291,7 @@ async function main() {
     if (payload.report_story_results || payload.report_measured_checks) {
       const exitFor = ports.exitCodeFor;
       ports.exitCodeFor = (rows, ...args) => {
-        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names);
+        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names, payload.authored_ids);
         if (payload.report_story_results) storyRows = rows.map(row => ({
           test: row.test,
           state: row.state,

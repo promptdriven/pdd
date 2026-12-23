@@ -72,6 +72,9 @@ fn interpreter_jit_refusal(row: &ExactValue) -> Option<String> {
     None
 }
 
+/// The service's mark for the number of list items or object keys it left out.
+const CUT: &str = "[TRUNCATED]";
+
 struct InterpTest {
     state: String,
     jit_refusal: Option<String>,
@@ -101,10 +104,25 @@ fn parse_interpreter_tests(report: Option<&ExactValue>) -> BTreeMap<String, Inte
         };
         let jit_refusal = interpreter_jit_refusal(row);
         let mut failed: HashMap<String, Vec<ExactValue>> = HashMap::new();
-        let failed_list = row
+        let summary_failures = row
             .get("failed_checks")
             .and_then(ExactValue::as_array)
             .unwrap_or(&[]);
+        // Summary failures name only the path. Prefer the measured ones, which also carry `op` and
+        // `expected`, so a failure is matched to its own check.
+        let measured_failures: Vec<ExactValue> = row
+            .get("all_checks")
+            .and_then(ExactValue::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|c| c.get("passed").and_then(ExactValue::as_bool) == Some(false))
+            .cloned()
+            .collect();
+        let failed_list = if measured_failures.len() >= summary_failures.len() {
+            &measured_failures[..]
+        } else {
+            summary_failures
+        };
         for chk in failed_list {
             let Some(sid) = chk.get("step_id").and_then(ExactValue::as_str) else {
                 continue;
@@ -369,6 +387,96 @@ impl Matched {
     }
 }
 
+fn is_length_check(check: &ExactValue) -> bool {
+    check.get("measure").and_then(ExactValue::as_str) == Some("length")
+}
+
+/// What the interpreter measured. It returns the whole value of a length check, so take the
+/// length here. The length of a shortened or hidden value is not known, so a passing check with
+/// one agrees with any length the code measured.
+fn interpreter_actual(check: &ExactValue, reported: &ExactValue) -> Option<ExactValue> {
+    let actual = reported.get("actual")?;
+    if !is_length_check(check) {
+        return Some(actual.clone());
+    }
+    let cut = actual.get(CUT).is_some()
+        || actual
+            .as_array()
+            .and_then(<[_]>::last)
+            .is_some_and(|last| last.get(CUT).is_some())
+        || actual.as_str().is_some_and(|text| {
+            text == "[REDACTED]" || (text.ends_with('…') && text.chars().count() == 257)
+        });
+    if cut {
+        return check.get("actual").cloned();
+    }
+    Some(actual.length().unwrap_or_else(|| actual.clone()))
+}
+
+/// Whether `reported` is what the service returns for this value. It shortens a string to 256
+/// characters and `…`, a list or object to 32 entries and a `[TRUNCATED]` count, and a value more
+/// than 8 levels deep to `[DEPTH LIMIT]`. It hides private-looking fields and server paths, and
+/// drops control characters. Everything it does show has to match.
+fn same_as_reported(own: &ExactValue, reported: &ExactValue) -> bool {
+    let left_out = |value: &ExactValue| {
+        value
+            .get(CUT)
+            .and_then(ExactValue::as_exact_bigint)
+            .and_then(|n| n.to_decimal_string().parse::<usize>().ok())
+    };
+    match (own, reported) {
+        (_, ExactValue::String(text)) if text == "[REDACTED]" || text == "[DEPTH LIMIT]" => true,
+        (ExactValue::String(own), ExactValue::String(text)) => {
+            own == text || same_text_as_reported(own, text)
+        }
+        (ExactValue::Array(own), ExactValue::Array(items)) => {
+            let cut = items.last().and_then(left_out);
+            let shown = items.len() - usize::from(cut.is_some());
+            own.len() == shown + cut.unwrap_or(0)
+                && own
+                    .iter()
+                    .zip(&items[..shown])
+                    .all(|(a, b)| same_as_reported(a, b))
+        }
+        (ExactValue::Object(fields), ExactValue::Object(items)) => {
+            let cut = left_out(reported);
+            let shown = items.len() - usize::from(cut.is_some());
+            fields.len() == shown + cut.unwrap_or(0)
+                && items
+                    .iter()
+                    .filter(|(name, _)| cut.is_none() || name != CUT)
+                    .all(|(name, b)| own.get(name).is_some_and(|a| same_as_reported(a, b)))
+        }
+        _ => exact_deep_eq(own, reported),
+    }
+}
+
+/// The text half of `same_as_reported`: the hidden parts can be anything, the rest must appear in
+/// order.
+fn same_text_as_reported(own: &str, reported: &str) -> bool {
+    let shown = reported
+        .strip_suffix('…')
+        .filter(|text| text.chars().count() <= 256 && own.chars().count() > 256);
+    let own: String = own
+        .chars()
+        .filter(|c| !c.is_ascii_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    let mut parts = shown.unwrap_or(reported).split("[server-path]").peekable();
+    let Some(mut rest) = parts.next().and_then(|first| own.strip_prefix(first)) else {
+        return false;
+    };
+    while let Some(part) = parts.next() {
+        if part.is_empty() && parts.peek().is_none() {
+            return true;
+        }
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    shown.is_some() || rest.is_empty()
+}
+
 /// Whether an interpreter result can be the result of this code check. The check key
 /// already agrees on step, criterion, target, path and `json_path`. The `op` and
 /// `expected` must also agree when the interpreter reports them, so a `contains` result
@@ -390,9 +498,11 @@ fn match_rank(code: &ExactValue, reported: &ExactValue) -> Option<u8> {
     }
     match reported.get("expected") {
         Some(expected) => {
-            if !code
-                .get("expected")
-                .is_some_and(|own| exact_deep_eq(own, expected))
+            let own = code.get("expected")?;
+            // A length check against another field reports that field's length as `expected`.
+            let own_length = is_length_check(code).then(|| own.length()).flatten();
+            if !same_as_reported(own, expected)
+                && !own_length.is_some_and(|n| exact_deep_eq(&n, expected))
             {
                 return None;
             }
@@ -464,7 +574,7 @@ fn interpreter_check_view(
                 let fc = &list[i];
                 return SideView {
                     status: "failed".to_string(),
-                    actual: fc.get("actual").cloned(),
+                    actual: interpreter_actual(check, fc),
                     reason: None,
                 };
             }
@@ -502,7 +612,7 @@ fn interpreter_check_view(
         };
     };
     // A passed check must carry what it measured. Never borrow `expected` as the actual.
-    let actual = test.passed[&key][i].get("actual").cloned();
+    let actual = interpreter_actual(check, &test.passed[&key][i]);
     let reason = actual.is_none().then(|| {
         "The interpreter passed this check but did not report what it measured.".to_string()
     });
@@ -584,7 +694,7 @@ fn group_of(code: &SideView, interp: &SideView) -> (&'static str, Option<Unjudge
                 reason: missing_actual_reason("interpreter", interp),
             }),
         ),
-        (Some(a), Some(b)) if exact_deep_eq(a, b) => ("agree", None),
+        (Some(a), Some(b)) if same_as_reported(a, b) => ("agree", None),
         _ => ("disagree", None),
     }
 }
@@ -855,6 +965,27 @@ pub fn compare_targets(
         ]));
     }
 
+    // The code never runs a prompt-only step, so the interpreter's results for it have no pair.
+    let prompt_only: HashSet<(&str, &str)> = code_report
+        .get("stories")
+        .and_then(ExactValue::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|story| {
+            story
+                .get("steps")
+                .and_then(ExactValue::as_array)
+                .unwrap_or(&[])
+        })
+        .filter(|step| {
+            step.get("status").and_then(ExactValue::as_str) == Some("skipped_prompt_only")
+        })
+        .filter_map(|step| {
+            step.get("scenario")?
+                .as_str()
+                .zip(step.get("step_id")?.as_str())
+        })
+        .collect();
     let mut surplus = Vec::new();
     for (scenario, test) in &tests {
         if !used.contains(scenario)
@@ -868,7 +999,11 @@ pub fn compare_targets(
             let took = used_counts
                 .and_then(|m| m.get(key))
                 .map_or(0, Matched::count);
-            if *count <= took {
+            let step_id = sample
+                .get("step_id")
+                .and_then(ExactValue::as_str)
+                .unwrap_or("");
+            if *count <= took || prompt_only.contains(&(scenario.as_str(), step_id)) {
                 continue;
             }
             let more = count - took;
@@ -992,10 +1127,9 @@ fn show_exact(v: Option<&ExactValue>) -> String {
         return "missing".to_string();
     };
     let text = stringify_exact_json(val);
-    if text.len() > 200 {
-        format!("{}…", &text[..200])
-    } else {
-        text
+    match text.char_indices().nth(200) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
     }
 }
 
@@ -1677,5 +1811,70 @@ mod tests {
         let r = compare_targets(&code, Some(&interp));
         assert_eq!((r.agree, r.disagree, r.not_compared), (2, 0, 0));
         assert!(r.all_passed);
+    }
+
+    #[test]
+    fn a_shortened_or_hidden_value_matches_only_what_it_could_have_been() {
+        let long = |tail: &str| format!("{}{tail}", "x".repeat(256));
+        let list = |n: usize, third: usize| -> String {
+            let items: Vec<_> = (0..n)
+                .map(|i| if i == 2 { third } else { i }.to_string())
+                .collect();
+            items.join(",")
+        };
+        let cut_list = format!(r#"[{},{{"[TRUNCATED]":8}}]"#, list(32, 2));
+        for (own, reported, same) in [
+            (
+                format!(r#""{}""#, long("y")),
+                format!(r#""{}""#, long("…")),
+                true,
+            ),
+            (
+                format!(r#""{}""#, long("")),
+                format!(r#""{}""#, long("…")),
+                false,
+            ),
+            (
+                format!(r#""z{}""#, long("")),
+                format!(r#""{}""#, long("…")),
+                false,
+            ),
+            (format!("[{}]", list(40, 2)), cut_list.clone(), true),
+            (format!("[{}]", list(40, 9)), cut_list.clone(), false),
+            (format!("[{}]", list(41, 2)), cut_list, false),
+            (
+                r#"{"a":1,"cookie":"c"}"#.into(),
+                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
+                true,
+            ),
+            (
+                r#"{"a":2,"cookie":"c"}"#.into(),
+                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
+                false,
+            ),
+            (
+                r#"{"a":1}"#.into(),
+                r#"{"a":1,"cookie":"[REDACTED]"}"#.into(),
+                false,
+            ),
+            (
+                r#""wrote /tmp/a.txt ok""#.into(),
+                r#""wrote [server-path] ok""#.into(),
+                true,
+            ),
+            (
+                r#""wrote /tmp/a.txt no""#.into(),
+                r#""wrote [server-path] ok""#.into(),
+                false,
+            ),
+            (r#""\u001b[31mred""#.into(), r#""[31mred""#.into(), true),
+            (r#""ok\n""#.into(), r#""ok""#.into(), false),
+        ] {
+            assert_eq!(
+                same_as_reported(&exact(&own), &exact(&reported)),
+                same,
+                "{own} / {reported}"
+            );
+        }
     }
 }

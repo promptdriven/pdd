@@ -448,3 +448,204 @@ fn equals_and_contains_on_the_same_path_both_agree() {
         parse_json(&fs::read_to_string(root.join(".pdd/records/prompts/app.json")).unwrap());
     assert_eq!(record["prompt_verification"]["verification_scope"], "both");
 }
+
+/// The criterion ID in the uploaded scenario. PDD replaces authored IDs such as `AC1`
+/// before upload, so a real answer can only carry this one.
+fn sent_id() -> String {
+    pdd_core::scenario::criterion_content_id("A result.", "user_stories/demo.md")
+}
+
+/// One graded check on `/stdout`, as the hosted interpreter returns it.
+fn on_stdout(op: &str, expected: Value, actual: &str, passed: bool) -> Value {
+    json!({"criterion_id": sent_id(), "target": "result", "path": "/stdout", "op": op,
+        "expected": expected, "actual": actual, "passed": passed})
+}
+
+/// The same check as a test author writes it.
+fn authored(op: &str, value: Value) -> Value {
+    json!({"criterion_id": sent_id(), "target": "result", "path": "/stdout", "op": op, "value": value})
+}
+
+/// The service returns only the first 256 characters of a longer string.
+fn cut(text: &str) -> String {
+    format!("{}…", text.chars().take(256).collect::<String>())
+}
+
+/// Runs `--target both` on one step whose code prints `argv` and a newline, and returns the
+/// exit code, stdout and stderr. The authored criterion ID is already the uploaded one, so
+/// only the behavior under test can block agreement.
+fn review(argv: &str, checks: &[Value], graded: &[Value], flags: &[&str]) -> (i32, String, String) {
+    let (sb, project) = (sandbox(), tempdir().unwrap());
+    let root = project.path();
+    let (mut checks, mut graded) = (checks.to_vec(), graded.to_vec());
+    let mut exit = authored("equals", json!(0));
+    exit["path"] = json!("/exit_code");
+    checks.push(exit);
+    graded.push(
+        json!({"criterion_id": sent_id(), "target": "result", "path": "/exit_code",
+        "op": "equals", "expected": 0, "actual": 0, "passed": true}),
+    );
+    code_project(root, Some("python3 app.py"), |doc| {
+        doc["criteria"][0]["id"] = json!(sent_id());
+        doc["steps"][0]["input"]["argv"] = json!([argv]);
+        doc["steps"][0]["checks"] = json!(checks);
+    });
+    let origin = peer(json!([["one", graded]]));
+    pdd(root, &sb, &origin, &[&BOTH[..], flags].concat())
+}
+
+/// `steps` pairs each step ID with its graded checks.
+fn peer(steps: Value) -> String {
+    let steps: Vec<Value> = steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let ok = s[1].as_array().unwrap().iter().all(|c| c["passed"] == json!(true));
+            json!({"step_id": s[0], "verdict": if ok { "passed" } else { "failed" }, "checks": s[1]})
+        })
+        .collect();
+    let ok = steps.iter().all(|s| s["verdict"] == json!("passed"));
+    let report = json!({"samples": [{"sample": 1, "steps": steps}]});
+    fake_runtime(move |_| {
+        (
+            (if ok { "passed" } else { "failed" }).to_string(),
+            report.clone(),
+        )
+    })
+    .0
+}
+
+const BOTH: [&str; 4] = ["test", "--target", "both", "demo"];
+
+#[test]
+fn review_1_authored_criterion_ids_pair_with_the_ids_that_were_sent() {
+    let (sb, project) = (sandbox(), tempdir().unwrap());
+    let root = project.path();
+    // The same project as the positive control above, whose peer answers with "AC1".
+    equals_and_contains_on_stdout(root);
+    let origin = peer(json!([[
+        "one",
+        [
+            on_stdout("equals", json!("hello\n"), "hello\n", true),
+            on_stdout("contains", json!("hell"), "hello\n", true)
+        ]
+    ]]));
+    let (code, out, err) = pdd(root, &sb, &origin, &[&BOTH[..], &["--fresh"]].concat());
+    assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[test]
+fn review_2_an_unchanged_passing_story_still_agrees_on_the_second_run() {
+    let (sb, project) = (sandbox(), tempdir().unwrap());
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |doc| {
+        doc["criteria"][0]["id"] = json!(sent_id());
+        doc["steps"][0]["checks"] = json!([authored("equals", json!("hello\n"))]);
+    });
+    let origin = peer(json!([[
+        "one",
+        [on_stdout("equals", json!("hello\n"), "hello\n", true)]
+    ]]));
+    let (first, out, err) = pdd(root, &sb, &origin, &BOTH);
+    assert_eq!(first, 0, "{out}\n{err}");
+    let (second, out, err) = pdd(root, &sb, &origin, &BOTH);
+    assert_eq!(second, 0, "{out}\n{err}");
+}
+
+#[test]
+fn review_3a_a_long_value_that_agrees_is_not_a_disagreement() {
+    let long = "x".repeat(300);
+    let (code, out, err) = review(
+        &long,
+        &[authored("contains", json!("xxx"))],
+        &[on_stdout("contains", json!("xxx"), &cut(&long), true)],
+        &["--fresh"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[test]
+fn review_3b_a_long_literal_the_interpreter_failed_is_a_disagreement() {
+    let long = "x".repeat(300);
+    let literal = format!("{long}\n");
+    let (code, out, err) = review(
+        &long,
+        &[authored("equals", json!(literal))],
+        &[on_stdout(
+            "equals",
+            json!(cut(&literal)),
+            "nothing\n",
+            false,
+        )],
+        &["--fresh", "--json"],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    let report = parse_json(&out);
+    let check = &report["stories"][0]["checks"][0];
+    assert_eq!(
+        (&check["group"], &check["interpreter"]["status"]),
+        (&json!("disagree"), &json!("failed")),
+        "{out}"
+    );
+}
+
+#[test]
+fn review_3c_a_length_check_agrees() {
+    let mut check = authored("at_least", json!(3));
+    check["measure"] = json!("length");
+    let mut graded = on_stdout("at_least", json!(3), "hello\n", true);
+    graded["measure"] = json!("length");
+    graded["measured"] = json!(6);
+    let (code, out, err) = review("hello", &[check], &[graded], &["--fresh"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+}
+
+#[test]
+fn review_4_the_text_report_prints_a_long_non_ascii_disagreement() {
+    let (code, out, err) = review(
+        &format!("{}{}", "a".repeat(150), "─".repeat(60)),
+        &[authored("contains", json!("aaa"))],
+        &[on_stdout("contains", json!("aaa"), "aaa\n", true)],
+        &["--fresh"],
+    );
+    assert!(out.contains("1 disagree"), "exit {code}\n{out}\n{err}");
+}
+
+#[test]
+fn review_5_a_failure_is_matched_by_its_operator() {
+    // Both sides print "hello\n": `contains` passes and `equals` fails on both.
+    let (code, out, err) = review(
+        "hello",
+        &[
+            authored("contains", json!("hello")),
+            authored("equals", json!("hello")),
+        ],
+        &[
+            on_stdout("contains", json!("hello"), "hello\n", true),
+            on_stdout("equals", json!("hello"), "hello\n", false),
+        ],
+        &["--fresh", "--json"],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert_eq!(parse_json(&out)["summary"]["disagree"], 0, "{out}");
+}
+
+#[test]
+fn review_6_a_prompt_only_step_does_not_block_agreement() {
+    let (sb, project) = (sandbox(), tempdir().unwrap());
+    let root = project.path();
+    code_project(root, Some("python3 app.py"), |doc| {
+        let step = |id: &str| {
+            json!({"id": id, "op": "main", "input": {"argv": ["hello"], "stdin": "\n"},
+            "checks": {"1": [["result", "/stdout", "=", "hello\n"]]}})
+        };
+        let mut prompt_only = step("two");
+        prompt_only["target"] = json!("prompt");
+        *doc = json!({"entry_path": "prompts/app.prompt.md", "steps": [step("one"), prompt_only]});
+    });
+    let graded = [on_stdout("equals", json!("hello\n"), "hello\n", true)];
+    let origin = peer(json!([["one", graded], ["two", graded]]));
+    let (code, out, err) = pdd(root, &sb, &origin, &[&BOTH[..], &["--fresh"]].concat());
+    assert_eq!(code, 0, "{out}\n{err}");
+}

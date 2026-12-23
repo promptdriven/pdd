@@ -162,9 +162,10 @@ where
                         (
                             "200 OK",
                             json!({"id": rid, "requestId": rid, "command": "check", "state": state,
+                                "engine_sha": mock_lint::MOCK_ENGINE_SHA,
                                 "result": {"passed": state == "passed", "checks": checks, "failed_checks": failed,
                                     "report": checks.is_object().then_some(checks)},
-                                "usage": {"calls": 1, "accounting_complete": true}}),
+                                "usage": {"calls": 1, "accounting_complete": true, "requested_model": "test-model"}}),
                         )
                     }
                     _ => ("404 Not Found", json!({})),

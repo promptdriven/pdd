@@ -1118,10 +1118,15 @@ fn run_check_command(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.scenario_only && !ext.base.fresh && ext.base.steps.is_empty();
+    // A saved pass has no measured values, so a comparison always asks the service.
+    let cache = !ext.base.scenario_only
+        && !ext.base.fresh
+        && ext.base.steps.is_empty()
+        && bridge.measured_output.is_none();
     let mut partial_tests = BTreeSet::new();
     let mut compiled_scenarios = Map::new();
     let mut criterion_names = BTreeMap::new();
+    let mut authored_ids = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
         use pdd_core::discovery::select_tests;
@@ -1266,6 +1271,8 @@ fn run_check_command(
             for (path, file) in plan.files {
                 if !file.legacy() {
                     criterion_names.extend(file.names_by_id.clone());
+                } else if bridge.measured_output.is_some() {
+                    authored_ids.insert(path.clone(), file.authored_ids());
                 }
                 if let Some(compiled) = file.hosted_document() {
                     compiled_scenarios.insert(
@@ -1294,6 +1301,7 @@ fn run_check_command(
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
         "report_measured_checks": bridge.measured_output.is_some(),
+        "authored_ids": authored_ids,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),

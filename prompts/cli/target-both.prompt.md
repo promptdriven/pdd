@@ -48,6 +48,8 @@ Pairs checks from `code_report` and `interpreter_report` and returns `{ stories,
 
 All integer values from serialized interpreter JSON stay exact arbitrary-precision integers without floating-point rounding. Checks pair by `(scenario, step_id, criterion_id, target, path, json_path?)` across all targets (`result`, `world`, `calls`, `error`, and `input`). **Each code check is matched to at most one interpreter result, and each result to at most one check.** On a shared path the result must also have the same `op` (default `equals`) and `expected` when it reports them, so a second `contains` result can never stand in for a missing `equals` check on the same path. A code check left without its own result is `not compared`, and the unused result is an extra. A code-side `not run` check maps to `not compared`. **A side's `actual` is only what that side measured.** The comparator never copies `expected` into a missing `actual`, and two passing checks are not equal unless their measured values are.
 
+The service shortens and hides parts of what it reports: strings over 256 characters end in `…`, lists and objects stop at 32 entries with a `[TRUNCATED]` count, values over 8 levels deep become `[DEPTH LIMIT]`, private-looking fields become `[REDACTED]`, server paths become `[server-path]`, and control characters are dropped. The code's value matches when everything the service did show is the same, including the count of what it left out. A `length` check compares lengths, not the values themselves.
+
 Read these five rules from top to bottom for every check; the first true row decides its group:
 
 | # | Case | Group |
@@ -55,12 +57,12 @@ Read these five rules from top to bottom for every check; the first true row dec
 | 1 | Either side did not run the check, or the interpreter row state is neither `passed` nor `failed` | `not compared` |
 | 2 | One side passed and the other failed | `disagree` |
 | 3 | Either side has no measured `actual` (a pass that did not report it, or a run or harness failure) | `not compared`, naming that side |
-| 4 | Both actuals are present and differ exactly | `disagree` |
-| 5 | Same status and identical exact `actual` values | `agree` |
+| 4 | Both actuals are present and differ in a part the service reported | `disagree` |
+| 5 | Same status, and the `actual` values match | `agree` |
 
 For example: code passes `total > 0` with `actual: 14` and the interpreter passes it with `actual: 15`. Rule 4 marks the check `disagree`. Code passes `stdout` with `"ok\n"` and the interpreter with `"ok"`: also `disagree`. An `actual` of `9007199254740993` never equals `9007199254740992`, and `null` never equals a missing `actual`.
 
-The interpreter's measured values come from the runner's measured checks line (see [Runtime seam](runtime-seam.prompt.md)), parsed with exact integers and placed on each row as `all_checks`. The interpreter reports each check once. Its passed checks are read from the first list present: `passed_checks`, then `all_checks` (or `checks`), then `steps[].checks`, so one check is never counted twice. **Any result the interpreter reports beyond what the code's checks used is `not compared` (`side: "interpreter"`)**: a duplicated check, an extra assertion or an extra step.
+The interpreter's measured values come from the runner's measured checks line (see [Runtime seam](runtime-seam.prompt.md)), parsed with exact integers and placed on each row as `all_checks`. The interpreter reports each check once. Its passed checks are read from the first list present: `passed_checks`, then `all_checks` (or `checks`), then `steps[].checks`, so one check is never counted twice. **Any result the interpreter reports beyond what the code's checks used is `not compared` (`side: "interpreter"`)**: a duplicated check, an extra assertion or an extra step. A prompt-only step (`"target": "prompt"`) has no code side, so its results are left out. A saved pass has no measured values, so the interpreter side never reuses one.
 
 ## Coordinating the two-target run
 
