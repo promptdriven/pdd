@@ -1,14 +1,13 @@
 // Prompt: prompts/cli/test-selection.prompt.md
 
 pub mod calls;
-mod operations;
 mod ports;
 pub mod schema;
 pub mod test_check;
 pub(crate) use test_check::exact_check;
 
+pub use crate::discovery::operations::extract_prose_operations;
 pub use calls::{parse_plain_markdown_calls, parse_plain_markdown_operations, PlainMarkdownCall};
-pub use operations::extract_prose_operations;
 pub use schema::{
     interface_kind_problems, interface_schema_problems, limit_problems, schema_rules,
     valid_local_implementation, SchemaProblem,

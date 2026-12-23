@@ -24,10 +24,14 @@ patterns! {
     HEADING_CLOSE = r"[ \t]+#+[ \t]*$";
     DETAILS_CLOSE = r"(?i)^ {0,3}</details\s*>$";
     OPS_SECTION = r"(?i)^(?:public[ \t]+)?(?:operations|interface|api|commands|functions|methods|handlers|triggers)\b";
+    INTERFACE_SECTION = r"(?i)^(?:public[ \t]+)?interface$";
     NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|external[ \t]+ports|port[ \t]+bindings|resources|tools|controls?|routes?|screen[ \t]+state|shared[ \t]+state|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
     OP_HEADING = r"^(?:Operation[ \t]+)?`?([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`?(?:\s*\([^)]*\))?(?:[ \t]*[:—–-].*)?$";
     BACKTICK_H3_OP = r"^`([a-z][a-z0-9_]{1,63})(?:\s*\([^)]*\))?`$";
     NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|controls?|routes?|tag#id|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
+    INTERFACE_NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
+    INTERFACE_FLEX_TABLE = r"(?i)^(?:commands?|controls?|routes?|triggers?)\b";
+    BACKTICKED_ENTRY = r"^`([^`\r\n]+)`(?:[ \t]*(?:->|=>|→).*)?$";
     TABLE_SEPARATOR = r"^[ \t]*:?-{1,}:?[ \t]*$";
     TICKED_CELL = r"^`([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]*\([^)]*\))?`(?:[ \t]*(?:\([^)]*\))?(?:[ \t]*(?:->|=>|→).*)?)?$";
     PLAIN_CELL = r"^([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:\([^)]*\))?$";
@@ -37,6 +41,7 @@ patterns! {
     OPS_FIELD = r"(?i)^([ \t]*)(?:[-*+][ \t]+)?(?:\*\*)?(?:Public[ \t]+)?(?:Operations?|Commands?|Exports?)(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*(.*)$";
     FIELD_LABEL_BULLET = r"(?i)^[ \t]*[-*+][ \t]+(?:\*\*)?(?:Inputs?|Outputs?|Returns?|Result|Errors?|Calls|Peer[ \t]+calls|Child[ \t]+calls|Prompt[ \t]+calls|Ports|Resources|Side[ \t]+effects?|Notes?|Arguments?|Parameters?|Behavior|Example|Examples|Purpose|Preconditions?|Postconditions?|Requires?|Produces?|Writes?|Reads?|State|Env|Environment|Exit[ \t]+codes?|Flags?|Options?)(?:\*\*)?[ \t]*:";
     OP_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`(?:\*\*)?";
+    INTERFACE_CALL_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`?([A-Za-z_][A-Za-z0-9_.-]{0,63})`?(?:\*\*)?[ \t]*\(";
     OP_SPAN = r"`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
     BARE_OP = r"^[A-Za-z][A-Za-z0-9_-]{1,63}$";
     INLINE_OP = r"(?i)\b(?:Operation|Export|Exposes?)[ \t]+`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
@@ -122,7 +127,12 @@ fn add_matches(ops: &mut BTreeSet<String>, pattern: &Regex, line: &str) {
     }
 }
 
-fn prose_lines(source: &str) -> Vec<&str> {
+fn prose_lines(source: &str, strict_fences: bool) -> Vec<&str> {
+    let source = if strict_fences {
+        source.trim_start_matches('\u{feff}')
+    } else {
+        source
+    };
     let mut lines = Vec::new();
     let mut frontmatter = false;
     let mut fence: Option<(u8, usize)> = None;
@@ -149,13 +159,22 @@ fn prose_lines(source: &str) -> Vec<&str> {
                 }
             }
         } else if let Some(marker) = marker {
-            fence = Some((marker[1].as_bytes()[0], marker[1].len()));
-            lines.push("");
+            let ch = marker[1].as_bytes()[0];
+            if !strict_fences || ch != b'`' || !marker[2].contains('`') {
+                fence = Some((ch, marker[1].len()));
+                lines.push("");
+            } else {
+                lines.push(line);
+            }
         } else {
             lines.push(line);
         }
     }
     lines
+}
+
+pub(crate) fn unfenced_prose(source: &str) -> String {
+    prose_lines(source, true).join("\n")
 }
 
 fn first_cell(line: &str) -> Option<&str> {
@@ -178,33 +197,81 @@ fn is_separator(line: &str) -> bool {
         .all(|cell| TABLE_SEPARATOR.is_match(cell))
 }
 
-fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
-    let cell = ["**", "__"]
+fn unwrap_bold_cell(cell: &str) -> &str {
+    ["**", "__"]
         .iter()
         .find_map(|marker| cell.strip_prefix(marker)?.strip_suffix(marker))
         .filter(|inner| !inner.is_empty())
-        .map_or(cell, trim);
-    if let Some(capture) = TICKED_CELL
+        .map_or(cell, trim)
+}
+
+fn match_op_cell(cell: &str) -> Option<&str> {
+    TICKED_CELL
         .captures(cell)
         .or_else(|| PLAIN_CELL.captures(cell))
+        .and_then(|capture| capture.get(1).map(|m| m.as_str()))
+}
+
+fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
+    let cell = unwrap_bold_cell(cell);
+    if let Some(name) = match_op_cell(cell) {
+        add_candidate(ops, name);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TableMode {
+    Skip,
+    Ops,
+    FlexInterfaceEntry,
+}
+
+fn add_flex_entry_cell(ops: &mut BTreeSet<String>, cell: &str) {
+    let cell = unwrap_bold_cell(cell);
+    if let Some(name) = match_op_cell(cell) {
+        add_candidate(ops, name);
+        return;
+    }
+    if let Some(capture) = BACKTICKED_ENTRY.captures(cell) {
+        let entry = trim(&capture[1]);
+        if entry.chars().count() >= 2 && !HEADER_WORDS.contains(&entry.to_lowercase().as_str()) {
+            ops.insert(entry.to_owned());
+        }
+        return;
+    }
+    let words: Vec<_> = cell.split_whitespace().collect();
+    if (1..=4).contains(&words.len())
+        && words.iter().all(|w| {
+            w.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | ':'))
+        })
+        && !HEADER_WORDS.contains(&cell.to_lowercase().as_str())
     {
-        add_candidate(ops, &capture[1]);
+        ops.insert(cell.to_owned());
     }
 }
 
 pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
+    extract_operations(source, false)
+}
+
+pub(crate) fn extract_interface_operations(source: &str) -> BTreeSet<String> {
+    extract_operations(source, true)
+}
+
+fn extract_operations(source: &str, interface_only: bool) -> BTreeSet<String> {
     let preserve_newlines = |matched: &regex::Captures<'_>| {
         "\n".repeat(matched[0].bytes().filter(|byte| *byte == b'\n').count())
     };
     let source = DETAILS_INTERFACE.replace_all(source, preserve_newlines);
     let source = PDD_INTERFACE.replace_all(&source, preserve_newlines);
-    let lines = prose_lines(&source);
+    let lines = prose_lines(&source, interface_only);
     let mut ops = BTreeSet::new();
     let mut in_ops = false;
     let mut in_ignored_h2 = false;
     let mut ignored_depth = None;
     let mut collecting_indent = None;
-    let mut table = None;
+    let mut table: Option<TableMode> = None;
     let mut lines = lines.into_iter().peekable();
 
     while let Some(line) = lines.next() {
@@ -223,7 +290,12 @@ pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
             collecting_indent = None;
             table = None;
             if depth <= 2 {
-                in_ops = depth == 2 && OPS_SECTION.is_match(title);
+                in_ops = depth == 2
+                    && if interface_only {
+                        INTERFACE_SECTION.is_match(title)
+                    } else {
+                        OPS_SECTION.is_match(title)
+                    };
                 in_ignored_h2 = depth == 2 && !in_ops && NON_OP_SUBHEADING.is_match(title);
                 ignored_depth = None;
             } else if in_ops {
@@ -240,7 +312,7 @@ pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
                         add_matches(&mut ops, &OP_HEADING, title);
                     }
                 }
-            } else if depth == 3 && !in_ignored_h2 {
+            } else if !interface_only && depth == 3 && !in_ignored_h2 {
                 add_matches(&mut ops, &BACKTICK_H3_OP, title);
             }
             continue;
@@ -256,7 +328,20 @@ pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
         if table.is_none() && lines.peek().is_some_and(|next| is_separator(next)) {
             if let Some(header) = first_cell(line) {
                 let header = header.replace(['`', '*', '_'], "");
-                table = Some(!NON_OP_TABLE.is_match(trim(&header)));
+                let header = trim(&header);
+                table = Some(if interface_only {
+                    if INTERFACE_NON_OP_TABLE.is_match(header) {
+                        TableMode::Skip
+                    } else if INTERFACE_FLEX_TABLE.is_match(header) {
+                        TableMode::FlexInterfaceEntry
+                    } else {
+                        TableMode::Ops
+                    }
+                } else if NON_OP_TABLE.is_match(header) {
+                    TableMode::Skip
+                } else {
+                    TableMode::Ops
+                });
                 lines.next();
                 continue;
             }
@@ -264,21 +349,31 @@ pub fn extract_prose_operations(source: &str) -> BTreeSet<String> {
         if is_separator(line) {
             continue;
         }
-        if let Some(operations_table) = table {
+        if let Some(mode) = table {
             if line.contains('|') {
-                if operations_table {
-                    if let Some(cell) = first_cell(line) {
-                        add_table_cell(&mut ops, cell);
+                if let Some(cell) = first_cell(line) {
+                    match mode {
+                        TableMode::Skip => {}
+                        TableMode::Ops => add_table_cell(&mut ops, cell),
+                        TableMode::FlexInterfaceEntry => add_flex_entry_cell(&mut ops, cell),
                     }
                 }
                 continue;
             }
             table = None;
-        } else if line.trim_start_matches([' ', '\t']).starts_with('|') {
+        } else if !interface_only && line.trim_start_matches([' ', '\t']).starts_with('|') {
             if let Some(cell) = first_cell(line) {
                 add_table_cell(&mut ops, cell);
                 continue;
             }
+        }
+
+        if interface_only {
+            if !FIELD_LABEL_BULLET.is_match(line) {
+                add_matches(&mut ops, &INTERFACE_CALL_BULLET, line);
+                add_matches(&mut ops, &OP_BULLET, line);
+            }
+            continue;
         }
 
         if let Some(indent) = collecting_indent.take() {

@@ -19,6 +19,8 @@ If offline lint misses a peer prompt's operations or treats casual prose mention
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `parse_plain_markdown_operations` | `{ prompt_text: text, parsed_interface? }` | `{ operations: text[] }` | — | — |
+| `extract_interface_operations` | `{ prompt_text: text }` | `{ operations: text[] }` | — | — |
+| `unfenced_prose` | `{ source: text }` | `{ prose: text }` | — | — |
 
 ## Dependencies
 
@@ -53,3 +55,15 @@ For example: if a prompt with no structured interface lists `` ### `create_ticke
 **Returns the distinct, case-preserved, lexicographically sorted list of public operation names declared by one prompt, or an empty list when none exist.**
 
 Downstream `Calls` validation treats an empty list as fail-closed, refusing any cross-prompt call whose target operation is missing from that set.
+
+### `extract_interface_operations`
+
+**Scans only ATX level-two `## Interface` or `## Public Interface` headings (after stripping leading UTF-8 BOM, frontmatter, embedded interface blocks, and CommonMark fenced code blocks) and returns declared entries for referenced-contract-cap classification.**
+
+- Closes any active `## Interface` section on the next H1 or H2 heading or `</details>` and skips ignored metadata subheadings.
+- Requires a Markdown table separator row (`| --- |`) immediately below the header row; skips metadata tables (`Field`, `Parameter`, `Argument`, `Input`, `Output`, `Error`, `Code`, `Exit code`, `Port`, `Resource`, `Call`, `Status`, `Flag`, `Option`, `Key`, `Property`, `Environment`, `Variable`, `Type`, `Return`, `Result`, `State`, `Header`, `Column`, `Example`, `Case`, `Scenario`, `Rule`, `Check`, `Constraint`, `Target`).
+- Collects valid single-token operation cells from `Operation` (and other operation) tables, valid operation or backticked/short (1–4 word) non-header entries from `Command`, `Control`, `Route`, and `Trigger` tables, operation bullets (`` - `render` `` or `- render()`), and operation subheadings (`` ### `render` `` or `### render()`). Ignores incidental prose mentions inside `## Interface`.
+
+### `unfenced_prose`
+
+**Strips a leading UTF-8 BOM, leading YAML frontmatter, and CommonMark backtick or tilde fenced code blocks (ignoring backtick lines whose info string contains another backtick), returning the remaining prose lines joined by `\n`.**
