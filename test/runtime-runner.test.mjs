@@ -2901,10 +2901,11 @@ test('hosted check guides recovery only for blocked default state creation', asy
   const state = join(home, '.pdd', 'runtime');
   writeFakeClient(clientDir, '2.6.0');
   writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
-    export function runCheck({ words: [code, syscall, path] }) {
+    export function runCheck({ words: [code, syscall, path, exitCode] }) {
       if (!code) return 0;
-      throw Object.assign(new Error('original diagnostic'), { code, syscall, path });
+      throw Object.assign(new Error('original diagnostic'), { code, syscall, path, exitCode });
     }
+    export { runCheck as runTry };
   `);
   const run = (words, override = '') => runRunnerSubprocess('check', {
     clientDir, payload: { cwd: work, words, options: {} },
@@ -2916,7 +2917,26 @@ test('hosted check guides recovery only for blocked default state creation', asy
     assert.equal(result.stdout, '');
     assert.equal(result.stderr, 'Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun.\n');
   }
+  mkdirSync(state, { recursive: true });
+  const receipt = join(state, 'receipt.json');
+  writeFileSync(receipt, '{}');
   for (const result of [
+    await run(['EROFS', 'mkdir', join(state, 'batches')]),
+    await run(['EPERM', 'chmod', state]),
+    await runRunnerSubprocess('try', {
+      clientDir, payload: { cwd: work, words: ['EACCES', 'mkdir', state], options: {} },
+      env: { HOME: home, PDD_STATE_DIR: '' },
+    }),
+  ]) {
+    assert.equal(result.code, 5);
+    assert.match(result.stderr, /Set PDD_STATE_DIR to a writable directory/);
+  }
+  const usage = await run(['EACCES', 'mkdir', state, 2]);
+  assert.equal(usage.code, 2);
+  assert.equal(usage.stderr, 'original diagnostic\n');
+  for (const result of [
+    await run(['EPERM', 'chmod', receipt]),
+    await run(['EACCES', 'mkdir', state + '-other']),
     await run(['EACCES', 'mkdir', join(work, 'output')]),
     await run(['EACCES', 'open', state]),
     await run(['ENOSPC', 'mkdir', state]),

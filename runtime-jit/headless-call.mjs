@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 const PDD_HOSTED_SESSION_URL_RE = /https?:\/\/[^/\s"'`<>]*promptdriven\.ai(?::\d+)?\/(?:s|t|r)\/[^\s"'`<>]+/gi;
 const ANY_TRY_LINK_RE = /https?:\/\/[^/\s"'`<>]+\/(?:s|t|r)\/[^\s"'`<>]+/gi;
@@ -143,6 +143,24 @@ export function resolveRuntimeStateDirs(env = process.env) {
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   if (home) dirs.push(join(resolve(home), '.pdd', 'runtime'));
   return [...new Set(dirs)];
+}
+
+// Keep the client's status and error code. Only replace the human-readable message.
+export function stateDirectoryGuidance(error, env = process.env) {
+  if (env.PDD_STATE_DIR || (error?.exitCode ?? 5) !== 5 || error?.unknownOutcome
+      || !['mkdir', 'chmod'].includes(error?.syscall)
+      || !['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(error.code)
+      || typeof error.path !== 'string') return null;
+  const [state] = resolveRuntimeStateDirs(env);
+  const path = resolve(error.path);
+  if (path !== dirname(state) && path !== state && !path.startsWith(state + sep)) return null;
+  // The store also chmods temporary receipt files.
+  if (error.syscall === 'chmod' && path.startsWith(state + sep)) {
+    try {
+      if (!statSync(path).isDirectory()) return null;
+    } catch { return null; }
+  }
+  return 'Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun.';
 }
 
 export function readProgramSessionRecord(realRoot, entryRel, env = process.env) {
@@ -659,7 +677,7 @@ export async function runHeadlessCall({
       stderr,
       exitCode: mapped.exitCode,
       code: mapped.code,
-      message: mapped.message,
+      message: stateDirectoryGuidance(error, env) ?? mapped.message,
       runId: error?.requestId,
       secrets,
       origin: activeOrigin,

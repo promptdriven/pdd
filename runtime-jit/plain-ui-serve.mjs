@@ -10,6 +10,7 @@ import {
   redactHostedString,
   resolveCanonicalPromptEntry,
   sanitizePublicUsage,
+  stateDirectoryGuidance,
 } from './headless-call.mjs';
 
 const MAX_REQUEST_BODY_BYTES = 1_048_576;
@@ -811,7 +812,7 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
       secrets,
     });
   } catch (error) {
-    const msg = redactHostedString(String(error?.message || error), secrets, {
+    const msg = stateDirectoryGuidance(error, env) ?? redactHostedString(String(error?.message || error), secrets, {
       origin: env.PDD_RUNTIME_URL?.trim() || null,
     });
     (ports.stderr ?? process.stderr).write(`${msg}\n`);

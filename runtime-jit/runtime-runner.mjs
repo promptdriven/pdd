@@ -28,7 +28,7 @@ import {
   watchTryClosedFromWebsite,
   withJobContextHeaders,
 } from './hosted-context.mjs';
-import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { redactHostedString, runHeadlessCall, stateDirectoryGuidance } from './headless-call.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 import {
   RuntimeScopeError,
@@ -2295,15 +2295,6 @@ async function main() {
         },
         checkPorts,
       );
-    } catch (error) {
-      const state = resolve(env.HOME || homedir(), '.pdd', 'runtime');
-      if (!env.PDD_STATE_DIR && error?.syscall === 'mkdir'
-          && ['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(error.code)
-          && (error.path === state || error.path === dirname(state))
-          && (error.exitCode ?? 5) === 5) {
-        throw new Error('Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun.', { cause: error });
-      }
-      throw error;
     } finally {
       filteredStderr?.flush();
       filteredStdout?.flush();
@@ -2490,7 +2481,7 @@ if (isSameScriptPath(process.argv[1], RUNNER_PATH)) {
   main()
     .then(code => exitAfterFlush(code))
     .catch(async err => {
-      const msg = redactHostedString(String(err?.message || err).split('\n')[0]);
+      const msg = stateDirectoryGuidance(err) ?? redactHostedString(String(err?.message || err).split('\n')[0]);
       const exitCode = typeof err?.exitCode === 'number' ? err.exitCode : 5;
       if (process.argv[2] === 'call' && process.env.PDD_CALL_JSON_MODE === '1') {
         process.stdout.write(JSON.stringify({
