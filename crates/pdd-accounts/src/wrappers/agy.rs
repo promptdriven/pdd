@@ -2,7 +2,8 @@
 
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{
-    LeaseInvalidator, LeaseReacquirer, LeaseRoute, SessionProxy, UpstreamProxyConfig, PLACEHOLDER,
+    DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason, SessionProxy,
+    UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::agy_selection::{
     extract_group_quota, format_gemini_fallback_notice, format_pinned_depleted_warning,
@@ -303,6 +304,7 @@ impl Lease {
         reacquire: Option<LeaseReacquirer>,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
+        dedupe: Arc<DedupeCache>,
     ) -> Result<SessionProxy, CloudAccountsError> {
         if direct_upstream.is_some() && !is_loopback_url(&self.route) {
             return Err(CloudAccountsError::new(
@@ -310,14 +312,18 @@ impl Lease {
                 "invalid_direct_upstream",
             ));
         }
-        SessionProxy::start(
+        SessionProxy::start_with_dedupe(
             session,
-            self.route,
-            self.grant,
+            LeaseRoute {
+                lease_id: self.id,
+                route: self.route,
+                grant: self.grant,
+            },
             invalidate,
             reacquire,
             direct_upstream,
             upstream_proxy,
+            dedupe,
         )
         .map_err(io_error)
     }
@@ -404,7 +410,8 @@ impl Lease {
         }
     }
 
-    fn refresh(&mut self, beat: &Value) {
+    fn refresh(&mut self, beat: &Value) -> bool {
+        let prev_account_id = self.account_id.clone();
         if let Some(expiry) = beat["expires_at"].as_str() {
             self.expires_at = expiry.into();
         }
@@ -422,6 +429,7 @@ impl Lease {
             self.owner_login = login.as_str().map(str::to_string);
         }
         self.last_heartbeat_at = iso_from_epoch_ms(now_epoch_ms());
+        !self.account_id.is_empty() && self.account_id != prev_account_id
     }
 
     fn validate_for_reuse(
@@ -705,6 +713,7 @@ fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lease_reacquirer(
     root: PathBuf,
     session: PathBuf,
@@ -713,6 +722,7 @@ fn lease_reacquirer(
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     active_beat: ActiveHeartbeatSlot,
+    dedupe: Arc<DedupeCache>,
 ) -> LeaseReacquirer {
     Arc::new(move || {
         let (swapped, release_old_lease_id) = locked(&root, || {
@@ -831,6 +841,7 @@ fn lease_reacquirer(
                 Some((
                     new_member,
                     LeaseRoute {
+                        lease_id: new_lease.id,
                         route: new_lease.route,
                         grant: new_lease.grant,
                     },
@@ -841,7 +852,7 @@ fn lease_reacquirer(
         .unwrap_or((None, None));
 
         let new_route = if let Some((new_member, route)) = swapped {
-            let next_hb = heartbeat(&root, &new_member, &cwd, &env);
+            let next_hb = heartbeat(&root, &new_member, &cwd, &env, Arc::clone(&dedupe));
             replace_active_heartbeat(&active_beat, next_hb);
             Some(route)
         } else {
@@ -1077,11 +1088,18 @@ fn clean(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
+    let _ = apply_agy_heartbeat_refresh_detect_rotation(path, id, beat);
+}
+
+fn apply_agy_heartbeat_refresh_detect_rotation(path: &Path, id: &str, beat: &Value) -> bool {
     if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id == id) {
-        lease.refresh(beat);
+        let rotated = lease.refresh(beat);
         let _ = write_json(path, &lease);
+        return rotated;
     }
+    false
 }
 
 fn agy_heartbeat_interval_ms(env: &BTreeMap<String, String>) -> u64 {
@@ -1107,12 +1125,15 @@ fn heartbeat(
     member: &Membership,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    dedupe: Arc<DedupeCache>,
 ) -> HeartbeatHandle {
     let group = member.group;
     let lease_path = group_dir(root, group).join("lease.json");
     let refresh_path = lease_path.clone();
     let invalid_path = lease_path.clone();
     let invalid_root = root.to_path_buf();
+    let refresh_dedupe = Arc::clone(&dedupe);
+    let invalid_dedupe = dedupe;
     HeartbeatHandle::start(
         HeartbeatConfig {
             initial_lease_id: member.lease_id.clone(),
@@ -1130,9 +1151,14 @@ fn heartbeat(
             cwd: cwd.into(),
             env: env.clone(),
         },
-        move |id, beat| apply_agy_heartbeat_refresh(&refresh_path, id, beat),
+        move |id, beat| {
+            if apply_agy_heartbeat_refresh_detect_rotation(&refresh_path, id, beat) {
+                refresh_dedupe.purge(PurgeReason::LeaseRotated);
+            }
+        },
         move |id| {
             if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
+                invalid_dedupe.purge(PurgeReason::LeaseInvalidated);
                 unlink_quiet(&invalid_path);
                 clear_shared_group(&invalid_root, group);
             }
@@ -1484,7 +1510,9 @@ fn run_session(
     );
     // Declared before `proxy` so on any early return `proxy` drops (stopping reacquire)
     // before `active_beat` stops the active HeartbeatHandle.
-    let active_beat = ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env));
+    let dedupe = Arc::new(DedupeCache::new());
+    let active_beat =
+        ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)));
     let reacquire = pinned_label.is_none().then(|| {
         lease_reacquirer(
             root.clone(),
@@ -1494,6 +1522,7 @@ fn run_session(
             cwd.to_path_buf(),
             env.clone(),
             active_beat.slot(),
+            Arc::clone(&dedupe),
         )
     });
     let proxy = lease.start_proxy(
@@ -1502,6 +1531,7 @@ fn run_session(
         reacquire,
         direct_upstream,
         upstream_proxy,
+        dedupe,
     )?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
