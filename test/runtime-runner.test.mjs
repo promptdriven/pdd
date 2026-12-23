@@ -2950,7 +2950,7 @@ test('hosted check guides recovery only for blocked default state creation', asy
   assert.equal(control.stderr, '');
 });
 
-test('direct program that formats its own state error keeps wrapper exit 125', async t => {
+test('program and MCP adapters retain guidance when formatting their own errors', async t => {
   if (process.platform === 'win32' || process.getuid() === 0) {
     return t.skip('requires unprivileged POSIX directory permissions');
   }
@@ -2970,6 +2970,14 @@ test('direct program that formats its own state error keeps wrapper exit 125', a
         return 125;
       }
     }
+    export function runMcp(input, ports) {
+      try {
+        mkdirSync(join(process.env.HOME, '.pdd', 'runtime'), { recursive: true });
+      } catch (error) {
+        ports.stdout.write(JSON.stringify({ isError: true, message: error.message }));
+      }
+      return 0;
+    }
   `);
   const result = await runRunnerSubprocess('try', {
     clientDir, payload: { cwd: work, words: [], options: {} },
@@ -2977,4 +2985,11 @@ test('direct program that formats its own state error keeps wrapper exit 125', a
   });
   assert.equal(result.code, 125);
   assert.match(result.stderr, /Set PDD_STATE_DIR to a writable directory/);
+  const mcp = await runRunnerSubprocess('mcp', {
+    clientDir, payload: { cwd: work }, env: { HOME: home, PDD_STATE_DIR: '' },
+  });
+  assert.equal(mcp.code, 0);
+  const frame = JSON.parse(mcp.stdout);
+  assert.equal(frame.isError, true);
+  assert.match(frame.message, /Set PDD_STATE_DIR to a writable directory/);
 });

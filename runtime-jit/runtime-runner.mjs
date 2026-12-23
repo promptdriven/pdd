@@ -2077,10 +2077,11 @@ function splitStoryOutcome(rows, code, { scenarioOnly, lint, scope, names }) {
   };
 }
 
-// Direct programs can format and consume the filesystem error inside runTry.
+// Program and MCP adapters can consume the error before returning to the runner.
+// The client StateStore.folder uses synchronous mkdir and chmod for each segment.
 // Annotate it before the client redacts paths, retaining errno and wrapper status.
-async function runTryWithStateGuidance(mod, input, ports) {
-  if (process.env.PDD_STATE_DIR) return mod.runTry(input, ports);
+async function withStateGuidance(run) {
+  if (process.env.PDD_STATE_DIR) return run();
   const originals = { mkdirSync: fs.mkdirSync, chmodSync: fs.chmodSync };
   try {
     for (const [name, original] of Object.entries(originals)) {
@@ -2095,7 +2096,7 @@ async function runTryWithStateGuidance(mod, input, ports) {
       };
     }
     syncBuiltinESMExports();
-    return await mod.runTry(input, ports);
+    return await run();
   } finally {
     Object.assign(fs, originals);
     syncBuiltinESMExports();
@@ -2388,7 +2389,7 @@ async function main() {
     const tryPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
-    const code = await runTryWithStateGuidance(mod,
+    const code = await withStateGuidance(() => mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
@@ -2401,7 +2402,7 @@ async function main() {
         },
       },
       tryPorts,
-    );
+    ));
     const closed = Boolean(websiteClose && await websiteClose.closedFromWebsite());
     const result = finishTryExit(code, closed);
     if (result.message) process.stdout.write(result.message);
@@ -2430,7 +2431,7 @@ async function main() {
           mod.applyPendingCaseWithHandoff(input, { ...runtimePorts, files: namedCaseFiles(mod, payload.root) });
       }
     }
-    const code = await mod.runMcp(
+    const code = await withStateGuidance(() => mod.runMcp(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
@@ -2438,7 +2439,7 @@ async function main() {
         client: { version: ports.clientVersion },
       },
       ports,
-    );
+    ));
     return typeof code === 'number' ? code : 0;
   }
 
