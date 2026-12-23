@@ -86,6 +86,16 @@ Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI,
 
 ## PDD Accounts
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-light.png">
+    <img alt="PDD Accounts: about $100 (+11%) of extra work each month from the same bill using expiry-first seat optimization, automatic switching at limits, and isolated revocable team access" src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-light.png" width="890">
+  </picture>
+</p>
+
+<p align="center"><sub>Example model of 10 seats ($900/mo) using expiry-first scheduling and saved resets. Not a guarantee — your savings depend on your plans and pace.</sub></p>
+
 PDD Accounts helps you get more from the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat, and PDD shows the usage left on each one.
 
 - **Use first what you lose first:** PDD starts new Codex sessions on the seat whose weekly quota, free credits, or saved usage reset expires soonest. It never spends saved resets or paid credits unless the seat's owner allows it.
