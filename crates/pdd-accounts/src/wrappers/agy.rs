@@ -181,11 +181,10 @@ fn non_blank(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn decide_shared_lease_fast_path(input: SharedLeaseFastPathInput<'_>) -> SharedLeaseFastPathDecision {
-    if input.invalidated
-        || !input.has_live_pids
-        || input.remaining_ms <= input.min_remaining_ms
-    {
+fn decide_shared_lease_fast_path(
+    input: SharedLeaseFastPathInput<'_>,
+) -> SharedLeaseFastPathDecision {
+    if input.invalidated || !input.has_live_pids || input.remaining_ms <= input.min_remaining_ms {
         return SharedLeaseFastPathDecision {
             decision: SharedLeaseFastPath::InvalidLocal,
             reason: "not_reusable_locally",
@@ -245,8 +244,8 @@ fn decide_shared_lease_fast_path(input: SharedLeaseFastPathInput<'_>) -> SharedL
         }
         None => {
             let gemini_ok = input.cached_gemini_depleted == Some(false);
-            let fallback_ok =
-                input.cached_used_gemini_fallback && input.cached_claude_gpt_depleted == Some(false);
+            let fallback_ok = input.cached_used_gemini_fallback
+                && input.cached_claude_gpt_depleted == Some(false);
             if !gemini_ok && !fallback_ok {
                 return SharedLeaseFastPathDecision {
                     decision: SharedLeaseFastPath::ProbeCloud,
@@ -990,9 +989,7 @@ fn find_shared_lease(
                     accounts,
                 });
             }
-            let effective_pool = requested
-                .unwrap_or(AgyModelGroup::Gemini)
-                .requested_pool();
+            let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
             let used_fallback = accounts.as_deref().is_some_and(|list| {
                 requested.is_none()
                     && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
@@ -1351,9 +1348,7 @@ fn join(
                 .or_else(|| reply.get("account").filter(|a| a.is_object()))
                 .cloned();
             if preferred.is_none() {
-                let effective_pool = requested
-                    .unwrap_or(AgyModelGroup::Gemini)
-                    .requested_pool();
+                let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
                 lease.record_pool_state(effective_pool, summary.as_ref(), used_gemini_fallback);
             }
             if let Some(fb) = extract_preferred_unavailable_fallback(&reply) {
@@ -2397,14 +2392,19 @@ mod startup_gc_tests {
             assert_eq!(res.matched_token, Some(tok));
             assert_eq!(res.reason, None);
         }
-        assert!(classify_agy_offline_passthrough(&args(&["mcp", "list"]), false).offline_passthrough);
+        assert!(
+            classify_agy_offline_passthrough(&args(&["mcp", "list"]), false).offline_passthrough
+        );
         assert!(
             classify_agy_offline_passthrough(&args(&["conversations", "list"]), false)
                 .offline_passthrough
         );
         assert_eq!(
-            classify_agy_offline_passthrough(&args(&["--help", "--model", "gemini-2.5-pro"]), false)
-                .reason,
+            classify_agy_offline_passthrough(
+                &args(&["--help", "--model", "gemini-2.5-pro"]),
+                false
+            )
+            .reason,
             Some("inference_flag_present")
         );
         assert_eq!(
@@ -2521,7 +2521,10 @@ mod startup_gc_tests {
         );
 
         // Criterion 5: -r / --resume / --conversation extraction
-        assert_eq!(conversation_id(&args(&["-r", "conv-7", "hi"])), Some("conv-7"));
+        assert_eq!(
+            conversation_id(&args(&["-r", "conv-7", "hi"])),
+            Some("conv-7")
+        );
         assert_eq!(conversation_id(&args(&["-r=conv-7b"])), Some("conv-7b"));
         assert_eq!(conversation_id(&args(&["--resume=conv-8"])), Some("conv-8"));
         assert_eq!(
@@ -2575,7 +2578,9 @@ mod startup_gc_tests {
                                         if res.decision == SharedLeaseFastPath::FastReuse {
                                             assert!(!invalidated && has_live_pids);
                                             assert!(account_id.is_some_and(|s| !s.is_empty()));
-                                            assert!(hb_age.is_some_and(|a| (0..=60_000).contains(&a)));
+                                            assert!(
+                                                hb_age.is_some_and(|a| (0..=60_000).contains(&a))
+                                            );
                                             assert!(cached_pool.is_some());
                                             if req_pool == Some("claude_gpt") {
                                                 assert_eq!(cached_pool, Some("claude_gpt"));
@@ -2600,7 +2605,8 @@ mod startup_gc_tests {
                                 let res = should_sweep_session_dir(
                                     valid_name, is_current, is_safe, pids, any_alive, age, 600_000,
                                 );
-                                if !valid_name || is_current || !is_safe || (pids > 0 && any_alive) {
+                                if !valid_name || is_current || !is_safe || (pids > 0 && any_alive)
+                                {
                                     assert!(!res.sweep);
                                 }
                                 if pids == 0 && age.is_none_or(|a| a < 600_000) {
