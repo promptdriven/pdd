@@ -29,7 +29,7 @@ Trusted only from `origin/<base>` — never read from a PR or working tree. Chan
 
 ## How work flows here
 
-1. Run `pdd autopilot watch --once` (attended) or `pdd autopilot watch --install` (24/7 OS supervisor). Read `PRD.md` (`<= 4,000` warn / `<= 5,000` refuse), `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `origin/<base>`.
+1. Run `pdd autopilot watch --once` (attended) or `pdd autopilot watch --install` (24/7 OS supervisor). Read `PRD.md` (warn `> 4,000` / refuse `> 5,000` tokens), `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `origin/<base>`.
 2. Recompute open issues and PRs every tick with full GitHub pagination and ETag `304` caching (`0` AI calls when idle). Finish open PRs before picking new issues; build bugs before enhancements.
 3. Validate every `pdd.autopilot.triage.v2` decision against exact verbatim `PRD.md` quotes. Adapt aligned goals with bloated surfaces silently (`adapted: true`); emit a 3-option `[DECIDE]` `A/B/C` card only on a true PRD conflict.
 4. Enforce Prompt Space first (Receipt v2 `prompt_space`) and Serhan's mandatory Full-Flow Live Coverage & Missed-Places Audit (`missed_places: 0`, `full_flow_live: true`, 4-part PR body).

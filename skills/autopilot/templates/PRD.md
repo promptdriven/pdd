@@ -1,6 +1,6 @@
 # Product Requirements & Decisions
 
-> Keep this `PRD.md` high-level ("what", never "how") and **<= 4,000 tokens** (warn `> 4,000`, refuse `> 5,000`). Module maps live in `product/plan.md`. Autopilot reads `PRD.md` strictly from `origin/<base>` and requires human merge to change it.
+> Keep this `PRD.md` high-level ("what", never "how") and **<= 4,000 tokens** (warn `> 4,000`, refuse `> 5,000`). Module maps live in `product/plan.md`. Autopilot reads `PRD.md` strictly from `origin/<base>` as the primary authority for product direction and scope — outranking noisy or ambiguous issue prose — and requires human merge to change it.
 
 ## Who and why
 

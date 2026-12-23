@@ -973,7 +973,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         options: &[OptionSpec::text("--base"), OptionSpec::text("--diff-ref"), OptionSpec::flag("--json")],
         forms: &[HelpForm {
             form: "pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]",
-            description: "Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and product_plan_max_tokens budget, and block protected paths across the diff, including deletions and both sides of renames.",
+            description: "Read PRD.md, WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and PRD.md (> 4000 warn / > 5000 refuse) plus product_plan_max_tokens budgets, and block protected paths across the diff, including deletions and both sides of renames.",
         }],
         hidden_forms: &[],
     },

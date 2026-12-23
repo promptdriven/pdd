@@ -219,7 +219,7 @@ See the [CLI reference](cli.md) for every command and flag.
 ## Optional extras
 
 - **Mark a repo as a PDD repo for teammates:** Run `pdd init` from the Git worktree. It adds or refreshes the four-line Prompt Space first block in `AGENTS.md` (and `CLAUDE.md` when Claude Code is detected or exists), marks `.pdd/cards/**` and `*.prompt.svg` as generated in `.gitattributes`, and reports the detected language and test command.
-- **Cloud account pools (`pdd accounts`):** Enroll, share, and lease Codex, Claude, and Antigravity seats via PDD Cloud while keeping personal logins untouched. Launch wrapped sessions directly with `pdd codex`, `pdd claude`, and `pdd agy` (also `pdd-codex`, `pdd-claude`, `pdd-agy`). See [Cloud accounts](cli-internals.md#cloud-accounts).
+- **Cloud account pools (`pdd accounts`):** Enroll, share, and lease Codex, Claude, and Antigravity seats via PDD Cloud in isolated PDD homes (successful Codex import scrubs the matching source `refresh_token`, warning on failure, so local refreshes do not invalidate the Cloud seat). Launch wrapped sessions directly with `pdd codex`, `pdd claude`, and `pdd agy` (also `pdd-codex`, `pdd-claude`, `pdd-agy`). See [Cloud accounts](cli-internals.md#cloud-accounts).
 - **Tab completion:** Add `source <(pdd completion zsh)` to `~/.zshrc` (after `compinit`), or `source <(pdd completion bash)` to `~/.bashrc`.
 - **Project rules (`pdd.json`):** Customize lint rules and real-path verification recipes. See [Project lint and verification rules](cli-internals.md#project-lint-and-verification-rules).
 - **Multiple agent launchers:** Configure named launchers in `~/.config/pdd/agents.json`. See [Many accounts](cli-internals.md#many-accounts).

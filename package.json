@@ -38,11 +38,13 @@
   },
   "files": [
     "README.md",
+    "PRD.md",
     "LICENSE",
     "CONTRIBUTING.md",
     "AGENTS.md",
     "bin/",
     "docs/index.md",
+    "docs/prd-map.html",
     "docs/USAGE.md",
     "docs/PROMPTING.md",
     "docs/AUTOPILOT.md",

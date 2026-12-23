@@ -1,6 +1,6 @@
 # Triage rules for promptdriven/pdd
 
-Autopilot loads this file from `origin/main` and applies it on top of the general classifier alongside `product/plan.md` (`## Product Decisions`). Each rule covers a class of issues, never one issue number.
+Autopilot loads `PRD.md` and this file from `origin/main` and applies them on top of the general classifier alongside `product/plan.md` (`## Product Decisions`). **`origin/main:PRD.md` is the primary authority for product direction and scope:** when an issue is noisy, vague, or proposes an unaligned direction, decide from `PRD.md` first (adapting aligned goals to existing surfaces with `adapted: true`) instead of guessing from issue prose or unnecessarily escalating to a person. Each rule covers a class of issues, never one issue number.
 
 ## Belongs here (`ready`)
 
@@ -16,7 +16,7 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 - An issue that spans the local client and the hosted runtime is `ready` when a PR here fixes the main failure or unblocks users. It is `cross-repo` only when the hosted runtime must change first.
 - Bugs in a third-party agent CLI (Codex, Claude Code, Antigravity, Gemini) or in GitHub itself, when `pdd` passes correct arguments.
 
-## No pull request can do it (`out-of-scope`)
+## No pull request can do it (`needs-person`, `kind: "ops"`)
 
 - Account, team, billing, quota, or access requests.
 - Operating hosted services, machines, or release accounts.
@@ -41,4 +41,4 @@ Autopilot loads this file from `origin/main` and applies it on top of the genera
 | 2026-12-07 | Local client + hosted runtime issues stay here unless the hosted runtime must change first | Live triage trial on 15 open issues |
 | 2026-12-07 | A maintainer-specified contract change is not `needs-person` | Live triage trial on 15 open issues |
 | 2026-12-07 | Search `prompts/` by name before treating a `crates/` file as unowned | Live triage trial on 15 open issues |
-| 2026-12-17 | Use canonical `ready`, `needs-person`, `duplicate`, `cross-repo`, and `out-of-scope` verdicts only | Policy gate schema alignment |
+| 2026-12-17 | Use canonical `waiting`, `settled`, `cross-repo`, `ready`, and `needs-person` verdicts only | Policy gate schema alignment |

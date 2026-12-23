@@ -42,13 +42,14 @@ With Herdr Mission-Control, Autopilot opens isolated Git worktrees with `herdr w
 
 Autopilot loads your repository's living Product Brain strictly from `origin/<base>` (`git show origin/<base>:<path>`):
 
-- `product/plan.md` (fallback `ARCHITECTURE.md` / `README.md`) — architecture, boundaries, and concise high-level "what, not how" `## Product Decisions` bounded by `product_plan_max_tokens` (default `6000` tokens). **New features always update `product/plan.md` first → Prompt Space → Code Space.**
-- `.pdd/autopilot/triage.md` — repository routing rules (`ready`, `needs-person`, `duplicate`, `cross-repo`, `out-of-scope`).
+- `PRD.md` — primary authority for product direction, principles, and scope (warn above `4,000` tokens, refuse above `5,000`), always outranking noisy or ambiguous issue prose.
+- `product/plan.md` (fallback `ARCHITECTURE.md` / `README.md`) — module map, boundaries, and technical architecture bounded by `product_plan_max_tokens` (default `6000` tokens). **New features align with `PRD.md` and `product/plan.md` first → Prompt Space → Code Space.**
+- `.pdd/autopilot/triage.md` — repository routing rules supporting canonical `pdd.autopilot.triage.v2` verdicts (`waiting`, `settled`, `cross-repo`, `ready`, `needs-person`).
 - Optional repo-specific Prompt-Space specs under `.pdd/autopilot/` — deterministic steps and repository rules promoted from retrospectives so repo owners can inspect, version, and fix their own Autopilot rules directly in Prompt Space.
 
 All human decisions roll into `$STATE/inbox.md` and `$STATE/inbox.jsonl` as crisp `<= 10`-line cards in **4 types only**:
 
-- **`[DESIGN]`** — Pre-code UX/API fork or cleaner folded alternative vs. `product/plan.md` (`## Product Decisions`).
+- **`[DECIDE]` / `[DESIGN]`** — True unadaptable conflict or pre-code UX/API fork against `PRD.md` (and `product/plan.md` module boundaries).
 - **`[SMELL]`** — Non-blocking alert when repeat regressions, a bug burst sharing one root cause, or recurring miss-triage gaps appear (*"Pause & redesign, or keep fixing?"*).
 - **`[SHIP]`** — Proved, reviewed PR ready for human merge in `mode: observe`.
 - **`[ESCALATE]`** — Real credentials, protected paths, or production actions needing a person.
@@ -56,8 +57,8 @@ All human decisions roll into `$STATE/inbox.md` and `$STATE/inbox.jsonl` as cris
 ### Per-repo Prompt-Space retrospective & daily miss-triage report
 
 - **Per-repo deterministic Prompt-Space specs:** After running Autopilot across a few runs on a repo, `review-and-retro` promotes repeating deterministic steps and triage rules into repo-specific Prompt-Space specs (opened as a human-reviewed PR) so owners can read and adjust their own rules directly in Prompt Space.
-- **"Remove the Correction" trust pyramid:** Whenever a human closes, rejects, or redirects an Autopilot PR, `review-and-retro` proposes pushing the lesson down the trust pyramid: permanent lint/test guard first, then a repo-specific Prompt-Space spec or concise high-level rule in `product/plan.md` (`## Product Decisions`, within `product_plan_max_tokens`), then a playbook update.
-- **Automated daily miss-triage report:** A daily scheduled read-only audit run with a high-reasoning cross-family model produces a morning summary (`$STATE/miss-triage-YYYYMMDD.md`) explaining why skipped or unclaimed open issues were not taken, along with concrete recommendations to improve `.pdd/autopilot/triage.md`, repo Prompt-Space specs, or `product/plan.md`.
+- **"Remove the Correction" trust pyramid:** Whenever a human closes, rejects, or redirects an Autopilot PR, `review-and-retro` proposes pushing the lesson down the trust pyramid: permanent lint/test guard first, then a repo-specific Prompt-Space spec or concise high-level rule in `PRD.md` (primary product truth, warn `> 4,000` / refuse `> 5,000` tokens) or `product/plan.md` (module map, within `product_plan_max_tokens`), then a playbook update.
+- **Automated daily miss-triage report:** A daily scheduled read-only audit run with a high-reasoning cross-family model produces a morning summary (`$STATE/miss-triage-YYYYMMDD.md`) explaining why skipped or unclaimed open issues were not taken, along with concrete recommendations to improve `PRD.md`, `.pdd/autopilot/triage.md`, repo Prompt-Space specs, or `product/plan.md`.
 
 ## Three stateless offline safety gates
 
@@ -69,8 +70,8 @@ pdd autopilot verify-receipt --receipt <path> [--head-sha <sha>] [--json]
 pdd autopilot ship-check --receipt <path> [--base origin/main] [--diff-ref HEAD] [--head-sha <sha>] [--ci-green] [--json]
 ```
 
-1. **`pdd autopilot check-policy`:** Reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `--base` (never from the working tree), validates schema consistency and enforces `product_plan_max_tokens` (on both base and modified `--diff-ref:product/plan.md`), and fails closed when any protected path changes, including a deletion or either side of a rename.
-2. **`pdd autopilot verify-receipt`:** Verifies a `pdd.autopilot.receipt.v1` JSON receipt tied to the exact `<head_sha>`: `repro_before`, passing real-surface `live_after` commands (refusing mocked-only proof), and a separate cross-family blind `SHIP` review with `0` P0 and `0` P1 findings (`reviewer_session != builder_session` and `reviewer_family != builder_family`).
+1. **`pdd autopilot check-policy`:** Reads `PRD.md`, `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `--base` (never from the working tree), validates schema consistency and enforces `PRD.md` (`> 4,000` warn / `> 5,000` refuse) and `product_plan_max_tokens` budgets (checking the modified `--diff-ref` copy when changed, otherwise the `--base` copy), and fails closed when any protected path changes, including a deletion or either side of a rename.
+2. **`pdd autopilot verify-receipt`:** Verifies a `pdd.autopilot.receipt.v1` or `pdd.autopilot.receipt.v2` JSON receipt tied to the exact `<head_sha>`: `repro_before`, passing real-surface `live_after` commands (refusing mocked-only proof), v2 Prompt Space ancestor and Full-Flow Live Coverage Audit (`missed_places: 0`, `full_flow_live: true`), and a separate cross-family blind `SHIP` review with `0` P0 and `0` P1 findings (`reviewer_session != builder_session` and `reviewer_family != builder_family`).
 3. **`pdd autopilot ship-check`:** Combines `check-policy`, `verify-receipt`, `--ci-green`, and the effective mode from both the base and the operator profile.
    - In **`mode: observe`**, passing policy and receipt checks return `observe_mode_inbox_only` (exit `1`) with a `[SHIP]` Founder Inbox card.
    - In **`mode: auto`**: exits `0` (`ship_approved`) only when policy, exact-SHA receipt, and `--ci-green` all pass.
@@ -103,11 +104,11 @@ An optional `env:` block in trusted `WORKFLOW.md` provides literal environment v
 - **Protected files always hold for a person:** Changes to security, authentication, cryptography, billing, money, Stripe, database migrations, Terraform, production AWS infrastructure, workflow and policy paths, or custom `protected_paths` fail `ship-check` for both automated merge and deployment. For example, this covers `src/auth/session.js`, `db/migrations/001.sql`, and `infra/network.tf` even with an empty custom list.
 - Built-in protections also include Terraform JSON files, files with names beginning with `AGENTS.md`, `CLAUDE.md`, `CODEOWNERS`, `Jenkinsfile`, `.gitlab-ci.yml`, or `.gitlab-ci.yaml`, and the contents of `.circleci/` and `.buildkite/`. These rules ignore case and apply anywhere in the repository.
 - **Cross-family independent review required:** A `same-family` or self-approved review fails `pdd autopilot verify-receipt` and never auto-merges.
-- **Trusted config only:** `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `product_plan_max_tokens` on base and modified `--diff-ref:product/plan.md`, while always protecting `REVIEW.md`) — never from the working tree.
+- **Trusted config only:** `/autopilot` reads `PRD.md`, `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly from `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `PRD.md`, `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `PRD.md` and `product_plan_max_tokens` budgets on the modified `--diff-ref` copy when changed, else the `--base` copy, while always protecting `PRD.md`, `WORKFLOW.md`, and `REVIEW.md`) — never from the working tree.
 
 ## Repository settings (`WORKFLOW.md`)
 
-Autopilot works without any config file. To customize settings for a repository, copy the starter templates from [`skills/autopilot/templates/`](../skills/autopilot/templates/), commit them (along with optional `.pdd/autopilot/triage.md` and `## Product Decisions` in `product/plan.md`), and merge into your base branch.
+Autopilot works without any config file. To customize settings for a repository, copy the starter templates from [`skills/autopilot/templates/`](../skills/autopilot/templates/) (`PRD.md`, `WORKFLOW.md`, `REVIEW.md`), commit them (along with optional `.pdd/autopilot/triage.md` and `product/plan.md`), and merge into your base branch.
 
 | Setting | What it controls | Default |
 |---|---|---|
