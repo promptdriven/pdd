@@ -1,7 +1,26 @@
 {
   "name": "@promptdriven/pdd",
   "version": "0.2.9",
-  "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
+  "description": "Prompt Driven Development: run and test prompts in Prompt Space before code. Free PDD Accounts rotate Codex, Claude Code, and Antigravity seats.",
+  "keywords": [
+    "prompt-driven-development",
+    "pdd",
+    "prompt-space",
+    "pdd-accounts",
+    "ai-coding",
+    "coding-agent",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "gemini-cli",
+    "account-rotation",
+    "prompt-interpreter",
+    "spec-driven-development",
+    "autopilot",
+    "mcp",
+    "cli",
+    "developer-tools"
+  ],
   "type": "module",
   "repository": {
     "type": "git",
