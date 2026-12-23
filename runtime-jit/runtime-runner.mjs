@@ -3,11 +3,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs, {
-  closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse as parsePath, posix, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -238,8 +239,200 @@ function isPidAlive(pid) {
   }
 }
 
+const STATE_ACCESS_ERRORS = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR']);
+
+function safeLstat(path) {
+  try { return lstatSync(path); }
+  catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'EACCES' || err?.code === 'EPERM' || err?.code === 'EROFS') return null;
+    throw err;
+  }
+}
+
+function realishPath(path) {
+  let cur = resolve(path);
+  const tail = [];
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const base = realpathSync(cur);
+      return tail.length ? join(base, ...tail.reverse()) : base;
+    } catch { /* walk up */ }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+  return resolve(path);
+}
+
+function pathInside(child, parent) {
+  const rel = relative(realishPath(parent), realishPath(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function probeStateDirWritable(dirPath) {
+  try {
+    const stat = statSync(dirPath);
+    if (!stat.isDirectory()) return { ok: false, code: 'ENOTDIR' };
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    return { ok: true, code: null };
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return { ok: false, code: err?.code || 'EACCES' };
+  }
+  let cur = resolve(dirPath);
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const stat = statSync(cur);
+      if (!stat.isDirectory()) return { ok: false, code: 'ENOTDIR' };
+      accessSync(cur, fsConstants.W_OK | fsConstants.X_OK);
+      return { ok: true, code: null };
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return { ok: false, code: err?.code || 'EACCES' };
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { ok: false, code: 'ENOENT' };
+}
+
+function isSafeOwnedFallbackDir(dirPath, repoRoot) {
+  if (repoRoot && pathInside(dirPath, repoRoot)) return false;
+  let stat;
+  try { stat = lstatSync(dirPath); } catch { return false; }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (uid !== null && stat.uid !== uid) return false;
+  try {
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function isPrivateMode0700(dirPath) {
+  if (process.platform === 'win32') return true;
+  try {
+    const stat = lstatSync(dirPath);
+    return !stat.isSymbolicLink() && stat.isDirectory() && (stat.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function allocateSandboxFallbackDir(env, repoRoot, create) {
+  const tmpBase = env.TMPDIR?.trim() || env.TEMP?.trim() || env.TMP?.trim() || tmpdir();
+  const tmpAbs = realishPath(tmpBase);
+  if (repoRoot && pathInside(tmpAbs, repoRoot)) return { kind: 'unavailable' };
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const deterministic = join(tmpAbs, `pdd-runtime-${uidTag}`);
+  const preExisting = safeLstat(deterministic);
+  if (preExisting?.isSymbolicLink()) return { kind: 'symlink', path: deterministic };
+  if (repoRoot && pathInside(deterministic, repoRoot)) return { kind: 'unavailable' };
+
+  const verifyExisting = (stat) => {
+    if (stat.isSymbolicLink()) return { kind: 'symlink', path: deterministic };
+    if (!stat.isDirectory()) return { kind: 'unavailable' };
+    if (!create) {
+      return isSafeOwnedFallbackDir(deterministic, repoRoot) && isPrivateMode0700(deterministic)
+        ? { kind: 'ready', path: deterministic }
+        : { kind: 'unavailable' };
+    }
+    if (isSafeOwnedFallbackDir(deterministic, repoRoot)) {
+      try {
+        if (process.platform !== 'win32') chmodSync(deterministic, 0o700);
+        if (isPrivateMode0700(deterministic)) return { kind: 'ready', path: deterministic };
+      } catch { /* fall through */ }
+    }
+    return { kind: 'unavailable' };
+  };
+
+  const existing = safeLstat(deterministic);
+  if (existing) return verifyExisting(existing);
+  if (!create) return { kind: 'unavailable' };
+
+  try {
+    mkdirSync(deterministic, { mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(deterministic, 0o700);
+    if (isSafeOwnedFallbackDir(deterministic, repoRoot) && isPrivateMode0700(deterministic)) {
+      return { kind: 'ready', path: deterministic };
+    }
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      const raced = safeLstat(deterministic);
+      if (raced) return verifyExisting(raced);
+    }
+  }
+  return { kind: 'unavailable' };
+}
+
+export function resolveSandboxStateDir(env = process.env, cwd = process.cwd(), { needsWrite = true, quiet = false, stderr = process.stderr } = {}) {
+  const repoRoot = findGitRoot(cwd);
+  const explicitRaw = env.PDD_STATE_DIR?.trim() || '';
+  if (explicitRaw) {
+    const explicitDir = resolve(explicitRaw);
+    const stat = safeLstat(explicitDir);
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD state directory: ${explicitDir}. Set PDD_STATE_DIR to a real directory outside the repository.` };
+      }
+      if (!stat.isDirectory()) {
+        return { ok: false, exitCode: 5, errorCode: 'not_a_directory', message: `PDD state directory path is not a directory: ${explicitDir}. Set PDD_STATE_DIR to a directory outside the repository.` };
+      }
+    }
+    if (repoRoot && pathInside(explicitDir, repoRoot)) {
+      return { ok: false, exitCode: 2, errorCode: 'state_dir_inside_repo', message: 'PDD_STATE_DIR is inside this repository. pdd keeps run state outside the repo. Set PDD_STATE_DIR to a writable folder outside this repository and rerun.' };
+    }
+    if (needsWrite) {
+      const probe = probeStateDirWritable(explicitDir);
+      if (!probe.ok && STATE_ACCESS_ERRORS.has(probe.code)) {
+        return { ok: false, exitCode: 2, errorCode: 'explicit_state_dir_unwritable', message: `Cannot write PDD_STATE_DIR "${explicitDir}" (${probe.code}). Point PDD_STATE_DIR to a writable folder outside this repository and rerun.` };
+      }
+    }
+    return { ok: true, stateDir: explicitDir, usedFallback: false };
+  }
+
+  const home = env.HOME?.trim() || homedir();
+  if (!home) {
+    return { ok: false, exitCode: 5, errorCode: 'home_missing', message: 'Could not determine HOME directory for PDD state. Set HOME or PDD_STATE_DIR to a writable folder outside this repository.' };
+  }
+  const defaultDir = join(home, '.pdd', 'runtime');
+  const stat = safeLstat(defaultDir);
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD state directory: ${defaultDir}. Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository.` };
+    }
+    if (!stat.isDirectory()) {
+      return { ok: false, exitCode: 5, errorCode: 'not_a_directory', message: `PDD state directory path is not a directory: ${defaultDir}. Set PDD_STATE_DIR to a directory outside the repository.` };
+    }
+  }
+  const probe = probeStateDirWritable(defaultDir);
+  if (probe.ok || !STATE_ACCESS_ERRORS.has(probe.code)) {
+    return { ok: true, stateDir: defaultDir, usedFallback: false };
+  }
+  const alloc = allocateSandboxFallbackDir(env, repoRoot, needsWrite);
+  if (alloc.kind === 'ready') {
+    if (needsWrite && !quiet && stderr) {
+      stderr.write(`Note: ${defaultDir} is not writable (${probe.code}); using ${alloc.path} for PDD runtime state (override with PDD_STATE_DIR).
+`);
+    }
+    return { ok: true, stateDir: alloc.path, usedFallback: true };
+  }
+  if (alloc.kind === 'symlink') {
+    return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD fallback state directory: ${alloc.path}. Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository.` };
+  }
+  if (!needsWrite) {
+    return { ok: true, stateDir: defaultDir, usedFallback: false };
+  }
+  return { ok: false, exitCode: 2, errorCode: 'state_dir_unwritable', message: `Cannot write PDD runtime state directory "${defaultDir}" (${probe.code}), and temporary fallback is unavailable. Set PDD_STATE_DIR to a writable folder outside this repository and rerun.` };
+}
 function acquireRefreshLock(baseDir) {
-  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
   const lockPath = join(baseDir, 'refresh.lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -675,9 +868,83 @@ export function createArchGraphHostFiles(origIo = null) {
   };
 }
 
+const SANDBOX_BRIDGE_MAX_RESP_BYTES = 1024 * 1024;
+
+function callSandboxExecBridge(sockPath, payload, { timeoutMs = 35_000, signal } = {}) {
+  return new Promise((resolveRpc, rejectRpc) => {
+    if (signal?.aborted) {
+      rejectRpc(Object.assign(new Error('Live-local sandbox command aborted.'), { name: 'AbortError' }));
+      return;
+    }
+    let settled = false;
+    const chunks = [];
+    let totalBytes = 0;
+    const sock = createConnection(sockPath);
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      try { sock.destroy(); } catch {}
+      if (err) rejectRpc(err);
+      else resolveRpc(val);
+    };
+    const onAbort = () => finish(Object.assign(new Error('Live-local sandbox command aborted.'), { name: 'AbortError' }));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => {
+      finish(new Error('Live-local sandbox bridge timed out.'));
+    }, Math.max(5_000, Number(timeoutMs) + 5_000));
+
+    sock.once('error', err => finish(err));
+    sock.once('connect', () => {
+      try {
+        sock.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        finish(err);
+      }
+    });
+    sock.on('data', chunk => {
+      totalBytes += chunk.length;
+      if (totalBytes > SANDBOX_BRIDGE_MAX_RESP_BYTES) {
+        finish(new Error('Live-local sandbox bridge response exceeded size limit.'));
+        return;
+      }
+      chunks.push(chunk);
+      if (chunk.includes(10)) {
+        const raw = Buffer.concat(chunks).toString('utf8').split('\n', 1)[0];
+        try {
+          finish(null, JSON.parse(raw));
+        } catch (err) {
+          finish(err);
+        }
+      }
+    });
+    sock.once('end', () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        finish(new Error('Live-local sandbox bridge closed without a response.'));
+        return;
+      }
+      try {
+        finish(null, JSON.parse(raw));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  });
+}
+
 function createLiveLocalHost(env, terminalOutput) {
   const isTty = Boolean(process.stdin?.isTTY && (terminalOutput ?? process.stdout?.isTTY));
   const journalMem = new Map();
+  const sandboxSock = typeof env?.PDD_LIVE_LOCAL_SANDBOX_SOCK === 'string' && env.PDD_LIVE_LOCAL_SANDBOX_SOCK.trim()
+    ? env.PDD_LIVE_LOCAL_SANDBOX_SOCK.trim()
+    : null;
+  const sandboxToken = typeof env?.PDD_LIVE_LOCAL_SANDBOX_TOKEN === 'string' && env.PDD_LIVE_LOCAL_SANDBOX_TOKEN.trim()
+    ? env.PDD_LIVE_LOCAL_SANDBOX_TOKEN.trim()
+    : null;
+
   return {
     readManifest: input => {
       const manifestPath = typeof input === 'string' ? input : input?.path;
@@ -697,19 +964,41 @@ function createLiveLocalHost(env, terminalOutput) {
         return false;
       }
     },
-    execute: async ({ command, args = [], cwd, env: childEnv, timeoutMs = 30_000, stdin }) => {
-      const res = spawnSync(command, args, {
-        cwd,
-        env: childEnv ?? env,
-        input: stdin,
-        encoding: 'utf8',
-        timeout: timeoutMs,
-      });
+    execute: async input => {
+      const req = input?.request ?? null;
+      if (!sandboxSock || !sandboxToken) {
+        throw new Error('Live-local sandbox bridge is required; unsandboxed host execution is forbidden.');
+      }
+      if (!req || !Array.isArray(req.argv) || !req.argv.length) {
+        throw new Error('Live-local sandbox bridge refused invalid execution request.');
+      }
+      const resp = await callSandboxExecBridge(
+        sandboxSock,
+        {
+          token: sandboxToken,
+          action: 'execute',
+          resource: typeof req.resource === 'string' ? req.resource : null,
+          operation: typeof req.operation === 'string' ? req.operation : null,
+          argv: req.argv,
+          cwd: req.cwd ?? '.',
+          stdin: typeof req.stdin === 'string' ? req.stdin : '',
+          timeout_ms: Number.isInteger(req.timeout_ms) ? req.timeout_ms : 30_000,
+          stdout_limit_bytes: Number.isInteger(req.stdout_limit_bytes) ? req.stdout_limit_bytes : 16_384,
+          stderr_limit_bytes: Number.isInteger(req.stderr_limit_bytes) ? req.stderr_limit_bytes : 16_384,
+        },
+        { timeoutMs: req.timeout_ms ?? 30_000, signal: input?.signal },
+      );
+      if (!resp || resp.ok !== true) {
+        throw new Error(resp?.error || 'Live-local sandbox execution failed.');
+      }
+      const timedOut = Boolean(resp.timed_out);
       return {
-        exitCode: res.status ?? (res.error ? 127 : 1),
-        stdout: res.stdout ?? '',
-        stderr: res.stderr ?? (res.error ? String(res.error.message) : ''),
-        timedOut: res.error?.code === 'ETIMEDOUT',
+        stdout: String(resp.stdout ?? ''),
+        stderr: String(resp.stderr ?? ''),
+        exit_code: timedOut ? null : (Number.isInteger(resp.exit_code) ? resp.exit_code : 1),
+        timed_out: timedOut,
+        stdout_truncated: Boolean(resp.stdout_truncated),
+        stderr_truncated: Boolean(resp.stderr_truncated),
       };
     },
     async confirm({ binding_id, argv, signal }) {
@@ -726,21 +1015,59 @@ function createLiveLocalHost(env, terminalOutput) {
       }
     },
     randomUUID: () => randomUUID(),
-    sleep: ms => new Promise(r => setTimeout(r, ms)),
-    redact: text => String(text ?? ''),
-    resolveExecutable: name => {
-      if (!name) return null;
-      if (isAbsolute(name) && existsSync(name)) return name;
-      const pathVar = env.PATH ?? process.env.PATH ?? '';
-      const sep = process.platform === 'win32' ? ';' : ':';
-      for (const dir of pathVar.split(sep)) {
+    sleep: (ms, signal) => new Promise((resolveSleep, rejectSleep) => {
+      if (signal?.aborted) {
+        rejectSleep(Object.assign(new Error('Live-local sleep aborted.'), { name: 'AbortError' }));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        rejectSleep(Object.assign(new Error('Live-local sleep aborted.'), { name: 'AbortError' }));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolveSleep();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    }),
+    redact: input => {
+      const raw = typeof input === 'string' ? input : (input?.text ?? '');
+      return { text: redactHostedString(String(raw)) };
+    },
+    resolveExecutable: async input => {
+      const name = typeof input === 'string' ? input : input?.executable;
+      if (!name || typeof name !== 'string') return null;
+      if (sandboxSock) {
+        if (!sandboxToken) return null;
+        try {
+          const resp = await callSandboxExecBridge(
+            sandboxSock,
+            { token: sandboxToken, action: 'resolve', executable: name },
+            { timeoutMs: 5_000 },
+          );
+          return resp?.ok && typeof resp.path === 'string' && resp.path.startsWith('/') ? resp.path : null;
+        } catch {
+          return null;
+        }
+      }
+      if (isAbsolute(name) && existsSync(name)) return realpathSync(name);
+      const pathVar = env?.PATH ?? process.env.PATH ?? '';
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      for (const dir of pathVar.split(pathSep)) {
         if (!dir) continue;
         const cand = join(dir, name);
-        if (existsSync(cand)) return cand;
+        try {
+          if (lstatSync(cand).isFile() || lstatSync(cand).isSymbolicLink()) {
+            const real = realpathSync(cand);
+            if (statSync(real).isFile()) return real;
+          }
+        } catch { /* next */ }
       }
       return null;
     },
-    environment: () => ({ ...env }),
+    // Host env vars are never forwarded to the Hosted Prompt Interpreter; sandboxed commands
+    // receive only PDD's curated clean sandbox environment inside `SandboxRunner`.
+    environment: () => Object.create(null),
     journal: {
       read: key => journalMem.get(key) ?? null,
       write: (key, val) => { journalMem.set(key, val); },
@@ -983,6 +1310,98 @@ export function namedCriterionOutput(runtime, names, asJson, output = process.st
       }
       return output.write(text.replace(/(\bcriterion )(ac-sha256-[a-f0-9]{48})(?=[: ,.)\s]|$)/gi,
         (_, prefix, id) => prefix + mapId(id)), ...args);
+    },
+  };
+}
+
+function stripVerbatimPath(path) {
+  return path.startsWith('\\\\?\\UNC\\')
+    ? '\\\\' + path.slice(8)
+    : path.startsWith('\\\\?\\') ? path.slice(4) : path;
+}
+
+export function countTextLines(text) {
+  const trimmed = String(text ?? '').replace(/\r?\n$/, '');
+  return trimmed ? trimmed.split(/\r?\n/).length : 0;
+}
+
+function normalizeRelativeScenarioPath(rawPath) {
+  if (typeof rawPath !== 'string') return null;
+  const slash = rawPath.replaceAll('\\', '/').replace(/^\.\//, '');
+  if (!slash || slash.startsWith('/') || /^[A-Za-z]:/.test(slash)) return null;
+  if (slash.split('/').some(seg => seg === '..')) return null;
+  return slash;
+}
+
+export function normalizeAuthoredLineCounts(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const entries = raw instanceof Map
+    ? [...raw.entries()]
+    : Object.keys(raw).map(key => [key, raw[key]]);
+  const out = Object.create(null);
+  let count = 0;
+  for (const [key, value] of entries) {
+    const normalized = normalizeRelativeScenarioPath(key);
+    if (!normalized) continue;
+    if (!Number.isSafeInteger(value) || value < 0) continue;
+    if (!Object.hasOwn(out, normalized)) count += 1;
+    out[normalized] = value;
+  }
+  return count > 0 ? out : null;
+}
+
+export function measurePreOverlayAuthoredLineCounts(compiledMap, readFile = fs.readFileSync) {
+  const counts = new Map();
+  if (!compiledMap || typeof compiledMap !== 'object') return counts;
+  for (const [originalPath, content] of Object.entries(compiledMap)) {
+    if (typeof content !== 'string') continue;
+    let text;
+    try {
+      text = readFile(originalPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = countTextLines(text);
+    for (const alias of new Set([originalPath, stripVerbatimPath(originalPath)])) {
+      counts.set(alias, lines);
+      counts.set(resolve(alias), lines);
+      try { counts.set(realpathSync(alias), lines); } catch { /* Alias unavailable. */ }
+    }
+  }
+  return counts;
+}
+
+export function createAuthoredLineCountPort({ forwardedCounts = null, preOverlayCounts = null } = {}) {
+  let normalizedMap = normalizeAuthoredLineCounts(forwardedCounts);
+  const readPreOverlay = typeof preOverlayCounts === 'function'
+    ? preOverlayCounts
+    : () => preOverlayCounts;
+  const authoredLineCount = (relPath, root) => {
+    const normalized = normalizeRelativeScenarioPath(relPath);
+    if (!normalized) return undefined;
+    if (normalizedMap && Object.hasOwn(normalizedMap, normalized)) {
+      return normalizedMap[normalized];
+    }
+    const diskCounts = readPreOverlay();
+    if (diskCounts instanceof Map && diskCounts.size > 0 && typeof root === 'string' && root) {
+      const candidates = [];
+      try {
+        const canonical = realpathSync(root);
+        candidates.push(resolve(canonical, normalized));
+      } catch { /* Fallback to unresolved root. */ }
+      candidates.push(resolve(root, normalized));
+      for (const candidate of candidates) {
+        const value = diskCounts.get(candidate) ?? diskCounts.get(stripVerbatimPath(candidate));
+        if (Number.isSafeInteger(value) && value >= 0) return value;
+      }
+    }
+    return undefined;
+  };
+  return {
+    authoredLineCount,
+    authoredLineCounts: normalizedMap,
+    resetForwardedCounts(next = null) {
+      normalizedMap = normalizeAuthoredLineCounts(next);
     },
   };
 }
@@ -1509,6 +1928,8 @@ export function buildHostPorts({
   payloadTargetLabel = '',
   runtimeScope = null,
   repoMetadata = null,
+  authoredLineCount = null,
+  authoredLineCounts = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1727,6 +2148,9 @@ export function buildHostPorts({
     parseProductDocuments: parseProductDocsSimple,
     parseProductWorldWriters,
     evidenceEligibility: () => ({ state: 'eligible' }),
+    ...(typeof runtimeMod?.sourceFilePort === 'function' ? { localLintSourcePort: runtimeMod.sourceFilePort } : {}),
+    ...(typeof authoredLineCount === 'function' ? { authoredLineCount } : {}),
+    ...(authoredLineCounts ? { authoredLineCounts } : {}),
     ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
   if (typeof runtimeMod?.captureSource === 'function') {
@@ -2113,6 +2537,12 @@ async function main() {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
   }
 
+  const origReadFileSync = fs.readFileSync;
+  let preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(payload.compiled_scenarios, origReadFileSync);
+  const authoredLinePort = createAuthoredLineCountPort({
+    forwardedCounts: payload.authored_line_counts,
+    preOverlayCounts: () => preOverlayAuthoredCounts,
+  });
   let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
@@ -2122,10 +2552,32 @@ async function main() {
     : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
 
   try {
-  const { mod, located } = await loadRuntimeEntry(env);
+  const opts = payload?.options ?? {};
+  const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
+    || command === 'try'
+    || command === 'call'
+    || command === 'mcp';
+  const stateQuiet = Boolean(payload?.quiet || opts['--quiet'] || opts['-q'] || !stateNeedsWrite);
+  const resolvedState = resolveSandboxStateDir(env, payload?.cwd ?? process.cwd(), {
+    needsWrite: stateNeedsWrite,
+    quiet: stateQuiet,
+    stderr: process.stderr,
+  });
+  if (!resolvedState.ok) {
+    if (command === 'call' && payload?.json) {
+      process.stdout.write(JSON.stringify({ ok: false, error: { code: resolvedState.errorCode || 'state_dir_unwritable', message: resolvedState.message } }) + '\n');
+    } else {
+      process.stderr.write(`${resolvedState.message}\n`);
+    }
+    return resolvedState.exitCode;
+  }
+  const runEnv = !env.PDD_STATE_DIR?.trim() && resolvedState.usedFallback
+    ? { ...env, PDD_STATE_DIR: resolvedState.stateDir }
+    : env;
+  const { mod, located } = await loadRuntimeEntry(runEnv);
   const liveLocal = Boolean(payload.options?.['--live-local']);
   const ports = buildHostPorts({
-    env,
+    env: runEnv,
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
@@ -2136,6 +2588,8 @@ async function main() {
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
     runtimeScope: scopeRoot ? { ...scopeOverlay, root: scopeRoot } : null,
     repoMetadata: payload.repo_metadata ?? null,
+    authoredLineCount: authoredLinePort.authoredLineCount,
+    authoredLineCounts: authoredLinePort.authoredLineCounts,
   });
 
   if (command === 'check') {
@@ -2286,6 +2740,7 @@ async function main() {
           words: payload.words ?? [],
           options,
           cache: payload.cache !== false && !scenarioOnly && !readback && !scope.size,
+          ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
           ...(archGraphPath ? { archGraphPath } : {}),
           client: {
             version: ports.clientVersion,
@@ -2325,7 +2780,7 @@ async function main() {
   }
 
   if (command === 'request') {
-    const code = await runRequestLookup({ mod, located, payload, env });
+    const code = await runRequestLookup({ mod, located, payload, env: runEnv });
     return typeof code === 'number' ? code : 0;
   }
 
@@ -2336,7 +2791,7 @@ async function main() {
       located,
       payload: { ...payload, root },
       ports,
-      env,
+      env: runEnv,
     });
     return typeof code === 'number' ? code : 0;
   }
@@ -2348,7 +2803,7 @@ async function main() {
       located,
       payload: { ...payload, root },
       ports,
-      env,
+      env: runEnv,
     });
     if (plainUiCode !== null) {
       return typeof plainUiCode === 'number' ? plainUiCode : 0;
@@ -2368,6 +2823,7 @@ async function main() {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
         options: payload.options ?? {},
+        ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
         client: {
           version: ports.clientVersion,
@@ -2387,11 +2843,14 @@ async function main() {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
       const reload = payload.snapshot_executable && (() => {
         const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
-          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          cwd: payload.root, env: { ...runEnv, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
           encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
         });
         restoreOverlay();
         const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
+        authoredLinePort.resetForwardedCounts(null);
+        delete ports.authoredLineCounts;
         restoreOverlay = installCompiledScenarioOverlay(documents);
         return documents;
       });
@@ -2409,7 +2868,7 @@ async function main() {
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        env,
+        env: runEnv,
         client: { version: ports.clientVersion },
       },
       ports,
