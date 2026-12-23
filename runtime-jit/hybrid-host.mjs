@@ -13,7 +13,8 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fault, parseJson, stringifyJson } from './module-host.mjs';
@@ -94,14 +95,21 @@ function resourceProblem(root, name, config) {
   return null;
 }
 
-// One fresh database per scenario: a seeded in-memory simulation, or the local file inside a
-// transaction that is rolled back when the scenario closes.
+// One fresh database per scenario: a seeded in-memory simulation, or a copy of the local file. The code
+// may commit or roll back, so a transaction cannot protect the file. It is only ever read.
 async function openResource(root, config) {
-  const { DatabaseSync } = await import('node:sqlite');
+  const { DatabaseSync, backup } = await import('node:sqlite');
+  const writable = (config.grants ?? ['read']).includes('write');
   if (config.kind === 'sqlite') {
-    const db = new DatabaseSync(isAbsolute(config.database) ? config.database : join(root, config.database));
-    db.exec('BEGIN');
-    return { db, close() { try { db.exec('ROLLBACK'); } finally { db.close(); } } };
+    const dir = mkdtempSync(join(tmpdir(), 'pdd-sqlite-'));
+    const remove = () => rmSync(dir, { recursive: true, force: true });
+    try {
+      const source = new DatabaseSync(isAbsolute(config.database) ? config.database : join(root, config.database), { readOnly: true });
+      try { await backup(source, join(dir, 'copy.db')); } finally { source.close(); }
+      const db = new DatabaseSync(join(dir, 'copy.db'));
+      if (!writable) db.exec('PRAGMA query_only = ON');
+      return { db, close() { try { db.close(); } finally { remove(); } } };
+    } catch (error) { remove(); throw error; }
   }
   const db = new DatabaseSync(':memory:');
   if (typeof config.seed.sql === 'string') db.exec(config.seed.sql);
@@ -111,6 +119,7 @@ async function openResource(root, config) {
     const insert = db.prepare(`INSERT INTO "${table.replaceAll('"', '""')}" VALUES (${columns.map(() => '?').join(', ')})`);
     for (const row of spec.rows ?? []) insert.run(...row);
   }
+  if (!writable) db.exec('PRAGMA query_only = ON');
   return { db, close() { db.close(); } };
 }
 
@@ -270,8 +279,14 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
     for (const [key, dep] of Object.entries(dependencies)) {
       const target = modules.get(dep.module);
       const exported = target?.exports?.find(item => item.name === dep.operation);
+      const params = paramNames(exported?.signature);
+      if (!params && dep.route === 'code') {
+        // A constant, class, wrapped function, rest parameter or re-export. Every call would be refused.
+        diagnostics.push({ ...diag('not-callable', `${key} is not a function with plain named parameters, so a prompt cannot call it.`, { module: dep.module, operation: dep.operation }), severity: 'warning' });
+        continue;
+      }
       called_interfaces[key] = {
-        route: dep.route, params: paramNames(exported?.signature) ?? [], domain_errors: [...(target?.domain_errors ?? [])].sort(),
+        route: dep.route, params: params ?? [], domain_errors: [...(target?.domain_errors ?? [])].sort(),
         contract_digest: dep.contract_digest,
       };
     }
@@ -284,7 +299,7 @@ export function resolveHybrid({ root, plan, batch: batchId, resources = {}, resu
     }
   }
   return {
-    schema: HYBRID_SCHEMA, ok: !diagnostics.length, plan_id: plan.plan_id, batch: batch.id, root_candidates: operations.map(op => `${op.path}#${op.operation}`),
+    schema: HYBRID_SCHEMA, ok: !diagnostics.some(item => item.severity === 'error'), plan_id: plan.plan_id, batch: batch.id, root_candidates: operations.map(op => `${op.path}#${op.operation}`),
     operations, routes, links, resources: Object.values(publicByName), build_inputs: plan.build_inputs ?? [], diagnostics,
   };
 }
@@ -314,9 +329,12 @@ function prerequisiteRefs(plan, batch, modules) {
   if (!closure.length) return [];
   let pending = null;
   const pins = new Map();
+  const effects = new Set();
   for (const id of closure) {
     const item = batches.get(id);
     if (!item || isBlocked(plan, item) || (item.contract_refs ?? []).some(ref => ref.route !== 'code')) { pending ??= id; continue; }
+    for (const module of item.modules) for (const effect of modules.get(module)?.effects ?? []) effects.add(effect);
+    for (const ref of item.contract_refs ?? []) for (const effect of ref.effects ?? []) effects.add(effect);
     for (const module of item.modules) for (const file of modules.get(module)?.files ?? []) pins.set(file.path, file);
     for (const ref of item.contract_refs ?? []) for (const pin of ref.pins ?? modules.get(ref.module)?.files ?? []) pins.set(pin.path, pin);
   }
@@ -331,7 +349,7 @@ function prerequisiteRefs(plan, batch, modules) {
   }
   return [...names].sort(([a], [b]) => byString(a, b)).map(([id, set]) => ({
     module: id, route: 'code', names: [...set].sort(byString), contract_digest: modules.get(id)?.contract_digest,
-    pins: pinned, prerequisite: owner.get(id), ...(pending ? { pending: true } : {}),
+    pins: pinned, effects: [...effects].sort(byString), prerequisite: owner.get(id), ...(pending ? { pending: true } : {}),
   }));
 }
 
@@ -351,7 +369,8 @@ export function paramNames(signature) {
   }
   if (depth !== 0 || quote) return null;
   parts.push(signature.slice(start));
-  const names = parts.map(p => p.trim()).filter(Boolean).map((p, i) => {
+  // TypeScript's `this` parameter is a type, not an argument.
+  const names = parts.map(p => p.trim()).filter(p => p && !/^this\s*:/.test(p)).map((p, i) => {
     if (p.startsWith('...')) return null;                                // rest parameters need an explicit rule
     if (/^[{[]/.test(p)) return `arg${i}`;
     return /^([A-Za-z_$][\w$]*)\s*\??\s*(?=[:=]|$)/.exec(p)?.[1] ?? null;
@@ -370,7 +389,9 @@ const CHILD = String.raw`
 'use strict';
 const { registerHooks, syncBuiltinESMExports } = require('node:module');
 const { createHash } = require('node:crypto');
-const offline = () => { const error = new Error('Network access is off for pinned code.'); error.code = 'ERR_PDD_OFFLINE'; throw error; };
+let refused = false;
+// A plain function, so that it also stops code that calls it with new.
+const offline = function () { refused = true; const error = new Error('Network access is off for pinned code.'); error.code = 'ERR_PDD_OFFLINE'; throw error; };
 for (const name of ['net', 'tls', 'http', 'https', 'http2', 'dgram', 'dns']) {
   const mod = require('node:' + name);
   for (const key of ['connect', 'createConnection', 'request', 'get', 'createSocket', 'lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'reverse']) {
@@ -380,21 +401,38 @@ for (const name of ['net', 'tls', 'http', 'https', 'http2', 'dgram', 'dns']) {
 }
 require('node:net').Socket.prototype.connect = offline;
 require('node:dgram').Socket.prototype.send = offline;
+// The other DNS lookups, and the built-in SQLite driver, which can write any file.
+const dns = require('node:dns');
+for (const key of Object.keys(dns)) if (/^resolve|^Resolver$/.test(key)) dns[key] = offline;
+const sqlite = require('node:sqlite');
+for (const key of Object.keys(sqlite)) if (typeof sqlite[key] === 'function') sqlite[key] = offline;
 syncBuiltinESMExports();
 for (const key of ['fetch', 'WebSocket', 'EventSource']) if (key in globalThis) globalThis[key] = offline;
 let seq = 0;
 const pending = new Map();
-const effect = (resource, op, args) => new Promise((resolve, reject) => {
+let readEarly = false;
+const effect = (resource, op, args) => {
   const id = ++seq;
-  pending.set(id, { resolve, reject });
+  const reply = new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); });
   process.send({ effect: { id, resource, op, args } });
-});
+  // Reading a field of the promise itself, such as row.stock, means the code expects a synchronous driver.
+  return new Proxy(reply, { get(target, key) {
+    if (typeof key === 'string' && !(key in target)) readEarly = true;
+    const value = target[key];
+    return typeof value === 'function' ? value.bind(target) : value;
+  } });
+};
 const jsonValue = (value, depth = 0) => depth <= 64 && (value === null || typeof value === 'string' ||
   typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
   (Array.isArray(value) ? value.every(item => jsonValue(item, depth + 1))
     : value !== null && typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value)) &&
       Object.values(value).every(item => jsonValue(item, depth + 1))));
-const done = outcome => { process.send({ done: outcome }); setImmediate(() => process.exit(0)); };
+const done = given => {
+  // Code can catch a refused call, or go on without waiting for a reply. What it returns then is not its real answer.
+  const outcome = refused ? { status: 'refused', error: { code: 'isolation-refused', reason: 'The code tried to reach the network, files or processes.' } }
+    : pending.size || readEarly ? { status: 'unknown', error: { code: 'effect-not-awaited', reason: 'The code did not wait for a resource call.' } } : given;
+  process.send({ done: outcome }, () => process.exit(0));
+};
 process.on('message', async message => {
   if (message.reply) {
     const entry = pending.get(message.reply.id);
@@ -427,6 +465,7 @@ process.on('message', async message => {
         if (!Object.hasOwn(pins, target) || pins[target] !== createHash('sha256').update(bytes).digest('hex')) {
           const error = new Error('unpinned');
           error.code = 'ERR_PDD_UNPINNED';
+          error.changed = Object.hasOwn(pins, target);
           error.url = target;
           throw error;
         }
@@ -437,12 +476,13 @@ process.on('message', async message => {
   let mod;
   try { mod = await import(url); }
   catch (error) {
-    if (error?.code === 'ERR_PDD_UNPINNED') return done({ status: 'refused', error: { code: 'source-changed', reason: 'A file it loads does not match the plan.' } });
+    if (error?.code === 'ERR_PDD_UNPINNED') return done({ status: 'refused', error: error.changed ? { code: 'source-changed', reason: 'A file it loads does not match the plan.' }
+      : { code: 'not-local-code', reason: 'It loads a file that the plan does not run as code. If that file is already a prompt, local code cannot call it yet.' } });
     return done({ status: 'unavailable', error: { code: 'load-failed', reason: 'The module did not load.' } });
   }
   if (typeof mod[name] !== 'function') return done({ status: 'refused', error: { code: 'export-missing', reason: 'The module does not export this function.' } });
   try {
-    let result = await mod[name](...args);
+    let result = await mod[name](...args.map(item => item[0]));
     if (result === undefined) {
       if (undefinedResult !== 'null') return done({ status: 'unknown', error: { code: 'result-undefined', reason: 'The code returned undefined, and this operation does not declare it as null.' } });
       result = null;
@@ -500,6 +540,12 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
 
   async function openScenario() {
     const open = new Map();
+    const opening = new Map();
+    // Two calls at the same time share one database.
+    const acquire = name => {
+      if (!opening.has(name)) opening.set(name, openResource(rootDir, resources[name]).then(handle => { open.set(name, handle); }));
+      return opening.get(name);
+    };
     const receipts = [];
     const scenario = {
       receipts,
@@ -516,7 +562,10 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         }
         const problem = check(route);
         if (problem) return finish(problem);
-        for (const name of route.resources) if (!open.has(name)) open.set(name, await openResource(rootDir, resources[name]));
+        for (const name of route.resources) if (!open.has(name)) await acquire(name);
+        // One entry per parameter, empty when it was left out, so defaults apply and nothing arrives as null.
+        const args = route.params.map(name => (Object.hasOwn(input, name) ? [input[name]] : []));
+        while (args.length && !args.at(-1).length) args.pop();
         const adapters = {};
         for (const [file, resource] of Object.entries(route.adapters)) {
           adapters[pathToFileURL(join(rootDir, file)).href] = { resource, names: adapterExports(rootDir, file) };
@@ -524,7 +573,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const pins = Object.fromEntries(route.pins.map(pin => [pathToFileURL(join(rootDir, pin.path)).href, pin.sha256]));
         const run = await runChild({
           start: {
-            url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args: route.params.map(name => input[name]),
+            url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args,
             adapters, pins, links, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
           },
         }, { route, open, receipts, call_id, signal });
@@ -543,6 +592,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
       close() {
         for (const handle of open.values()) handle.close();
         open.clear();
+        opening.clear();
       },
     };
     return scenario;
@@ -588,14 +638,14 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const answer = (value, error) => { if (!settled) child.send({ reply: error ? { id, ok: false, code: 'ERR_PDD_EFFECT', message: error } : { id, ok: true, value } }); };
         effects += 1;
         if (effects > limits.effects) return answer(null, 'effect-limit');
-        if (!route.resources.includes(resource) || !ADAPTER_OPS.has(op) || !Array.isArray(args) || typeof args[0] !== 'string') {
+        if (!route.resources.includes(resource) || !ADAPTER_OPS.has(op) || !Array.isArray(args) || typeof args[0] !== 'string' || args.length > 2) {
           receipts.push({ call_id, resource, op, ok: false, code: 'undeclared-effect' });
           return answer(null, 'undeclared-effect');
         }
         const config = resources[resource];
         const meta = hybrid.resources.find(item => item.resource === resource);
         const [sql, params = []] = args;
-        const write = !/^\s*(?:select|with)\b/i.test(sql);
+        const write = !/^(?:select|with|values)\b/i.test(sql.replace(/^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/, ''));
         const list = Array.isArray(params) ? params : [params];
         const receipt = { call_id, binding_id: meta.binding_id, op, access: write ? 'write' : 'read', statement: sha256(sql).slice(0, 16),
           ...(trace ? { args: list } : {}) };
@@ -604,21 +654,28 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
           return answer(null, 'grant-denied');
         }
         try {
-          const statement = open.get(resource).db.prepare(sql);
-          if (write) {
+          const { db } = open.get(resource);
+          const statement = db.prepare(sql);
+          // SQLite knows whether a statement gives rows. `insert ... returning` does, and `with ... delete` does not.
+          if (!statement.columns().length) {
             const info = statement.run(...list);
             wrote = true;
             const value = { changes: Number(info.changes) };
-            receipts.push({ ...receipt, ok: true, changes: value.changes, ...(trace ? { result: value } : {}) });
+            receipts.push({ ...receipt, access: 'write', ok: true, changes: value.changes, ...(trace ? { result: value } : {}) });
             return answer(value);
           }
-          const rows = op === 'get' ? [statement.get(...list)].filter(Boolean) : statement.all(...list);
-          const value = op === 'get' ? (rows[0] ? { ...rows[0] } : null) : rows.map(row => ({ ...row }));
-          receipts.push({ ...receipt, ok: true, rows: rows.length, ...(trace ? { result: value } : {}) });
+          const total = () => db.prepare('select total_changes() as n').get().n;
+          const before = total();
+          const rows = statement.all(...list).map(row => ({ ...row }));
+          const changes = total() - before;
+          if (write || changes) wrote = true;
+          const value = op === 'get' ? rows[0] ?? null : rows;
+          receipts.push({ ...receipt, ...(changes ? { access: 'write', changes } : {}), ok: true, rows: rows.length, ...(trace ? { result: value } : {}) });
           return answer(value);
-        } catch {
-          receipts.push({ ...receipt, ok: false, code: 'statement-failed' });
-          return answer(null, 'statement-failed');
+        } catch (error) {
+          const code = /readonly database/.test(error?.message) ? 'grant-denied' : 'statement-failed';
+          receipts.push({ ...receipt, ok: false, code });
+          return answer(null, code);
         }
       });
       child.send(message);
@@ -628,10 +685,14 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
   return { isolation, openScenario, check: key => (hybrid.routes[key] ? check(hybrid.routes[key]) : fault('refused', 'undeclared-call', `${key} is not a declared code route.`)) };
 }
 
-// The names an adapter module exports. Each becomes a stub; the host answers only query, all, get and run.
+// The functions an adapter module exports. Each becomes a stub; the host answers only query, all, get and run.
+// Other exports are left out: a stub would silently replace a constant, so code that imports one does not load.
 function adapterExports(root, file) {
   const text = readBytes(root, file)?.toString('utf8') ?? '';
-  const names = [...text.matchAll(/export\s+(?:async\s+)?(?:function\s*\*?\s*|const\s+|let\s+)([A-Za-z_$][\w$]*)/g)].map(match => match[1]);
+  const names = [...text.matchAll(/export\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/g)].map(match => match[1]);
+  for (const [, name, value] of text.matchAll(/export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)[^=\n]*=\s*([^\n]*)/g)) {
+    if (ADAPTER_OPS.has(name) || /^(?:async\b|function\b|\(|<|[A-Za-z_$][\w$]*\s*=>)/.test(value)) names.push(name);
+  }
   return [...new Set(names)].sort();
 }
 

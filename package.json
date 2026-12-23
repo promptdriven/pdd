@@ -39,7 +39,7 @@
   ],
   "scripts": {
     "test": "cargo test --locked --workspace && npm run test:tooling",
-    "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/pypi-release-sync.test.mjs test/runtime-runner.test.mjs test/runtime-scope.test.mjs test/headless-call-and-ui-serve.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs runtime-jit/hosted-context.test.mjs test/migration-batch.test.mjs test/hybrid-host.test.mjs test/case-capture.test.mjs",
+    "test:tooling": "node --test --test-reporter=tap test/npm-launcher.test.mjs test/cloud-tool-subcommands.test.mjs test/stage-native-packages.test.mjs test/pypi-release-sync.test.mjs test/runtime-runner.test.mjs test/runtime-scope.test.mjs test/headless-call-and-ui-serve.test.mjs test/vm-suite.test.mjs test/skill-frontmatter.test.mjs test/skills.test.mjs test/benchmark-review-eval.test.mjs test/evidence-upgrade-candidate.test.mjs runtime-jit/hosted-context.test.mjs test/migration-batch.test.mjs test/migration-batch-named-input.test.mjs test/review-4254.test.mjs test/hybrid-host.test.mjs test/review-4256.test.mjs test/case-capture.test.mjs test/review-4268.test.mjs",
     "version": "node scripts/sync-pypi-version.mjs && git add python/pyproject.toml python/pdd_cli/__init__.py Cargo.toml Cargo.lock skills/pdd/SKILL.md skills/autopilot/SKILL.md"
   },
   "engines": {
