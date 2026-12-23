@@ -98,6 +98,10 @@ impl MockCloudServer {
             handle: Some(handle),
         }
     }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, MockCloudState> {
+        self.state.lock().unwrap()
+    }
 }
 
 impl Drop for MockCloudServer {
@@ -497,7 +501,7 @@ exit 0
         "expected piped stdin to be replayed to rotated seat"
     );
 
-    let st = server.state.lock().unwrap();
+    let st = server.state();
     assert_eq!(
         st.lease_calls.len(),
         1,
@@ -528,7 +532,7 @@ fn workspace_routing_failed_evicts_lease_and_subsequent_run_hits_all_cooling_fai
     let server = MockCloudServer::start(vec![
         json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
     ]);
-    server.state.lock().unwrap().force_all_cooling = true;
+    server.state().force_all_cooling = true;
 
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -620,7 +624,7 @@ fn orphaned_lease_without_live_pids_is_never_reused_and_fails_fast_on_all_coolin
     let server = MockCloudServer::start(vec![
         json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
     ]);
-    server.state.lock().unwrap().force_all_cooling = true;
+    server.state().force_all_cooling = true;
 
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -714,7 +718,7 @@ exit 0
     assert!(String::from_utf8_lossy(&run.stdout).contains("SUCCESS_ON_BETA"));
 
     {
-        let st = server.state.lock().unwrap();
+        let st = server.state();
         assert_eq!(st.usage_reports.len(), 1, "expected 1 usage-report call");
         assert_eq!(st.usage_reports[0].account_id, "acc_a");
         let rep = st.usage_reports[0].body.as_object().unwrap();
@@ -760,7 +764,7 @@ exit 0
             && err_b.contains("workspace_out_of_credits"),
         "expected structured all_cooling + workspace_out_of_credits error when no seat remains"
     );
-    let st_b = server_single.state.lock().unwrap();
+    let st_b = server_single.state();
     assert_eq!(st_b.usage_reports.len(), 1);
     assert_eq!(st_b.usage_reports[0].account_id, "acc_only");
     assert!(st_b.cooling_ids.contains("acc_only"));
@@ -808,7 +812,7 @@ exit 1
         "expected structured pinned error without rotation"
     );
 
-    let st = server.state.lock().unwrap();
+    let st = server.state();
     assert_eq!(
         st.lease_calls.len(),
         1,
@@ -949,7 +953,7 @@ exit 1
         !shared_dir.join("lease.json").exists(),
         "lease.json must still be evicted after partial-output failure"
     );
-    assert_eq!(server.state.lock().unwrap().usage_reports.len(), 1);
+    assert_eq!(server.state().usage_reports.len(), 1);
 
     // Part B: -o output file written before workspace_routing_failed (with 0 stdout).
     let out_file = tmp.path().join("last-message.txt");
@@ -1070,5 +1074,5 @@ exit 1
         4,
         "1 initial + 3 bounded rotations = 4 attempts max"
     );
-    assert_eq!(server.state.lock().unwrap().lease_calls.len(), 4);
+    assert_eq!(server.state().lease_calls.len(), 4);
 }
