@@ -2949,3 +2949,32 @@ test('hosted check guides recovery only for blocked default state creation', asy
   assert.equal(control.code, 0);
   assert.equal(control.stderr, '');
 });
+
+test('direct program that formats its own state error keeps wrapper exit 125', async t => {
+  if (process.platform === 'win32' || process.getuid() === 0) {
+    return t.skip('requires unprivileged POSIX directory permissions');
+  }
+  const work = makeTmp(t);
+  const clientDir = join(work, 'client');
+  const home = join(work, 'home');
+  mkdirSync(home, { mode: 0o555 });
+  writeFakeClient(clientDir, '2.6.0');
+  writeFileSync(join(clientDir, 'src', 'runtime', 'index.mjs'), `
+    import { mkdirSync } from 'node:fs';
+    import { join } from 'node:path';
+    export function runTry(input, ports) {
+      try {
+        mkdirSync(join(process.env.HOME, '.pdd', 'runtime'), { recursive: true });
+      } catch (error) {
+        ports.stderr.write('pdd: ' + error.message);
+        return 125;
+      }
+    }
+  `);
+  const result = await runRunnerSubprocess('try', {
+    clientDir, payload: { cwd: work, words: [], options: {} },
+    env: { HOME: home, PDD_STATE_DIR: '' },
+  });
+  assert.equal(result.code, 125);
+  assert.match(result.stderr, /Set PDD_STATE_DIR to a writable directory/);
+});

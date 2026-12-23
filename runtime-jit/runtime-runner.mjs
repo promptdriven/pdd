@@ -2077,6 +2077,31 @@ function splitStoryOutcome(rows, code, { scenarioOnly, lint, scope, names }) {
   };
 }
 
+// Direct programs can format and consume the filesystem error inside runTry.
+// Annotate it before the client redacts paths, retaining errno and wrapper status.
+async function runTryWithStateGuidance(mod, input, ports) {
+  if (process.env.PDD_STATE_DIR) return mod.runTry(input, ports);
+  const originals = { mkdirSync: fs.mkdirSync, chmodSync: fs.chmodSync };
+  try {
+    for (const [name, original] of Object.entries(originals)) {
+      fs[name] = function (...args) {
+        try {
+          return original.apply(this, args);
+        } catch (error) {
+          const guidance = stateDirectoryGuidance(error);
+          if (guidance) error.message = guidance;
+          throw error;
+        }
+      };
+    }
+    syncBuiltinESMExports();
+    return await mod.runTry(input, ports);
+  } finally {
+    Object.assign(fs, originals);
+    syncBuiltinESMExports();
+  }
+}
+
 async function main() {
   const command = process.argv[2];
   const env = process.env;
@@ -2363,7 +2388,7 @@ async function main() {
     const tryPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
-    const code = await mod.runTry(
+    const code = await runTryWithStateGuidance(mod,
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
