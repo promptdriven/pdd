@@ -1,0 +1,11 @@
+[package]
+name = "rust-runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+quote = "1"
+serde_json = "1"
+syn = { version = "2", features = ["full", "parsing", "printing"] }
+
+[workspace]

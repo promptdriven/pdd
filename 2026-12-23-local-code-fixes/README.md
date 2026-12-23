@@ -108,13 +108,13 @@ The other five tests cover less common cases, so they can follow later. In two r
 | `review_5` | Six project layouts drop a local import with no message, such as Vite's `tsconfig.app.json`. |
 | `review_6` | Seven valid forms are blocked, such as a comment inside import braces. |
 
-## One JavaScript worker, with #4314
+## One host for every language, with #4314
 
-`door-v2-join.mjs` runs the sample shop through both PRs: the protocol loop in #4314's `door-v2-js.mjs`, and #4256's executor behind it. The join is one short `dispatch` function. It gives 14 for the quote, reserves two of three teas, then refuses two more with `OUT_OF_STOCK`.
+PDD has to work in any language, so JavaScript should be one adapter and not the design. [`any-language`](any-language) runs the same small shop in JavaScript, Python and Rust through #4314's Rust host, with no change to the host. Prompts call code and code calls prompts in all three. Its README also covers the language problem in the #4316 builder.
+
+`door-v2-join.mjs` is an earlier step, for JavaScript only. It puts #4256's executor behind the message loop in #4314's `door-v2-js.mjs`. It gives 14 for the quote, reserves two of three teas, then refuses two more with `OUT_OF_STOCK`.
 
 On its own, `door-v2-js.mjs` passes the whole input as the first argument. That suits new code, but not existing functions: `quote(lines)` gets `{ lines: [...] }` and fails.
-
-The missing piece is local code that calls a prompt partway through. `dispatch` already receives `ports.invoke`. The executor needs to send an import of a prompt there.
 
 ## CI does not run two checks
 
