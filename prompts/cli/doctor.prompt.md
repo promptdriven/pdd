@@ -46,6 +46,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - [PathDiagnostic](../../contracts/cli.md#pathdiagnostic)
 - [SkillRoot](../../contracts/setup.md#skillroot)
 - [McpRegistration](../../contracts/setup.md#mcpregistration)
+- [Local proof readiness](live-local.prompt.md#checking-this-machine)
 
 </details>
 
@@ -70,6 +71,8 @@ The seven checks in `pdd.doctor.v1` are:
 7. `instructions`: calls `project-setup.inspect_pdd_blocks` read-only across repository (`AGENTS.md`, `CLAUDE.md`) and user-global (`$CODEX_HOME/AGENTS.md`, `~/.codex/AGENTS.md`, `$CLAUDE_CONFIG_DIR/CLAUDE.md`, `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`, `~/.agents/AGENTS.md`, `~/AGENTS.md`) instruction files. Current blocks and files without markers pass cleanly (`status: "ok"`). Any stale managed block emits an actionable `warn` finding (`stale-pdd-block`) naming the file and any retired references (`pdd run`, `pdd workflow run`, `RUNBOOK.md`, retired split skill names) with fix `pdd init` for repo files or `pdd setup` for global files; malformed markers emit an actionable `warn` (`malformed-pdd-block`) with repair guidance.
 
 For example: Sam runs `pdd doctor` after updating `pdd`. Five checks pass, the skills check spots an outdated `/pdd` copy in `~/.codex/skills`, and `pdd doctor` prints a plain report with `~`-shortened paths, lists `fix: pdd setup`, and exits `1`. When the only findings are a missing `gh` sign-in and a symlinked Codex MCP file, both are advisories, so `summary.issues` is `0`, `ok` is `true`, and `pdd doctor` exits `0`.
+
+When the repository declares local proof, the [local readiness checklist](live-local.prompt.md#checking-this-machine) supplements these install checks. Probe every declared need (`spawn`, `tool`, `test-api` connection, `real` opt-in, and unknown needs) and check supported OS, native Windows AppContainer, and (for untrusted repos) VM sandbox backends within the existing per-probe bound. A supported backend can be present while its self-test is still due. Report an existing verified self-test or a known failure when available. Doctor stays read-only and starts no dependency, keychain write, or sandbox. Include its actionable findings in the existing exit and summary counts. Put the checklist before the final status in plain output and under `checklist` in `pdd.doctor.v1` JSON.
 
 ## Running setup, checks, formatting, and uninstalling
 

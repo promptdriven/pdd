@@ -1,0 +1,733 @@
+{
+  "entry_path": "prompts/cli/autopilot-watch.prompt.md",
+  "steps": [
+    {
+      "id": "seven-issues-two-slots",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 101,
+              "decision_key": "k101"
+            },
+            {
+              "number": 102,
+              "decision_key": "k102"
+            },
+            {
+              "number": 103,
+              "decision_key": "k103"
+            },
+            {
+              "number": 104,
+              "decision_key": "k104"
+            },
+            {
+              "number": 105,
+              "decision_key": "k105"
+            },
+            {
+              "number": 106,
+              "decision_key": "k106"
+            },
+            {
+              "number": 107,
+              "decision_key": "k107"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [],
+        "decisions": [],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 2
+      },
+      "checks": {
+        "all-issues-kept": [
+          [
+            "result",
+            "/actions",
+            "count",
+            2
+          ],
+          [
+            "result",
+            "/actions/0/kind",
+            "=",
+            "decide"
+          ],
+          [
+            "result",
+            "/actions/0/issue",
+            "=",
+            101
+          ],
+          [
+            "result",
+            "/actions/1/kind",
+            "=",
+            "decide"
+          ],
+          [
+            "result",
+            "/actions/1/issue",
+            "=",
+            102
+          ],
+          [
+            "result",
+            "/waiting",
+            "count",
+            5
+          ],
+          [
+            "result",
+            "/summary/total_open_issues",
+            "=",
+            7
+          ],
+          [
+            "result",
+            "/summary/acting",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/summary/waiting",
+            "=",
+            5
+          ]
+        ]
+      }
+    },
+    {
+      "id": "crash-resumes-4272",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 4272,
+              "decision_key": "k4272"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [
+          {
+            "schema": "pdd.autopilot.lease.v1",
+            "unit": "4272",
+            "issues": [
+              4272
+            ],
+            "phase": "build",
+            "attempt": 1,
+            "decision_key": "k4272",
+            "branch": "pdd/issue-4272",
+            "worktree": "/srv/wt-4272",
+            "started_at": "2026-12-22T20:00:00Z",
+            "deadline": "2026-12-22T22:00:00Z",
+            "exit_record": "/srv/run/4272.exit.json",
+            "locked": false,
+            "has_exit_record": false
+          }
+        ],
+        "decisions": [],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 2
+      },
+      "checks": {
+        "crash-resumes": [
+          [
+            "result",
+            "/actions",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/actions/0/kind",
+            "=",
+            "resume"
+          ],
+          [
+            "result",
+            "/actions/0/issue",
+            "=",
+            4272
+          ],
+          [
+            "result",
+            "/actions/0/attempt",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "crash-attempt-3-parks",
+      "op": "settle_lease",
+      "input": {
+        "lease": {
+          "schema": "pdd.autopilot.lease.v1",
+          "unit": "4272",
+          "issues": [
+            4272
+          ],
+          "phase": "build",
+          "attempt": 3,
+          "decision_key": "k4272",
+          "branch": "pdd/issue-4272",
+          "worktree": "/srv/wt-4272",
+          "started_at": "2026-12-22T20:00:00Z",
+          "deadline": "2026-12-22T22:00:00Z",
+          "exit_record": "/srv/run/4272.exit.json",
+          "locked": false,
+          "has_exit_record": false
+        }
+      },
+      "checks": {
+        "crash-resumes": [
+          [
+            "result",
+            "/state",
+            "=",
+            "parked"
+          ],
+          [
+            "result",
+            "/should_park",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "live-worker-kept",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 4284,
+              "decision_key": "k4284"
+            },
+            {
+              "number": 4285,
+              "decision_key": "k4285"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [
+          {
+            "schema": "pdd.autopilot.lease.v1",
+            "unit": "4284",
+            "issues": [
+              4284
+            ],
+            "phase": "build",
+            "attempt": 1,
+            "decision_key": "k4284",
+            "branch": "pdd/issue-4284",
+            "worktree": "/srv/wt-4284",
+            "started_at": "2026-12-22T20:00:00Z",
+            "deadline": "2026-12-22T22:00:00Z",
+            "exit_record": "/srv/run/4284.exit.json",
+            "locked": true,
+            "has_exit_record": false
+          }
+        ],
+        "decisions": [],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 1
+      },
+      "checks": {
+        "live-worker-kept": [
+          [
+            "result",
+            "/actions",
+            "count",
+            0
+          ],
+          [
+            "result",
+            "/summary/running",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/waiting",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/total_open_issues",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "idle-settled-empty",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 500,
+              "decision_key": "k500"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [],
+        "decisions": [
+          {
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 500,
+            "decision_key": "k500",
+            "verdict": "settled",
+            "kind": null,
+            "adapted": false,
+            "cites": [],
+            "evidence": [
+              {
+                "path": "PR #499",
+                "finding": "Fixed on main"
+              }
+            ],
+            "goal": "Fix typo",
+            "plan": "Already landed",
+            "surface_delta": [],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": null
+          }
+        ],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 4
+      },
+      "checks": {
+        "idle-is-free": [
+          [
+            "result",
+            "/actions",
+            "count",
+            0
+          ],
+          [
+            "result",
+            "/summary/settled",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/summary/total_open_issues",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "decision-key-sha-a",
+      "op": "compute_decision_key",
+      "input": {
+        "title": "Fix lint crash",
+        "body": "Crashes on empty file",
+        "state": "open",
+        "labels": [
+          "bug"
+        ],
+        "trusted_comments": [
+          "Reproduced on 0.2.9"
+        ],
+        "dependency_states": {},
+        "prd_blob_sha": "prd111",
+        "triage_blob_sha": "tri111",
+        "prompt_version": "v2",
+        "base_short_sha": "aaa1111",
+        "updated_at": "2026-12-22T01:00:00Z",
+        "autopilot_comments": [
+          "[WATCH] queued"
+        ]
+      }
+    },
+    {
+      "id": "decision-key-sha-b",
+      "op": "compute_decision_key",
+      "input": {
+        "title": "Fix lint crash",
+        "body": "Crashes on empty file",
+        "state": "open",
+        "labels": [
+          "bug"
+        ],
+        "trusted_comments": [
+          "Reproduced on 0.2.9"
+        ],
+        "dependency_states": {},
+        "prd_blob_sha": "prd111",
+        "triage_blob_sha": "tri111",
+        "prompt_version": "v2",
+        "base_short_sha": "bbb2222",
+        "updated_at": "2026-12-22T09:00:00Z",
+        "autopilot_comments": [
+          "[WATCH] queued",
+          "[WATCH] retried"
+        ]
+      },
+      "checks": {
+        "idle-is-free": [
+          [
+            "result",
+            "/ignored_volatile_fields/0",
+            "=",
+            "base_short_sha"
+          ],
+          [
+            "result",
+            "/canonical_input",
+            "not_contains",
+            "bbb2222"
+          ],
+          [
+            "result",
+            "/canonical_input",
+            "not_contains",
+            "2026-12-22T09:00:00Z"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "finish-first-pr-beats-new-issue",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 900,
+              "decision_key": "k900"
+            }
+          ],
+          "pull_requests": [
+            {
+              "number": 888,
+              "issue": 800,
+              "branch": "pdd/issue-800",
+              "head_sha": "abc1234",
+              "draft": false,
+              "ci_state": "green",
+              "mergeable": true,
+              "reviewed_sha": "abc1234",
+              "repair_rounds": 0,
+              "protected_modified": false,
+              "receipt_valid": true
+            }
+          ]
+        },
+        "leases": [],
+        "decisions": [],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 1
+      },
+      "checks": {
+        "finish-first": [
+          [
+            "result",
+            "/actions",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/actions/0/kind",
+            "=",
+            "ship"
+          ],
+          [
+            "result",
+            "/actions/0/pr",
+            "=",
+            888
+          ]
+        ]
+      }
+    },
+    {
+      "id": "finish-first-bug-beats-enhancement",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 201,
+              "decision_key": "k201"
+            },
+            {
+              "number": 202,
+              "decision_key": "k202"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [],
+        "decisions": [
+          {
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 201,
+            "decision_key": "k201",
+            "verdict": "ready",
+            "kind": "enhancement",
+            "adapted": false,
+            "cites": [],
+            "evidence": [],
+            "goal": "Add feature",
+            "plan": "Build feature",
+            "surface_delta": [],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": null
+          },
+          {
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 202,
+            "decision_key": "k202",
+            "verdict": "ready",
+            "kind": "bug",
+            "adapted": false,
+            "cites": [],
+            "evidence": [],
+            "repro": "pdd lint fails",
+            "goal": "Fix crash",
+            "plan": "Fix null deref",
+            "surface_delta": [],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": null
+          }
+        ],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 1
+      },
+      "checks": {
+        "finish-first": [
+          [
+            "result",
+            "/actions",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/actions/0/kind",
+            "=",
+            "build"
+          ],
+          [
+            "result",
+            "/actions/0/issue",
+            "=",
+            202
+          ]
+        ]
+      }
+    },
+    {
+      "id": "interpreter-down-breaker",
+      "op": "plan_tick",
+      "input": {
+        "snapshot": {
+          "base_ref": "origin/main",
+          "prd_blob_sha": "prd111",
+          "triage_blob_sha": "tri111",
+          "issues": [
+            {
+              "number": 301,
+              "decision_key": "k301"
+            },
+            {
+              "number": 302,
+              "decision_key": "k302"
+            },
+            {
+              "number": 303,
+              "decision_key": "k303"
+            }
+          ],
+          "pull_requests": []
+        },
+        "leases": [],
+        "decisions": [
+          {
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 301,
+            "decision_key": "k301",
+            "verdict": "ready",
+            "kind": "enhancement",
+            "adapted": false,
+            "cites": [],
+            "evidence": [],
+            "goal": "New prompt feature",
+            "plan": "Author prompt",
+            "surface_delta": [],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": null
+          },
+          {
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 302,
+            "decision_key": "k302",
+            "verdict": "ready",
+            "kind": "bug",
+            "adapted": false,
+            "contract_unchanged": true,
+            "cites": [],
+            "evidence": [
+              {
+                "path": "crates/pdd-cli/src/main.rs",
+                "finding": "panic"
+              }
+            ],
+            "repro": "cargo test reproduces panic",
+            "goal": "Fix panic",
+            "plan": "Guard index",
+            "surface_delta": [],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": null
+          }
+        ],
+        "policy": {
+          "ok": true,
+          "mode": "auto",
+          "code_space": "auto",
+          "max_concurrent": 4,
+          "draft_pr_only": false,
+          "max_repair_rounds": 2
+        },
+        "slots": 4,
+        "host_state": {
+          "hosted_access_ineligible": true,
+          "breaker_card_posted": false
+        }
+      },
+      "checks": {
+        "interpreter-down": [
+          [
+            "result",
+            "/actions",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/actions/0/kind",
+            "=",
+            "build"
+          ],
+          [
+            "result",
+            "/actions/0/issue",
+            "=",
+            302
+          ],
+          [
+            "result",
+            "/breaker_card",
+            "contains",
+            "access_ineligible"
+          ],
+          [
+            "result",
+            "/summary/waiting",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/summary/acting",
+            "=",
+            1
+          ]
+        ]
+      }
+    }
+  ]
+}

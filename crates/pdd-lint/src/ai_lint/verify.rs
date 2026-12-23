@@ -323,7 +323,7 @@ pub fn verify_candidate_findings(
                 file: String::new(),
                 line: 1,
                 cross_file: None,
-                checklist: "contract".to_string(),
+                checklist: "contracts".to_string(),
                 reason: "malformed_candidate".to_string(),
             });
             continue;
@@ -337,7 +337,7 @@ pub fn verify_candidate_findings(
         let checklist = if REVIEW_CHECKLISTS.contains(&raw_cl.as_str()) {
             raw_cl
         } else {
-            "contract".to_string()
+            "contracts".to_string()
         };
 
         let raw_sev = obj
@@ -432,9 +432,8 @@ pub fn verify_candidate_findings(
 
         // `architecture` findings may name a missing link or an unmodeled prompt, so the second
         // quote is optional: kept when it verifies, left out when it does not.
-        let cross_optional = checklist == "architecture";
-        let needs_cross = checklist == "interfaces"
-            || (!cross_optional && (cross_file.is_some() || cross_quote.is_some()));
+        let cross_optional = file.ends_with("architecture.md");
+        let needs_cross = !cross_optional && (cross_file.is_some() || cross_quote.is_some());
         let mut verified_cross_line = None;
         let mut optional_cross_ok = false;
         if cross_optional {
@@ -629,12 +628,9 @@ fn severity_rank(sev: &str) -> u8 {
 
 fn checklist_rank(cl: &str) -> u8 {
     match cl {
-        "abuse" => 0,
-        "contract" => 1,
-        "interfaces" => 2,
-        "trace" => 3,
-        "architecture" => 4,
-        "design" => 5,
+        "security" => 0,
+        "contracts" => 1,
+        "coverage" => 2,
         _ => 9,
     }
 }

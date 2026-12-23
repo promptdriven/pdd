@@ -20,7 +20,7 @@ export default {
     { id: 'version', run: ['{cmd}', '--version'], on: ['harbor'], judge: 'expect', expect: { exit: 0, contains: '.' } },
     { id: 'help', run: ['{cmd}', '--help'], on: ['harbor'], judge: 'expect', expect: { exit: 0, contains: 'Usage: pdd' } },
     { id: 'lint', run: ['{cmd}', 'lint', '--json'], on: ['harbor', 'native-ports', 'short-story', 'python-layout'], judge: 'expect', expect: { exit: 0, contains: '"exit_code":0' } },
-    { id: 'lint-ai-pack', run: ['{cmd}', 'lint', '--ai', '--ai-emit-pack', '--json'], on: ['native-ports'], judge: 'expect', expect: { exit: 0, contains: '"interfaces"' } },
+    { id: 'lint-ai-pack', run: ['{cmd}', 'lint', '--ai', '--ai-emit-pack', '--json'], on: ['native-ports'], judge: 'expect', expect: { exit: 0, contains: '"contracts"' } },
     { id: 'lint-diff', run: ['{cmd}', 'lint', '--diff', 'HEAD', '--json'], on: ['native-ports', 'python-layout'], judge: 'expect', expect: { exit: 0, contains: '"problems":[]' } },
     { id: 'status', run: ['{cmd}', 'status', '--json'], on: ['harbor', 'native-ports'], judge: 'expect', expect: { exit: 0, contains: '"schema_version":"pdd.status.v1"' } },
     { id: 'files', run: ['{cmd}', 'status', '--files', '--json'], on: ['native-ports', 'python-layout'], judge: 'expect', expect: { exit: 0, contains: '"schema_version":"pdd.status.v1"' } },
