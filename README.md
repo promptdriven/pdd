@@ -94,7 +94,7 @@ Setup installs everything that needs no person: git, Node.js 22, the GitHub CLI,
   </picture>
 </p>
 
-<p align="center"><sub>Example model of 10 seats ($900/mo) using expiry-first scheduling and saved resets. Not a guarantee — your savings depend on your plans and pace.</sub></p>
+<p align="center"><sub>Example model of 10 seats ($900/mo) with expiry-first scheduling and saved resets. Not a guarantee — your results will differ.</sub></p>
 
 PDD Accounts helps you get more from the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat, and PDD shows the usage left on each one.
 

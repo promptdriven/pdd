@@ -55,7 +55,7 @@
   <img alt="PDD Accounts: about $100 (+11%) of extra work each month from the same bill using expiry-first seat optimization, automatic switching at limits, and isolated revocable team access" src="https://raw.githubusercontent.com/promptdriven/pdd/main/docs/assets/pdd-accounts-light.png" width="890">
 </p>
 
-<p align="center"><sub>Example model of 10 seats ($900/mo) using expiry-first scheduling and saved resets. Not a guarantee — your savings depend on your plans and pace.</sub></p>
+<p align="center"><sub>Example model of 10 seats ($900/mo) with expiry-first scheduling and saved resets. Not a guarantee — your results will differ.</sub></p>
 
 PDD Accounts helps you get more from the Codex, Claude Code, and Antigravity plans you already pay for. Each login you add is a seat, and PDD shows the usage left on each one.
 
