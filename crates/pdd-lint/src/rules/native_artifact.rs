@@ -227,7 +227,23 @@ impl<'a> RepoIndex<'a> {
         {
             return false;
         }
-        span.contains('/') || span.contains('.') || self.ci_match(span).is_some()
+        // A bare dot also occurs in versions, hostnames and qualified names.
+        // Keep arbitrary suffixes for indexed names and explicit relative paths.
+        if span.contains('/') || self.ci_match(span).is_some() {
+            return true;
+        }
+        let Some(ext) = Path::new(span).extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        const FILE_EXTENSIONS: &[&str] = &[
+            "bash", "c", "cjs", "conf", "cpp", "cs", "css", "csv", "cts", "go", "h", "hpp", "htm",
+            "html", "ini", "java", "js", "json", "jsonc", "jsx", "kt", "lock", "md", "mdx", "mjs",
+            "mts", "php", "py", "rb", "rs", "sh", "sql", "svg", "swift", "toml", "ts", "tsx",
+            "txt", "xml", "yaml", "yml",
+        ];
+        FILE_EXTENSIONS
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
     }
 }
 
@@ -353,39 +369,25 @@ where
             }
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
-                if !index.is_own_span_path_candidate(span) {
+                let path = span.split('#').next().unwrap_or(span).trim();
+                if !index.is_own_span_path_candidate(path) {
                     continue;
                 }
-                let trimmed = span.split(['#', '?']).next().unwrap_or(span).trim();
-                if trimmed.is_empty() {
+                let Some(resolved) = resolve_repo_path(path) else {
                     continue;
-                }
-                match resolve_repo_path(trimmed) {
-                    Some(resolved) => check_declared_path(
-                        prompt_path,
-                        item.line_no(),
-                        resolved,
-                        true,
-                        &index,
-                        real_root,
-                        &is_excluded,
-                        &mut dir_cache,
-                        &mut seen,
-                        &mut findings,
-                    ),
-                    None => check_declared_path(
-                        prompt_path,
-                        item.line_no(),
-                        trimmed.to_string(),
-                        false,
-                        &index,
-                        real_root,
-                        &is_excluded,
-                        &mut dir_cache,
-                        &mut seen,
-                        &mut findings,
-                    ),
-                }
+                };
+                check_declared_path(
+                    prompt_path,
+                    item.line_no(),
+                    resolved,
+                    true,
+                    &index,
+                    real_root,
+                    &is_excluded,
+                    &mut dir_cache,
+                    &mut seen,
+                    &mut findings,
+                );
             }
         }
 
@@ -457,6 +459,47 @@ mod tests {
         assert!(!is_own_declaration_line(
             "| `docs/source.md` | `./docs/page.html` |"
         ));
+    }
+
+    #[test]
+    fn own_prose_checks_repository_references_and_keeps_frontmatter_strict() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/provider.py"), "").unwrap();
+        std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
+        let prompt = "prompts/provider.prompt.md".to_string();
+        let files = [
+            prompt.clone(),
+            "src/provider.py".into(),
+            "Manifest.custom".into(),
+        ];
+        let text = r#"---
+kind: native-only
+reason: Calls a configured HTTPS provider.
+owns: ../outside.rs
+---
+# Provider
+Own the adapter (`src/provider.py`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pdd_link.remote_mcp_bridge`.
+- Own `src/gone.rs` with `transport.SignedEndpointRequest`.
+Own: `gone.rs` and `manifest.custom`.
+"#;
+        let findings = collect_native_only_stale_path_findings(
+            &[prompt],
+            &files,
+            root.path(),
+            &[],
+            |_| false,
+            |_| Some(text.into()),
+        );
+        let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
+        assert_eq!(lines, [4, 8, 9, 9]);
+        for (finding, expected) in
+            findings
+                .iter()
+                .zip(["../outside.rs", "src/gone.rs", "gone.rs", "Manifest.custom"])
+        {
+            assert!(finding.detail.contains(expected), "{}", finding.detail);
+        }
     }
 
     #[test]
