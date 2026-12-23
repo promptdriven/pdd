@@ -3,7 +3,7 @@ name: autopilot
 description: "Autonomous GitHub issue-to-PR workflow for any repo. Uses pdd autopilot watch, North-Star PRD.md decisions, isolated worktrees, full-flow live coverage audits, blind cross-family review, and offline safety gates."
 disable-model-invocation: true
 metadata:
-  pdd-skills: 0.2.9
+  pdd-skills: 0.2.10
 ---
 
 # Autopilot
