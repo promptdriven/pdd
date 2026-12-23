@@ -987,6 +987,98 @@ export function namedCriterionOutput(runtime, names, asJson, output = process.st
   };
 }
 
+function stripVerbatimPath(path) {
+  return path.startsWith('\\\\?\\UNC\\')
+    ? '\\\\' + path.slice(8)
+    : path.startsWith('\\\\?\\') ? path.slice(4) : path;
+}
+
+export function countTextLines(text) {
+  const trimmed = String(text ?? '').replace(/\r?\n$/, '');
+  return trimmed ? trimmed.split(/\r?\n/).length : 0;
+}
+
+function normalizeRelativeScenarioPath(rawPath) {
+  if (typeof rawPath !== 'string') return null;
+  const slash = rawPath.replaceAll('\\', '/').replace(/^\.\//, '');
+  if (!slash || slash.startsWith('/') || /^[A-Za-z]:/.test(slash)) return null;
+  if (slash.split('/').some(seg => seg === '..')) return null;
+  return slash;
+}
+
+export function normalizeAuthoredLineCounts(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const entries = raw instanceof Map
+    ? [...raw.entries()]
+    : Object.keys(raw).map(key => [key, raw[key]]);
+  const out = Object.create(null);
+  let count = 0;
+  for (const [key, value] of entries) {
+    const normalized = normalizeRelativeScenarioPath(key);
+    if (!normalized) continue;
+    if (!Number.isSafeInteger(value) || value < 0) continue;
+    if (!Object.hasOwn(out, normalized)) count += 1;
+    out[normalized] = value;
+  }
+  return count > 0 ? out : null;
+}
+
+export function measurePreOverlayAuthoredLineCounts(compiledMap, readFile = fs.readFileSync) {
+  const counts = new Map();
+  if (!compiledMap || typeof compiledMap !== 'object') return counts;
+  for (const [originalPath, content] of Object.entries(compiledMap)) {
+    if (typeof content !== 'string') continue;
+    let text;
+    try {
+      text = readFile(originalPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = countTextLines(text);
+    for (const alias of new Set([originalPath, stripVerbatimPath(originalPath)])) {
+      counts.set(alias, lines);
+      counts.set(resolve(alias), lines);
+      try { counts.set(realpathSync(alias), lines); } catch { /* Alias unavailable. */ }
+    }
+  }
+  return counts;
+}
+
+export function createAuthoredLineCountPort({ forwardedCounts = null, preOverlayCounts = null } = {}) {
+  let normalizedMap = normalizeAuthoredLineCounts(forwardedCounts);
+  const readPreOverlay = typeof preOverlayCounts === 'function'
+    ? preOverlayCounts
+    : () => preOverlayCounts;
+  const authoredLineCount = (relPath, root) => {
+    const normalized = normalizeRelativeScenarioPath(relPath);
+    if (!normalized) return undefined;
+    if (normalizedMap && Object.hasOwn(normalizedMap, normalized)) {
+      return normalizedMap[normalized];
+    }
+    const diskCounts = readPreOverlay();
+    if (diskCounts instanceof Map && diskCounts.size > 0 && typeof root === 'string' && root) {
+      const candidates = [];
+      try {
+        const canonical = realpathSync(root);
+        candidates.push(resolve(canonical, normalized));
+      } catch { /* Fallback to unresolved root. */ }
+      candidates.push(resolve(root, normalized));
+      for (const candidate of candidates) {
+        const value = diskCounts.get(candidate) ?? diskCounts.get(stripVerbatimPath(candidate));
+        if (Number.isSafeInteger(value) && value >= 0) return value;
+      }
+    }
+    return undefined;
+  };
+  return {
+    authoredLineCount,
+    authoredLineCounts: normalizedMap,
+    resetForwardedCounts(next = null) {
+      normalizedMap = normalizeAuthoredLineCounts(next);
+    },
+  };
+}
+
 export function installCompiledScenarioOverlay(compiledMap) {
   if (!compiledMap || typeof compiledMap !== 'object') return () => {};
   const entries = Object.entries(compiledMap);
@@ -1509,6 +1601,8 @@ export function buildHostPorts({
   payloadTargetLabel = '',
   runtimeScope = null,
   repoMetadata = null,
+  authoredLineCount = null,
+  authoredLineCounts = null,
 } = {}) {
   const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const folders = value => value.split('/').slice(0, -1);
@@ -1727,6 +1821,9 @@ export function buildHostPorts({
     parseProductDocuments: parseProductDocsSimple,
     parseProductWorldWriters,
     evidenceEligibility: () => ({ state: 'eligible' }),
+    ...(typeof runtimeMod?.sourceFilePort === 'function' ? { localLintSourcePort: runtimeMod.sourceFilePort } : {}),
+    ...(typeof authoredLineCount === 'function' ? { authoredLineCount } : {}),
+    ...(authoredLineCounts ? { authoredLineCounts } : {}),
     ...(liveLocal ? { liveLocal: createLiveLocalHost(env, terminalOutput) } : {}),
   };
   if (typeof runtimeMod?.captureSource === 'function') {
@@ -2113,6 +2210,12 @@ async function main() {
     payload = JSON.parse(env.PDD_RUNTIME_PAYLOAD);
   }
 
+  const origReadFileSync = fs.readFileSync;
+  let preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(payload.compiled_scenarios, origReadFileSync);
+  const authoredLinePort = createAuthoredLineCountPort({
+    forwardedCounts: payload.authored_line_counts,
+    preOverlayCounts: () => preOverlayAuthoredCounts,
+  });
   let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
@@ -2136,6 +2239,8 @@ async function main() {
     payloadTargetLabel: Array.isArray(payload.words) && payload.words[0] ? storyLabel(payload.words[0]) : '',
     runtimeScope: scopeRoot ? { ...scopeOverlay, root: scopeRoot } : null,
     repoMetadata: payload.repo_metadata ?? null,
+    authoredLineCount: authoredLinePort.authoredLineCount,
+    authoredLineCounts: authoredLinePort.authoredLineCounts,
   });
 
   if (command === 'check') {
@@ -2286,6 +2391,7 @@ async function main() {
           words: payload.words ?? [],
           options,
           cache: payload.cache !== false && !scenarioOnly && !readback && !scope.size,
+          ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
           ...(archGraphPath ? { archGraphPath } : {}),
           client: {
             version: ports.clientVersion,
@@ -2368,6 +2474,7 @@ async function main() {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
         options: payload.options ?? {},
+        ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
         client: {
           version: ports.clientVersion,
@@ -2392,6 +2499,9 @@ async function main() {
         });
         restoreOverlay();
         const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
+        preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
+        authoredLinePort.resetForwardedCounts(null);
+        delete ports.authoredLineCounts;
         restoreOverlay = installCompiledScenarioOverlay(documents);
         return documents;
       });

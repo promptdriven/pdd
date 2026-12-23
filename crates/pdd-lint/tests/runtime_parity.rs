@@ -997,3 +997,213 @@ fn missing_simulation_binding_hint_explains_zero_call_assertions_and_all_four_ou
         "{multi_fmt}"
     );
 }
+
+#[test]
+fn offline_lint_checks_authored_story_line_counts_from_root_and_subdir() {
+    use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
+
+    let build_compact_json = |blank_lines_before_close: usize| -> String {
+        let mut lines = vec![
+            "{".to_string(),
+            r#"  "entry_path": "prompts/board.prompt.md","#.to_string(),
+            r#"  "steps": [{"#.to_string(),
+            r#"    "id": "s1", "op": "render", "input": {},"#.to_string(),
+            r#"    "checks": {"read-ready": ["#.to_string(),
+        ];
+        // 96 lines of 2 checks each = 192 compact checks -> expands to >1,300 compiled v1 lines.
+        for i in 0..96 {
+            let a = format!(r#"["result", "/f{}", "=", {}]"#, i * 2, i * 2);
+            let b = format!(r#"["result", "/f{}", "=", {}]"#, i * 2 + 1, i * 2 + 1);
+            let suffix = if i == 95 { "" } else { "," };
+            lines.push(format!("      {a}, {b}{suffix}"));
+        }
+        lines.push("    ]}".to_string());
+        lines.push("  }]".to_string());
+        for _ in 0..blank_lines_before_close {
+            lines.push(String::new());
+        }
+        lines.push("}".to_string());
+        format!("{}\n", lines.join("\n"))
+    };
+
+    let make_exact_lines = |target: usize| -> String {
+        let base = build_compact_json(0);
+        let base_lines = pdd_core::discovery::count_text_lines(&base);
+        if target < base_lines {
+            let compacted = base.replacen("{\n  \"entry_path\":", "{ \"entry_path\":", 1);
+            assert_eq!(pdd_core::discovery::count_text_lines(&compacted), target);
+            compacted
+        } else {
+            let padded = build_compact_json(target - base_lines);
+            assert_eq!(pdd_core::discovery::count_text_lines(&padded), target);
+            padded
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    write(root, PROMPT_PATH, PROMPT);
+    let story = "# Board\n\n## Acceptance criteria\n\n1. **read-ready** Ready.\n";
+    write(root, STORY_PATH, story);
+    let nested = root.join("nested/work");
+    fs::create_dir_all(&nested).unwrap();
+
+    let run_from = |cwd: &Path| -> (i32, Value) {
+        let mut out = String::new();
+        let mut err = String::new();
+        let code = run_local_lint_buffered(
+            &LocalLintRequest {
+                cwd,
+                words: &[],
+                json: true,
+                diff: None,
+                base_ref: None,
+                include_svg: false,
+            },
+            &mut out,
+            &mut err,
+        );
+        let doc: Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("bad json: {e}\nout={out}\nerr={err}"));
+        (code, doc)
+    };
+
+    // Fixture A: 103 authored lines expanding to >1,300 compiled v1 lines -> 0 warnings from root and nested/work.
+    let fixture_a = make_exact_lines(103);
+    write(root, TEST_PATH, &fixture_a);
+    let compiled_a = pdd_core::scenario::compile_scenario(
+        &serde_json::from_str::<Value>(&fixture_a).unwrap(),
+        TEST_PATH,
+        Some(STORY_PATH),
+        Some(story),
+    );
+    let compiled_a_pretty = serde_json::to_string_pretty(compiled_a.doc()).unwrap();
+    let compiled_a_lines = pdd_core::discovery::count_text_lines(&compiled_a_pretty);
+    assert!(
+        compiled_a_lines > 1300,
+        "expected >1300 compiled v1 lines, got {compiled_a_lines}"
+    );
+
+    for cwd in [root, nested.as_path()] {
+        let (code, doc) = run_from(cwd);
+        assert_eq!(code, 0, "fixture A should exit 0: {doc}");
+        assert_eq!(
+            doc["counts"]["tests"], 1,
+            "fixture A must inspect 1 test from {cwd:?}: {doc}"
+        );
+        let oversized: Vec<_> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "scenario-oversized")
+            .collect();
+        assert!(
+            oversized.is_empty(),
+            "fixture A should emit 0 oversized warnings from {cwd:?}: {oversized:?}"
+        );
+    }
+
+    // Exact boundary: 1,000 authored lines -> 0 warnings.
+    write(root, TEST_PATH, &make_exact_lines(1000));
+    let (code_1000, doc_1000) = run_from(root);
+    assert_eq!(code_1000, 0, "{doc_1000}");
+    assert!(
+        !doc_1000["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "scenario-oversized"),
+        "1000 authored lines must not warn: {doc_1000}"
+    );
+
+    // Just over boundary: 1,001 authored lines -> 1 non-blocking warning quoting 1001 lines.
+    write(root, TEST_PATH, &make_exact_lines(1001));
+    let (code_1001, doc_1001) = run_from(root);
+    assert_eq!(code_1001, 0, "{doc_1001}");
+    let w1001: Vec<_> = doc_1001["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "scenario-oversized")
+        .collect();
+    assert_eq!(w1001.len(), 1, "{doc_1001}");
+    assert_eq!(w1001[0]["severity"], "warn");
+    assert!(
+        w1001[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1001 lines (advisory limit: 1000)"),
+        "{w1001:?}"
+    );
+
+    // Control B: 1,004 authored lines expanding to >1,300 compiled v1 lines -> 1 warning quoting 1004 lines from root and nested/work.
+    write(root, TEST_PATH, &make_exact_lines(1004));
+    for cwd in [root, nested.as_path()] {
+        let (code, doc) = run_from(cwd);
+        assert_eq!(code, 0, "warnings alone must exit 0: {doc}");
+        assert_eq!(
+            doc["counts"]["tests"], 1,
+            "control B must inspect 1 test from {cwd:?}: {doc}"
+        );
+        let oversized: Vec<_> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "scenario-oversized")
+            .collect();
+        assert_eq!(oversized.len(), 1, "control B from {cwd:?}: {doc}");
+        assert_eq!(oversized[0]["severity"], "warn");
+        let msg = oversized[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("1004 lines (advisory limit: 1000)"),
+            "from {cwd:?}: {msg}"
+        );
+        assert!(
+            !msg.contains(&compiled_a_lines.to_string()),
+            "must quote authored count not compiled: {msg}"
+        );
+        let fmt = oversized[0]["formatted"].as_str().unwrap();
+        assert!(fmt.contains("<slug>.<variant>.json"), "{fmt}");
+    }
+
+    // Combined >15 steps AND >1000 authored lines -> 1 combined scenario-oversized warning.
+    let mut big_steps = Vec::new();
+    for i in 1..=16 {
+        big_steps.push(json!({
+            "id": format!("s{i}"), "op": "render", "input": {},
+            "checks": {"read-ready": [["result", "/status", "=", "ready"]]}
+        }));
+    }
+    let mut combined = serde_json::to_string_pretty(&json!({
+        "entry_path": PROMPT_PATH,
+        "steps": big_steps
+    }))
+    .unwrap();
+    let cur = pdd_core::discovery::count_text_lines(&combined);
+    let pad = "\n".repeat(1004 - cur);
+    let last_brace = combined.rfind('}').unwrap();
+    combined.insert_str(last_brace, &pad);
+    combined.push('\n');
+    assert_eq!(pdd_core::discovery::count_text_lines(&combined), 1004);
+    write(root, TEST_PATH, &combined);
+    let (code_both, doc_both) = run_from(root);
+    assert_eq!(code_both, 0, "{doc_both}");
+    let both: Vec<_> = doc_both["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "scenario-oversized")
+        .collect();
+    assert_eq!(both.len(), 1, "{doc_both}");
+    let msg_both = both[0]["message"].as_str().unwrap();
+    assert!(
+        msg_both.contains("16 steps (advisory limit: 15) and 1004 lines (advisory limit: 1000)"),
+        "{msg_both}"
+    );
+}

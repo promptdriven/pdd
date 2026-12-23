@@ -2893,3 +2893,143 @@ export async function runCheck(input, ports) {
     assert.equal(report.story_passed, false);
   }
 });
+
+test("runtime-runner forwards authored Story line counts and binds localLintSourcePort across root and nested/work (#4279)", async t => {
+  const {
+    buildHostPorts,
+    countTextLines,
+    createAuthoredLineCountPort,
+    measurePreOverlayAuthoredLineCounts,
+    resolveRuntimeClientLocation,
+  } = await import("../runtime-jit/runtime-runner.mjs");
+
+  const located = resolveRuntimeClientLocation(process.env);
+  if (!located) { t.skip("managed or bundled @promptdriven/runtime-client not available"); return; }
+
+  // Unit check for createAuthoredLineCountPort precedence & traversal guard
+  let diskMap = new Map([["/repo/tests/fallback.json", 1004], ["/repo/tests/app.json", 103]]);
+  const port = createAuthoredLineCountPort({
+    forwardedCounts: { "tests/app.json": 103, "../escape.json": 5, "tests/bad.json": -1 },
+    preOverlayCounts: () => diskMap,
+  });
+  assert.equal(port.authoredLineCount("tests/app.json", "/repo"), 103);
+  assert.equal(port.authoredLineCount("./tests/app.json", "/repo"), 103);
+  assert.equal(port.authoredLineCount("tests/fallback.json", "/repo"), 1004);
+  assert.equal(port.authoredLineCount("../escape.json", "/repo"), undefined);
+  assert.equal(port.authoredLineCount("tests/bad.json", "/repo"), undefined);
+  // After MCP snapshot reload, clearing forwarded counts lets refreshed pre-overlay counts take effect.
+  diskMap = new Map([["/repo/tests/app.json", 1004]]);
+  port.resetForwardedCounts(null);
+  assert.equal(port.authoredLineCount("tests/app.json", "/repo"), 1004);
+
+  // Build Fixture A (103 authored / >1,300 compiled lines) and Control B (1,004 authored / >1,300 compiled lines)
+  const makeCompact = blankLines => {
+    const lines = [
+      "{ \"entry_path\": \"prompts/app.prompt.md\",",
+      "  \"steps\": [{",
+      "    \"id\": \"s1\", \"op\": \"run\", \"input\": {},",
+      "    \"checks\": {\"ok\": [",
+    ];
+    for (let i = 0; i < 96; i += 1) {
+      const comma = i === 95 ? "" : ",";
+      lines.push(`      ["result", "/a${i}", "=", ${i}], ["result", "/b${i}", "=", ${i}]${comma}`);
+    }
+    lines.push("    ]}");
+    lines.push("  }]");
+    for (let i = 0; i < blankLines; i += 1) lines.push("");
+    lines.push("}");
+    return lines.join("\n") + "\n";
+  };
+  const compactA = makeCompact(0);
+  const controlB = makeCompact(901);
+  assert.equal(countTextLines(compactA), 103);
+  assert.equal(countTextLines(controlB), 1004);
+
+  const repo = mkdtempSync(join(tmpdir(), "pdd-4279-runner-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "t@example.com" };
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: repo, env: gitEnv }).status, 0);
+  mkdirSync(join(repo, "prompts"), { recursive: true });
+  mkdirSync(join(repo, "user_stories"), { recursive: true });
+  mkdirSync(join(repo, "tests"), { recursive: true });
+  mkdirSync(join(repo, "nested/work"), { recursive: true });
+  writeFileSync(join(repo, "prompts/app.prompt.md"), "# App\n\nReturns fields.\n");
+  writeFileSync(join(repo, "user_stories/app.md"), "# App\n\n## Acceptance criteria\n\n1. **ok** Returns fields.\n");
+
+  // Compile equivalent v1 JSON (>1,300 lines) for the overlay
+  const v1Checks = [];
+  for (let i = 0; i < 96; i += 1) {
+    v1Checks.push({ criterion_id: "AC1", target: "result", path: `/a${i}`, op: "equals", value: i });
+    v1Checks.push({ criterion_id: "AC1", target: "result", path: `/b${i}`, op: "equals", value: i });
+  }
+  const compiledV1 = JSON.stringify({
+    schema_version: "prompt-runtime.program-scenario.v1",
+    story_path: "user_stories/app.md",
+    criteria: [{ id: "AC1", text: "**ok** Returns fields." }],
+    initial_world: {},
+    steps: [{ step_id: "s1", entry_path: "prompts/app.prompt.md", operation: "run", input: {}, checks: v1Checks }],
+  }, null, 2) + "\n";
+  const compiledLines = countTextLines(compiledV1);
+  assert.ok(compiledLines > 1300, `expected >1300 compiled lines, got ${compiledLines}`);
+
+  const testAbs = join(realpathSync(repo), "tests/app.json");
+  const runnerPath = fileURLToPath(new URL("../runtime-jit/runtime-runner.mjs", import.meta.url));
+  const home = mkdtempSync(join(tmpdir(), "pdd-4279-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const runRunnerLocalLint = (cwd, authoredText, authoredLineCounts) => {
+    writeFileSync(testAbs, authoredText);
+    const payload = {
+      cwd,
+      words: [],
+      options: { "--lint": true, "--local": true, "--json": true },
+      compiled_scenarios: { [testAbs]: compiledV1 },
+      ...(authoredLineCounts ? { authored_line_counts: authoredLineCounts } : {}),
+    };
+    const res = spawnSync(process.execPath, [runnerPath, "check"], {
+      cwd,
+      env: { ...process.env, HOME: home, PDD_STATE_DIR: join(home, "state"), PDD_RUNTIME_CLIENT_PATH: located.dir, PDD_RUNTIME_PAYLOAD: JSON.stringify(payload) },
+      encoding: "utf8",
+    });
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+  };
+
+  // Fixture A (103 authored / >1,300 compiled): 0 oversized warnings from root and nested/work, both with explicit forwarded map and pre-overlay disk measurement.
+  for (const cwd of [repo, join(repo, "nested/work")]) {
+    for (const forwarded of [{ "tests/app.json": 103 }, null]) {
+      const res = runRunnerLocalLint(cwd, compactA, forwarded);
+      assert.equal(res.status, 0, `Fixture A failed (${cwd}): stderr=${res.stderr} stdout=${res.stdout}`);
+      const doc = JSON.parse(res.stdout);
+      const sizeWarnings = (doc.warnings ?? []).filter(w => w.includes("oversized Story"));
+      assert.deepEqual(sizeWarnings, [], `Fixture A should not warn (${cwd}): ${JSON.stringify(doc.warnings)}`);
+    }
+  }
+
+  // Control B (1,004 authored / >1,300 compiled): 1 oversized warning quoting 1004 lines from both root and nested/work.
+  for (const cwd of [repo, join(repo, "nested/work")]) {
+    const res = runRunnerLocalLint(cwd, controlB, { "tests/app.json": 1004 });
+    assert.equal(res.status, 0, `Control B failed (${cwd}): stderr=${res.stderr} stdout=${res.stdout}`);
+    const doc = JSON.parse(res.stdout);
+    const sizeWarnings = (doc.warnings ?? []).filter(w => w.includes("oversized Story"));
+    assert.equal(sizeWarnings.length, 1, `Control B should emit 1 warning (${cwd}): ${JSON.stringify(doc.warnings)}`);
+    assert.match(sizeWarnings[0], /1004 lines \(limit: 1000\)/);
+  }
+
+  // Client control: WITHOUT authored line count override on the exact same >1,300-line compiled text,
+  // @promptdriven/runtime-client falls back to expanded compiled text and warns with compiledLines!
+  writeFileSync(testAbs, compiledV1);
+  const rcMod = await import(pathToFileURL(join(located.dir, "src", "runtime", "index.mjs")).href);
+  let controlOut = "";
+  const controlPorts = {
+    ...buildHostPorts({ env: { ...process.env, HOME: home, PDD_STATE_DIR: join(home, "state-ctrl") }, activeVersion: located.version, runtimeMod: rcMod, payloadCwd: repo }),
+    stdout: { write: chunk => { controlOut += chunk; return true; } },
+    stderr: { write: () => true },
+  };
+  const controlCode = await rcMod.runCheck({ cwd: repo, words: [], options: { "--lint": true, "--local": true, "--json": true } }, controlPorts);
+  assert.equal(controlCode, 0, controlOut);
+  const controlDoc = JSON.parse(controlOut);
+  const controlWarnings = (controlDoc.warnings ?? []).filter(w => w.includes("oversized Story"));
+  assert.equal(controlWarnings.length, 1, JSON.stringify(controlDoc.warnings));
+  assert.match(controlWarnings[0], new RegExp(`${compiledLines} lines \\(limit: 1000\\)`));
+  assert.equal(measurePreOverlayAuthoredLineCounts({ [testAbs]: compiledV1 }).get(testAbs), compiledLines);
+});
