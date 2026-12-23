@@ -499,8 +499,14 @@ pub(super) fn run_codex_exec_with_failover(
             Some(session.grant_token()),
             launch_policy.refresh_token_url_override.as_deref(),
         );
-        if catalog_proxy.is_some() {
+        if let Some(proxy) = catalog_proxy.as_ref() {
             ensure_loopback_no_proxy(&mut child_env);
+            if let Some(ca_path) = proxy.ca_cert_path() {
+                child_env.insert(
+                    "CODEX_CA_CERTIFICATE".to_string(),
+                    ca_path.to_string_lossy().into_owned(),
+                );
+            }
         }
         if launch_policy.color_mode == "always"
             && ctx.subcommand == "review"

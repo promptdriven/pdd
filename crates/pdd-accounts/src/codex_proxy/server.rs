@@ -4,6 +4,94 @@
 
 use super::cache::*;
 use super::*;
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::TlsAcceptor;
+
+const MAX_EXISTING_CA_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn build_loopback_tls(
+    runtime_dir: Option<&Path>,
+    nonce: &str,
+    env: &BTreeMap<String, String>,
+) -> io::Result<(TlsAcceptor, PathBuf, Option<tempfile::TempDir>)> {
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "pdd-codex session CA");
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_key = KeyPair::generate().map_err(io::Error::other)?;
+    let ca = ca_params.self_signed(&ca_key).map_err(io::Error::other)?;
+
+    let issuer = Issuer::from_params(&ca_params, ca_key);
+    let leaf_key = KeyPair::generate().map_err(io::Error::other)?;
+    let mut leaf_params =
+        CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .map_err(io::Error::other)?;
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, "pdd-codex session proxy");
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf = leaf_params
+        .signed_by(&leaf_key, &issuer)
+        .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .and_then(|builder| {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key)
+    })
+    .map_err(io::Error::other)?;
+    // HTTP/1.1 ALPN only so RFC 6455 `Upgrade: websocket` (`wss://`) stays on HTTP/1.1.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let mut pem_bundle = String::new();
+    let existing_ca_path = env
+        .get("CODEX_CA_CERTIFICATE")
+        .or_else(|| env.get("SSL_CERT_FILE"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(existing_path) = existing_ca_path {
+        if let Ok(meta) = fs::metadata(existing_path) {
+            if meta.is_file() && meta.len() <= MAX_EXISTING_CA_BUNDLE_BYTES {
+                if let Ok(existing_pem) = fs::read_to_string(existing_path) {
+                    if !existing_pem.trim().is_empty() {
+                        pem_bundle.push_str(&existing_pem);
+                        if !pem_bundle.ends_with('\n') {
+                            pem_bundle.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pem_bundle.push_str(&ca.pem());
+
+    let (ca_path, temp_dir) = if let Some(rt_dir) = runtime_dir {
+        let short_nonce = &nonce[..nonce.len().min(8)];
+        let path = rt_dir
+            .join("tmp")
+            .join(format!("proxy-ca-{}-{short_nonce}.pem", std::process::id()));
+        (path, None)
+    } else {
+        let dir = tempfile::Builder::new().prefix("pdd-cx-ca-").tempdir()?;
+        let path = dir.path().join("ca.pem");
+        (path, Some(dir))
+    };
+    write_atomic_private(&ca_path, pem_bundle.as_bytes(), 0o700, 0o600)
+        .map_err(io::Error::other)?;
+
+    Ok((TlsAcceptor::from(Arc::new(config)), ca_path, temp_dir))
+}
 
 // ---------------------------------------------------------------------------
 // Loopback proxy server (`CodexCatalogProxy`)
@@ -225,6 +313,8 @@ pub(super) struct ProxyState {
 
 pub struct CodexCatalogProxy {
     pub(super) local_backend_api_url: String,
+    pub(super) ca_cert_path: Option<PathBuf>,
+    pub(super) _ca_temp_dir: Option<tempfile::TempDir>,
     pub(super) state: Arc<ProxyState>,
     pub(super) shutdown: Option<oneshot::Sender<()>>,
     pub(super) thread: Option<thread::JoinHandle<()>>,
@@ -308,13 +398,25 @@ impl CodexCatalogProxy {
         remember_secret(&nonce);
         remember_secret(&cfg.grant_token);
 
+        let use_tls = parsed_backend.scheme().eq_ignore_ascii_case("https");
+        let (tls_acceptor, ca_cert_path, ca_temp_dir) = if use_tls {
+            let (acceptor, path, temp_dir) =
+                build_loopback_tls(cfg.runtime_dir.as_deref(), &nonce, &cfg.env)?;
+            (Some(acceptor), Some(path), temp_dir)
+        } else {
+            (None, None, None)
+        };
+        let local_scheme = if use_tls { "https" } else { "http" };
         let local_backend_api_url = if has_backend_api_suffix {
             format!(
-                "http://127.0.0.1:{}{PROXY_PREFIX_ROOT}{nonce}/backend-api",
+                "{local_scheme}://127.0.0.1:{}{PROXY_PREFIX_ROOT}{nonce}/backend-api",
                 addr.port()
             )
         } else {
-            format!("http://127.0.0.1:{}{PROXY_PREFIX_ROOT}{nonce}", addr.port())
+            format!(
+                "{local_scheme}://127.0.0.1:{}{PROXY_PREFIX_ROOT}{nonce}",
+                addr.port()
+            )
         };
 
         let initial_models_etag = cache_dir.as_ref().and_then(|dir| {
@@ -371,20 +473,28 @@ impl CodexCatalogProxy {
                             }
                         };
                         let state = Arc::clone(&state_bg);
+                        let tls = tls_acceptor.clone();
                         tokio::spawn(async move {
-                            let _ = http1::Builder::new()
-                                .timer(TokioTimer::new())
-                                .serve_connection(
-                                    TokioIo::new(socket),
-                                    service_fn(move |req| {
-                                        let state = Arc::clone(&state);
-                                        async move {
-                                            Ok::<_, Infallible>(state.handle_request(req).await)
-                                        }
-                                    }),
-                                )
-                                .with_upgrades()
-                                .await;
+                            let svc = service_fn(move |req| {
+                                let state = Arc::clone(&state);
+                                async move { Ok::<_, Infallible>(state.handle_request(req).await) }
+                            });
+                            if let Some(acceptor) = tls {
+                                let Ok(tls_stream) = acceptor.accept(socket).await else {
+                                    return;
+                                };
+                                let _ = http1::Builder::new()
+                                    .timer(TokioTimer::new())
+                                    .serve_connection(TokioIo::new(tls_stream), svc)
+                                    .with_upgrades()
+                                    .await;
+                            } else {
+                                let _ = http1::Builder::new()
+                                    .timer(TokioTimer::new())
+                                    .serve_connection(TokioIo::new(socket), svc)
+                                    .with_upgrades()
+                                    .await;
+                            }
                         });
                     }
                 });
@@ -392,6 +502,8 @@ impl CodexCatalogProxy {
 
         Ok(Self {
             local_backend_api_url,
+            ca_cert_path,
+            _ca_temp_dir: ca_temp_dir,
             state,
             shutdown: Some(shutdown),
             thread: Some(thread),
@@ -400,6 +512,10 @@ impl CodexCatalogProxy {
 
     pub fn local_backend_api_url(&self) -> &str {
         &self.local_backend_api_url
+    }
+
+    pub fn ca_cert_path(&self) -> Option<&Path> {
+        self.ca_cert_path.as_deref()
     }
 
     pub fn invalidate_lease_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -417,6 +533,9 @@ impl Drop for CodexCatalogProxy {
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(ref ca_path) = self.ca_cert_path {
+            unlink_quiet(ca_path);
         }
     }
 }

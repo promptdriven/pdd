@@ -459,3 +459,88 @@ fn live_loopback_proxy_caches_gzip_dedupes_revalidates_304_purges_401_and_tunnel
     let _ = up_stop_tx.send(());
     let _ = up_thread.join();
 }
+
+#[test]
+fn live_tls_loopback_proxy_serves_https_preserves_existing_ca_and_cleans_up_pem() {
+    let tmp = tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(&rt_dir).unwrap();
+    let existing_ca_path = tmp.path().join("corp-ca.pem");
+    let corp_marker = "-----BEGIN CERTIFICATE-----\nMIIB_CORP_MARKER\n-----END CERTIFICATE-----\n";
+    fs::write(&existing_ca_path, corp_marker).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        tmp.path().join("state").display().to_string(),
+    );
+    env.insert(
+        "CODEX_CA_CERTIFICATE".to_string(),
+        existing_ca_path.display().to_string(),
+    );
+
+    let mut stderr = Vec::new();
+    let proxy = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url:
+                "https://accounts.promptdriven.ai/v1/codex-gateway/backend-api".to_string(),
+            lease_id: Some("lse_tls".to_string()),
+            account_id: Some("acc_tls".to_string()),
+            plan_type: Some("team".to_string()),
+            owner_solo_mode: false,
+            grant_token: "pddg_tls_grant".to_string(),
+            runtime_dir: Some(rt_dir.clone()),
+            env,
+        },
+        &mut stderr,
+    )
+    .unwrap();
+
+    assert!(
+        proxy
+            .local_backend_api_url()
+            .starts_with("https://127.0.0.1:"),
+        "HTTPS upstream must expose https:// loopback origin: {}",
+        proxy.local_backend_api_url()
+    );
+    let ca_path = proxy
+        .ca_cert_path()
+        .expect("HTTPS loopback proxy must produce ephemeral CA PEM")
+        .to_path_buf();
+    assert!(ca_path.starts_with(rt_dir.join("tmp")));
+    let pem_text = fs::read_to_string(&ca_path).unwrap();
+    assert!(
+        pem_text.contains("MIIB_CORP_MARKER"),
+        "existing user CODEX_CA_CERTIFICATE PEM must be preserved"
+    );
+    assert_eq!(
+        pem_text.matches("-----BEGIN CERTIFICATE-----").count(),
+        2,
+        "bundle must contain existing CA + generated session CA"
+    );
+
+    // Extract only the generated session CA (second PEM block) and prove real TLS handshake
+    // against https://127.0.0.1:<port> validates its IP SAN cleanly!
+    let generated_pem = pem_text.split_once(corp_marker).unwrap().1;
+    let cert = reqwest::Certificate::from_pem(generated_pem.as_bytes()).unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_gzip()
+        .no_proxy()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(cert)
+        .build()
+        .unwrap();
+    // Spoofed/unauthenticated request still completes full TLS handshake and returns 403.
+    let resp = client
+        .get(format!("{}/codex/models", proxy.local_backend_api_url()))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    drop(proxy);
+    assert!(
+        !ca_path.exists(),
+        "ephemeral proxy CA PEM must be unlinked on drop: {}",
+        ca_path.display()
+    );
+}
