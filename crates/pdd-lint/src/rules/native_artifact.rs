@@ -479,9 +479,9 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pdd_link.remote_mcp_bridge`.
+Own the adapter (`src/provider.py`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pkg.provider_bridge`.
 - Own `src/gone.rs` with `transport.SignedEndpointRequest`.
-Own: `gone.rs` and `manifest.custom`.
+Own: `gone.rs`, `manifest.custom` and `./gone.custom`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -492,12 +492,14 @@ Own: `gone.rs` and `manifest.custom`.
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9]);
-        for (finding, expected) in
-            findings
-                .iter()
-                .zip(["../outside.rs", "src/gone.rs", "gone.rs", "Manifest.custom"])
-        {
+        assert_eq!(lines, [4, 8, 9, 9, 9]);
+        for (finding, expected) in findings.iter().zip([
+            "../outside.rs",
+            "src/gone.rs",
+            "gone.rs",
+            "Manifest.custom",
+            "gone.custom",
+        ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
     }
