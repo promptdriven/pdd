@@ -3,7 +3,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
 import fs, {
-  closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  accessSync, chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
@@ -238,8 +238,200 @@ function isPidAlive(pid) {
   }
 }
 
+const STATE_ACCESS_ERRORS = new Set(['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR']);
+
+function safeLstat(path) {
+  try { return lstatSync(path); }
+  catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'EACCES' || err?.code === 'EPERM' || err?.code === 'EROFS') return null;
+    throw err;
+  }
+}
+
+function realishPath(path) {
+  let cur = resolve(path);
+  const tail = [];
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const base = realpathSync(cur);
+      return tail.length ? join(base, ...tail.reverse()) : base;
+    } catch { /* walk up */ }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.push(basename(cur));
+    cur = parent;
+  }
+  return resolve(path);
+}
+
+function pathInside(child, parent) {
+  const rel = relative(realishPath(parent), realishPath(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function probeStateDirWritable(dirPath) {
+  try {
+    const stat = statSync(dirPath);
+    if (!stat.isDirectory()) return { ok: false, code: 'ENOTDIR' };
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    return { ok: true, code: null };
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return { ok: false, code: err?.code || 'EACCES' };
+  }
+  let cur = resolve(dirPath);
+  for (let i = 0; i < 64; i += 1) {
+    try {
+      const stat = statSync(cur);
+      if (!stat.isDirectory()) return { ok: false, code: 'ENOTDIR' };
+      accessSync(cur, fsConstants.W_OK | fsConstants.X_OK);
+      return { ok: true, code: null };
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return { ok: false, code: err?.code || 'EACCES' };
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { ok: false, code: 'ENOENT' };
+}
+
+function isSafeOwnedFallbackDir(dirPath, repoRoot) {
+  if (repoRoot && pathInside(dirPath, repoRoot)) return false;
+  let stat;
+  try { stat = lstatSync(dirPath); } catch { return false; }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (uid !== null && stat.uid !== uid) return false;
+  try {
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function isPrivateMode0700(dirPath) {
+  if (process.platform === 'win32') return true;
+  try {
+    const stat = lstatSync(dirPath);
+    return !stat.isSymbolicLink() && stat.isDirectory() && (stat.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function allocateSandboxFallbackDir(env, repoRoot, create) {
+  const tmpBase = env.TMPDIR?.trim() || env.TEMP?.trim() || env.TMP?.trim() || tmpdir();
+  const tmpAbs = realishPath(tmpBase);
+  if (repoRoot && pathInside(tmpAbs, repoRoot)) return { kind: 'unavailable' };
+  const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+  const deterministic = join(tmpAbs, `pdd-runtime-${uidTag}`);
+  const preExisting = safeLstat(deterministic);
+  if (preExisting?.isSymbolicLink()) return { kind: 'symlink', path: deterministic };
+  if (repoRoot && pathInside(deterministic, repoRoot)) return { kind: 'unavailable' };
+
+  const verifyExisting = (stat) => {
+    if (stat.isSymbolicLink()) return { kind: 'symlink', path: deterministic };
+    if (!stat.isDirectory()) return { kind: 'unavailable' };
+    if (!create) {
+      return isSafeOwnedFallbackDir(deterministic, repoRoot) && isPrivateMode0700(deterministic)
+        ? { kind: 'ready', path: deterministic }
+        : { kind: 'unavailable' };
+    }
+    if (isSafeOwnedFallbackDir(deterministic, repoRoot)) {
+      try {
+        if (process.platform !== 'win32') chmodSync(deterministic, 0o700);
+        if (isPrivateMode0700(deterministic)) return { kind: 'ready', path: deterministic };
+      } catch { /* fall through */ }
+    }
+    return { kind: 'unavailable' };
+  };
+
+  const existing = safeLstat(deterministic);
+  if (existing) return verifyExisting(existing);
+  if (!create) return { kind: 'unavailable' };
+
+  try {
+    mkdirSync(deterministic, { mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(deterministic, 0o700);
+    if (isSafeOwnedFallbackDir(deterministic, repoRoot) && isPrivateMode0700(deterministic)) {
+      return { kind: 'ready', path: deterministic };
+    }
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      const raced = safeLstat(deterministic);
+      if (raced) return verifyExisting(raced);
+    }
+  }
+  return { kind: 'unavailable' };
+}
+
+export function resolveSandboxStateDir(env = process.env, cwd = process.cwd(), { needsWrite = true, quiet = false, stderr = process.stderr } = {}) {
+  const repoRoot = findGitRoot(cwd);
+  const explicitRaw = env.PDD_STATE_DIR?.trim() || '';
+  if (explicitRaw) {
+    const explicitDir = resolve(explicitRaw);
+    const stat = safeLstat(explicitDir);
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD state directory: ${explicitDir}. Set PDD_STATE_DIR to a real directory outside the repository.` };
+      }
+      if (!stat.isDirectory()) {
+        return { ok: false, exitCode: 5, errorCode: 'not_a_directory', message: `PDD state directory path is not a directory: ${explicitDir}. Set PDD_STATE_DIR to a directory outside the repository.` };
+      }
+    }
+    if (repoRoot && pathInside(explicitDir, repoRoot)) {
+      return { ok: false, exitCode: 2, errorCode: 'state_dir_inside_repo', message: 'PDD_STATE_DIR is inside this repository. pdd keeps run state outside the repo. Set PDD_STATE_DIR to a writable folder outside this repository and rerun.' };
+    }
+    if (needsWrite) {
+      const probe = probeStateDirWritable(explicitDir);
+      if (!probe.ok && STATE_ACCESS_ERRORS.has(probe.code)) {
+        return { ok: false, exitCode: 2, errorCode: 'explicit_state_dir_unwritable', message: `Cannot write PDD_STATE_DIR "${explicitDir}" (${probe.code}). Point PDD_STATE_DIR to a writable folder outside this repository and rerun.` };
+      }
+    }
+    return { ok: true, stateDir: explicitDir, usedFallback: false };
+  }
+
+  const home = env.HOME?.trim() || homedir();
+  if (!home) {
+    return { ok: false, exitCode: 5, errorCode: 'home_missing', message: 'Could not determine HOME directory for PDD state. Set HOME or PDD_STATE_DIR to a writable folder outside this repository.' };
+  }
+  const defaultDir = join(home, '.pdd', 'runtime');
+  const stat = safeLstat(defaultDir);
+  if (stat) {
+    if (stat.isSymbolicLink()) {
+      return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD state directory: ${defaultDir}. Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository.` };
+    }
+    if (!stat.isDirectory()) {
+      return { ok: false, exitCode: 5, errorCode: 'not_a_directory', message: `PDD state directory path is not a directory: ${defaultDir}. Set PDD_STATE_DIR to a directory outside the repository.` };
+    }
+  }
+  const probe = probeStateDirWritable(defaultDir);
+  if (probe.ok || !STATE_ACCESS_ERRORS.has(probe.code)) {
+    return { ok: true, stateDir: defaultDir, usedFallback: false };
+  }
+  const alloc = allocateSandboxFallbackDir(env, repoRoot, needsWrite);
+  if (alloc.kind === 'ready') {
+    if (needsWrite && !quiet && stderr) {
+      stderr.write(`Note: ${defaultDir} is not writable (${probe.code}); using ${alloc.path} for PDD runtime state (override with PDD_STATE_DIR).
+`);
+    }
+    return { ok: true, stateDir: alloc.path, usedFallback: true };
+  }
+  if (alloc.kind === 'symlink') {
+    return { ok: false, exitCode: 5, errorCode: 'symlink_refused', message: `Refusing symlinked PDD fallback state directory: ${alloc.path}. Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository.` };
+  }
+  if (!needsWrite) {
+    return { ok: true, stateDir: defaultDir, usedFallback: false };
+  }
+  return { ok: false, exitCode: 2, errorCode: 'state_dir_unwritable', message: `Cannot write PDD runtime state directory "${defaultDir}" (${probe.code}), and temporary fallback is unavailable. Set PDD_STATE_DIR to a writable folder outside this repository and rerun.` };
+}
 function acquireRefreshLock(baseDir) {
-  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return null;
+  }
   const lockPath = join(baseDir, 'refresh.lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -2225,10 +2417,32 @@ async function main() {
     : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
 
   try {
-  const { mod, located } = await loadRuntimeEntry(env);
+  const opts = payload?.options ?? {};
+  const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
+    || command === 'try'
+    || command === 'call'
+    || command === 'mcp';
+  const stateQuiet = Boolean(payload?.quiet || opts['--quiet'] || opts['-q'] || !stateNeedsWrite);
+  const resolvedState = resolveSandboxStateDir(env, payload?.cwd ?? process.cwd(), {
+    needsWrite: stateNeedsWrite,
+    quiet: stateQuiet,
+    stderr: process.stderr,
+  });
+  if (!resolvedState.ok) {
+    if (command === 'call' && payload?.json) {
+      process.stdout.write(JSON.stringify({ ok: false, error: { code: resolvedState.errorCode || 'state_dir_unwritable', message: resolvedState.message } }) + '\n');
+    } else {
+      process.stderr.write(`${resolvedState.message}\n`);
+    }
+    return resolvedState.exitCode;
+  }
+  const runEnv = !env.PDD_STATE_DIR?.trim() && resolvedState.usedFallback
+    ? { ...env, PDD_STATE_DIR: resolvedState.stateDir }
+    : env;
+  const { mod, located } = await loadRuntimeEntry(runEnv);
   const liveLocal = Boolean(payload.options?.['--live-local']);
   const ports = buildHostPorts({
-    env,
+    env: runEnv,
     activeVersion: located.version,
     clientVersion: payload.client_version ?? null,
     liveLocal,
@@ -2431,7 +2645,7 @@ async function main() {
   }
 
   if (command === 'request') {
-    const code = await runRequestLookup({ mod, located, payload, env });
+    const code = await runRequestLookup({ mod, located, payload, env: runEnv });
     return typeof code === 'number' ? code : 0;
   }
 
@@ -2442,7 +2656,7 @@ async function main() {
       located,
       payload: { ...payload, root },
       ports,
-      env,
+      env: runEnv,
     });
     return typeof code === 'number' ? code : 0;
   }
@@ -2454,7 +2668,7 @@ async function main() {
       located,
       payload: { ...payload, root },
       ports,
-      env,
+      env: runEnv,
     });
     if (plainUiCode !== null) {
       return typeof plainUiCode === 'number' ? plainUiCode : 0;
@@ -2494,7 +2708,7 @@ async function main() {
     if (payload.root && payload.compiled_scenarios && typeof mod.parseScenarioJson === 'function') {
       const reload = payload.snapshot_executable && (() => {
         const snapshot = spawnSync(payload.snapshot_executable, ['mcp'], {
-          cwd: payload.root, env: { ...env, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
+          cwd: payload.root, env: { ...runEnv, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
           encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
         });
         restoreOverlay();
@@ -2519,7 +2733,7 @@ async function main() {
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        env,
+        env: runEnv,
         client: { version: ports.clientVersion },
       },
       ports,

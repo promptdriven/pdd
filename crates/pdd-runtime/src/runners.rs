@@ -145,12 +145,19 @@ fn materialize_into_parent(runners_parent: &Path, digest: &str) -> Result<PathBu
     ))
 }
 
-fn temp_runners_parent() -> PathBuf {
+fn temp_runners_parent(env: &BTreeMap<String, String>) -> PathBuf {
+    let base = env
+        .get("TMPDIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     #[cfg(unix)]
     let suffix = format!("pdd-runners-{}", unsafe { libc::geteuid() });
     #[cfg(not(unix))]
     let suffix = "pdd-runners".to_string();
-    std::env::temp_dir().join(suffix)
+    base.join(suffix)
 }
 
 /// Atomically materialize all embedded `runtime-jit/` files into
@@ -163,7 +170,7 @@ pub fn materialize_embedded_runners(env: &BTreeMap<String, String>) -> Result<Pa
             return Ok(dir);
         }
     }
-    materialize_into_parent(&temp_runners_parent(), digest)
+    materialize_into_parent(&temp_runners_parent(env), digest)
 }
 
 /// Materialize the embedded runner set and return the full path to `name` (e.g. `"runtime-runner.mjs"`
