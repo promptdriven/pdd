@@ -20,6 +20,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 |---|---|---|---|---|
 | `matchTests` | `{ story_paths: text[], files: text[], root? }` | `{ tests, untested, orphans }` | — | `fs.read` |
 | `selectTests` | `{ found, words: text[], native: bool }` | `{ selected, native_selections?, unknown: text[], untested: text[] }` | — | `source.capture` |
+| `preflight_app_maps` | `{ doc: object, visible: text[] }` | `{ maps: text[], finding: text or null }` | — | — |
 | `whyNoTests` | `{ root: text, visible: text[], found? }` | `{ lines: text[] }` | `unbound_port` | `workspace.allows_path` |
 | `selectAffectedTests` | `{ files: text[], changed_files: text[], base_ref?, smoke_tests? }` | `{ mode: "affected" \| "full", selected_tests: text[], total_tests: text[], fallback_reason?, summary }` | — | `fs.read`, `git.diff` |
 | `planAffectedCiScope` | `{ changed_files: text[], code_owners: object, stories_by_prompt: object }` | `{ mode: "prompt-only" \| "code-affected" \| "code-full", run_prompt_space: bool, run_code_space: bool, selected_code_scenarios: text[], fallback_reason?: text }` | — | — |
@@ -79,6 +80,25 @@ Explains why no runnable tests were found in `root` and returns `{ lines }`.
 If `workspace.allows_path` is not bound, it says no → `unbound_port`. Otherwise, when nothing is found, it returns `No tests found. The test of Story user_stories/S.md is S.json in a test or tests folder. See skills/pdd/references/stories.md.`. When untested Stories, orphan scenarios, or legacy `*.prompt` rename notices exist, it lists up to `5` lines and summarizes any extra entries with `…and N more`.
 
 For example: a repository with `7` untested Stories prints the first `5` lines followed by `…and 2 more`.
+
+## Checking a selected scenario before execution
+
+### `preflight_app_maps`
+
+Sam runs `pdd lint` on a full `prompt-runtime.program-scenario.v1` test that declares `app_maps: ["map.json"]`. **Workspace and Story-scoped lint accept the same map list without changing Story pairing, step validation or coverage.** File preview keeps each map and the files it alone reaches. For a Story, test and entry prompt, a map linking a screen, handler, contract and stylesheet brings the count from `3` to `8`.
+
+Check the map declaration in `doc` against the repository's visible, readable files in `visible`. Return the paths in order with `finding: null` on success. Return `maps: []` and the first applicable finding on failure.
+
+| Declaration | Outcome |
+|---|---|
+| Header-free grouped test with `app_maps` | `invalid-document` |
+| Absent or an empty full v1 list | No added files |
+| Null, scalar, non-list, repeated path or unsafe entry | `invalid-app-maps` |
+| Any declared map unavailable after validating the whole list | `source-unavailable` |
+
+Each entry must be a nonempty repository-relative string with slash separators. Reject drive prefixes, backslashes, control characters and empty, `.` or `..` segments. Compare paths exactly. Never silently discard a bad entry or accept unrelated unknown keys.
+
+### Other scenario checks
 
 When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. Accept exact checks from any valid sibling and honor `check_exemptions` before reporting weak checks. Recognize bold operation names such as `**render**`. Optional ports need no binding unless required by the selected operation. Preserve mixed case and dots in selector attributes such as `viewBox` and `data-x.y`. Ignore prose headings such as `## Calls to action` and parenthetical mentions in table cells. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`. Links to sibling UI screen prompts (`.ui.svg` under `## Appearance` or `kind: screen`) are lightweight navigation edges, so single-screen scenario preflight does not transitively pull a sibling UI screen's `## Interface (Calls)` or `## External ports` into the active screen's `unknown-target` or port-binding checks while keeping linked sibling screens in the multi-screen upload closure.
 
