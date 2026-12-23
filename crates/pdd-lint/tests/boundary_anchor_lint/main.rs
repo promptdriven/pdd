@@ -437,3 +437,157 @@ fn diff_editing_product_plan_keeps_untouched_legacy_prompts_out_of_scope() {
         "full-repo lint should report both violations: {doc_full}"
     );
 }
+
+// ---------- boundary-unlinked-prompts ----------
+
+#[test]
+fn boundary_unlinked_prompts_warns_deduplicated_and_clears_when_linked() {
+    let dir = new_repo();
+    let root = dir.path();
+    write(
+        root,
+        "product/map.md",
+        "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | Web UI |\n| api | prompts/api | Orders API |\n",
+    );
+    write(
+        root,
+        "product/plan.md",
+        "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | create order | contracts/orders.md |\n| web | api | list orders | contracts/orders.md |\n",
+    );
+    write(
+        root,
+        "contracts/orders.md",
+        "# Orders\n\n## Records\n\n### Order\nWriter: api.\n",
+    );
+    write(
+        root,
+        "prompts/web/app.prompt.md",
+        &deps("Web App", &["../../contracts/orders.md#order"]),
+    );
+    write(
+        root,
+        "prompts/api/orders.prompt.md",
+        &deps("Orders API", &["../../contracts/orders.md#order"]),
+    );
+
+    let (rc, doc, _) = lint(root, None);
+    assert_eq!(rc, 0, "advisory warning only: {doc}");
+    assert_eq!(
+        found(&doc, "boundary-unlinked-prompts"),
+        vec![("product/plan.md".to_string(), 6)],
+        "expected one deduplicated warning at first boundary row: {doc}"
+    );
+    let msg = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "boundary-unlinked-prompts")
+        .unwrap()["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg.contains("prompts/api/...prompt.md") && msg.contains("## Dependencies"),
+        "{msg}"
+    );
+
+    // Linking a real runnable api prompt under ## Dependencies clears the warning.
+    write(
+        root,
+        "prompts/web/app.prompt.md",
+        &deps(
+            "Web App",
+            &["../../contracts/orders.md#order", "../api/orders.prompt.md"],
+        ),
+    );
+    let (rc, doc, _) = lint(root, None);
+    assert_eq!(rc, 0, "{doc}");
+    assert!(
+        found(&doc, "boundary-unlinked-prompts").is_empty(),
+        "linked boundary must emit zero warnings: {doc}"
+    );
+}
+
+#[test]
+fn boundary_unlinked_prompts_skips_unbuilt_native_only_wildcard_self_and_outside_actors() {
+    let dir = new_repo();
+    let root = dir.path();
+    write(
+        root,
+        "product/map.md",
+        "# Shop: map\n\n## Parts\n\n| Part | Folder | What it is |\n|---|---|---|\n| web | prompts/web | Web UI |\n| api | prompts/api | Orders API |\n| billing | prompts/billing | Planned billing slice |\n| transport | prompts/transport | Native HTTP transport |\n",
+    );
+    write(
+        root,
+        "product/plan.md",
+        "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | billing | invoices | contracts/orders.md |\n| web | transport | sockets | contracts/orders.md |\n| transport | api | requests | contracts/orders.md |\n| all | api | shared | contracts/orders.md |\n| browser | web | clicks | contracts/orders.md |\n| web | web | internal | contracts/orders.md |\n",
+    );
+    write(
+        root,
+        "contracts/orders.md",
+        "# Orders\n\n## Records\n\n### Order\nWriter: api.\n",
+    );
+    write(
+        root,
+        "prompts/web/app.prompt.md",
+        &deps("Web App", &["../../contracts/orders.md#order"]),
+    );
+    write(
+        root,
+        "prompts/api/orders.prompt.md",
+        &deps("Orders API", &["../../contracts/orders.md#order"]),
+    );
+    write(
+        root,
+        "prompts/transport/http.prompt.md",
+        "---\nkind: native-only\nreason: Owns live HTTP sockets.\n---\n# Transport\n\nServes HTTP.\n",
+    );
+
+    let (rc, doc, _) = lint(root, None);
+    assert_eq!(rc, 0, "{doc}");
+    assert!(
+        found(&doc, "boundary-unlinked-prompts").is_empty(),
+        "unbuilt, native-only, wildcard, outside-actor, and self rows must not warn: {doc}"
+    );
+}
+
+#[test]
+fn boundary_unlinked_prompts_works_without_map_md_and_ignores_native_only_caller_links() {
+    let dir = new_repo();
+    let root = dir.path();
+    write(
+        root,
+        "product/plan.md",
+        "# Shop: plan\n\n## Boundaries\n| From | To | What crosses | Contract |\n|---|---|---|---|\n| web | api | orders | contracts/orders.md |\n",
+    );
+    write(
+        root,
+        "contracts/orders.md",
+        "# Orders\n\n## Records\n\n### Order\nWriter: api.\n",
+    );
+    write(
+        root,
+        "prompts/web/app.prompt.md",
+        &deps("Web App", &["../../contracts/orders.md#order"]),
+    );
+    // A native-only shell linking api does not wire the runnable web prompt in Prompt Space.
+    write(
+        root,
+        "prompts/web/shell.prompt.md",
+        "---\nkind: native-only\nreason: Browser shell.\n---\n# Shell\n\n## Dependencies\n\n- [Orders API](../api/orders.prompt.md)\n",
+    );
+    write(
+        root,
+        "prompts/api/orders.prompt.md",
+        &deps("Orders API", &["../../contracts/orders.md#order"]),
+    );
+
+    let (rc, doc, _) = lint(root, None);
+    assert_eq!(rc, 0, "{doc}");
+    assert_eq!(
+        found(&doc, "boundary-unlinked-prompts"),
+        vec![("product/plan.md".to_string(), 6)],
+        "expected boundary-unlinked-prompts even without product/map.md: {doc}"
+    );
+}
+
+mod ui_fresh_open_lint;

@@ -1,7 +1,10 @@
 // Prompt: prompts/cli/repo-hygiene-lint.prompt.md
 
 use crate::rules::RawFinding;
-use pdd_core::runtime_scope::parse_runtime_upload_policy_value;
+use pdd_core::runtime_scope::{
+    parse_legacy_source_config_json, parse_runtime_upload_policy_value,
+    DEPRECATED_SOURCE_IGNORED_WARNING, DEPRECATED_SOURCE_WARNING, LEGACY_SOURCE_CONFIG_FILE,
+};
 use pdd_core::verify_paths::parse_verify_config;
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{git_show, merge_base, resolve_commit, resolve_default_base_ref};
@@ -271,6 +274,106 @@ impl ConfigAccumulator {
         }
     }
 
+    fn check_legacy_source_config(&mut self, real_root: &Path, has_runtime_include: bool) {
+        let meta = match fs::symlink_metadata(real_root.join(LEGACY_SOURCE_CONFIG_FILE)) {
+            Ok(meta) => meta,
+            Err(_) => return,
+        };
+        if meta.file_type().is_symlink() {
+            self.push_config_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "pdd-config-invalid",
+                "project config",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} must be a regular file, not a symlink."),
+                Some(format!(
+                    "Remove {LEGACY_SOURCE_CONFIG_FILE} and configure \"runtime.include\" in pdd.json instead"
+                )),
+            ));
+            return;
+        }
+        if !meta.file_type().is_file() {
+            self.push_config_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "pdd-config-invalid",
+                "project config",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} must be a regular file."),
+                Some(format!(
+                    "Remove {LEGACY_SOURCE_CONFIG_FILE} and configure \"runtime.include\" in pdd.json instead"
+                )),
+            ));
+            return;
+        }
+        if meta.len() as usize > DEFAULT_MAX_FILE_BYTES {
+            self.push_config_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "pdd-config-invalid",
+                "project config",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} exceeds the maximum size limit."),
+                Some(format!(
+                    "Remove {LEGACY_SOURCE_CONFIG_FILE} and configure \"runtime.include\" in pdd.json instead"
+                )),
+            ));
+            return;
+        }
+        let (detail, fix) = if has_runtime_include {
+            (
+                DEPRECATED_SOURCE_IGNORED_WARNING.to_string(),
+                format!("Remove the deprecated {LEGACY_SOURCE_CONFIG_FILE} file"),
+            )
+        } else {
+            (
+                DEPRECATED_SOURCE_WARNING.to_string(),
+                format!(
+                    "Move \"include\" from {LEGACY_SOURCE_CONFIG_FILE} into \"runtime.include\" in pdd.json and remove {LEGACY_SOURCE_CONFIG_FILE}"
+                ),
+            )
+        };
+        self.push_config_error(RawFinding::new(
+            LEGACY_SOURCE_CONFIG_FILE,
+            1,
+            0,
+            "deprecated-source-config",
+            "project config",
+            "warn",
+            detail,
+            Some(fix),
+        ));
+        let Some(raw_text) =
+            read_safe_utf8(real_root, LEGACY_SOURCE_CONFIG_FILE, DEFAULT_MAX_FILE_BYTES)
+        else {
+            self.add_config_error(
+                LEGACY_SOURCE_CONFIG_FILE,
+                format!("{LEGACY_SOURCE_CONFIG_FILE} cannot be read as valid UTF-8 text."),
+            );
+            return;
+        };
+        if serde_json::from_str::<Value>(&raw_text).is_err() {
+            self.push_json_error(RawFinding::new(
+                LEGACY_SOURCE_CONFIG_FILE,
+                1,
+                0,
+                "invalid-json",
+                "json syntax",
+                "error",
+                format!("{LEGACY_SOURCE_CONFIG_FILE} contains invalid JSON."),
+                Some(format!(
+                    "Repair or remove {LEGACY_SOURCE_CONFIG_FILE} and move \"include\" into \"runtime.include\" in pdd.json"
+                )),
+            ));
+        } else if let Err(err) = parse_legacy_source_config_json(&raw_text) {
+            self.add_config_error(LEGACY_SOURCE_CONFIG_FILE, err.message().to_string());
+        }
+    }
+
     fn add_config_error(&mut self, source_path: &str, detail: String) {
         self.config_errors.push(RawFinding::new(
             source_path,
@@ -450,59 +553,68 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
         return ProjectLintConfig::default();
     };
     let mut acc = ConfigAccumulator::default();
-    match fs::symlink_metadata(real_root.join("pdd.json")) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                acc.push_config_error(RawFinding::new(
-                    "pdd.json",
-                    1,
-                    0,
-                    "pdd-config-invalid",
-                    "project config",
-                    "error",
-                    "pdd.json must be a regular file, not a symlink.",
-                    Some(
-                        "Replace the symlink pdd.json with a regular file inside the repository"
-                            .to_string(),
-                    ),
-                ));
-                return acc.finalize(true);
-            }
-        }
-        Err(_) => return ProjectLintConfig::default(),
-    }
-
-    let Some(raw_text) = read_safe_utf8(&real_root, "pdd.json", DEFAULT_MAX_FILE_BYTES) else {
-        return ProjectLintConfig::default();
-    };
-    let parsed: Value = match serde_json::from_str(&raw_text) {
-        Ok(v) => v,
-        Err(_) => {
-            acc.push_json_error(RawFinding::new(
+    let mut configured = false;
+    let mut has_runtime_include = false;
+    if let Ok(meta) = fs::symlink_metadata(real_root.join("pdd.json")) {
+        if meta.file_type().is_symlink() {
+            acc.push_config_error(RawFinding::new(
                 "pdd.json",
                 1,
                 0,
-                "invalid-json",
-                "json syntax",
+                "pdd-config-invalid",
+                "project config",
                 "error",
-                "pdd.json contains invalid JSON.",
-                Some("Repair the JSON syntax in pdd.json".to_string()),
+                "pdd.json must be a regular file, not a symlink.",
+                Some(
+                    "Replace the symlink pdd.json with a regular file inside the repository"
+                        .to_string(),
+                ),
             ));
+            acc.check_legacy_source_config(&real_root, false);
             return acc.finalize(true);
         }
-    };
-    if !parsed.is_object() {
-        acc.add_config_error("pdd.json", "pdd.json must be a JSON object.".to_string());
-        return acc.finalize(false);
+        if let Some(raw_text) = read_safe_utf8(&real_root, "pdd.json", DEFAULT_MAX_FILE_BYTES) {
+            match serde_json::from_str::<Value>(&raw_text) {
+                Ok(parsed) => {
+                    if !parsed.is_object() {
+                        acc.add_config_error(
+                            "pdd.json",
+                            "pdd.json must be a JSON object.".to_string(),
+                        );
+                    } else {
+                        has_runtime_include = parsed
+                            .get("runtime")
+                            .and_then(Value::as_object)
+                            .and_then(|rt| rt.get("include"))
+                            .is_some_and(|v| !v.is_null());
+                        acc.check_verify(&parsed);
+                        acc.check_runtime(&parsed);
+                        acc.merge_ignore(&parsed, "pdd.json");
+                        if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
+                            acc.merge_section(lint_val, "pdd.json");
+                            configured = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    acc.push_json_error(RawFinding::new(
+                        "pdd.json",
+                        1,
+                        0,
+                        "invalid-json",
+                        "json syntax",
+                        "error",
+                        "pdd.json contains invalid JSON.",
+                        Some("Repair the JSON syntax in pdd.json".to_string()),
+                    ));
+                    configured = true;
+                }
+            }
+        }
     }
-    acc.check_verify(&parsed);
-    acc.check_runtime(&parsed);
-    acc.merge_ignore(&parsed, "pdd.json");
-    if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
-        acc.merge_section(lint_val, "pdd.json");
-        return acc.finalize(true);
-    }
-    acc.finalize(false)
+
+    acc.check_legacy_source_config(&real_root, has_runtime_include);
+    acc.finalize(configured)
 }
 
 pub fn load_base_trusted_lint_overrides(

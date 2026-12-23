@@ -201,15 +201,14 @@ pub fn find_node(env: &BTreeMap<String, String>) -> Option<PathBuf> {
 }
 
 fn node_version_output(node: &Path, env: &BTreeMap<String, String>) -> Option<String> {
-    let mut child = Command::new(node)
-        .arg("--version")
+    let mut cmd = Command::new(node);
+    cmd.arg("--version")
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = spawn_node(&mut cmd).ok()?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -228,6 +227,20 @@ fn node_version_output(node: &Path, env: &BTreeMap<String, String>) -> Option<St
     let mut out = String::new();
     child.stdout.take()?.read_to_string(&mut out).ok()?;
     Some(out.trim().to_string())
+}
+
+fn spawn_node(cmd: &mut Command) -> io::Result<std::process::Child> {
+    // Match the update tests' bounded retry for transient inherited write descriptors.
+    #[cfg(all(test, unix))]
+    for _ in 0..9 {
+        match cmd.spawn() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+    cmd.spawn()
 }
 
 pub fn check_node(env: &BTreeMap<String, String>) -> NodeCheck {
@@ -544,8 +557,8 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
     } else {
         None
     };
-    let spawned = Command::new(&node)
-        .arg(&bridge)
+    let mut cmd = Command::new(&node);
+    cmd.arg(&bridge)
         .arg(req.command.as_str())
         .arg("--root")
         .arg(&root)
@@ -555,9 +568,8 @@ pub fn run_jit(req: &JitRequest, opts: &JitRunOptions<'_>) -> i32 {
         .current_dir(opts.cwd)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
+        .stderr(Stdio::piped());
+    let mut child = match spawn_node(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             write_err(&format!(
@@ -640,10 +652,11 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_node(dir: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join("node");
-        fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(
+            &dir.join("node"),
+            format!("#!/bin/sh\necho {version}\n"),
+            0o755,
+        );
     }
 
     #[cfg(unix)]
