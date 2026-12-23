@@ -18,14 +18,18 @@ const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
+use flate2::read::MultiGzDecoder;
+use reqwest::header::CONTENT_ENCODING;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
+pub const MAX_CLOUD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(in crate::cloud) fn resolve_cloud_accounts_endpoint(
     env: &BTreeMap<String, String>,
@@ -421,6 +425,141 @@ pub fn cloud_accounts_request(
     cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
 }
 
+enum BoundedReadError {
+    TooLarge,
+    Io(io::Error),
+}
+
+enum CloudBodyReadError {
+    TooLarge,
+    Decode(String),
+    Timeout,
+    Network(String),
+}
+
+fn read_bounded_bytes<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let limit = max_bytes.saturating_add(1);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            return Err(BoundedReadError::TooLarge);
+        }
+        let to_read = chunk.len().min(remaining);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if out.len() > max_bytes {
+                    return Err(BoundedReadError::TooLarge);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BoundedReadError::Io(err)),
+        }
+    }
+}
+
+fn is_timeout_io_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::TimedOut {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                return true;
+            }
+        }
+        if let Some(io_e) = e.downcast_ref::<io::Error>() {
+            if io_e.kind() == io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn is_decode_io_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
+            if req_err.is_decode() {
+                return true;
+            }
+        }
+        if let Some(io_e) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("gzip")
+            || lower.contains("deflate")
+            || lower.contains("corrupt")
+            || lower.contains("invalid header")
+            || lower.contains("decompress")
+            || lower.contains("unexpected end of file")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn read_bounded_cloud_response_text(
+    resp: &mut reqwest::blocking::Response,
+) -> Result<String, CloudBodyReadError> {
+    let manual_gzip = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|enc| enc == "gzip" || enc == "x-gzip");
+
+    let raw_bytes = if manual_gzip {
+        let mut decoder = MultiGzDecoder::new(resp);
+        read_bounded_bytes(&mut decoder, MAX_CLOUD_RESPONSE_BYTES)
+    } else {
+        read_bounded_bytes(resp, MAX_CLOUD_RESPONSE_BYTES)
+    };
+
+    let bytes = match raw_bytes {
+        Ok(b) => b,
+        Err(BoundedReadError::TooLarge) => return Err(CloudBodyReadError::TooLarge),
+        Err(BoundedReadError::Io(err)) => {
+            if is_timeout_io_error(&err) {
+                return Err(CloudBodyReadError::Timeout);
+            }
+            if manual_gzip || is_decode_io_error(&err) {
+                return Err(CloudBodyReadError::Decode(err.to_string()));
+            }
+            return Err(CloudBodyReadError::Network(err.to_string()));
+        }
+    };
+
+    String::from_utf8(bytes).map_err(|err| CloudBodyReadError::Decode(err.to_string()))
+}
+
 pub(crate) fn cloud_accounts_request_with_status(
     method: &str,
     path: &str,
@@ -522,7 +661,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         }
 
         let (status, body, retry_after, failure, error) = match req.send() {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if resp.status().is_redirection() {
                     return Err(CloudAccountsError::new(
@@ -537,49 +676,78 @@ pub(crate) fn cloud_accounts_request_with_status(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                let raw_text = resp.text().unwrap_or_default();
-                let detail = raw_text.trim();
-                let credentials_route_404 = status == 404
-                    && upper_method == "POST"
-                    && pathname_only.ends_with("/credentials");
-                let parsed: Option<Value> = if detail.is_empty() {
-                    None
-                } else {
-                    serde_json::from_str(&raw_text).ok().or_else(|| {
-                        // Older gateways may return a plain-text 404 for the credentials route.
-                        (credentials_route_404
-                            && detail.len() <= 256
-                            && !detail.chars().any(char::is_control))
-                        .then(|| json!({"detail": detail}))
-                    })
-                };
-                if let Some(ref p) = parsed {
-                    remember_lease_secrets(p);
+                match read_bounded_cloud_response_text(&mut resp) {
+                    Err(CloudBodyReadError::TooLarge) => {
+                        return Err(CloudAccountsError::new(
+                            "Cloud Accounts response exceeded 4 MiB decoded limit.",
+                            "response_too_large",
+                        ));
+                    }
+                    Err(CloudBodyReadError::Decode(detail)) => {
+                        return Err(CloudAccountsError::new(
+                            format!("Cloud Accounts gzip response could not be decoded: {detail}"),
+                            "decode_error",
+                        ));
+                    }
+                    Err(CloudBodyReadError::Timeout) => {
+                        let error =
+                            CloudAccountsError::new("Cloud Accounts request timed out.", "timeout");
+                        (None, None, None, Some("timeout"), error)
+                    }
+                    Err(CloudBodyReadError::Network(detail)) => {
+                        let error = CloudAccountsError::new(
+                            format!("Cloud Accounts unreachable: {detail}"),
+                            "network_error",
+                        );
+                        (None, None, None, Some("network"), error)
+                    }
+                    Ok(raw_text) => {
+                        let detail = raw_text.trim();
+                        let credentials_route_404 = status == 404
+                            && upper_method == "POST"
+                            && pathname_only.ends_with("/credentials");
+                        let parsed: Option<Value> = if detail.is_empty() {
+                            None
+                        } else {
+                            serde_json::from_str(&raw_text).ok().or_else(|| {
+                                // Older gateways may return a plain-text 404 for the credentials route.
+                                (credentials_route_404
+                                    && detail.len() <= 256
+                                    && !detail.chars().any(char::is_control))
+                                .then(|| json!({"detail": detail}))
+                            })
+                        };
+                        if let Some(ref p) = parsed {
+                            remember_lease_secrets(p);
+                        }
+                        if ok {
+                            return Ok((status, parsed.unwrap_or_else(|| json!({}))));
+                        }
+                        let (code, message, payload) =
+                            extract_cloud_error_info(parsed.as_ref(), status);
+                        let base_message = format!(
+                            "Cloud Accounts {upper_method} {path} failed ({status}): {message}"
+                        );
+                        let full_message = if status == 401 {
+                            format!(
+                                "{}\n{}",
+                                redact_secrets(&base_message, &[]),
+                                format_unauthorized_hint(resolved_token.source)
+                            )
+                        } else {
+                            base_message
+                        };
+                        let error = CloudAccountsError::new(full_message, code)
+                            .with_status(status)
+                            // Flattening detail can hide conflicting top-level error fields.
+                            .with_payload(if credentials_route_404 {
+                                parsed.clone()
+                            } else {
+                                payload
+                            });
+                        (Some(status), parsed, retry_after, None, error)
+                    }
                 }
-                if ok {
-                    return Ok((status, parsed.unwrap_or_else(|| json!({}))));
-                }
-                let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
-                let base_message =
-                    format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}");
-                let full_message = if status == 401 {
-                    format!(
-                        "{}\n{}",
-                        redact_secrets(&base_message, &[]),
-                        format_unauthorized_hint(resolved_token.source)
-                    )
-                } else {
-                    base_message
-                };
-                let error = CloudAccountsError::new(full_message, code)
-                    .with_status(status)
-                    // Flattening detail can hide conflicting top-level error fields.
-                    .with_payload(if credentials_route_404 {
-                        parsed.clone()
-                    } else {
-                        payload
-                    });
-                (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
                 let timed_out = err.is_timeout();

@@ -109,4 +109,4 @@ Check these rules from top to bottom and return the first match:
 | 4 | `structured_low_credit_match` is `true` | `true` | `true` | `true` | `low-credit-detected` |
 | 5 | Otherwise | `false` | `false` | `true` | `null` |
 
-The default `max_decoded_bytes` cap is `4194304` (`4 MiB`). For example: a gzip chunk decoding `65536` bytes when `decoded_bytes_so_far` is `4190000` and `max_decoded_bytes` is `4194304` returns `invalidate_lease: false`, `disable_scanner: true`, `pass_through_raw_bytes: true`, and `stop_reason: "decode-cap-exceeded"`.
+The default `max_decoded_bytes` cap is `4194304` (`4 MiB`). The proxy's upstream HTTP transport keeps automatic client-side gzip injection and auto-decompression disabled so `prepare_gateway_gzip_headers` controls `Accept-Encoding` and `X-PDD-Agy-Gzip-Response: 1` and raw compressed wire bytes plus `Content-Encoding` headers reach this scanner and `agy` untouched. For example: a gzip chunk decoding `65536` bytes when `decoded_bytes_so_far` is `4190000` and `max_decoded_bytes` is `4194304` returns `invalidate_lease: false`, `disable_scanner: true`, `pass_through_raw_bytes: true`, and `stop_reason: "decode-cap-exceeded"`.

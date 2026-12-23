@@ -3,9 +3,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-/// Starts a blocking client that leaves redirect responses with the original caller.
+/// Starts a blocking client that leaves redirect responses with the original caller
+/// and enables automatic gzip request advertising and transparent decompression.
 pub fn no_redirect_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none())
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .gzip(true)
 }
 
 /// Response returned by `forward_pinned_http_request`.
@@ -33,6 +36,7 @@ pub fn forward_pinned_http_request(
     timeout_ms: u64,
 ) -> Result<PinnedHttpResponse, String> {
     let client = no_redirect_client_builder()
+        .no_gzip()
         .no_proxy()
         .resolve(host, resolved_addr)
         .timeout(Duration::from_millis(timeout_ms))
