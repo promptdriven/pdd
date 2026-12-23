@@ -1,7 +1,6 @@
 use super::autopilot_watch_chaos::{git, run_watch_once, setup_bare_and_clone, write_fake_gh};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use tempfile::tempdir;
 
@@ -83,7 +82,7 @@ fn chaos_r5_real_binary_review_to_repair_with_codex_and_claude_on_path_no_agent_
     // Fake `codex` on PATH (default reviewer when reviewer_cli: none!) — verifies real --output-last-message path & embedded diff!
     let codex_seen = tmp.path().join("codex-prompt.txt");
     let codex_bin = bin_dir.join("codex");
-    fs::write(
+    crate::test_executable::write_executable(
         &codex_bin,
         format!(
             r#"#!/usr/bin/env python3
@@ -115,16 +114,13 @@ sys.exit(0)
 "#,
             seen = codex_seen.display()
         ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&codex_bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&codex_bin, perms).unwrap();
+        0o755,
+    );
 
     // Fake `claude` on PATH (default builder!) — verifies repair worker receives PR #600 + exact reviewer findings!
     let claude_seen = tmp.path().join("claude-prompt.txt");
     let claude_bin = bin_dir.join("claude");
-    fs::write(
+    crate::test_executable::write_executable(
         &claude_bin,
         format!(
             r#"#!/usr/bin/env python3
@@ -136,11 +132,8 @@ sys.exit(0)
 "#,
             seen = claude_seen.display()
         ),
-    )
-    .unwrap();
-    let mut cperms = fs::metadata(&claude_bin).unwrap().permissions();
-    cperms.set_mode(0o755);
-    fs::set_permissions(&claude_bin, cperms).unwrap();
+        0o755,
+    );
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
@@ -315,7 +308,7 @@ fn chaos_r6_claude_reviewer_add_dir_forged_receipt_untrusted_author_slug_branch_
     // Fake `claude` on PATH (reviewer when reviewer_cli: claude!) — verifies --add-dir <runs_dir> AND >200 KiB diff file readable!
     let claude_args_log = tmp.path().join("claude-args.json");
     let claude_bin = bin_dir.join("claude");
-    fs::write(
+    crate::test_executable::write_executable(
         &claude_bin,
         format!(
             r#"#!/usr/bin/env python3
@@ -378,16 +371,13 @@ sys.exit(0)
 "#,
             args_log = claude_args_log.display()
         ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&claude_bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&claude_bin, perms).unwrap();
+        0o755,
+    );
 
     // Fake `codex` on PATH (builder when reviewer_cli: claude!) — records every invocation & branch!
     let codex_log = tmp.path().join("codex-calls.jsonl");
     let codex_bin = bin_dir.join("codex");
-    fs::write(
+    crate::test_executable::write_executable(
         &codex_bin,
         format!(
             r#"#!/usr/bin/env python3
@@ -406,11 +396,8 @@ sys.exit(0)
 "#,
             clog = codex_log.display()
         ),
-    )
-    .unwrap();
-    let mut xperms = fs::metadata(&codex_bin).unwrap().permissions();
-    xperms.set_mode(0o755);
-    fs::set_permissions(&codex_bin, xperms).unwrap();
+        0o755,
+    );
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{orig_path}", bin_dir.display());
@@ -777,7 +764,7 @@ fn chaos_r8_repair_cap_parks_across_pushed_commits_and_proof_only_repair_trigger
     // Mock agent that pushes a brand-new commit on EVERY repair of PR #810 (still failing CI)
     // and handles PR #820 REQUEST_CHANGES -> proof-only repair (same SHA) -> SHIP!
     let agent = bin_dir.join("r8-agent.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &agent,
         format!(
             r##"#!/usr/bin/env python3
@@ -852,11 +839,8 @@ sys.exit(0)
 "##,
             store = store_path.display()
         ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&agent).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&agent, perms).unwrap();
+        0o755,
+    );
 
     // Part 1 (P1-A): Run 4 ticks on PR #810 where EVERY repair pushes a brand-new commit -> MUST stop at 2 repairs & park!
     for _ in 0..4 {

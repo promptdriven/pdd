@@ -26,6 +26,9 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn write_fake_runtime_client(dir: &Path, version: &str) {
     fs::create_dir_all(dir.join("src").join("runtime")).unwrap();
     fs::write(
@@ -53,9 +56,7 @@ fn write_fake_runtime_client(dir: &Path, version: &str) {
 
 #[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 
 #[test]

@@ -12,6 +12,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 /// Tests in this file write fake executables and spawn them. Running them one at a time
 /// keeps a write handle inherited by another test's child from failing an exec (`ETXTBSY`).
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -20,15 +23,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn make_exec(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_executable::write_executable(path, body, 0o755);
 }
 
 /// A temp HOME, a work folder, and a PATH folder with only the tools a test adds.

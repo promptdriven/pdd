@@ -32,9 +32,7 @@ use tempfile::tempdir;
 
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(path, body, 0o755);
 }
 
 #[derive(Debug, Clone)]

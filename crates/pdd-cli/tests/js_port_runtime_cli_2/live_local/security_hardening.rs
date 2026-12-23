@@ -108,7 +108,7 @@ fn p0_1_program_spawn_runs_inside_sandbox_and_port_is_reachable_from_checks() {
     // Repo-local program spawn: listens on 127.0.0.1:18421 and responds "LEAK" if it can
     // read $REAL_HOME/host_secret.txt or see /var/run/docker.sock, else responds "CONTAINED_RELAY_OK"!
     let relay_path = repo.join("scripts/relay.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &relay_path,
         format!(
             r#"#!/usr/bin/env python3
@@ -129,15 +129,8 @@ with socketserver.TCPServer(("127.0.0.1", 18421), H) as srv:
 "#,
             host_secret = host_secret.to_string_lossy()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&relay_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&relay_path, perms).unwrap();
-    }
+        0o755,
+    );
 
     init_git_repo(
         &repo,

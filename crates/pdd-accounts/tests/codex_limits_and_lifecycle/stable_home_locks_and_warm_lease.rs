@@ -212,9 +212,7 @@ fn handle_http(stream: &mut TcpStream, st_lock: &Arc<Mutex<MockParityState>>, or
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, body).unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&p, body, 0o755);
     p
 }
 

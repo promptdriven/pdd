@@ -14,3 +14,7 @@ pub mod test_runner;
 pub mod verification_records;
 pub mod verify_paths;
 pub mod workspace;
+
+#[cfg(all(test, unix))]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;

@@ -1,4 +1,6 @@
 mod mock_lint;
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
 
 #[cfg(unix)]
 mod agy_session_live_cli;

@@ -4,6 +4,10 @@ pub mod dispatch;
 pub mod live_local;
 pub mod parser;
 
+#[cfg(all(test, unix))]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 pub use catalog::{render_help, render_topic};
 pub use completion::render_completion;
 pub use dispatch::{derive_package_root, run_cli, RunCliOptions};

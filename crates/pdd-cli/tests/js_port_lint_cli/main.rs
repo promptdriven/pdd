@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
+
 struct Out {
     code: i32,
     stdout: String,
@@ -106,12 +109,7 @@ impl Sandbox {
 
     fn fake_tool(&self, name: &str, script: &str) {
         let path = self.bin.join(name);
-        fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        test_executable::write_executable(&path, script, 0o755);
     }
 
     fn run(&self, args: &[&str]) -> Out {

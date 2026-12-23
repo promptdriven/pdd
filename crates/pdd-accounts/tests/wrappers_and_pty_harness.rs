@@ -22,6 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 #[derive(Debug, Clone)]
 struct LeaseCall {
     provider: String,
@@ -265,8 +268,7 @@ fn handle_wrapper_http(
 
 fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, content).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&p, content, 0o755);
     p
 }
 

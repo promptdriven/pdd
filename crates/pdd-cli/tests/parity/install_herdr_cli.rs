@@ -35,11 +35,13 @@ fn run_pdd_isolated(cwd: &Path, home: &Path, path_env: &str, args: &[&str]) -> O
 
 #[cfg(unix)]
 fn write_mock_herdr(dir: &Path, version_text: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
     let bin = dir.join("herdr");
-    fs::write(&bin, format!("#!/bin/sh\necho '{version_text}'\n")).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(
+        &bin,
+        format!("#!/bin/sh\necho '{version_text}'\n"),
+        0o755,
+    );
     bin
 }
 
@@ -266,18 +268,14 @@ fn install_herdr_already_installed_on_isolated_path_and_local_bin() {
     let local_bin_dir = home2.path().join(".local/bin");
     fs::create_dir_all(&local_bin_dir).unwrap();
     let local_herdr = local_bin_dir.join("herdr");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(
-            &local_herdr,
-            format!(
-                "#!/bin/sh\necho ran > '{}'\necho 'herdr 0.9.5'\n",
-                sentinel.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    crate::test_executable::write_executable(
+        &local_herdr,
+        format!(
+            "#!/bin/sh\necho ran > '{}'\necho 'herdr 0.9.5'\n",
+            sentinel.display()
+        ),
+        0o755,
+    );
     let dry_installed = run_pdd_isolated(
         home2.path(),
         home2.path(),
@@ -917,7 +915,6 @@ mod autopilot_gates_tests {
     #[cfg(unix)]
     #[test]
     fn worker_preflight_reclaims_only_clean_pushed_worktrees_before_measuring_disk() {
-        use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
 
         let (repo, home) = setup_repo("observe", "# Triage\n", "  - README.md\n");
@@ -961,7 +958,7 @@ mod autopilot_gates_tests {
         let probe_bin = home.path().join("probe-bin");
         fs::create_dir(&probe_bin).unwrap();
         let df = probe_bin.join("df");
-        fs::write(
+        crate::test_executable::write_executable(
             &df,
             r#"#!/bin/sh
 if [ -n "$CHECK_REMOVED" ] && [ -e "$CHECK_REMOVED" ]; then
@@ -971,9 +968,8 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on
 local disk 976562500 1 %s 100%% /mount with spaces
 ' "$AVAILABLE_BLOCKS"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&df, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let search_path = std::env::join_paths(
             std::iter::once(probe_bin)
                 .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),

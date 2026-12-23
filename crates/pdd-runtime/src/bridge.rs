@@ -1823,8 +1823,7 @@ mod payload_file_tests {
         fs::write(client_dir.join("src/runtime/index.mjs"), "export {};\n").unwrap();
         fs::write(&runner, "// runner\n").unwrap();
         let fake_node = node_dir.join("node");
-        fs::write(&fake_node, "#!/bin/sh\necho v22.20.0\n").unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&fake_node, "#!/bin/sh\necho v22.20.0\n", 0o755);
         fs::set_permissions(&ro_home, fs::Permissions::from_mode(0o555)).unwrap();
         fs::set_permissions(&ro_tmp, fs::Permissions::from_mode(0o555)).unwrap();
 

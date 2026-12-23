@@ -3,12 +3,13 @@
 use pdd_setup::install::update::{check_cli_update, run_cli_update, CliUpdateOptions};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, contents, 0o755);
 }
 
 #[test]

@@ -17,7 +17,6 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -240,10 +239,7 @@ sys.exit(0)
         store = store_path.display()
     );
     let gh_path = bin_dir.join("gh");
-    fs::write(&gh_path, script).unwrap();
-    let mut perms = fs::metadata(&gh_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&gh_path, perms).unwrap();
+    crate::test_executable::write_executable(&gh_path, script, 0o755);
 }
 
 fn write_mock_agent(bin_dir: &Path, store_path: &Path, fault_file: &Path) -> PathBuf {
@@ -380,10 +376,7 @@ sys.exit(0)
         faults = fault_file.display()
     );
     let agent_path = bin_dir.join("mock-agent.py");
-    fs::write(&agent_path, script).unwrap();
-    let mut perms = fs::metadata(&agent_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&agent_path, perms).unwrap();
+    crate::test_executable::write_executable(&agent_path, script, 0o755);
     agent_path
 }
 
@@ -926,7 +919,7 @@ fn chaos_r2_exit0_no_pr_parks_legacy_status_fails_closed_fork_ignored_on_demand_
     let store_path = tmp.path().join("gh-store.json");
     let fault_path = tmp.path().join("faults.json");
     let noop_agent = bin_dir.join("noop-agent.py");
-    fs::write(
+    crate::test_executable::write_executable(
         &noop_agent,
         r#"#!/usr/bin/env python3
 import json, os, sys
@@ -955,11 +948,8 @@ if action == "decide":
 # Exit 0 on build WITHOUT opening a PR -> must still increment attempts and park at attempt 3!
 sys.exit(0)
 "#,
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&noop_agent).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&noop_agent, perms).unwrap();
+        0o755,
+    );
 
     fs::write(
         &store_path,

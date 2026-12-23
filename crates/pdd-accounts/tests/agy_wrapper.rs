@@ -19,6 +19,8 @@ use tempfile::tempdir;
 
 #[path = "support/agy_exec_guard.rs"]
 mod agy_exec_guard;
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 use agy_exec_guard::*;
 
 const GRANT: &str = "pddg_fake_lease_grant";

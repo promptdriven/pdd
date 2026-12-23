@@ -280,9 +280,7 @@ fn handle_http(
 
 fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, content).unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&p, content, 0o755);
     p
 }
 
