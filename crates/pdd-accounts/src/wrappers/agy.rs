@@ -1510,7 +1510,8 @@ fn run_session(
     // Declared before `proxy` so on any early return `proxy` drops (stopping reacquire)
     // before `active_beat` stops the active HeartbeatHandle.
     let dedupe = Arc::new(DedupeCache::new());
-    let active_beat = ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)));
+    let active_beat =
+        ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)));
     let reacquire = pinned_label.is_none().then(|| {
         lease_reacquirer(
             root.clone(),

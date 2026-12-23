@@ -3,7 +3,6 @@
 mod dedupe;
 mod stream;
 
-pub(super) use self::dedupe::{DedupeCache, PurgeReason};
 use self::dedupe::{
     classify_dedupe_request, classify_pre_body, has_unsafe_request_headers,
     has_unsafe_response_headers, replay_headers_with_content_length, sanitize_response_headers,
@@ -11,6 +10,7 @@ use self::dedupe::{
     PreBodyClassification, EMPTY_BODY_SHA256, MAX_CACHE_BYTES, MAX_POST_REQUEST_BODY_BYTES,
     SINGLEFLIGHT_WAIT_TIMEOUT,
 };
+pub(super) use self::dedupe::{DedupeCache, PurgeReason};
 use self::stream::{
     apply_gateway_gzip_request_headers, classify_gateway_response, join_header_values,
     response_has_flag_header, LowCreditStreamScanner, LEASE_INVALID_HEADER,
@@ -868,7 +868,12 @@ impl Router {
             response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
 
         if response_decision.invalidate_lease {
-            leader_guard.finish_without_storing(status.as_u16(), lease_invalid_header, false, false);
+            leader_guard.finish_without_storing(
+                status.as_u16(),
+                lease_invalid_header,
+                false,
+                false,
+            );
             self.commit_lease_invalidation(current, response_decision)
                 .await;
             return self.stream_gateway_response(

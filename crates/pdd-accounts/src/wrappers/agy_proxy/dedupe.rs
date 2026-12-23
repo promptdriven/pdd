@@ -917,7 +917,8 @@ impl DedupeCache {
                 .find(|entry| entry.cache_key == cache_key)
                 .map(|entry| entry.response.clone());
             if let Some(tx) = guard.waiters.remove(&(flight_gen, cache_key)) {
-                let outcome = stored.map_or(FlightOutcome::FallbackToUpstream, FlightOutcome::Stored);
+                let outcome =
+                    stored.map_or(FlightOutcome::FallbackToUpstream, FlightOutcome::Stored);
                 let _ = tx.send(outcome);
             }
         } else if result.store_reason != Some("stale_generation") {
@@ -933,7 +934,10 @@ impl DedupeCache {
         if guard.state.generation == flight_generation {
             guard.state.remove_in_flight(cache_key);
         }
-        if let Some(tx) = guard.waiters.remove(&(flight_generation, cache_key.clone())) {
+        if let Some(tx) = guard
+            .waiters
+            .remove(&(flight_generation, cache_key.clone()))
+        {
             let _ = tx.send(FlightOutcome::FallbackToUpstream);
         }
     }
@@ -1853,10 +1857,8 @@ mod tests {
                                     let mut resp = Response::new(mk_body(Bytes::from_static(
                                         b"not-valid-gzip-payload",
                                     )));
-                                    resp.headers_mut().insert(
-                                        CONTENT_ENCODING,
-                                        HeaderValue::from_static("gzip"),
-                                    );
+                                    resp.headers_mut()
+                                        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
                                     return Ok::<_, Infallible>(resp);
                                 }
 
@@ -1877,9 +1879,11 @@ mod tests {
                                         )
                                         .await;
                                     }
-                                    let payload = format!("{{\"cfg_hit\":{hit_num},\"ae\":\"{ae}\"}}");
+                                    let payload =
+                                        format!("{{\"cfg_hit\":{hit_num},\"ae\":\"{ae}\"}}");
                                     let (wire, is_gz) = if ae.contains("gzip") {
-                                        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                                        let mut enc =
+                                            GzEncoder::new(Vec::new(), Compression::default());
                                         enc.write_all(payload.as_bytes()).unwrap();
                                         (enc.finish().unwrap(), true)
                                     } else {
@@ -1896,8 +1900,10 @@ mod tests {
                                             HeaderValue::from_static("gzip"),
                                         );
                                     }
-                                    resp.headers_mut()
-                                        .insert("set-cookie", HeaderValue::from_static("sid=secret"));
+                                    resp.headers_mut().insert(
+                                        "set-cookie",
+                                        HeaderValue::from_static("sid=secret"),
+                                    );
                                     resp.headers_mut().insert(
                                         "connection",
                                         HeaderValue::from_static("keep-alive, x-custom-hop"),
@@ -1924,9 +1930,9 @@ mod tests {
                                         "{{\"lca_hit\":{hit_num},\"req\":\"{}\"}}",
                                         String::from_utf8_lossy(&body_bytes)
                                     );
-                                    return Ok::<_, Infallible>(Response::new(mk_body(Bytes::from(
-                                        resp_body,
-                                    ))));
+                                    return Ok::<_, Infallible>(Response::new(mk_body(
+                                        Bytes::from(resp_body),
+                                    )));
                                 }
 
                                 if path.ends_with("/v1internal:onboardUser") {
@@ -1936,9 +1942,11 @@ mod tests {
                                 }
 
                                 if path.ends_with("/v1internal:streamGenerateContent") {
-                                    return Ok::<_, Infallible>(Response::new(mk_body(Bytes::from(
-                                        format!("data: {{\"stream_hit\":{hit_num}}}\n\n"),
-                                    ))));
+                                    return Ok::<_, Infallible>(Response::new(mk_body(
+                                        Bytes::from(format!(
+                                            "data: {{\"stream_hit\":{hit_num}}}\n\n"
+                                        )),
+                                    )));
                                 }
 
                                 if path.ends_with("/v1internal:triggerRotate") {
@@ -1962,9 +1970,11 @@ mod tests {
                                 }
 
                                 if path.ends_with("/oauth2/v2/userinfo") {
-                                    return Ok::<_, Infallible>(Response::new(mk_body(Bytes::from(
-                                        format!("{{\"email\":\"u@pdd.invalid\",\"hit\":{hit_num}}}"),
-                                    ))));
+                                    return Ok::<_, Infallible>(Response::new(mk_body(
+                                        Bytes::from(format!(
+                                            "{{\"email\":\"u@pdd.invalid\",\"hit\":{hit_num}}}"
+                                        )),
+                                    )));
                                 }
 
                                 Ok::<_, Infallible>(Response::new(mk_body(Bytes::from_static(
