@@ -121,6 +121,13 @@ pub struct TelemetryCommandOutput {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedTelemetryPreference {
+    pub local_enabled: bool,
+    pub resolved: TelemetrySetting,
+    pub cloud: CloudTelemetryStatus,
+}
+
 pub fn telemetry_file_path(home: &Path) -> PathBuf {
     home.join(".pdd").join(TELEMETRY_FILE_NAME)
 }
@@ -341,6 +348,31 @@ fn sync_cloud_preference(
     }
 }
 
+/// Persists `{"enabled":true|false}\n` to `<home>/.pdd/telemetry.json` (mode `0600`,
+/// refusing symlinks fail-closed), resolves effective precedence against `PDD_TELEMETRY`,
+/// and syncs `agent_timing_opt_out` to PDD Cloud when signed in (fail-open on cloud errors).
+pub fn apply_telemetry_preference(
+    enabled: bool,
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    token: Option<&str>,
+) -> Result<AppliedTelemetryPreference, String> {
+    write_local_telemetry(home, enabled)?;
+    let written_text = format!("{}\n", json!({ "enabled": enabled }));
+    let resolved = resolve_telemetry_setting(env, Some(&written_text), false);
+    let action = if enabled {
+        TelemetryAction::On
+    } else {
+        TelemetryAction::Off
+    };
+    let cloud = sync_cloud_preference(action, env, token);
+    Ok(AppliedTelemetryPreference {
+        local_enabled: enabled,
+        resolved,
+        cloud,
+    })
+}
+
 pub fn run_telemetry_command(
     action: TelemetryAction,
     json_mode: bool,
@@ -351,16 +383,18 @@ pub fn run_telemetry_command(
     match action {
         TelemetryAction::Off | TelemetryAction::On => {
             let desired_enabled = matches!(action, TelemetryAction::On);
-            if let Err(err) = write_local_telemetry(home, desired_enabled) {
-                return TelemetryCommandOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{err}\n"),
-                };
-            }
-            let written_text = format!("{}\n", json!({ "enabled": desired_enabled }));
-            let resolved = resolve_telemetry_setting(env, Some(&written_text), false);
-            let cloud = sync_cloud_preference(action, env, token);
+            let applied = match apply_telemetry_preference(desired_enabled, env, home, token) {
+                Ok(applied) => applied,
+                Err(err) => {
+                    return TelemetryCommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            };
+            let resolved = applied.resolved;
+            let cloud = applied.cloud;
             if json_mode {
                 let payload = json!({
                     "ok": true,

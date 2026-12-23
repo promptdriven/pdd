@@ -1,0 +1,184 @@
+{
+  "entry_path": "prompts/cli/doctor.prompt.md",
+  "initial_world": {
+    "files": {
+      "/home/cora/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/cora/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
+      "/home/cora/.pdd": {"kind": "directory", "entries": ["telemetry.json"]},
+      "/home/cora/.pdd/telemetry.json": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "{\"enabled\":false}\n"},
+      "/home/dan/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/dan/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
+      "/home/fay/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/fay/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
+      "/opt/pdd/bin/pdd.mjs": {"kind": "file", "executable": true, "mode": 493},
+      "/opt/pdd/package.json": {"kind": "file", "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.10\"}"},
+      "/opt/pdd/skills": {"kind": "directory", "entries": ["pdd", "autopilot"]},
+      "/opt/pdd/skills/pdd": {"kind": "directory", "entries": ["SKILL.md"]},
+      "/opt/pdd/skills/pdd/SKILL.md": {"kind": "file", "content": "---\nname: pdd\nmetadata:\n  pdd-skills: 0.2.10\n---\n# Fixture skill\n"},
+      "/opt/pdd/skills/autopilot": {"kind": "directory", "entries": ["SKILL.md"]},
+      "/opt/pdd/skills/autopilot/SKILL.md": {"kind": "file", "content": "---\nname: autopilot\nmetadata:\n  pdd-skills: 0.2.10\n---\n# Fixture skill\n"},
+      "/usr/bin/codex": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/node": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/git": {"kind": "file", "executable": true, "mode": 493},
+      "/usr/bin/gh": {"kind": "file", "executable": true, "mode": 493}
+    },
+    "probes": {"count": 0},
+    "access_checks": [],
+    "git_checks": [],
+    "cloud_calls": []
+  },
+  "simulation": {
+    "access.get": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {"status": "offline"}
+    },
+    "cloud_access.check": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {"status": "offline", "stdout": "  • Couldn't check your access (no connection).\n"}
+    },
+    "cloud.request": {
+      "action": "port.write",
+      "world_pointer": "/cloud_calls",
+      "result_template": {"status": 200, "body": {"agent_timing_opt_out": false, "updated_at": null}}
+    },
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "process.spawn": {
+      "action": "fixture.lookup",
+      "world_pointer": "/probes/count",
+      "cases": [
+        {"args": {"command": "git", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "git version 2.45.0\n"}},
+        {"args": {"command": "node", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "v22.18.0\n"}},
+        {"args": {"command": "gh", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "gh version 2.80.0\n"}},
+        {"args": {"command": "codex", "args": ["--version"]}, "result": {"exit_code": 0, "stdout": "codex 0.100.0\n"}}
+      ]
+    },
+    "git.root": {
+      "action": "port.write",
+      "world_pointer": "/git_checks",
+      "result_template": {"root": "/repo"}
+    }
+  },
+  "steps": [
+    {
+      "id": "yes-preserves-default-on-without-writing",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/dan",
+        "env": {"HOME": "/home/dan", "GH_TOKEN": "gho_setup_tok", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": true,
+        "update": false,
+        "interactive": false,
+        "stdin": "",
+        "agents": ["codex"],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "yes-and-noninteractive-preserve-existing-and-env": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "not_contains", "[Y/n]"],
+          ["result", "/stdout", "contains", "Coding-agent timing telemetry: on"],
+          ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "yes-respects-env-zero-precedence",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/dan",
+        "env": {"HOME": "/home/dan", "GH_TOKEN": "gho_setup_tok", "PDD_TELEMETRY": "0", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": true,
+        "update": false,
+        "interactive": false,
+        "stdin": "",
+        "agents": ["codex"],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "yes-and-noninteractive-preserve-existing-and-env": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "not_contains", "[Y/n]"],
+          ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
+          ["result", "/stdout", "contains", "PDD_TELEMETRY"],
+          ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "yes-respects-existing-file-opt-out",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/cora",
+        "env": {"HOME": "/home/cora", "GH_TOKEN": "gho_setup_tok", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": true,
+        "update": false,
+        "interactive": false,
+        "stdin": "",
+        "agents": ["codex"],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "yes-and-noninteractive-preserve-existing-and-env": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "not_contains", "[Y/n]"],
+          ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
+          ["world", "/files/~1home~1cora~1.pdd~1telemetry.json/content", "=", "{\"enabled\":false}\n"],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "eof-does-not-write-telemetry",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/fay",
+        "env": {"HOME": "/home/fay", "GH_TOKEN": "gho_setup_tok", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": false,
+        "update": false,
+        "interactive": true,
+        "stdin": "n\n\n",
+        "agents": ["codex"],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "eof-and-update-never-overwrite-or-hang": [
+          ["result", "/exit_code", "=", 0],
+          ["world", "/files/~1home~1fay~1.pdd~1telemetry.json", "exists", false],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "update-skips-telemetry-prompt",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/dan",
+        "env": {"HOME": "/home/dan", "GH_TOKEN": "gho_setup_tok", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": false,
+        "update": true,
+        "interactive": true,
+        "stdin": "",
+        "agents": [],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "eof-and-update-never-overwrite-or-hang": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "not_contains", "Share anonymous active timing stats"],
+          ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    }
+  ]
+}
