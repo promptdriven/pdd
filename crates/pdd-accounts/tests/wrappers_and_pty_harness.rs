@@ -716,7 +716,8 @@ exit 5
     assert!(out.contains("pddg_lse_1_cl-alpha_cl"));
     assert!(out.contains("\"model\": \"opus\""));
     assert!(out.contains("\"USER_FLAG\": \"yes\""));
-    // Extract SETTINGS_FILE path and assert it was unlinked immediately on exit!
+    // Extract SETTINGS_FILE path and assert it was unlinked immediately on exit (SEC-7),
+    // even while the unpinned -p run keeps its shared lease warm during the 120s idle grace window!
     let settings_line = out
         .lines()
         .find(|l| l.starts_with("SETTINGS_FILE="))
@@ -726,6 +727,19 @@ exit 5
         !settings_path.exists(),
         "0600 settings token file must be unlinked on exit"
     );
+    assert!(
+        server.state.lock().unwrap().released_leases.is_empty(),
+        "unpinned -p exit keeps shared lease warm within the 120s idle grace window"
+    );
+    // Explicit `logout` revokes the warm shared lease on Cloud immediately.
+    let logout = Command::new(pdd_claude_bin)
+        .arg("logout")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(logout.status.code(), Some(0));
     assert_eq!(server.state.lock().unwrap().released_leases, vec!["lse_1"]);
     // Personal ~/.claude/settings.json untouched!
     assert!(fs::read_to_string(home.join(".claude/settings.json"))

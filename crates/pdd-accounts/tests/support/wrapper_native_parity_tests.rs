@@ -69,7 +69,7 @@ fn codex_and_claude_native_parity_policy_invariants() {
                             assert_eq!(res.route, expected_route, "argv={argv:?}");
                             let is_leased =
                                 matches!(expected_route, "leased_interactive" | "leased_exec");
-                            assert_eq!(res.features_apps, is_owner && !auto_rotate);
+                            assert_eq!(res.features_apps, is_leased);
                             if is_leased {
                                 assert_eq!(
                                     res.refresh_token_url_override.as_deref(),
@@ -130,6 +130,8 @@ fn codex_and_claude_native_parity_policy_invariants() {
                         is_owner: true,
                         auto_rotate: false,
                         lease_id: "lse_cl".into(),
+                        seat_label: Some("glt-claude2".into()),
+                        owner_login: Some("serhanasad".into()),
                     });
                     assert_eq!(res.route, "leased");
                     assert!(res.keep_heartbeat_alive);
@@ -391,7 +393,7 @@ exit 0
         String::from_utf8_lossy(&err)
     );
 
-    // 2. Shared auto-rotating launch with --cloud --env prod: features.apps=false
+    // 2. Shared auto-rotating launch with --cloud --env prod: zero-Bucket-B keeps features.apps=true
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_pdd_codex_cli_with_tty(
@@ -404,7 +406,7 @@ exit 0
     );
     assert_eq!(code, 0);
     let rep = fs::read_to_string(&report).unwrap();
-    assert!(rep.contains("features.apps=false"), "{rep}");
+    assert!(rep.contains("features.apps=true"), "{rep}");
     assert!(!rep.contains("features.shell_snapshot=false"), "{rep}");
 
     // 3. Quiet subcommands (remote-control, plugin list): suppress seat notice even on TTY
@@ -703,10 +705,13 @@ printf '{"result":"stock-untouched"}\n'
         settings["env"]["CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH"],
         "1"
     );
-    assert_eq!(
-        settings["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
-        "1"
+    assert!(
+        settings["env"]
+            .get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY")
+            .is_none(),
+        "OAuth sessions must not force CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
     );
+    assert_eq!(settings["env"]["PDD_ACTIVE_SEAT"], "claude-max-seat");
     assert_eq!(
         settings["env"]["CLAUDE_CODE_RATE_LIMIT_TIER"],
         "default_claude_max_20x"
@@ -788,8 +793,14 @@ printf '{"result":"stock-untouched"}\n'
     assert_eq!(accept_out.status.code(), Some(0));
     assert_eq!(*leases_issued.lock().unwrap(), leases_before);
 
-    for leased_args in [vec!["--rc"], vec!["--allow-account-switch", "--cloud"]] {
+    // Step 2 (--bare -p) left a warm 120s idle-grace lease: `--rc` reuses it through the leased
+    // gateway path and releases it on exit (non-`-p`), so the next launch acquires a fresh lease.
+    for (idx, leased_args) in [vec!["--rc"], vec!["--allow-account-switch", "--cloud"]]
+        .into_iter()
+        .enumerate()
+    {
         let before = *leases_issued.lock().unwrap();
+        let _ = fs::remove_file(&settings_copy);
         let out = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
             .args(&leased_args)
             .current_dir(root)
@@ -798,11 +809,25 @@ printf '{"result":"stock-untouched"}\n'
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{leased_args:?}: {out:?}");
-        assert_eq!(
-            *leases_issued.lock().unwrap(),
-            before + 1,
-            "{leased_args:?} must acquire a lease"
-        );
+        let leased_settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_copy).unwrap_or_else(|e| {
+                panic!("{leased_args:?} must run through leased settings: {e}")
+            }))
+            .unwrap();
+        assert_eq!(leased_settings["env"]["ANTHROPIC_BASE_URL"], origin);
+        if idx == 0 {
+            assert_eq!(
+                *leases_issued.lock().unwrap(),
+                before,
+                "{leased_args:?} should reuse the warm -p idle-grace lease"
+            );
+        } else {
+            assert_eq!(
+                *leases_issued.lock().unwrap(),
+                before + 1,
+                "{leased_args:?} must acquire a fresh lease after non--p release"
+            );
+        }
     }
 
     // 5. Window 1 heartbeat survival after Window 2 replaces v2/lease.json!
