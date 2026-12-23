@@ -17,12 +17,15 @@ use crate::rules::{
 };
 use pdd_core::discovery::preflight::{standalone_prompt_problems, PreflightCache};
 use pdd_core::discovery::story_plan::{plan_for_lint, PlanOptions, MIGRATION_WARNING};
-use pdd_core::discovery::{discover_project_for_lint, match_tests_for_lint, DiscoveredProject};
+use pdd_core::discovery::{
+    discover_project_for_lint, match_tests_for_lint, sparse_story_dependencies, DiscoveredProject,
+};
 use pdd_core::graph::facts::is_lintable_story_path;
 use pdd_core::workspace::{load_workspace_policy, WorkspaceError};
 use pdd_infra::fs_safe::{read_safe_utf8, DEFAULT_MAX_FILE_BYTES};
 use pdd_infra::git::{
-    git_exec, git_files, git_root, git_show, split_null_tokens, walk_workspace_files,
+    git_exec, git_root, git_show, git_workspace_files, sparse_scope_note, split_null_tokens,
+    walk_workspace_files, GitWorkspaceFiles, SPARSE_PATH_GUIDANCE,
 };
 use pdd_infra::redact::{format_diagnostic_line, DiagnosticSpec};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
@@ -244,18 +247,18 @@ pub fn run_local_lint_buffered_with_opts(
     run_lint(req, opts, stdout_buf, stderr_buf)
 }
 
-fn list_repo_files(root: &Path, no_git: bool, is_git_repo: bool) -> Result<Vec<String>, String> {
-    if no_git || !is_git_repo {
-        walk_workspace_files(root)
-    } else {
-        git_files(root).or_else(|err| {
-            if git_root(root).is_none() {
-                walk_workspace_files(root)
-            } else {
-                Err(err)
-            }
-        })
+fn list_repo_files(root: &Path, is_git_repo: bool) -> Result<GitWorkspaceFiles, String> {
+    if is_git_repo {
+        match git_workspace_files(root) {
+            result @ Ok(_) => return result,
+            Err(err) if git_root(root).is_some() => return Err(err),
+            Err(_) => {}
+        }
     }
+    walk_workspace_files(root).map(|files| GitWorkspaceFiles {
+        files,
+        ..Default::default()
+    })
 }
 
 fn run_lint(
@@ -313,8 +316,8 @@ fn run_lint(
             false,
         )
     };
-    let listed_files = list_repo_files(&root, no_git, is_git_repo);
-    let Ok(repo_files) = listed_files else {
+    let listed_files = list_repo_files(&root, is_git_repo);
+    let Ok(listing) = listed_files else {
         let msg = "Local lint failed to list repository files: git ls-files failed. Run inside a Git repository.";
         return write_lint_failure(req.json, metrics, msg, stdout_buf, stderr_buf);
     };
@@ -404,7 +407,7 @@ fn run_lint(
     let mut scope = resolve_lint_scope(&LintScopeRequest {
         root: &root,
         cwd: req.cwd,
-        files: &repo_files,
+        files: &listing.files,
         words: req.words,
         diff_base_sha: diff_result.as_ref().and_then(|d| d.base_sha()),
         touched_files: diff_result.as_ref().map(|d| d.touched_files()),
@@ -412,12 +415,18 @@ fn run_lint(
         extra_deleted_paths: diff_result.as_ref().map(|d| d.deleted_paths()),
         workspace_policy: None,
     });
+    scope.set_sparse_exclusions(listing.sparse_exclusions);
 
     if !scope.unmatched().is_empty() {
+        let cwd = fs::canonicalize(req.cwd).unwrap_or_else(|_| req.cwd.to_path_buf());
+        let sparse_targets = scope.sparse_targets(&root, &cwd);
         let problems: Vec<String> = scope
             .unmatched()
             .iter()
             .map(|w| {
+                if sparse_targets.contains(w) {
+                    return format!("Target \"{w}\" is absent from the sparse checkout. {SPARSE_PATH_GUIDANCE}");
+                }
                 format!(
                     "No prompt, Story, or test matched \"{w}\". Run `pdd status --files` to list available Stories and prompts."
                 )
@@ -490,8 +499,7 @@ fn run_lint(
                     Ok(fixes) => {
                         applied_fixes = fixes;
                         if !applied_fixes.is_empty() {
-                            if let Ok(refreshed_files) = list_repo_files(&root, no_git, is_git_repo)
-                            {
+                            if let Ok(refreshed_files) = list_repo_files(&root, is_git_repo) {
                                 if is_diff_requested {
                                     let refreshed_dr = run_diff_spotlight_with_options(
                                         &root,
@@ -506,7 +514,7 @@ fn run_lint(
                                 scope = resolve_lint_scope(&LintScopeRequest {
                                     root: &root,
                                     cwd: req.cwd,
-                                    files: &refreshed_files,
+                                    files: &refreshed_files.files,
                                     words: req.words,
                                     diff_base_sha: diff_result.as_ref().and_then(|d| d.base_sha()),
                                     touched_files: diff_result.as_ref().map(|d| d.touched_files()),
@@ -516,6 +524,7 @@ fn run_lint(
                                         .map(|d| d.deleted_paths()),
                                     workspace_policy: None,
                                 });
+                                scope.set_sparse_exclusions(refreshed_files.sparse_exclusions);
                             }
                         }
                     }
@@ -663,6 +672,15 @@ fn run_lint(
     findings.extend(diff_findings);
 
     let mut notes = project.notes().to_vec();
+    let selected_scope = match scope.mode() {
+        "diff" => "checked the selected diff and its dependencies",
+        "targets" => "checked the requested targets and their dependencies",
+        _ => "checked the selected worktree and its dependencies",
+    };
+    notes.extend(sparse_scope_note(
+        scope.sparse_exclusions().len(),
+        selected_scope,
+    ));
     if let Some(note) = diff_result.as_ref().and_then(|d| d.note()) {
         notes.push(note.to_string());
     }
@@ -807,6 +825,37 @@ fn runtime_findings(
         },
     );
     let mut scenario_findings = Vec::new();
+    for (source, target) in sparse_story_dependencies(&found, scope.sparse_exclusions(), |path| {
+        (!is_fixture_dir(path) || scope.direct_files().contains(path))
+            && !project.ignores_path(path)
+            && (scope.is_full_repo()
+                || scope.stories().contains(path)
+                || scope.scenarios().contains(path))
+    }) {
+        let code = "sparse-checkout-dependency";
+        let Some(severity) = finding_severity(project, code, "error") else {
+            continue;
+        };
+        let message = format!("Required path \"{target}\" is absent from the sparse checkout.");
+        let spec = DiagnosticSpec {
+            category: "dependency",
+            file_path: &source,
+            line: 1,
+            code,
+            detail: &message,
+            fix: Some(SPARSE_PATH_GUIDANCE),
+            rerun: None,
+        };
+        scenario_findings.push(LintFinding::new(
+            &source,
+            1,
+            code,
+            spec.category,
+            severity,
+            &message,
+            format_diagnostic_line(&spec, severity),
+        ));
+    }
     for file in story_plan.files.values().filter(|file| file.selected) {
         let test = file.test;
         let checked = &file.inspection;

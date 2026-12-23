@@ -300,6 +300,12 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
                             "label": "work-claude",
                             "provider": "claude",
                             "state": "ready"
+                        },
+                        {
+                            "account_id": "acc-agy-1",
+                            "label": "work-agy",
+                            "provider": "agy",
+                            "state": "ready"
                         }
                     ]
                 }),
@@ -356,10 +362,10 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
         fs::write(path, lease_contents).unwrap();
     }
 
-    // 1. Non-codex account rejected with exit 2
+    // 1. Unsupported (agy) account rejected with exit 2
     let res = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.reset",
-        operands: &["work-claude".to_string()],
+        operands: &["work-agy".to_string()],
         options: &BTreeMap::new(),
         cwd: &cwd,
         env: &env,
@@ -368,7 +374,9 @@ fn safe_accounts_reset_guards_automated_runs_confirmation_dry_run_and_state_sync
         stdin_text: None,
     });
     assert_eq!(res.exit_code(), 2);
-    assert!(res.message().contains("only supported for Codex"));
+    assert!(res
+        .message()
+        .contains("only supported for Codex and Claude"));
 
     // 2. Automated run and AI agent sessions blocked by default (NEVER call /reset endpoint!)
     let mut yes_opts = BTreeMap::new();
@@ -512,6 +520,11 @@ mod account_rotation_3998;
 
 #[path = "support/extra_credits_policy_why.rs"]
 mod extra_credits_policy_why;
+
+#[path = "support/claude_reset_cli.rs"]
+mod claude_reset_cli;
+#[path = "support/policy_switches.rs"]
+mod policy_switches;
 
 #[test]
 fn explicit_and_saved_cooling_pins_reach_cloud_for_every_provider() {
