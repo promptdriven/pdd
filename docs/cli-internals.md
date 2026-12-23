@@ -208,7 +208,7 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 ## Cloud accounts
 
-`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD Cloud uses the saved usage resets of Codex accounts by itself, until the owner turns that off.
+`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD Cloud may use the saved usage resets of Codex accounts by itself, until the owner turns that off.
 
 `pdd accounts policy LABEL --reset-credits MODE` sets the mode for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
 
