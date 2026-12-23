@@ -84,13 +84,15 @@ PDD retries an invalid reply or a provider error up to `max_attempts` times. It 
 
 ## Tests and Story criteria
 
-Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
+Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world` plus the rows of each simulated resource, as `{ "inventory-db": { "items": [{ "sku": "tea", "stock": 1 }] } }`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
+
+**A test states the stock it starts from.** Buying two teas gives `{"total": 14}` from three in stock and `OUT_OF_STOCK` from one, so without the stock the two tests would contradict each other. Only seeds that a person wrote go into a test. Rows from a real database (`mode: "local"`) stay in the local comparison record.
 
 The Story lists every case of the module as a numbered criterion, `**<case_id>** <summary>`, in inventory order. That is the same text as the test's criterion, which `pdd lint` requires. Held-out cases are in the tests and the Story. They are only kept from the provider.
 
 ## Local comparison records
 
-**What a case saw beyond its outcome goes in a local comparison record beside its test, never in the test.** For test `<test path>`, the [LocalComparison](../../contracts/lint-and-prove.md#localcomparison) record is `.pdd/local-comparison/<test path>`, such as `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. A later step (#4268) reads it during discovery. Its keys, in this order:
+**What a case saw beyond its starting stock and outcome goes in a local comparison record beside its test, never in the test.** For test `<test path>`, the [LocalComparison](../../contracts/lint-and-prove.md#localcomparison) record is `.pdd/local-comparison/<test path>`, such as `.pdd/local-comparison/tests/runtime/checkout.buy-two-of-one.json`. A later step (#4268) reads it during discovery. Its keys, in this order:
 
 | Key | Value |
 |---|---|
@@ -105,25 +107,25 @@ Every test gets a record, even one with no resources. `.pdd/local-comparison/.gi
 
 ## Approved tests
 
-**An approved test that disagrees with a frozen case is never overruled.** PDD reads every approved scenario in `test/runtime/`, `tests/runtime/` and `tests/`, resolving named inputs and shared `$seed` worlds from the repository. For a step with the same target prompt, operation, input and starting world as a case step, it checks each of the step's checks against the captured outcome:
+**An approved test that disagrees with a frozen case is never overruled.** PDD reads every approved scenario in `test/runtime/`, `tests/runtime/` and `tests/`, resolving named inputs and shared `$seed` worlds from the repository. For a step with the same target prompt, operation, input, earlier steps and starting world as a case step, it checks each of the step's checks against the captured outcome:
 
-- target `result` at any JSON pointer, such as `/total`, or the whole result at `""`
+- target `result` at any JSON pointer, such as `/total`, inside JSON text, such as `/body#json:/total`, or the whole result at `""`
 - target `error` at `/code`
-- operators `equals`, `not_equals`, `one_of`, `at_least`, `at_most`, `lt` and `gt`, or their short forms such as `=`
+- operators `equals`, `not_equals`, `one_of`, `exists`, `at_least`, `at_most`, `lt` and `gt`, or their other names such as `=` and `lte`
 
 A check on a result when the case failed, or on an error when it returned, disagrees. Other targets, such as `world` or `calls`, and other operators are not compared, because the case did not capture them. A disagreement blocks the batch with `expectation-conflict` before any provider call. The diagnostic's `evidence` lists the approved check (`target`, `path`, `op`, `value`) and what the case saw at that place.
 
 For example: an approved test says `checkout` of two single lines has `/total` `17`, and the frozen case says `{"total": 14}`. The batch is blocked, listing `existing-test /total 17` and `case /total 14`.
 
-**An approved test that cannot be compared also stops spending.** If an approved test names a target prompt but cannot be expanded, such as a `$seed` world file that is missing, or a step for a batch operation takes its input or world from something only known while it runs, such as `{"$step": ...}`, the batch is blocked with `unresolved-approved-test` before any provider call.
+**An approved test that cannot be compared also stops spending.** If an approved test names a target prompt but cannot be expanded, such as a `$seed` world file that is missing, or a step for a batch operation takes its input or world from something only known while it runs, such as `{"$step": ...}`, the batch is blocked with `unresolved-approved-test` before any provider call. The same happens when an approved test has a case's input, expects an answer that no such case gives, and states its starting world in a way PDD cannot compare, such as `{"stock": {"tea": 3}}`.
 
 ## Staging
 
-**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree.
+**Staged files go under `.pdd/migrate/staged/<batch>/`, at their target paths, with a `manifest.json`.** That folder is outside Client JIT discovery, watcher uploads and the prompt tree. `.pdd/migrate/.gitignore` holds `*`, so drafts stay out of `git status` and out of the project's own `pdd lint`, even in a project with no `.pdd/.gitignore`.
 
 **Every draft has its own revision folder, and no revision is deleted.** PDD writes each new draft to `.pdd/migrate/revisions/<batch>/<id>/`. To switch, it moves the current staged folder to its own revision folder, then checks it against the manifest it read before the provider call: the same manifest, and every staged file and record still matching its `sha256`. Only then does the draft become `.pdd/migrate/staged/<batch>/`. The result's `previous_dir` names where the earlier staged folder went.
 
-If a person edited a staged file while the provider ran, PDD puts the staged folder back as it was, keeps the draft in its revision folder, and returns `blocked` with `staged-edited`. If the staged folder changed in another way, such as another run staging it, the code is `stage-changed`. Either diagnostic has `draft_dir`, the new draft's folder, so the person can compare the two.
+If a person edited a staged file, or added one, while the provider ran, PDD puts the staged folder back as it was, keeps the draft in its revision folder, and returns `blocked` with `staged-edited`. If the staged folder changed in another way, such as another run staging it, the code is `stage-changed`. Either diagnostic has `draft_dir`, the new draft's folder, so the person can compare the two.
 
 Targets are `prompts/` plus the module path without its extension and without a leading `src/`. The Story is `user_stories/<slug>.md`. If a target prompt, Story or test already exists in the repository, the batch is refused with `target-exists`.
 
@@ -131,7 +133,7 @@ The manifest records the plan ID, batch key, `inventory_id`, a `request_key`, th
 
 A cycle is staged together or not at all.
 
-A retry with the same plan, batch key and `inventory_id` returns `reused` with 0 provider calls. If a person edited a staged file, PDD refuses with `staged-edited` and leaves the edit in place.
+A retry with the same plan, batch key and `inventory_id` returns `reused` with 0 provider calls. If a person edited a staged file or added one, PDD refuses with `staged-edited` and leaves it in place.
 
 Before the provider call and again before staging, PDD checks that every file of the batch, of the contracts it calls, and of the cases' `sources` still matches its `sha256`. If not, it refuses with `source-changed`. So an edit during generation stages nothing, and the cases must be captured again.
 
