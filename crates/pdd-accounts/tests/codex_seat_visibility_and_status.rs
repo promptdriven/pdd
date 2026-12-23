@@ -1012,6 +1012,7 @@ fn accounts_status_0154_schema_layout_read_only_offline_symlinks_sanitization_an
             "cooling",
             "enrolled",
             "expiry_alerts",
+            "live_sessions",
             "pending_invites",
             "providers",
             "reauth_required",
