@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="286" viewBox="0 0 920 286" role="img"><title>Inputs, outputs and dependencies of cli/runtime-state-recovery</title><style>.f2{fill:#F0FDFA}.f5{fill:#115E59}.f8{fill:#F5F3FF}.fb{fill:#5B21B6}.fe{fill:#EFF6FF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1b{fill:#CBD5E1}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1k{fill:#EEF3F9}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s3{stroke:#99F6E4}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f2{fill:#0C2726}.f5{fill:#5EEAD4}.f8{fill:#1F1638}.fb{fill:#C4B5FD}.fe{fill:#0F1E3A}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1b{fill:#3D444D}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1k{fill:#19202A}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s3{stroke:#115E59}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="285" rx="12" class="f14 s1a"/>
+<rect x="306" y="23" width="308" height="245.5" rx="10" class="f10" opacity="0.07"/>
+<rect x="305" y="20" width="310" height="245.5" rx="10" class="f1g s1b"/>
+<path d="M305 72V30A10 10 0 0 1 315 20H605A10 10 0 0 1 615 30V72Z" class="f10"/>
+<rect x="99" y="82" width="168" height="173.5" rx="7" class="f1h"/>
+<path d="M99 106V89A7 7 0 0 1 106 82H260A7 7 0 0 1 267 89V106Z" class="f1j"/>
+<line x1="99" y1="106" x2="267" y2="106" class="s1b"/>
+<rect x="99" y="106" width="168" height="22" class="f1h"/>
+<rect x="224" y="109" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="99" y="128" width="168" height="19" class="f1j"/>
+<line x1="99" y1="128" x2="267" y2="128" class="s1b"/>
+<line x1="99" y1="147" x2="267" y2="147" class="s1a"/>
+<rect x="99" y="147" width="168" height="22" class="f1h"/>
+<rect x="224" y="150" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="99" y="169" width="168" height="22" class="f1i"/>
+<rect x="205" y="172" width="52" height="16" rx="4" class="fq sr"/>
+<rect x="99" y="191" width="168" height="20.5" class="f1k"/>
+<rect x="111" y="191" width="2" height="20.5" class="f1b"/>
+<rect x="225" y="194" width="32" height="14.5" rx="4" class="fe sf"/>
+<rect x="99" y="211.5" width="168" height="20.5" class="f1k"/>
+<rect x="111" y="211.5" width="2" height="20.5" class="f1b"/>
+<rect x="225" y="214.5" width="32" height="14.5" rx="4" class="fe sf"/>
+<path d="M99 232H267V248.5A7 7 0 0 1 260 255.5H106A7 7 0 0 1 99 248.5Z" class="f1k"/>
+<rect x="111" y="232" width="2" height="23.5" class="f1b"/>
+<rect x="225" y="235" width="32" height="14.5" rx="4" class="fe sf"/>
+<rect x="99" y="82" width="168" height="173.5" rx="7" fill="none" class="s1b"/>
+<rect x="653" y="122.25" width="168" height="93" rx="7" class="f1g"/>
+<path d="M653 146.25V129.25A7 7 0 0 1 660 122.25H814A7 7 0 0 1 821 129.25V146.25Z" class="f1m"/>
+<line x1="653" y1="146.25" x2="821" y2="146.25" class="s1b"/>
+<rect x="653" y="146.25" width="168" height="22" class="f1g"/>
+<rect x="778" y="149.25" width="33" height="16" rx="4" class="f8 s9"/>
+<rect x="653" y="168.25" width="168" height="22" class="f1l"/>
+<rect x="778" y="171.25" width="33" height="16" rx="4" class="fe sf"/>
+<path d="M653 190.25H821V208.25A7 7 0 0 1 814 215.25H660A7 7 0 0 1 653 208.25Z" class="f1g"/>
+<rect x="772" y="193.25" width="39" height="16" rx="4" class="f2 s3"/>
+<rect x="653" y="122.25" width="168" height="93" rx="7" fill="none" class="s1b"/>
+<g fill="none" stroke-width="1.5">
+<path d="M267 168.75H297M615 168.75H645" class="s1d"/>
+</g>
+<path d="M304 168.75l-8 -5v10zM652 168.75l-8 -5v10z" class="f1d"/>
+<circle cx="267" cy="168.75" r="3" class="f1d"/>
+<circle cx="615" cy="168.75" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" class="f12"><text x="321" y="58">1 operation</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="319" y="173.25">1</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="99" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="653" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="257" y="97.5">1 req · 2 opt</text><text x="811" y="137.75">3 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="110" y="140.8">OPTIONAL (2)</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="321" y="42">cli/runtime-state-recovery</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="341" y="173.25">describe_check</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="240.5" y="120.7">str</text><text x="240.5" y="161.7">str</text><text x="794.5" y="182.95">str</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="110" y="121">home</text><text x="664" y="161.25">exit_code</text><text x="664" y="183.25">guidance</text><text x="664" y="205.25">submitted</text></g>
+<g font-size="10.3" class="f1c"><text x="110" y="162">override</text><text x="110" y="184">failure</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="231" y="183.7">object</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="middle" class="fh"><text x="241" y="204.5">str</text><text x="241" y="225">str</text><text x="241" y="245.5">str</text></g>
+<g font-size="10" class="f18"><text x="118" y="204">↳ <tspan class="f13">syscall</tspan></text><text x="118" y="224.5">↳ <tspan class="f13">path</tspan></text><text x="118" y="245">↳ <tspan class="f13">code</tspan></text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="794.5" y="160.95">int</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="791.5" y="204.95">bool</text></g>
+</g>
+</svg>

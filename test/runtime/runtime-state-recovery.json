@@ -1,0 +1,20 @@
+{
+  "entry_path": "prompts/cli/runtime-state-recovery.prompt.md",
+  "steps": [
+    {
+      "id": "blocked", "op": "describe_check",
+      "input": {"home": "/home/maya", "failure": {"syscall": "mkdir", "path": "/home/maya/.pdd/runtime", "code": "EACCES"}},
+      "checks": {"blocked-home": [["result", "/exit_code", "=", 5], ["result", "/submitted", "=", false], ["result", "/guidance", "=", "Cannot create ~/.pdd/runtime. Set PDD_STATE_DIR to a writable directory outside this repository and rerun."]]}
+    },
+    {
+      "id": "rerun", "op": "describe_check",
+      "input": {"home": "/home/maya", "override": "/scratch/maya/state"},
+      "checks": {"writable-override": [["result", "/exit_code", "=", 0], ["result", "/submitted", "=", true], ["result", "/guidance", "=", ""]]}
+    },
+    {
+      "id": "unrelated", "op": "describe_check",
+      "input": {"home": "/home/maya", "failure": {"syscall": "mkdir", "path": "/work/output", "code": "EACCES"}},
+      "checks": {"other-directory": [["result", "/exit_code", "=", 5], ["result", "/guidance", "=", ""]]}
+    }
+  ]
+}

@@ -6,7 +6,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 
 **In short**
 - Starts when a person runs a hosted command (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd lint --remote`, `pdd jobs`, or `pdd mcp`), or refreshes `@promptdriven/runtime-client`.
-- Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and read-only home fallback outside the repository.
+- Limits: HTTPS only outside loopback (`127.0.0.1`, `localhost`, `[::1]`), exit codes `0` to `5`, and runtime state outside the repository.
 - When it says no: it stops before starting Node or touching the network, or returns the exact exit code (`2` for bad flags, `5` when `gh` sign-in or the service is unavailable).
 
 ![Inputs, outputs and dependencies of cli/runtime-seam](../../.pdd/cards/cli/runtime-seam.prompt.svg)
@@ -21,7 +21,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_client` | `{ env, package_root?, current_exe?, offline: bool }` | [RuntimeBinding](../../contracts/cli.md#runtimebinding) | `runtime_client_missing`, `invalid_override` | `fs.stat`, `npm.install` |
 | `plan_background_refresh` | `{ installed: text, now: int, marker?: text, disabled?: bool, header?: text, versions?: text[], writable?: bool }` | `{ probe: bool, marker: text or null, target: text or null, wait: bool, stderr: text }` | — | — |
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
-| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `scenario-only-check.validate_scenario_only_invocation`, `scenario-only-check.reconcile_split_story_outcome`, `agent-timing-sync.sync_agent_turns` |
+| `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `runtime-state-recovery.describe_check`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `scenario-only-check.validate_scenario_only_invocation`, `scenario-only-check.reconcile_split_story_outcome`, `agent-timing-sync.sync_agent_turns` |
 | `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
 | `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
 | `plan_arch_graph_attachment` | `{ command: "check" \| "try" \| "lint" \| "jobs" \| "mcp", flags?: text[], has_git_root?: bool }` | `{ attach: bool, path?: text }` | — | — |
@@ -44,6 +44,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Verification records](verification-records.prompt.md)
 - [Local command catalog](command-catalog.prompt.md)
 - [Shared secret redaction](secret-redaction.prompt.md)
+- [Runtime state recovery](runtime-state-recovery.prompt.md)
 - [Test selection by PDD file names and affected dependency graph](test-selection.prompt.md)
 - [Test ergonomics decision core](test-ergonomics.prompt.md)
 - [Story test plan](story-test-plan.prompt.md)
@@ -168,7 +169,9 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 - `pdd <STORY|PROMPT.md> --call <operation>` reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd --no-open prompts/calc.prompt.md add 1 2` leaves it out.
 
-When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
+When the native state resolver finds `~/.pdd/runtime` read-only in a sandbox, it falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
+
+For hosted checks that create state directly, apply the following rule only to unhandled filesystem errors at startup (exit `5`). Follow `runtime-state-recovery.describe_check`. If the client cannot create the default state directory, submit no Check, keep exit `5`, and explain on stderr how to set `PDD_STATE_DIR`. Leave writable overrides and unrelated errors alone.
 
 When `pdd <PROMPT.md|STORY|.>` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default it opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, it prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
 
