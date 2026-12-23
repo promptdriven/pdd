@@ -249,6 +249,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts list [--verify] [--json]` | List Cloud seats. Use --verify for a live quota and sign-in check. |
 | `pdd accounts show LABEL [--provider codex\|claude\|agy] [--json]` | Show account metadata, including the owner's sign-in email. |
 | `pdd accounts status [--json]` | Show Cloud account enrollment, isolated Codex home, active leases, and token refresh/expiry health. |
+| `pdd accounts whoami [--provider codex\|claude\|agy] [--json]` | Show currently active PDD Cloud seat(s) on this machine and current pane offline. |
+| `pdd accounts current [--provider codex\|claude\|agy] [--json]` | Alias for pdd accounts whoami. |
 | `pdd accounts why [--provider codex\|claude\|agy] [--json]` | Explain how PDD ranks accounts for rotation, including badges, optional scores, funding mode, and reset policy. |
 | `pdd accounts add [--provider codex\|claude\|agy] [--label NAME] [--loop] [--replace] [--device-auth] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Sign in inside an isolated folder and upload the credential bundle to PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
 | `pdd accounts import [--provider codex\|claude\|agy] [--from PATH] [--label NAME] [--replace] [--no-interpreter] [--with USER\|ORG/TEAM[,...]]` | Import a Codex, Claude, or agy login into PDD Cloud (Codex enables Prompt Interpreter by default unless --no-interpreter is passed). Run pdd agy or pdd agy --account LABEL [AGY_ARGS...] to use an enrolled agy account. |
