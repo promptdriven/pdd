@@ -23,6 +23,7 @@ Large repositories hold many non-PDD JSON fixtures and tooling configs alongside
 | `whyNoTests` | `{ root: text, visible: text[], found? }` | `{ lines: text[] }` | `unbound_port` | `workspace.allows_path` |
 | `selectAffectedTests` | `{ files: text[], changed_files: text[], base_ref?, smoke_tests? }` | `{ mode: "affected" \| "full", selected_tests: text[], total_tests: text[], fallback_reason?, summary }` | — | `fs.read`, `git.diff` |
 | `planAffectedCiScope` | `{ changed_files: text[], code_owners: object, stories_by_prompt: object }` | `{ mode: "prompt-only" \| "code-affected" \| "code-full", run_prompt_space: bool, run_code_space: bool, selected_code_scenarios: text[], fallback_reason?: text }` | — | — |
+| `check_step_port_binding` | `{ entry_path: text, declared_ports: { port: text, owner_path?: text, explicitly_called: bool }[], bound_ports: text[], call_assertions: { port: text, owner_path?: text, op: text, value: any }[], has_expected_error?: bool }` | `{ ok: bool, missing_ports: text[], code: text or null, message: text or null, hint: text or null }` | — | — |
 
 ## External ports
 
@@ -79,7 +80,7 @@ If `workspace.allows_path` is not bound, it says no → `unbound_port`. Otherwis
 
 For example: a repository with `7` untested Stories prints the first `5` lines followed by `…and 2 more`.
 
-When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. Accept exact checks from any valid sibling and honor `check_exemptions` before reporting weak checks. Recognize bold operation names such as `**render**`. Optional ports need no binding unless required by the selected operation. Preserve mixed case and dots in selector attributes such as `viewBox` and `data-x.y`. Ignore prose headings such as `## Calls to action` and parenthetical mentions in table cells. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`.
+When offline lint checks a selected test, scenario preflight checks declared prompt calls using `## Interface (Calls)`. A Calls table can name a declared operation in the same prompt by its bare name. Peer, Child, or Prompt call headings may include a suffix such as `from dispatch`. These headings use module-qualified peer targets and lint checks their targets even without a scenario. It validates Story coverage with `story-missing-criteria`, `unchecked-criteria`, and `criterion-needs-exact-check`. Accept exact checks from any valid sibling and honor `check_exemptions` before reporting weak checks. Recognize bold operation names such as `**render**`. Optional ports need no binding unless required by the selected operation. Preserve mixed case and dots in selector attributes such as `viewBox` and `data-x.y`. Ignore prose headings such as `## Calls to action` and parenthetical mentions in table cells. For the last code, the fix names the exact operators accepted for coverage. A missing prompt dependency reports `source-missing`. A missing or unreadable paired Story reports `story-missing`. Links to sibling UI screen prompts (`.ui.svg` under `## Appearance` or `kind: screen`) are lightweight navigation edges, so single-screen scenario preflight does not transitively pull a sibling UI screen's `## Interface (Calls)` or `## External ports` into the active screen's `unknown-target` or port-binding checks while keeping linked sibling screens in the multi-screen upload closure.
 
 ## Choosing affected native tests from a diff
 
@@ -112,3 +113,25 @@ Classify `changed_files` from top to bottom and stop at the first match:
 Unchanged modules that are still iterating in Prompt Space are omitted from `selected_code_scenarios` so they are never falsely failed when another module's code changes.
 
 For example: changing only `prompts/orders.prompt.md`, `user_stories/orders.md`, and `tests/orders.json` returns `{ mode: "prompt-only", run_prompt_space: true, run_code_space: false, selected_code_scenarios: [] }`, whereas changing `src/billing.ts` (owned by `prompts/billing.prompt.md`) returns `{ mode: "code-affected", run_prompt_space: true, run_code_space: true, selected_code_scenarios: ["tests/billing.json"] }` without selecting `tests/orders.json`.
+
+## Checking missing simulation bindings and zero-call assertions
+
+### `check_step_port_binding`
+
+Evaluates whether a scenario step is missing required external port simulation bindings and builds the actionable `invalid-simulation-binding` diagnostic hint without altering validation rules.
+
+**Omit a binding for a declared external port on a step only when the Story forbids calling that port and the step asserts zero calls explicitly; supply the binding whenever the dependency can run.**
+
+- Ignore built-in stdlib ports, default state ports, and `compute.*` ports.
+- For each declared external port entry `{ port, owner_path?, explicitly_called }`, resolve its owner prompt as `owner_path` when provided, otherwise `entry_path`. Inspect `call_assertions` matching the same `(owner_prompt, port)`:
+  - `requires_call` is `true` when any matching assertion has `op` equal to `"equals"` or `"count"` with integer `value > 0`, `op` equal to `"not_equals"` with integer `value == 0`, or `op` equal to `"one_of"` with a non-empty array of integers all `> 0`.
+  - `forbids_call` is `true` when any matching assertion has `op` equal to `"equals"` or `"count"` with integer `value == 0`.
+- A declared port is required on the step when `requires_call` is `true`, OR when `explicitly_called` is `true`, `forbids_call` is `false`, and `has_expected_error` is not `true`.
+- Collect every required port not present in `bound_ports`, sorted lexicographically (unique) into `missing_ports`.
+- If `missing_ports` is empty, return `{ ok: true, missing_ports: [], code: null, message: null, hint: null }`.
+- Otherwise, let `ports` be `missing_ports` joined with `", "`. For the first missing port `first_port`, compute its compact check target `first_target`: use `first_port` when its owner prompt equals `entry_path`, or `<peer_stem>.<first_port>` when owned by a different `.prompt.md` file (where `<peer_stem>` is the filename without `.prompt.md`).
+- Return `ok: false`, `code: "invalid-simulation-binding"`, `message: "Missing simulation binding(s) for <ports>."`, and `hint`:
+  - When `missing_ports` has length `1`: `"Add or rename a binding for <ports> in simulation, or supply it in this step's simulation_overrides. If this step must never call <ports>, assert [\"calls\", \"<first_target>\", \"=\", 0] in the step's checks instead (use only when the Story forbids the call; see the pdd skill reference stories.md#checks-and-transitions)."`
+  - When `missing_ports` has length `>= 2`: `"Add or rename a binding for <ports> in simulation, or supply it in this step's simulation_overrides. If this step must never call a port, assert [\"calls\", \"<port>.<op>\", \"=\", 0] (for example [\"calls\", \"<first_target>\", \"=\", 0]) in the step's checks instead (use only when the Story forbids the call; see the pdd skill reference stories.md#checks-and-transitions)."`
+
+For example: when `prompts/lookup.prompt.md` explicitly declares `store.read` and a preset-branch step omits the binding without a zero-call check, `check_step_port_binding` returns `ok: false`, `code: "invalid-simulation-binding"`, and the hint suggesting `["calls", "store.read", "=", 0]` with `stories.md#checks-and-transitions`. Adding `op: "equals", value: 0` for `store.read` returns `ok: true`, while asserting `op: "equals", value: 1` without a binding still returns `ok: false` until `"store.read"` is present in `bound_ports`.

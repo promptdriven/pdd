@@ -6,7 +6,7 @@ use crate::discovery::{PreflightProblem, PromptRead};
 use crate::workspace::WorkspacePolicy;
 use pdd_infra::path::posix_basename;
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 fn built_in(key: &str) -> bool {
@@ -67,7 +67,7 @@ pub(super) fn missing_simulation_binding(
     let path = prompt.path();
     let mut pending = vec![(path.to_owned(), operation.to_owned(), true)];
     let mut seen = HashSet::new();
-    let mut missing = BTreeSet::new();
+    let mut missing = BTreeMap::new();
 
     while let Some((current, operation, reached_explicitly)) = pending.pop() {
         if !seen.insert((current.clone(), operation.clone(), reached_explicitly)) {
@@ -150,13 +150,34 @@ pub(super) fn missing_simulation_binding(
                     && !forbids_call
                     && !step.contains_key("expected_error"));
             if required && !binding_keys.contains(port.as_str()) {
-                missing.insert(port.clone());
+                let compact_target = if current == path {
+                    port.clone()
+                } else {
+                    posix_basename(&current)
+                        .strip_suffix(".prompt.md")
+                        .map_or_else(|| port.clone(), |stem| format!("{stem}.{port}"))
+                };
+                if current == path {
+                    missing.insert(port.clone(), compact_target);
+                } else {
+                    missing.entry(port.clone()).or_insert(compact_target);
+                }
             }
         }
     }
 
     (!missing.is_empty()).then(|| {
-        let ports = missing.into_iter().collect::<Vec<_>>().join(", ");
+        let ports = missing.keys().cloned().collect::<Vec<_>>().join(", ");
+        let example_target = missing.values().next().expect("non-empty missing ports");
+        let zero_call_hint = if missing.len() == 1 {
+            format!(
+                "If this step must never call {ports}, assert [\"calls\", \"{example_target}\", \"=\", 0] in the step's checks instead"
+            )
+        } else {
+            format!(
+                "If this step must never call a port, assert [\"calls\", \"<port>.<op>\", \"=\", 0] (for example [\"calls\", \"{example_target}\", \"=\", 0]) in the step's checks instead"
+            )
+        };
         PreflightProblem::new(
             path,
             "invalid-simulation-binding",
@@ -164,7 +185,7 @@ pub(super) fn missing_simulation_binding(
             format!("Missing simulation binding(s) for {ports}."),
         )
         .with_hint(format!(
-            "Add or rename a binding for {ports} in simulation, or supply it in this step's simulation_overrides."
+            "Add or rename a binding for {ports} in simulation, or supply it in this step's simulation_overrides. {zero_call_hint} (use only when the Story forbids the call; see the pdd skill reference stories.md#checks-and-transitions)."
         ))
     })
 }
