@@ -152,7 +152,7 @@ Configure repository-specific lint rules, CLI version pin, code targets, and rea
 - `"cli_version"`: optional minimum/pinned PDD CLI version checked by `pdd doctor` and `pdd prove`.
 - `"lint"`: tune built-in structural rules (`"off" | "warn" | "error"`), ignore paths (`ignore_paths`), and allow cross-root non-dependency navigation links (`allowed_external_link_prefixes`). Offline lint validates `lint`, `verify`, and `runtime` settings.
   - For `kind: native-only` prompts, `native-only-stale-path` checks only explicit repository artifact declarations: frontmatter `owns:` entries (YAML list or single path), ``Own `path` `` lines, and relative Markdown links (`[label](path)`) to repository files (honoring exact letter case, workspace/lint exclusions, external/URL skips, and `lint.allowed_external_link_prefixes`). Plain backticked strings in prose or tables — such as generated build outputs (`site/dist/docs/page.html`) or published browser URLs (`./docs/page.html`) — are not treated as repository paths.
-- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd run`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root.
+- `"runtime"`: `{ "root": "runtime", "upload_allowlist": ["runtime/prompts/**", "runtime/user_stories/**", "runtime/tests/**"], "include": ["runtime/data/menu.json"] }` scopes hosted Prompt Interpreter uploads (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and `pdd test --jit`) to explicitly allowlisted regular non-symlink paths and declares extra Git-visible upload files under `runtime.include`, while keeping offline repo-root commands (`pdd lint`, `pdd prove`, `pdd status`, `pdd owner`, `pdd test --target code`) unscoped at the repository root. Root `pdd.json` is optional for standard repositories.
 - `"verify": { "test": "...", "test_paths": [...], "timeout_minutes": 10, "trust_files": [...], "checks": [...] }` configures repository tests, path-scoped test selection, the per-step time limit, protected harness paths, and glob-matched verification checks. `paths` is an alias for `checks`. Move any `verify.formal_command` into a `verify.checks` entry.
 
 `pdd prove` and `pdd prove --trust-base` read `verify`, protected harness globs in `verify.trust_files`, and lint overrides from the merge base. Use `--trust-worktree` to try local recipes or an explicit `--focused CMD`. Changes outside Prompt Space need at least one proof command even when `verify.test_paths` excludes the full suite. A step uses the explicit `--timeout`, the configured `verify.timeout_minutes`, or 10 minutes, in that order. Both timeout settings accept `1`–`120` whole minutes. On timeout or interruption, the runner tears down the process group.
@@ -205,7 +205,7 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 `crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD uses a saved usage reset only with the owner's permission.
 
-`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
+`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
 
 | Mode | What it allows |
 |---|---|
@@ -246,13 +246,13 @@ The upload closure follows each test's entry prompts and their call targets, tes
 
 For repositories that keep application source code or internal docs alongside PDD specs, configure `"runtime": { "root": "...", "upload_allowlist": [...] }` in root `pdd.json` to restrict hosted uploads fail-closed to matching regular non-symlink paths (auditable with `pdd test --files`). Symlinks, symlink ancestors, secret paths, `.git/`, `.pdd/`, and any path outside the allowlist fail closed with exit `4` before bytes leave the machine.
 
-For extra Git-visible files outside automatic discovery, add `pdd-source.json` at the repository root:
+For extra Git-visible files outside automatic discovery, add `"runtime": { "include": [...] }` in root `pdd.json`:
 
 ```json
-{"include": ["docs/shared-policy.md", "data/menu.json"]}
+{"runtime": {"include": ["docs/shared-policy.md", "data/menu.json"]}}
 ```
 
-`include` is the only key, and entries must be exact repository-relative file paths. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
+Each entry must be an exact safe repository-relative file path. Root `pdd.json` remains optional for standard repositories that need zero configuration. Existing root `pdd-source.json` files (`{"include": [...]}`) remain readable with a soft deprecation warning when `pdd.json` omits `runtime.include`, and are ignored with a deprecation warning when `pdd.json` defines `runtime.include`. Legacy `pdd-bindings.json` stays separate as a migration-only input removed by `pdd migrate` in favor of file-level `Prompt:` comment headers. PDD stores runtime state in `~/.pdd/runtime`, local test cache in `.pdd/cache/test/`, and session files in `.pdd/try/`.
 
 ## Tests on the Prompt Interpreter
 

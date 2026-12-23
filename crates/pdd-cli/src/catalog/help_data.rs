@@ -687,7 +687,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  --provider P                 Provider: codex, claude, or agy.\n",
             "  --extra-credits on|off       Allow extra credits when free quota is out.\n",
             "  --shared-extra-credits on|off  Allow teammates to spill into extra credits.\n",
-            "  --reset-credits MODE         When PDD may use a saved Codex reset (below).\n",
+            "  --reset-credits MODE         When PDD may use a saved Codex or Claude reset (below).\n",
             "  --daily-cap AMOUNT           Max daily extra-credit spend cap.\n",
             "  --balance-floor AMOUNT       Minimum extra-credit balance floor.\n",
             "  --free-credits-until WHEN    When free Codex credits expire (below).\n",

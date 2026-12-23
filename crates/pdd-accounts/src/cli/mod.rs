@@ -1294,6 +1294,7 @@ fn dispatch_accounts_inner(
                 label: input.operands.first().map(String::as_str),
                 provider: opt_str(input.options, "--provider"),
                 credit_id: opt_str(input.options, "--credit-id"),
+                reset_type: opt_str(input.options, "--reset-type"),
                 dry_run: opt_flag(input.options, "--dry-run"),
                 yes: opt_flag(input.options, "--yes"),
                 json: opt_flag(input.options, "--json"),

@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Read-only Codex reset-credit normalization, billing health, 24h/3h/45m expiry alerts,
+//! Read-only Codex and Claude reset-credit normalization, billing health, 24h/3h/45m expiry alerts,
 //! and advisory-only next-reset optimizer math (zero network calls, zero spend risk),
 //! matching `src/accounts/reset-advisory.mjs`.
 
@@ -260,9 +260,27 @@ fn sanitize_credit_entry(raw: &Value, now_ms: i64) -> Option<(Option<i64>, Value
     if obj.get("is_supported_by_plan").and_then(Value::as_bool) == Some(false) {
         return None;
     }
+    if obj.get("paused").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let resets_left = if let Some(raw_left) = obj.get("resets_left").filter(|v| !v.is_null()) {
+        let count = parse_non_neg_int(Some(raw_left))?;
+        if count <= 0 {
+            return None;
+        }
+        Some(count)
+    } else {
+        None
+    };
+    if parse_timestamp_ms(obj.get("starts_at")).is_some_and(|ms| ms > now_ms)
+        || parse_timestamp_ms(obj.get("granted_at")).is_some_and(|ms| ms > now_ms)
+    {
+        return None;
+    }
 
     let exp_ms = parse_timestamp_ms(
         obj.get("expires_at")
+            .or_else(|| obj.get("ends_at"))
             .or_else(|| obj.get("expiry_at"))
             .or_else(|| obj.get("expiration_at")),
     );
@@ -271,7 +289,7 @@ fn sanitize_credit_entry(raw: &Value, now_ms: i64) -> Option<(Option<i64>, Value
     }
 
     let id = clean_opt_text(obj.get("id"));
-    let title = clean_opt_text(obj.get("title"));
+    let title = clean_opt_text(obj.get("title").or_else(|| obj.get("label")));
     let reset_type = clean_opt_text(obj.get("reset_type"));
     let expires_in_ms = exp_ms.map(|ms| (ms - now_ms).max(0));
 
@@ -302,6 +320,27 @@ fn sanitize_credit_entry(raw: &Value, now_ms: i64) -> Option<(Option<i64>, Value
     }
     if let Some(rt) = reset_type {
         entry.insert("reset_type".to_string(), Value::String(rt));
+    }
+    if let Some(left) = resets_left {
+        entry.insert("resets_left".to_string(), Value::from(left));
+    }
+    for bool_key in ["gives_back_weekly", "usable_now", "use_requires_limit"] {
+        if let Some(b) = obj.get(bool_key).and_then(Value::as_bool) {
+            entry.insert(bool_key.to_string(), Value::Bool(b));
+        }
+    }
+    if let Some(raw_clears) = obj.get("clears") {
+        if let Some(s) = clean_opt_text(Some(raw_clears)) {
+            entry.insert("clears".to_string(), Value::String(s));
+        } else if let Some(arr) = raw_clears.as_array() {
+            let items: Vec<Value> = arr
+                .iter()
+                .filter_map(|v| clean_opt_text(Some(v)).map(Value::String))
+                .collect();
+            if !items.is_empty() {
+                entry.insert("clears".to_string(), Value::Array(items));
+            }
+        }
     }
 
     Some((exp_ms, Value::Object(entry)))
@@ -417,9 +456,19 @@ pub fn extract_account_reset_credits(account: &Value, now_ms: i64) -> AccountRes
             });
         let earliest_in = earliest_in_ms.map(format_human_duration);
 
+        let total_count: i64 = credits
+            .iter()
+            .map(|c| {
+                c.get("resets_left")
+                    .and_then(Value::as_i64)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(1)
+            })
+            .sum();
+
         return AccountResetCredits {
             known: true,
-            available_count: Some(credits.len() as i64),
+            available_count: Some(total_count),
             earliest_expires_at: earliest_exp_at,
             earliest_expires_in_ms: earliest_in_ms,
             earliest_expires_in: earliest_in,
@@ -721,7 +770,7 @@ pub fn compute_recommended_next_reset(accounts: &[Value], now_ms: i64) -> Option
             continue;
         }
         let provider = clean_provider(acc).to_ascii_lowercase();
-        if provider != "codex" {
+        if !matches!(provider.as_str(), "codex" | "claude") {
             continue;
         }
         let state = clean_state(acc);
@@ -737,6 +786,14 @@ pub fn compute_recommended_next_reset(accounts: &[Value], now_ms: i64) -> Option
         let credits = extract_account_reset_credits(acc, now_ms);
         let available_count = credits.available_count.unwrap_or(0);
         if !credits.known || available_count <= 0 {
+            continue;
+        }
+        if !credits.credits.is_empty()
+            && credits
+                .credits
+                .iter()
+                .all(|c| c.get("usable_now").and_then(Value::as_bool) == Some(false))
+        {
             continue;
         }
 
@@ -836,7 +893,9 @@ pub fn compute_recommended_next_reset(accounts: &[Value], now_ms: i64) -> Option
         };
         let credit_id = credits
             .credits
-            .first()
+            .iter()
+            .find(|c| c.get("usable_now").and_then(Value::as_bool) != Some(false))
+            .or_else(|| credits.credits.first())
             .and_then(|c| c.get("id").and_then(Value::as_str))
             .map(String::from);
 
@@ -844,7 +903,7 @@ pub fn compute_recommended_next_reset(accounts: &[Value], now_ms: i64) -> Option
             "advisory_only": true,
             "account_id": acc.get("account_id").and_then(Value::as_str),
             "label": label,
-            "provider": "codex",
+            "provider": provider,
             "action": action,
             "score": score,
             "available_count": available_count,
