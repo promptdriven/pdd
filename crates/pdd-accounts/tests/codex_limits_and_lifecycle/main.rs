@@ -166,7 +166,7 @@ exit 1
     assert_eq!(bad_res.state(), "unknown");
 }
 
-#[path = "support/codex_exec_failover.rs"]
+#[path = "../support/codex_exec_failover.rs"]
 mod codex_exec_failover;
 
 #[cfg(unix)]
@@ -677,3 +677,6 @@ PY
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
 }
+
+// #4290 loopback catalog cache and analytics opt-out (kept in this binary to keep `tests/` narrow).
+mod catalog_cache_and_telemetry;

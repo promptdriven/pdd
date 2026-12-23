@@ -17,6 +17,7 @@ use crate::cloud::client::release_cloud_lease;
 use crate::cloud::state::{
     local_codex_home, read_cloud_accounts_state, write_cloud_accounts_state, StateUpdate,
 };
+use crate::codex_proxy::{purge_all_codex_catalog_cache, purge_codex_catalog_cache_for_account};
 use crate::config::codex_gateway::{
     build_gateway_auth_json, resolve_codex_gateway_endpoints, stop_codex_app_server_daemon,
     sync_managed_codex_home_links,
@@ -46,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const NO_LEASE_TOP_FLAGS: &[&str] = &["--version", "-V", "--help", "-h"];
@@ -356,7 +358,18 @@ pub(crate) fn invalidate_shared_codex_lease(
         return Ok(());
     }
     with_codex_runtime_lock(&shared, || {
+        let existing_account_id =
+            read_safe_json_regular_file(&shared.join("lease.json"), Some(uid))
+                .and_then(|m| {
+                    m.get("account_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
         unlink_shared_codex_file(&shared.join("lease.json"), uid)?;
+        if let Some(ref aid) = existing_account_id {
+            purge_codex_catalog_cache_for_account(env, aid);
+        }
         let pids_dir = shared.join("pids");
         let live_pids = if existing_codex_runtime_dir(&pids_dir, false, uid, "PDD Codex pids")? {
             sweep_live_pids(&pids_dir, false, &default_is_pid_alive)
@@ -500,6 +513,7 @@ struct RuntimeLeaseInfo {
     lease_id: Option<String>,
     account_id: Option<String>,
     label: Option<String>,
+    plan_type: Option<String>,
     is_owner: Option<bool>,
     owner_login: Option<String>,
     auto_rotate: bool,
@@ -596,6 +610,12 @@ fn read_reusable_runtime_lease(
             .and_then(Value::as_str)
             .map(String::from),
         label: meta.get("label").and_then(Value::as_str).map(String::from),
+        plan_type: meta
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         is_owner,
         owner_login,
         auto_rotate: true,
@@ -723,6 +743,10 @@ fn write_codex_lease_files(
         lease_id,
         account_id,
         label,
+        plan_type: plan_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         is_owner,
         owner_login,
         auto_rotate,
@@ -770,6 +794,7 @@ pub struct CodexRuntimeSession {
     lease_id: Option<String>,
     account_id: Option<String>,
     label: Option<String>,
+    plan_type: Option<String>,
     is_owner: Option<bool>,
     owner_login: Option<String>,
     auto_rotate: bool,
@@ -804,6 +829,10 @@ impl CodexRuntimeSession {
 
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
+    }
+
+    pub fn plan_type(&self) -> Option<&str> {
+        self.plan_type.as_deref()
     }
 
     pub fn is_owner(&self) -> Option<bool> {
@@ -1005,6 +1034,7 @@ pub(super) fn acquire_shared_codex_session_with_options(
                 lease_id: ex.lease_id,
                 account_id: ex.account_id,
                 label: ex.label,
+                plan_type: ex.plan_type,
                 is_owner: ex.is_owner,
                 owner_login: ex.owner_login,
                 auto_rotate: ex.auto_rotate,
@@ -1112,6 +1142,7 @@ pub(super) fn acquire_shared_codex_session_with_options(
             lease_id: lease_info.lease_id,
             account_id: lease_info.account_id,
             label: lease_info.label,
+            plan_type: lease_info.plan_type,
             is_owner: lease_info.is_owner,
             owner_login: lease_info.owner_login,
             auto_rotate: lease_info.auto_rotate,
@@ -1150,6 +1181,9 @@ pub(super) fn evict_shared_codex_lease(
         }
         Ok(target_lease_id.map(String::from))
     });
+    if let Some(aid) = target_account_id {
+        purge_codex_catalog_cache_for_account(env, aid);
+    }
     let lid_to_release = evicted_lease_id
         .ok()
         .flatten()
@@ -1345,6 +1379,7 @@ pub(super) fn acquire_pinned_codex_session_with_options(
             lease_id: lease_info.lease_id,
             account_id: lease_info.account_id,
             label: lease_info.label,
+            plan_type: lease_info.plan_type,
             is_owner: lease_info.is_owner,
             owner_login: lease_info.owner_login,
             auto_rotate: lease_info.auto_rotate,
@@ -1512,15 +1547,26 @@ pub(crate) fn run_pdd_codex_logout<WOut: Write>(
     let uid = current_uid();
     let runtime_dir = shared_codex_runtime_dir_path(env, None, Some(uid));
     let mut lease_id: Option<String> = None;
+    let mut account_id: Option<String> = None;
     if runtime_dir.exists() {
         if let Some(parent) = runtime_dir.parent() {
             assert_safe_runtime_dir(parent, true, Some(uid), "PDD Codex runtime root")?;
         }
         assert_safe_runtime_dir(&runtime_dir, true, Some(uid), "PDD Codex runtime")?;
-        if let Ok(lid) = with_codex_runtime_lock(&runtime_dir, || {
-            let found = read_safe_json_regular_file(&runtime_dir.join("lease.json"), Some(uid))
+        if let Ok((lid, aid)) = with_codex_runtime_lock(&runtime_dir, || {
+            let meta = read_safe_json_regular_file(&runtime_dir.join("lease.json"), Some(uid));
+            let found_lid = meta
+                .as_ref()
                 .and_then(|m| {
                     m.get("lease_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            let found_aid = meta
+                .as_ref()
+                .and_then(|m| {
+                    m.get("account_id")
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_string())
                 })
@@ -1528,10 +1574,16 @@ pub(crate) fn run_pdd_codex_logout<WOut: Write>(
             unlink_quiet(&runtime_dir.join("auth.json"));
             unlink_quiet(&runtime_dir.join("lease.json"));
             stop_codex_app_server_daemon(&runtime_dir, env, Some(codex_bin));
-            Ok(found)
+            Ok((found_lid, found_aid))
         }) {
             lease_id = lid;
+            account_id = aid;
         }
+    }
+    if let Some(ref aid) = account_id {
+        purge_codex_catalog_cache_for_account(env, aid);
+    } else {
+        purge_all_codex_catalog_cache(env);
     }
     if let Some(ref lid) = lease_id {
         let _ = release_cloud_lease(lid, cwd, env, 2500);
@@ -1613,6 +1665,7 @@ pub(super) fn start_codex_heartbeat(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     codex_bin: &str,
+    on_invalidated: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> HeartbeatHandle {
     let Some(ref lease_id) = session.lease_id else {
         return HeartbeatHandle::noop();
@@ -1628,6 +1681,7 @@ pub(super) fn start_codex_heartbeat(
     let meta_inv = meta_path.clone();
     let refresh_lease_id = lease_id.clone();
     let inv_lease_id = lease_id.clone();
+    let inv_account_id = session.account_id.clone();
 
     HeartbeatHandle::start_for_current_lease(
         HeartbeatConfig {
@@ -1661,6 +1715,12 @@ pub(super) fn start_codex_heartbeat(
                 return;
             }
             unlink_quiet(&meta_inv);
+            if let Some(ref aid) = inv_account_id {
+                purge_codex_catalog_cache_for_account(&env_inv, aid);
+            }
+            if let Some(ref hook) = on_invalidated {
+                hook();
+            }
             if pinned {
                 return;
             }
