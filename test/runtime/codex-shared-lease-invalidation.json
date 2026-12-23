@@ -91,7 +91,10 @@
       "action": "port.write",
       "world_pointer": "/materialized",
       "result_template": {
-        "ok": true
+        "ok": true,
+        "codex_home": "/fixture/codex-home",
+        "auth_path": "/fixture/codex-home/auth.json",
+        "config_path": "/fixture/codex-home/config.toml"
       }
     },
     "fs.unlink_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",

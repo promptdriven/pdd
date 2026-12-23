@@ -173,7 +173,7 @@ test('SKILLS6: built-in pdd lint --ai review checklists stay bounded and wired',
     [...source.matchAll(/pub const CHECKLIST_(\w+)_MD: &str = r####"([\s\S]*?)"####;/g)]
       .map(([, name, text]) => [name.toLowerCase(), text]),
   );
-  for (const name of ['contract', 'interfaces', 'trace', 'abuse', 'design', 'architecture']) {
+  for (const name of ['contracts', 'coverage', 'security']) {
     assert.ok(builtins.has(name), `checklists.rs defines CHECKLIST_${name.toUpperCase()}_MD`);
     const words = builtins.get(name).trim().split(/\s+/).filter(Boolean).length;
     assert.ok(words > 40 && words <= 400, `CHECKLIST_${name.toUpperCase()}_MD word count (${words}) must be <= 400`);

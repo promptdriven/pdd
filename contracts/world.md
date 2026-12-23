@@ -32,7 +32,7 @@
   - Messages: [PrerequisiteProbe](setup.md#prerequisiteprobe), [SetupPlan](setup.md#setupplan), [DoctorReport](setup.md#doctorreport), [UninstallPlan](setup.md#uninstallplan)
 - [Offline lint, SVG prompt cards, scenarios, screen comparison, and stateless proofs](lint-and-prove.md)
   - Records: [PromptSpine](lint-and-prove.md#promptspine), [ScenarioSpec](lint-and-prove.md#scenariospec), [VerifyPath](lint-and-prove.md#verifypath), [ProveReceipt](lint-and-prove.md#provereceipt)
-  - Messages: [LintFinding](lint-and-prove.md#lintfinding), [PromptCardSvg](lint-and-prove.md#promptcardsvg), [ScreenCompareResult](lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](lint-and-prove.md#archgraphsnapshot)
+  - Messages: [LintFinding](lint-and-prove.md#lintfinding), [PromptCardSvg](lint-and-prove.md#promptcardsvg), [ScreenCompareResult](lint-and-prove.md#screencompareresult), [ArchGraphSnapshot](lint-and-prove.md#archgraphsnapshot), [SlicePlan](lint-and-prove.md#sliceplan)
 - [Verification records and staleness](verification-records.md)
   - Records: [VerificationRecord](verification-records.md#verificationrecord), [VerificationSnapshot](verification-records.md#verificationsnapshot)
   - Messages: [StalenessWarning](verification-records.md#stalenesswarning)
