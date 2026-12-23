@@ -130,3 +130,10 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 ## Cross-space changes and CI
 
 Edit the paired `tests/<slug>.json` in place. Prompt-only PRs run `pdd test` without requiring `--target code` against untouched code. Code PRs run `pdd test --target code --affected` for changed modules. Avoid `.delta.json` forks. If a mixed-module change temporarily adds a step ahead of its implementation, set `"target": "prompt"` on the step only and remove it when Code Space implements it. Offline `pdd lint --diff` rejects silent removal of negative or security probes on surviving criteria (`dropped-negative-probes`).
+
+## Coverage checklists for high-signal scenarios
+
+- **Refusals & forbidden actors:** For every role restriction, guard precedence rule, disabled toggle, or budget/rate cap, add a negative step asserting the refusal code plus `["calls", "<downstream>", "=", 0]` and unchanged `world`.
+- **Leak & redaction probes:** For every credential-exclusion or masking invariant, seed a synthetic sentinel secret in input/output and assert `not_contains` across persisted state, logs, and outward responses.
+- **Secondary UI & state transitions:** Never stop after opening a screen or saving a setting. Exercise every declared screen state, error/stale banner, Back/Cancel/Revert control, and multi-step cycle (for example: disable → trigger event → verify suppressed; pause → resume → verify re-selected; replay same key → verify zero duplicate write).
+- **Backed world & clean isolation:** Bind explicit storage ports (`world.read`/`world.write`, `kv.get`/`kv.put`) for every non-empty `initial_world` container (never rely on prose `## Shared state` alone), and never enter a prompt operation directly while `simulation` self-binds `port.prompt` to that same operation.

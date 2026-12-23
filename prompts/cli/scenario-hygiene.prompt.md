@@ -83,3 +83,12 @@ Checks one scenario file against the independent advisory step and authored line
   - `"Scenario <path> has <step_count> steps (advisory limit: 15) and <authored_lines> lines (advisory limit: 1000)."` when both limits are exceeded
 
 For example: a compact scenario at `tests/flow.json` with `step_count: 1`, `authored_lines: 103`, and `compiled_lines: 1365` returns `{ findings: [] }`, whereas an oversized control with `step_count: 1`, `authored_lines: 1004`, and `compiled_lines: 1365` returns one `warn` finding with `code: "scenario-oversized"` and message `"Scenario tests/flow.json has 1004 lines (advisory limit: 1000)."`.
+
+## Deterministic offline runtime-parity guards
+
+Offline scenario linting enforces four deterministic `error` guards (each cleanly suppressible via scenario JSON `"lint_suppress": ["<code>"]` or prompt `<!-- pdd-lint-disable <code> -->`):
+
+1. **`self-bound-port-prompt` & `port-prompt-recursion-cycle` (`error`):** Reject any step entering `P#op` directly while effective `simulation` binds `port.prompt`/`fake.prompt`/`http.prompt` to `P#op`, and reject static cycles across adapter bindings.
+2. **`unbacked-world-mutation` & `unbacked-world-seed` (`error`):** Reject world assertions expecting a mutation on a pointer uncovered by any write-capable storage port, and reject non-empty seeded `initial_world` containers (excluding `clock` and empty `$seed` placeholders) uncovered by any read/write storage port.
+3. **`undeclared-html-selector` & `undeclared-screen-action` (`error`):** Reject `html_*` check `#id` selectors and DOM `handle_event` control targets not declared in the target screen prompt or its linked UI prompts.
+4. **Structural `mocked-port-owner-mismatch` (`error`):** Reject mocking `<prefix>.<op>` when a linked prompt in transitive `## Dependencies` owns `<prefix>.<op>` or when non-error mock responses omit required top-level `Returns` keys declared by the owner.

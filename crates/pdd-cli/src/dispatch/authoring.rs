@@ -207,6 +207,7 @@ pub(crate) fn dispatch_status(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         cwd: opts.cwd,
         paths: &plan.operands,
         files: has_flag(&plan.options, "--files"),
+        slices: has_flag(&plan.options, "--slices"),
         changed: has_flag(&plan.options, "--changed"),
         from: opt_str(&plan.options, "--from"),
         branch: has_flag(&plan.options, "--branch"),
@@ -561,6 +562,7 @@ pub(crate) fn dispatch_lint(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             metrics: has_flag(&plan.options, "--metrics"),
             max_warnings,
             fix: has_flag(&plan.options, "--fix"),
+            contracts_only: has_flag(&plan.options, "--contracts"),
         },
     )
 }

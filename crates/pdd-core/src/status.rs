@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/status.prompt.md
 
+use crate::discovery::slice_plan::{plan_slices_with_hints, RepoModeHints, SlicePlan};
 use crate::discovery::{discover_project_with_files, sparse_story_dependencies};
 use crate::ownership::changed_map::{
     evaluate_changed_map, format_evaluated_changed_map_text, ChangedMapEvalRequest, DriftedItem,
@@ -30,6 +31,7 @@ pub struct StatusRequest<'a> {
     pub cwd: &'a Path,
     pub paths: &'a [String],
     pub files: bool,
+    pub slices: bool,
     pub changed: bool,
     pub from: Option<&'a str>,
     pub branch: bool,
@@ -106,6 +108,8 @@ pub struct StatusView {
     changed_map: Option<EvaluatedChangedMapReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check: Option<StatusCheckSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slices: Option<SlicePlan>,
     files: Vec<StatusFileRow>,
 }
 
@@ -190,6 +194,12 @@ fn read_instruction_block_state(root: &Path) -> (Option<String>, bool) {
 
 pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView, (i32, String)> {
     let changed_mode = req.changed || req.from.is_some() || req.branch || req.check;
+    if req.slices && (req.files || changed_mode || !req.paths.is_empty()) {
+        return Err((
+            2,
+            "Cannot combine --slices with --files, --changed, --from, --branch, --check, or explicit file paths.".to_string(),
+        ));
+    }
     if req.files && changed_mode {
         return Err((
             2,
@@ -387,6 +397,49 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         inspect_staleness(&discovered, paths.cloned())
     };
 
+    let slices = if req.slices {
+        let plan_text = fs::read_to_string(root.join("product/plan.md")).ok();
+        let svg_screens = listing
+            .files
+            .iter()
+            .filter(|p| p.to_ascii_lowercase().ends_with(".ui.svg"))
+            .count();
+        let has_design_or_screens = listing.files.iter().any(|p| p == "product/design.md")
+            || fs::read_to_string(root.join("product/map.md"))
+                .ok()
+                .is_some_and(|m| m.contains("## Screens"));
+        let ui_screens = if svg_screens > 0 {
+            svg_screens
+        } else if has_design_or_screens {
+            1
+        } else {
+            0
+        };
+        let mut parts_set: BTreeSet<String> = BTreeSet::new();
+        for p in &prompt_paths {
+            if let Some(rest) = p.strip_prefix("prompts/") {
+                if let Some((part, _)) = rest.split_once('/') {
+                    if part != "views" {
+                        parts_set.insert(part.to_string());
+                    }
+                }
+            }
+        }
+        let hints = RepoModeHints {
+            prompt_count: prompt_paths.len(),
+            ui_screen_count: ui_screens,
+            part_count: parts_set.len(),
+            total_pdd_files: prompt_paths.len() + story_paths.len() + test_paths.len() + ui_screens,
+        };
+        Some(plan_slices_with_hints(
+            plan_text.as_deref(),
+            Some("product/plan.md"),
+            Some(&hints),
+        ))
+    } else {
+        None
+    };
+
     Ok(StatusView {
         schema_version: "pdd.status.v1",
         root: root.to_string_lossy().into_owned(),
@@ -435,6 +488,7 @@ pub fn inspect_status_with_options(req: StatusRequest<'_>) -> Result<StatusView,
         },
         changed_map: changed_map_report,
         check: check_summary,
+        slices,
         files: ownership_rows,
     })
 }
@@ -448,6 +502,7 @@ pub fn inspect_status(
         cwd,
         paths,
         files: false,
+        slices: false,
         changed,
         from: None,
         branch: false,
@@ -655,6 +710,38 @@ pub fn run_status_with_options(req: StatusRequest<'_>) -> i32 {
             return code;
         }
     };
+    if req.slices {
+        if let Some(ref plan) = view.slices {
+            if req.json {
+                let payload = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(plan).unwrap_or_else(|_| "{}".to_string())
+                );
+                let _ = write_stdout_epipe_safe(&payload);
+            } else {
+                let mut lines = vec![format!(
+                    "Slice plan: mode={} valid={} waves={} ready={} blocked={}",
+                    plan.mode,
+                    plan.valid,
+                    plan.waves.len(),
+                    plan.ready.len(),
+                    plan.blocked.len()
+                )];
+                for w in &plan.waves {
+                    let names: Vec<&str> = w.slices.iter().map(|s| s.run.as_str()).collect();
+                    lines.push(format!("  Wave {}: {}", w.wave, names.join(", ")));
+                }
+                for f in &plan.findings {
+                    lines.push(format!(
+                        "  {}:{}: [{}] {}",
+                        f.path, f.line, f.code, f.message
+                    ));
+                }
+                let _ = write_stdout_epipe_safe(&format!("{}\n", lines.join("\n")));
+            }
+            return if plan.valid { 0 } else { 1 };
+        }
+    }
     if req.json {
         let payload = format!(
             "{}\n",
@@ -695,6 +782,7 @@ pub fn run_status(cwd: &Path, paths: &[String], changed: bool, json: bool) -> i3
         cwd,
         paths,
         files: false,
+        slices: false,
         changed,
         from: None,
         branch: false,
