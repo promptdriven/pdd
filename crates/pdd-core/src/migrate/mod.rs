@@ -537,13 +537,13 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let own_error = |id: &str| data[id].errors.iter().any(|e| e.severity == "error");
     let mut broken: BTreeMap<String, String> = data
         .keys()
-        .filter(|id| !selected.contains(*id) && !is_prompt(id) && own_error(id))
+        .filter(|id| !is_prompt(id) && own_error(id))
         .map(|id| (id.clone(), id.clone()))
         .collect();
     loop {
         let mut changed = false;
         for (id, md) in &data {
-            if broken.contains_key(id) || selected.contains(id) || is_prompt(id) {
+            if broken.contains_key(id) || is_prompt(id) {
                 continue;
             }
             let cause = md
@@ -561,7 +561,11 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         }
     }
     for id in &selected {
-        for edge in data[id].edges.iter().filter(|e| e.required) {
+        for edge in data[id]
+            .edges
+            .iter()
+            .filter(|e| e.required && !selected.contains(&e.to))
+        {
             let Some(cause) = broken.get(&edge.to) else {
                 continue;
             };
