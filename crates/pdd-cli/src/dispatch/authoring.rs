@@ -1026,8 +1026,24 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
     }
 
-    if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
+    let run_hosted = |anchor| {
+        let mut check_opts = build_test_check_options(plan);
+        check_opts.affected_base_sha = anchor;
+        let ext = CheckOptionsExt {
+            base: check_opts,
+            retry_unresolved: None,
+            live_local,
+            skip_auto_reconcile: false,
+            suppress_stdout: false,
+        };
+        run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    };
+    if has_flag(&plan.options, "--affected") {
+        let preview = has_flag(&plan.options, "--files");
         let Some(root) = git_root(opts.cwd) else {
+            if !preview && explicit_base.is_none() {
+                return run_hosted(None);
+            }
             write_stderr_safe("No Git project root is available.\n");
             return 2;
         };
@@ -1108,9 +1124,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 return emit_scope_err(&e);
             }
         }
-        if let Some(ref warning) = include_res.warning {
-            write_stderr_safe(&format!("Warning: {warning}\n"));
-        }
         let selected_paths = select_tests_affected_by_paths(
             &real_root,
             &found,
@@ -1119,6 +1132,41 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             include_res.include.as_deref(),
             base_anchor.as_deref(),
         );
+        // Refused compact documents have no compiled overlay for the hosted planner.
+        // Check only the affected paths, leaving unrelated invalid scenarios alone.
+        for test in found.tests() {
+            let Some(refusal) = test.short_refusal().filter(|r| {
+                r.code() == "invalid-simulation-binding" && r.section().ends_with(".call_index")
+            }) else {
+                continue;
+            };
+            let path = test.path();
+            if !selected_paths.iter().any(|selected| selected == path) {
+                continue;
+            }
+            if has_flag(&plan.options, "--json") {
+                let mut problem = serde_json::json!(refusal);
+                problem["path"] = serde_json::json!(path);
+                let report = serde_json::json!({
+                    "exit_code": 4, "problems": [problem],
+                    "rows": [{"test": path, "state": "refused", "refusals": [problem]}],
+                });
+                let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+            } else {
+                write_stderr_safe(&format!(
+                    "{path} [{}]: {}\n",
+                    refusal.code(),
+                    refusal.message()
+                ));
+            }
+            return 4;
+        }
+        if !preview {
+            return run_hosted(explicit_base.and(base_anchor));
+        }
+        if let Some(ref warning) = include_res.warning {
+            write_stderr_safe(&format!("Warning: {warning}\n"));
+        }
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -1161,24 +1209,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    let mut check_opts = build_test_check_options(plan);
-    if let Some(base_ref) = explicit_base {
-        match explicit_affected_anchor(opts.cwd, base_ref) {
-            Ok(anchor) => check_opts.affected_base_sha = Some(anchor),
-            Err(message) => {
-                write_stderr_safe(&format!("{message}\n"));
-                return 2;
-            }
-        }
-    }
-    let ext = CheckOptionsExt {
-        base: check_opts,
-        retry_unresolved: None,
-        live_local,
-        skip_auto_reconcile: false,
-        suppress_stdout: false,
-    };
-    run_check_ext(opts.cwd, &plan.operands, &ext, opts.env)
+    run_hosted(None)
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
@@ -1496,15 +1527,19 @@ fn select_tests_affected_by_paths(
             let direct_hit = changed_set.contains(test.path())
                 || test.story_path().is_some_and(|sp| changed_set.contains(sp));
             let prompt_hit = test.doc().is_some_and(|doc| {
-                doc.get("steps")
-                    .and_then(Value::as_array)
-                    .is_some_and(|steps| {
-                        steps.iter().any(|s| {
-                            s.get("entry_path")
-                                .and_then(Value::as_str)
-                                .is_some_and(|ep| touched_prompts.contains(ep))
+                doc.get("entry_path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ep| touched_prompts.contains(ep))
+                    || doc
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|steps| {
+                            steps.iter().any(|s| {
+                                s.get("entry_path")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|ep| touched_prompts.contains(ep))
+                            })
                         })
-                    })
             });
             direct_hit || prompt_hit
         })
