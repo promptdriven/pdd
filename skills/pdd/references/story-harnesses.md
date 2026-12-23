@@ -31,6 +31,7 @@ For example, `"simulation": {"clock.now": "clock.now", "mail.send": "port.write(
 - Entry port: `["calls", "<port>.<op>", "=", N]` expands to `/resources/<entry_stem>-<port>-<op>` and addresses a port on `entry_path`.
 - Peer port: `["calls", "<peer_stem>.<port>.<op>", "=", N]` or `["calls", "/resources/<peer_stem>-<port>-<op>", "=", N]` addresses a port declared on a downstream prompt.
 - Peer prompt node: `["calls", "internal:<peer>", "=", N]` counts calls to the prompt itself.
+- Omitting a binding on a forbidden branch: asserting `["calls", "<port>.<op>", "=", 0]` (or `"<peer_stem>.<port>.<op>"` for a peer port) asserts zero calls for that step and allows omitting the simulation binding; supply a binding whenever the dependency can run.
 
 ### Per-step faults
 
