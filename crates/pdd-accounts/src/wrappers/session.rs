@@ -810,16 +810,6 @@ pub fn spawn_wrapped_binary(
     spawn_binary(command, args, cwd, env, false, None, None)
 }
 
-pub(super) fn spawn_wrapped_binary_observing_pid(
-    command: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-    on_spawn: &dyn Fn(u32),
-) -> SpawnWrappedResult {
-    spawn_binary(command, args, cwd, env, false, None, Some(on_spawn))
-}
-
 pub(super) fn spawn_wrapped_binary_with_stdout(
     command: &str,
     args: &[String],

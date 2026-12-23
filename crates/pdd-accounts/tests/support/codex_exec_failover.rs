@@ -839,7 +839,7 @@ exit 1
     assert_eq!(usage_reports[0].account_id, "acc_a");
     assert_eq!(server.released_leases(), vec!["lse_1"]);
 
-    // Verify no leaked pin dir remains in runtime root.
+    // Verify pinned slot cleaned up auth.json and lease.json while preserving the stable sessions symlink.
     let pin_dirs: Vec<_> = fs::read_dir(&rt_root)
         .unwrap()
         .flatten()
@@ -849,7 +849,24 @@ exit 1
                 .starts_with("pdd-codex-pin-")
         })
         .collect();
-    assert!(pin_dirs.is_empty(), "pinned runtime dir must be cleaned up");
+    assert_eq!(
+        pin_dirs.len(),
+        1,
+        "stable pinned slot dir should persist for sessions symlink"
+    );
+    let slot = pin_dirs[0].path();
+    assert!(
+        !slot.join("auth.json").exists(),
+        "pinned auth.json must be unlinked on exit"
+    );
+    assert!(
+        !slot.join("lease.json").exists(),
+        "pinned lease.json must be unlinked on exit"
+    );
+    assert!(
+        fs::symlink_metadata(slot.join("sessions")).is_ok_and(|m| m.file_type().is_symlink()),
+        "pinned sessions symlink must stay intact on exit"
+    );
 }
 
 #[test]

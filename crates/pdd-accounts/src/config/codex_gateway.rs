@@ -12,12 +12,13 @@ use crate::cloud::state::{
     local_codex_home, managed_codex_auth_path, managed_codex_config_path, pdd_managed_codex_home,
     strip_codex_auth_bundle,
 };
+use crate::core::lock::default_is_pid_alive;
 use crate::core::toml_codec::{
     format_toml_key, format_toml_value, is_managed_codex_gateway_url, parse_codex_toml_quiet,
     read_codex_toml_object, read_codex_toml_quiet, serialize_toml_config,
     strip_gateway_from_toml_object, CODEX_GATEWAY_PROVIDER_ID,
 };
-use crate::core::types::{base64url_encode, iso_from_epoch_ms, now_epoch_ms, CloudAccountsError};
+use crate::core::types::CloudAccountsError;
 use pdd_infra::fs_safe::set_unix_mode;
 use pdd_infra::fs_safe::{is_path_at_or_inside, resolve_absolute, write_atomic_private};
 use pdd_infra::redact::remember_secret;
@@ -28,6 +29,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+pub use super::codex_identity::{
+    build_codex_synthetic_id_token_claims, build_gateway_auth_json,
+    build_gateway_auth_json_for_seat, build_synthetic_gateway_id_token,
+    build_synthetic_gateway_id_token_for_seat, codex_refresh_url_for_scope,
+    codex_seat_scoped_ids_enabled, SyntheticCodexIdTokenClaims,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -50,7 +58,13 @@ const REPLACED_MANAGED_CACHE_DIRS: &[&str] = &[
     "cache",
     "packages",
 ];
-const REPLACED_MANAGED_CACHE_FILES: &[&str] = &["chrome-native-hosts-v2.json"];
+const REPLACED_MANAGED_CACHE_FILES: &[&str] = &[
+    "chrome-native-hosts-v2.json",
+    "session_index.jsonl.lock",
+    "slash_command_usage.lock",
+    "installation_id",
+    "version.json",
+];
 
 pub fn validate_codex_gateway_url(raw_url: &str) -> Result<String, CloudAccountsError> {
     let raw = raw_url.trim().trim_end_matches('/').to_string();
@@ -931,50 +945,47 @@ pub fn build_codex_gateway_cli_args(input: &CodexGatewayCliArgsInput<'_>) -> Vec
     args
 }
 
-pub fn build_synthetic_gateway_id_token(plan_type: Option<&str>) -> String {
-    static PLAN_RE: OnceLock<Regex> = OnceLock::new();
-    let re = PLAN_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,32}$").expect("re"));
-    let normalized = plan_type
-        .map(str::trim)
-        .filter(|s| re.is_match(s))
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "pro".to_string());
-    let header = base64url_encode(br#"{"alg":"none","typ":"JWT"}"#);
-    let payload_json = json!({
-        "exp": 4_102_444_800i64,
-        "iat": 1_700_000_000i64,
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct_pdd_gateway",
-            "chatgpt_plan_type": normalized,
-            "chatgpt_user_id": "user_pdd_gateway",
-        }
-    })
-    .to_string();
-    let payload = base64url_encode(payload_json.as_bytes());
-    format!("{header}.{payload}.sig")
-}
-
-pub fn build_gateway_auth_json(
-    grant_token: &str,
-    plan_type: Option<&str>,
-    now_ms: Option<i64>,
-) -> Value {
-    json!({
-        "auth_mode": "chatgpt",
-        "OPENAI_API_KEY": null,
-        "tokens": {
-            "id_token": build_synthetic_gateway_id_token(plan_type),
-            "access_token": grant_token,
-            "refresh_token": grant_token,
-            "account_id": "acct_pdd_gateway",
-        },
-        "last_refresh": iso_from_epoch_ms(now_ms.unwrap_or_else(now_epoch_ms)),
-    })
-}
-
 fn is_disallowed_codex_symlink_target_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("auth.json") || lower.starts_with("config.toml")
+}
+
+pub fn has_live_codex_app_server_daemon(codex_home: &Path) -> bool {
+    if codex_home.as_os_str().is_empty() {
+        return false;
+    }
+    let control_sock = codex_home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    if fs::metadata(&control_sock).is_ok() {
+        return true;
+    }
+    let daemon_dir = codex_home.join("app-server-daemon");
+    if fs::symlink_metadata(&daemon_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+    {
+        if let Ok(entries) = fs::read_dir(&daemon_dir) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".pid") {
+                    continue;
+                }
+                let path = ent.path();
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(pid) = raw.trim().parse::<u32>() {
+                            if pid > 0 && default_is_pid_alive(pid) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn stop_codex_app_server_daemon(
@@ -1007,6 +1018,20 @@ pub fn stop_codex_app_server_daemon(
     ];
     let res = run_direct_command(bin, &args, &cwd, &child_env, 2500);
     res.ok()
+}
+
+pub fn stop_codex_app_server_daemon_if_running(
+    codex_home: &Path,
+    env: &BTreeMap<String, String>,
+    codex_bin: Option<&str>,
+) -> bool {
+    if codex_home.as_os_str().is_empty() {
+        return false;
+    }
+    if !has_live_codex_app_server_daemon(codex_home) {
+        return true;
+    }
+    stop_codex_app_server_daemon(codex_home, env, codex_bin)
 }
 
 pub fn is_safe_codex_source_entry(
@@ -1171,6 +1196,81 @@ fn sync_managed_codex_dot_tmp_links(
     }
 }
 
+fn is_lock_only_directory(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries {
+        let Ok(ent) = ent else {
+            return false;
+        };
+        let Ok(ft) = ent.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            return false;
+        }
+        let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_slash_command_usage_json(user_path: &Path, runtime_path: &Path) {
+    let Ok(user_meta) = fs::symlink_metadata(user_path) else {
+        return;
+    };
+    let Ok(rt_meta) = fs::symlink_metadata(runtime_path) else {
+        return;
+    };
+    if user_meta.file_type().is_symlink()
+        || !user_meta.file_type().is_file()
+        || rt_meta.file_type().is_symlink()
+        || !rt_meta.file_type().is_file()
+    {
+        return;
+    }
+    let (Ok(user_raw), Ok(rt_raw)) = (fs::read(user_path), fs::read(runtime_path)) else {
+        return;
+    };
+    let (Ok(mut user_val), Ok(rt_val)) = (
+        serde_json::from_slice::<Value>(&user_raw),
+        serde_json::from_slice::<Value>(&rt_raw),
+    ) else {
+        return;
+    };
+    let changed = match (&mut user_val, rt_val) {
+        (Value::Array(u_arr), Value::Array(r_arr)) => {
+            let mut added = false;
+            for item in r_arr {
+                if !u_arr.contains(&item) {
+                    u_arr.push(item);
+                    added = true;
+                }
+            }
+            added
+        }
+        (Value::Object(u_obj), Value::Object(r_obj)) => {
+            let mut added = false;
+            for (k, v) in r_obj {
+                if !u_obj.contains_key(&k) {
+                    u_obj.insert(k, v);
+                    added = true;
+                }
+            }
+            added
+        }
+        _ => false,
+    };
+    if changed {
+        if let Ok(bytes) = serde_json::to_vec(&user_val) {
+            let _ = write_atomic_private(user_path, &bytes, 0o700, 0o600);
+        }
+    }
+}
+
 pub fn sync_managed_codex_home_links(
     source_home: &Path,
     managed_home: &Path,
@@ -1233,16 +1333,26 @@ pub fn sync_managed_codex_home_links(
                         .and_then(|mut it| it.next().transpose().ok())
                         .flatten()
                         .is_none();
-                    if REPLACED_MANAGED_CACHE_DIRS.contains(&name.as_str()) || is_empty_dir {
+                    let is_healable_mcp_locks = name.eq_ignore_ascii_case("mcp-oauth-locks")
+                        && is_lock_only_directory(&dst);
+                    if REPLACED_MANAGED_CACHE_DIRS.contains(&name.as_str())
+                        || is_empty_dir
+                        || is_healable_mcp_locks
+                    {
                         let _ = fs::remove_dir_all(&dst);
                         let _ = symlink(&src, &dst);
                     }
                 }
-                Some(st)
-                    if st.file_type().is_file()
-                        && REPLACED_MANAGED_CACHE_FILES.contains(&name.as_str()) =>
-                {
-                    replace_symlink_atomic(&src, &dst);
+                Some(st) if st.file_type().is_file() => {
+                    if name.eq_ignore_ascii_case("slash_command_usage.json") {
+                        merge_slash_command_usage_json(&src, &dst);
+                        replace_symlink_atomic(&src, &dst);
+                    } else if REPLACED_MANAGED_CACHE_FILES
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(&name))
+                    {
+                        replace_symlink_atomic(&src, &dst);
+                    }
                 }
                 Some(_) => {}
             }
@@ -1619,7 +1729,16 @@ pub fn materialize_local_codex_auth(
             .get("plan_type")
             .or_else(|| auth_or_lease.get("plan"))
             .and_then(Value::as_str);
-        let auth_val = build_gateway_auth_json(ep.grant_token(), plan_type, now_ms);
+        let seat_account_id = auth_or_lease.get("account_id").and_then(Value::as_str);
+        let seat_label = auth_or_lease.get("label").and_then(Value::as_str);
+        let auth_val = build_gateway_auth_json_for_seat(
+            ep.grant_token(),
+            plan_type,
+            seat_account_id,
+            seat_label,
+            codex_seat_scoped_ids_enabled(auth_or_lease),
+            now_ms,
+        );
         let auth_text = format!(
             "{}\n",
             serde_json::to_string_pretty(&auth_val).unwrap_or_else(|_| "{}".to_string())

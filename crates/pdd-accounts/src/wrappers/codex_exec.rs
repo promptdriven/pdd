@@ -25,8 +25,9 @@ use crate::codex_proxy::{
     CodexCatalogProxy, CodexCatalogProxyConfig,
 };
 use crate::config::codex_gateway::{
-    build_codex_gateway_cli_args, resolve_effective_codex_analytics_enabled,
-    strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
+    build_codex_gateway_cli_args, codex_refresh_url_for_scope,
+    resolve_effective_codex_analytics_enabled, strip_codex_cli_env_exclude_args,
+    CodexGatewayCliArgsInput,
 };
 use crate::config::codex_rollout_repair::{resolve_codex_sqlite_home_dir, CodexHistory};
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
@@ -493,11 +494,15 @@ pub(super) fn run_codex_exec_with_failover(
             full_args.push(cli_override);
         }
         full_args.extend(forwarded);
+        let refresh_url = launch_policy
+            .refresh_token_url_override
+            .as_deref()
+            .map(|url| codex_refresh_url_for_scope(url, session.seat_scoped_ids()));
         let mut child_env = build_clean_codex_child_env_with_refresh(
             ctx.env,
             session.runtime_dir(),
             Some(session.grant_token()),
-            launch_policy.refresh_token_url_override.as_deref(),
+            refresh_url.as_deref(),
         );
         if let Some(proxy) = catalog_proxy.as_ref() {
             ensure_loopback_no_proxy(&mut child_env);

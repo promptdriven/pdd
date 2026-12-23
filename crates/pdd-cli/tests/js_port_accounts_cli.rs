@@ -865,6 +865,7 @@ impl ToolFixture {
                 root.path().join("state").display().to_string(),
             ),
             ("PDD_CODEX_BIN", fake_s.clone()),
+            ("PDD_CODEX_WARM_LEASE_GRACE_SECONDS", "0".to_string()),
             ("PDD_CLAUDE_BIN", fake_s.clone()),
             ("PDD_AGY_BIN", fake_s),
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
