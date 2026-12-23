@@ -798,6 +798,29 @@ pub fn reset_cloud_account_usage(
     env: &BTreeMap<String, String>,
     timeout_ms: i64,
 ) -> Result<Value, CloudAccountsError> {
+    reset_cloud_account_usage_with_type(
+        account_id,
+        credit_id,
+        None,
+        idempotency_key,
+        dry_run,
+        cwd,
+        env,
+        timeout_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reset_cloud_account_usage_with_type(
+    account_id: &str,
+    credit_id: Option<&str>,
+    reset_type: Option<&str>,
+    idempotency_key: Option<&str>,
+    dry_run: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
     let trimmed = account_id.trim();
     if trimmed.is_empty() {
         return Err(CloudAccountsError::new(
@@ -809,6 +832,9 @@ pub fn reset_cloud_account_usage(
     body_map.insert("dry_run".to_string(), Value::Bool(dry_run));
     if let Some(cid) = credit_id.map(str::trim).filter(|s| !s.is_empty()) {
         body_map.insert("credit_id".to_string(), Value::String(cid.to_string()));
+    }
+    if let Some(rt) = reset_type.map(str::trim).filter(|s| !s.is_empty()) {
+        body_map.insert("reset_type".to_string(), Value::String(rt.to_string()));
     }
     if let Some(ikey) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
         body_map.insert(

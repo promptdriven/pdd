@@ -1,11 +1,11 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
-//! Safe `pdd accounts reset` implementation matching `src/accounts/cli-dispatch.mjs` (#3791 / #3784).
+//! Safe `pdd accounts reset` implementation for Codex and Claude seats (#3791 / #3784).
 
-use super::format::format_account_quota_summary;
+use super::format::{format_account_quota_summary, sanitize_status_text};
 use super::share::resolve_account;
 use crate::cloud::classify::is_reauth_required_account;
-use crate::cloud::client::reset_cloud_account_usage;
+use crate::cloud::client::reset_cloud_account_usage_with_type;
 use crate::cloud::state::{
     mark_local_account_reauth_required, read_cloud_accounts_state, write_cloud_accounts_state,
     StateUpdate,
@@ -22,6 +22,7 @@ pub struct ResetCommandInput<'a> {
     pub label: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub credit_id: Option<&'a str>,
+    pub reset_type: Option<&'a str>,
     pub dry_run: bool,
     pub yes: bool,
     pub json: bool,
@@ -30,6 +31,16 @@ pub struct ResetCommandInput<'a> {
     pub stdin_is_tty: bool,
     pub stdout_is_tty: bool,
     pub stdin_text: Option<&'a str>,
+}
+
+fn normalize_reset_type(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "general" => Ok("general"),
+        "fable_opus" | "fable" | "opus" => Ok("fable_opus"),
+        _ => Err(format!(
+            "Invalid --reset-type value \"{raw}\": expected \"general\", \"fable_opus\", \"fable\", or \"opus\"."
+        )),
+    }
 }
 
 pub fn is_autopilot_reset_blocked(cwd: &Path, env: &BTreeMap<String, String>) -> bool {
@@ -78,9 +89,29 @@ fn read_confirmation_answer(question: &str, stdin_text: Option<&str>) -> Option<
     }
 }
 
+fn count_credits_array(credits: &[Value]) -> i64 {
+    credits
+        .iter()
+        .map(|item| {
+            item.get("resets_left")
+                .and_then(Value::as_i64)
+                .filter(|n| *n > 0)
+                .unwrap_or(1)
+        })
+        .sum()
+}
+
 pub fn run_reset_command(
     input: &ResetCommandInput<'_>,
 ) -> Result<(i32, String), CloudAccountsError> {
+    let reset_type = match input.reset_type.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match normalize_reset_type(raw) {
+            Ok(norm) => Some(norm),
+            Err(msg) => return Ok((2, redact_secrets(&msg, &[]))),
+        },
+        None => None,
+    };
+
     let provider_filter = input.provider.filter(|s| !s.is_empty());
     let resolved = resolve_account(input.label, input.cwd, input.env, provider_filter)?;
     let account = resolved.account();
@@ -97,28 +128,43 @@ pub fn run_reset_command(
         .and_then(Value::as_str)
         .unwrap_or("codex");
 
-    if acc_provider != "codex" {
+    if !matches!(acc_provider, "codex" | "claude") {
         return Ok((
             2,
-            format!(
-                "Usage limit resets are only supported for Codex accounts (\"{acc_label}\" is {acc_provider})."
+            redact_secrets(
+                &format!(
+                    "Usage limit resets are only supported for Codex and Claude accounts (\"{acc_label}\" is {acc_provider})."
+                ),
+                &[],
             ),
+        ));
+    }
+    if reset_type.is_some() && acc_provider != "claude" {
+        return Ok((
+            2,
+            "--reset-type is only supported for Claude accounts.".to_string(),
         ));
     }
     if is_reauth_required_account(account) {
         mark_local_account_reauth_required(acc_id, input.env, None);
         return Ok((
             1,
-            format!(
-                "Account \"{acc_label}\" requires re-authentication (state: reauth_required). Run pdd accounts add --provider codex --label {acc_label}."
+            redact_secrets(
+                &format!(
+                    "Account \"{acc_label}\" requires re-authentication (state: reauth_required). Run pdd accounts add --provider {acc_provider} --label {acc_label}."
+                ),
+                &[],
             ),
         ));
     }
     if account.get("state").and_then(Value::as_str) == Some("paused") {
         return Ok((
             1,
-            format!(
-                "Account \"{acc_label}\" is paused. Run pdd accounts unpause {acc_label} first."
+            redact_secrets(
+                &format!(
+                    "Account \"{acc_label}\" is paused. Run pdd accounts unpause {acc_label} first."
+                ),
+                &[],
             ),
         ));
     }
@@ -136,8 +182,11 @@ pub fn run_reset_command(
             if !has_injected_input && !(input.stdin_is_tty && input.stdout_is_tty) {
                 return Ok((
                     2,
-                    format!(
-                        "Confirmation required to spend a reset credit on \"{acc_label}\". Re-run interactively, pass --yes, or pass --dry-run to inspect available resets."
+                    redact_secrets(
+                        &format!(
+                            "Confirmation required to spend a reset credit on \"{acc_label}\". Re-run interactively, pass --yes, or pass --dry-run to inspect available resets."
+                        ),
+                        &[],
                     ),
                 ));
             }
@@ -147,15 +196,19 @@ pub fn run_reset_command(
             if normalized != "y" && normalized != "yes" {
                 return Ok((
                     0,
-                    format!("Cancelled usage limit reset for \"{acc_label}\"."),
+                    redact_secrets(
+                        &format!("Cancelled usage limit reset for \"{acc_label}\"."),
+                        &[],
+                    ),
                 ));
             }
         }
     }
 
-    let reply = reset_cloud_account_usage(
+    let reply = reset_cloud_account_usage_with_type(
         acc_id,
         credit_id,
+        reset_type,
         None,
         input.dry_run,
         input.cwd,
@@ -176,14 +229,19 @@ pub fn run_reset_command(
                 reply
                     .get("credits")
                     .and_then(Value::as_array)
-                    .map(|a| a.len() as i64)
+                    .map(|a| count_credits_array(a))
             })
             .unwrap_or(0);
         if count <= 0 {
-            return Ok((
-                0,
-                format!("Account \"{acc_label}\" has 0 available usage-limit reset credits."),
-            ));
+            let msg = match reset_type {
+                Some(rt) => format!(
+                    "Account \"{acc_label}\" has 0 available {rt} usage-limit reset credits."
+                ),
+                None => {
+                    format!("Account \"{acc_label}\" has 0 available usage-limit reset credits.")
+                }
+            };
+            return Ok((0, redact_secrets(&msg, &[])));
         }
         let sel = reply
             .get("selected_credit")
@@ -199,19 +257,44 @@ pub fn run_reset_command(
             .filter(|s| !s.is_empty())
             .map(|e| format!(", earliest expires {e}"))
             .unwrap_or_default();
+        let type_part = if acc_provider == "claude" {
+            sel.and_then(|s| s.get("reset_type").and_then(Value::as_str))
+                .map(|rt| sanitize_status_text(Some(rt)))
+                .filter(|rt| !rt.is_empty())
+                .map(|rt| format!(" [{rt}]"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let id_part = sel
             .and_then(|s| s.get("id").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .map(|id| format!(" ({id})"))
             .unwrap_or_default();
         let title = sel
-            .and_then(|s| s.get("title").and_then(Value::as_str))
+            .and_then(|s| {
+                s.get("title")
+                    .or_else(|| s.get("label"))
+                    .and_then(Value::as_str)
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or("usage limit reset");
         let plural = if count == 1 { "" } else { "s" };
-        let msg = format!(
-            "Account \"{acc_label}\" has {count} reset credit{plural} available{exp_part}; next selected: {title}{id_part}."
+        let mut msg = format!(
+            "Account \"{acc_label}\" has {count} reset credit{plural} available{exp_part}; next selected: {title}{type_part}{id_part}."
         );
+        if sel.and_then(|s| s.get("usable_now").and_then(Value::as_bool)) == Some(false) {
+            msg.push_str(
+                "\nNote: selected reset credit is not currently usable (usable_now: false).",
+            );
+        }
+        if reply
+            .get("programmatic_redemption_enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            msg.push_str("\nNote: programmatic Claude reset redemption is disabled on PDD Cloud; redeem manually in Claude Settings > Usage -> Reset for free.");
+        }
         return Ok((0, redact_secrets(&msg, &[])));
     }
 
@@ -221,42 +304,68 @@ pub fn run_reset_command(
     {
         let saved = read_cloud_accounts_state(input.env);
         let matches_active = saved
-            .active_for("codex")
+            .active_for(acc_provider)
             .and_then(|c| c.get("account_id").and_then(Value::as_str))
             == Some(updated_id);
         if matches_active {
-            let mut next_cooling = saved.cooling().clone();
-            next_cooling.remove("codex");
-            let mut next_active = saved.active().clone();
-            let mut codex_obj = saved.active_for("codex").cloned().unwrap_or_else(Map::new);
             let upd = updated_account.unwrap();
             let next_state = upd.get("state").and_then(Value::as_str).unwrap_or("ready");
-            codex_obj.insert("state".to_string(), Value::String(next_state.to_string()));
-            codex_obj.insert(
+            let mut next_cooling = saved.cooling().clone();
+            if next_state != "cooling" {
+                next_cooling.remove(acc_provider);
+            }
+            let mut next_active = saved.active().clone();
+            let mut seat_obj = saved
+                .active_for(acc_provider)
+                .cloned()
+                .unwrap_or_else(Map::new);
+            seat_obj.insert("state".to_string(), Value::String(next_state.to_string()));
+            seat_obj.insert(
                 "five_hour_used_percent".to_string(),
                 upd.get("five_hour_used_percent")
                     .filter(|v| v.is_number())
                     .cloned()
                     .unwrap_or_else(|| Value::from(0)),
             );
-            codex_obj.insert(
+            seat_obj.insert(
                 "five_hour_reset_at".to_string(),
                 upd.get("five_hour_reset_at")
                     .cloned()
                     .unwrap_or(Value::Null),
             );
-            codex_obj.insert(
+            seat_obj.insert(
                 "weekly_used_percent".to_string(),
                 upd.get("weekly_used_percent")
                     .filter(|v| v.is_number())
                     .cloned()
                     .unwrap_or_else(|| Value::from(0)),
             );
-            codex_obj.insert(
+            seat_obj.insert(
                 "weekly_reset_at".to_string(),
                 upd.get("weekly_reset_at").cloned().unwrap_or(Value::Null),
             );
-            next_active.insert("codex".to_string(), Value::Object(codex_obj));
+            if let Some(rem) = upd
+                .get("reset_credits_available")
+                .and_then(Value::as_i64)
+                .or_else(|| reply.get("remaining_credits").and_then(Value::as_i64))
+                .filter(|n| *n >= 0)
+            {
+                seat_obj.insert("reset_credits_available".to_string(), Value::from(rem));
+                if rem == 0 {
+                    seat_obj.remove("next_reset_credit_expires_at");
+                }
+            }
+            if let Some(next_exp) = upd
+                .get("next_reset_credit_expires_at")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                seat_obj.insert(
+                    "next_reset_credit_expires_at".to_string(),
+                    Value::String(next_exp.to_string()),
+                );
+            }
+            next_active.insert(acc_provider.to_string(), Value::Object(seat_obj));
             let _ = write_cloud_accounts_state(
                 &StateUpdate {
                     enrolled: saved.enrolled(),
@@ -271,7 +380,7 @@ pub fn run_reset_command(
             );
         }
     }
-    super::invalidate_seat_runtime("codex", input.env);
+    super::invalidate_seat_runtime(acc_provider, input.env);
 
     if input.json {
         let body = serde_json::to_string_pretty(&redact_json_value(&reply, &[]))

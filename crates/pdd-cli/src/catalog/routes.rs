@@ -19,7 +19,8 @@ const CHOICES_4: &[&str] = &["call", "screen", "terminal", "world"];
 const CHOICES_5: &[&str] = &["codex", "claude"];
 const ACCOUNT_ENROLL_PROVIDERS: &[&str] = &["codex", "claude", "agy"];
 const ON_OFF_CHOICES: &[&str] = &["on", "off"];
-const RESET_CREDITS_MODES: &[&str] = &["auto", "expiring", "manual"];
+const RESET_CREDITS_MODES: &[&str] = &["auto", "expiring", "expiring_only", "manual"];
+const RESET_TYPE_CHOICES: &[&str] = &["general", "fable_opus", "fable", "opus"];
 const CHOICES_6: &[&str] = &["off", "status"];
 const CHOICES_10: &[&str] = &["bash", "zsh"];
 const CHOICES_12: &[&str] = &["day", "week"];
@@ -665,8 +666,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--credit-id"), OptionSpec::flag("--dry-run"), OptionSpec::flag("--yes"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--dry-run] [--yes] [--json]", description: "Inspect (--dry-run) or spend a Codex usage-limit reset credit for LABEL (works on cooling seats)." }],
+        options: &[OptionSpec::value("--provider", CHOICES_5), OptionSpec::text("--credit-id"), OptionSpec::value("--reset-type", RESET_TYPE_CHOICES), OptionSpec::flag("--dry-run"), OptionSpec::flag("--yes"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd accounts reset LABEL [--provider codex|claude] [--credit-id ID] [--reset-type general|fable_opus|fable|opus] [--dry-run] [--yes] [--json]", description: "Inspect (--dry-run) or spend a Codex or Claude usage-limit reset credit for LABEL (works on cooling seats)." }],
         hidden_forms: &[],
     },
     RouteSpec {
