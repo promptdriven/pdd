@@ -13,3 +13,4 @@ As a Story author, I want to catch an incomplete clock fixture locally so that a
 ## What must not change
 
 - Affected checks and their file previews report the same missing field for a selected scenario. An unchanged, unrelated fixture cannot block the selection.
+- Client JIT and single-Story last-failure checks identify the same missing field before execution.
