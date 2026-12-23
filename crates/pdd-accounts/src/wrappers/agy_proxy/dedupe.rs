@@ -758,6 +758,7 @@ impl<'a> LeaderGuard<'a> {
         self.generation
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         mut self,
         status: u16,

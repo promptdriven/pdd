@@ -713,6 +713,7 @@ fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lease_reacquirer(
     root: PathBuf,
     session: PathBuf,
