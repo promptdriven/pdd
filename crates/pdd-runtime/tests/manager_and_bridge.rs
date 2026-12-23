@@ -954,3 +954,71 @@ fs.appendFileSync({log:?}, JSON.stringify({{ sub, arch_graph_path: payload.arch_
     assert_eq!(lines[3]["arch_graph_path"], ".pdd/arch-graph.json");
     assert_eq!(lines[4]["arch_graph_path"], ".pdd/arch-graph.json");
 }
+
+#[test]
+fn indexed_fixture_refusal_stops_selected_checks_before_runner() {
+    use pdd_runtime::bridge::{run_check, CheckOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.2.0");
+    let runner = root.join("probe.mjs");
+    fs::write(&runner, "process.exit(42);").unwrap();
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    let story: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    for dir in ["tests", "prompts", "user_stories"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("prompts/worker.prompt.md"),
+        "# Worker\n\n### `run`\n\nRead the clock.\n",
+    )
+    .unwrap();
+    for (name, index) in [("bad", 0), ("good", 3)] {
+        let input = &story["steps"][index]["input"];
+        fs::write(
+            root.join(format!("tests/{name}.json")),
+            input["doc"].to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("user_stories/{name}.md")),
+            input["storySource"].as_str().unwrap(),
+        )
+        .unwrap();
+    }
+    let preview = CheckOptions {
+        files: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &["good".into()], &preview, &env), 42);
+    assert_eq!(run_check(root, &["bad".into()], &preview, &env), 4);
+    assert_eq!(
+        run_check(
+            root,
+            &["bad".into()],
+            &CheckOptions {
+                steps: vec!["read".into()],
+                ..Default::default()
+            },
+            &env
+        ),
+        4
+    );
+}
