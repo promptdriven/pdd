@@ -433,7 +433,7 @@ printf '%s' "$CODEX_HOME" > "{observed}"
 python3 - "$CODEX_HOME" "{db}" "{old_durable}" "{agy_durable}" "{ch_durable}" "{dead_pane}" "{live_pane}" <<'PY'
 import json, os, sqlite3, sys
 codex_home, db_path, exp_old, exp_agy, exp_ch, dead_pane, live_pane = sys.argv[1:8]
-assert "/pane-" in codex_home, f"expected Herdr pane-* CODEX_HOME, got {{codex_home}}"
+assert "/pane-" not in codex_home and os.path.basename(codex_home).startswith("pdd-codex-"), f"expected stable shared pdd-codex-<uid> CODEX_HOME, got {{codex_home}}"
 
 conn = sqlite3.connect(db_path)
 for tid, exp in [("thr-old", exp_old), ("thr-agy", exp_agy), ("thr-ch", exp_ch)]:
@@ -442,15 +442,10 @@ for tid, exp in [("thr-old", exp_old), ("thr-agy", exp_agy), ("thr-ch", exp_ch)]
 sk = conn.execute("SELECT rollout_path FROM rollout_migration_skipped_rollouts WHERE migration_id = 'mig-1'").fetchone()
 assert sk and sk[0] == exp_old, f"expected skipped_rollouts healed to {{exp_old}}, got {{sk}}"
 
-pid_file = os.path.join(codex_home, ".pdd-pane.pid")
-assert os.path.isfile(pid_file) and int(open(pid_file).readline()) > 0, "missing .pdd-pane.pid"
-import time
-for _ in range(100):
-    recorded_child = int(open(pid_file).read().splitlines()[3])
-    if recorded_child:
-        break
-    time.sleep(0.01)
-assert recorded_child == os.getppid(), "pane marker should track actual Codex child"
+hook_marker = os.path.join(codex_home, ".pdd-herdr-hook")
+assert os.path.isfile(hook_marker) and open(hook_marker).read().strip() == "2", "stable overlay must record the injected hook group"
+assert not os.path.islink(os.path.join(codex_home, "hooks.json")), "Herdr overlay replaces the hooks link while active"
+assert not os.path.exists(os.path.join(codex_home, ".pdd-pane.pid")), "stable runtime is never a pane"
 assert not os.path.exists(dead_pane), f"dead pane should have been swept on startup: {{dead_pane}}"
 assert os.path.isdir(live_pane), f"live sibling pane must NOT be swept: {{live_pane}}"
 
@@ -513,12 +508,33 @@ PY
         String::from_utf8_lossy(&status.stderr)
     );
 
-    // 1. Temporary pane dir was deleted on exit; live sibling pane still exists; .pdd-pane.pid never leaked to ~/.codex.
+    // 1. Herdr used the stable shared runtime (no new pane-* home), restored its hooks link
+    //    and removed the overlay marker on exit; live sibling pane still exists; no pane
+    //    bookkeeping leaked to ~/.codex.
     let pane_dir_str = fs::read_to_string(&observed_pane_file).unwrap();
+    let stable_home = PathBuf::from(&pane_dir_str);
+    assert!(stable_home.is_dir(), "stable runtime stays: {pane_dir_str}");
+    assert!(fs::symlink_metadata(stable_home.join("hooks.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!stable_home.join(".pdd-herdr-hook").exists());
+    let new_panes: Vec<_> = fs::read_dir(&runtime_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            n.starts_with("pane-")
+                && n != "pane-liveother"
+                && n != "pane-daemon-stop-fails"
+                && n != "pane-dead-launcher-live-child"
+        })
+        .collect();
     assert!(
-        !PathBuf::from(&pane_dir_str).exists(),
-        "temporary Herdr pane dir should be deleted on exit: {pane_dir_str}"
+        new_panes.is_empty(),
+        "no per-launch pane-* homes: {new_panes:?}"
     );
+    assert!(!user_codex.join(".pdd-herdr-hook").exists());
     assert!(live_sibling_pane.is_dir());
     assert!(child_still_running.is_dir());
     assert!(
@@ -680,3 +696,6 @@ PY
 
 // #4290 loopback catalog cache and analytics opt-out (kept in this binary to keep `tests/` narrow).
 mod catalog_cache_and_telemetry;
+
+// Wave 2 stable CODEX_HOME, lock healing, daemon fast path, warm lease and identity scope.
+mod stable_home_locks_and_warm_lease;

@@ -747,8 +747,31 @@ pub(super) fn is_private_0600_regular_file(path: &Path, uid: u32) -> bool {
 }
 
 impl ProxyState {
+    /// Upstream `401`/`403` ends any warm-lease grace window for the bound lease.
+    fn clear_bound_warm_lease_sync(&self) {
+        let (Some(ref rt_dir), Some(ref bound_lid)) = (&self.runtime_dir, &self.lease_id) else {
+            return;
+        };
+        let lease_path = rt_dir.join("lease.json");
+        let opts = DirectoryLockOptions::standard("lock", "lock_timeout", "PDD Codex runtime");
+        let _ = with_directory_lock(rt_dir, &opts, || {
+            let matches = read_safe_json_regular_file(&lease_path, Some(self.uid))
+                .and_then(|m| {
+                    m.get("lease_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s == bound_lid.as_str())
+                })
+                .unwrap_or(false);
+            if matches {
+                unlink_quiet(&lease_path);
+            }
+            Ok(())
+        });
+    }
+
     pub(super) fn invalidate_and_purge_sync(&self) {
         self.lease_valid.store(false, Ordering::SeqCst);
+        self.clear_bound_warm_lease_sync();
         if let (Some(ref cache_dir), Some(ref account_id)) = (&self.cache_dir, &self.account_id) {
             purge_account_in_dir(cache_dir, account_id);
         }
@@ -756,14 +779,16 @@ impl ProxyState {
 
     pub(super) async fn invalidate_and_purge_async(self: &Arc<Self>) {
         self.lease_valid.store(false, Ordering::SeqCst);
-        if let (Some(cache_dir), Some(account_id)) =
-            (self.cache_dir.clone(), self.account_id.clone())
-        {
-            let _ = tokio::task::spawn_blocking(move || {
-                purge_account_in_dir(&cache_dir, &account_id);
-            })
-            .await;
-        }
+        let state = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            state.clear_bound_warm_lease_sync();
+            if let (Some(ref cache_dir), Some(ref account_id)) =
+                (&state.cache_dir, &state.account_id)
+            {
+                purge_account_in_dir(cache_dir, account_id);
+            }
+        })
+        .await;
     }
 
     pub(super) async fn purge_plugins_async(self: &Arc<Self>) {

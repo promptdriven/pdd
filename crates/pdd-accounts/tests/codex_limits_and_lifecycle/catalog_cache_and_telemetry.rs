@@ -521,12 +521,15 @@ exit 0
     }
 
     // Run 3: switch active seat to acc_beta (same pro plan!) -> MUST NOT reuse acc_alpha cache!
+    // Use warm grace 0 (or force seat switch after clearing warm lease) so Run 3 acquires acc_beta.
     server.state.lock().unwrap().active_idx = 1;
+    let mut env_switch = env.clone();
+    env_switch.insert("PDD_CODEX_WARM_LEASE_GRACE_SECONDS".into(), "0".into());
     let run3 = Command::new(pdd_codex_bin)
         .args(["exec", "hi3"])
         .current_dir(tmp.path())
         .env_clear()
-        .envs(&env)
+        .envs(&env_switch)
         .output()
         .unwrap();
     assert_eq!(run3.status.code(), Some(0));
