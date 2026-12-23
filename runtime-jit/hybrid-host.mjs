@@ -128,12 +128,15 @@ async function openResource(root, config) {
 function dumpTables(db) {
   const tables = {};
   const quote = name => '"' + String(name).replaceAll('"', '""') + '"';
-  const cell = value => (value instanceof Uint8Array ? Buffer.from(value).toString('base64') : typeof value === 'bigint' ? value.toString() : value);
+  // A 64-bit ID does not fit a JavaScript number. Read every integer as a BigInt, and keep the large ones as text.
+  const cell = value => (value instanceof Uint8Array ? Buffer.from(value).toString('base64')
+    : typeof value === 'bigint' ? (Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()) : value);
+  const read = sql => { const statement = db.prepare(sql); statement.setReadBigInts(true); return statement.all(); };
   for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
     const columns = db.prepare(`PRAGMA table_info(${quote(name)})`).all().map(column => column.name);
     let rows;
-    try { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY rowid`).all(); }
-    catch { rows = db.prepare(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`).all(); }
+    try { rows = read(`SELECT * FROM ${quote(name)} ORDER BY rowid`); }
+    catch { rows = read(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`); }
     tables[name] = { columns, rows: rows.map(row => columns.map(column => cell(row[column]))) };
   }
   return tables;

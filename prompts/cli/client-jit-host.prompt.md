@@ -57,7 +57,7 @@ Staged migration tests (#4268) come with a local comparison record at `.pdd/loca
 
 - the step runs after earlier steps of a case that uses resources, or a resource has no recorded rows → `starting-state-unrepresented`
 - a bound operation uses a resource and its test has no record → `starting-state-missing`
-- two tests give the same input, world and resources different outcomes → `ambiguous-starting-state`, for each of them
+- two tests with a record, or for a bound operation, give the same input, world and resources different outcomes → `ambiguous-starting-state`, for each of them. In any other project both vectors stay. Adding tea twice gives 1, then 2, so a program that always answers 1 fails one of them
 
 Cold hosted run (`run_bridge`). Sam runs `pdd test --jit` with `PDD_RUNTIME_URL` set and no `--offline`. The bridge resolves `@promptdriven/runtime-client` from `PDD_RUNTIME_CLIENT_PATH`, else the higher SemVer between `~/.pdd/runtime-client/current` and the bundled copy. Her first pass runs `{"value": 1}` (expected `2`) on the hosted Prompt Interpreter (`route: "hosted"`, `state: "passed"`, `1` hosted AI call). Once warm passes send a compile hint, the host compiles locally.
 

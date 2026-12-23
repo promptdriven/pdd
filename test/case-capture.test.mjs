@@ -309,12 +309,10 @@ test('each case keeps its starting stock from capture through generation to disc
   const twoTeas = cart(tea(2, 7));
   const same = row => row.vectors.filter(v => isDeepStrictEqual(v.input, twoTeas));
 
-  // Without the local records, the same cart has two outcomes and nothing tells them apart: both are declined.
+  // Without the local records, the same cart has two outcomes and nothing tells them apart. Both stay, so no
+  // program can pass them all, and the prompt keeps running on the interpreter.
   const [bare] = discoverOperations({ sources: tests });
-  assert.deepEqual(same(bare), []);
-  assert.deepEqual(bare.declined_vectors.filter(d => d.code === 'ambiguous-starting-state').map(d => d.path).sort(), [
-    'tests/runtime/checkout.buy-two-of-one.json', 'tests/runtime/checkout.buy-two-of-three.json',
-  ]);
+  assert.deepEqual(same(bare).map(v => v.expected ?? v.expected_error), [{ code: 'OUT_OF_STOCK' }, { total: 14 }]);
 
   // With them, each vector carries its own starting stock, its resource calls and the stock left.
   for (const row of [discoverOperations({ sources: tests, comparisons: records })[0], discoverOperations({ sources: [...tests, ...records] })[0]]) {

@@ -991,7 +991,9 @@ export function discoverOperations({ sources, hybrid, comparisons = [] }) {
       }
       approved = [];
       for (const { vector, item } of derived) {
-        if (outcomes.get(stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null])).size > 1) {
+        // Only for operations being migrated. In any other project, vectors that disagree must stay, so no single program can pass them all.
+        const migrating = bound || records.has(item.path);
+        if (migrating && outcomes.get(stringifyJson([vector.input, vector.world ?? null, vector.resources ?? null])).size > 1) {
           declinedVectors.push({ path: item.path, step_id: item.step.step_id, code: 'ambiguous-starting-state',
             reason: 'Another test gives the same input a different outcome, and no recorded starting state tells them apart.' });
           continue;
