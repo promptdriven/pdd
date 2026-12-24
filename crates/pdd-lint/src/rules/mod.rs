@@ -9,6 +9,7 @@ pub mod negative_probes;
 pub mod prompt_rules;
 pub mod scenario_compile_lint;
 pub mod scenario_parity;
+mod scenario_takes_parity;
 pub mod scope;
 mod ui_fresh_open;
 mod ui_screen_connectivity;
