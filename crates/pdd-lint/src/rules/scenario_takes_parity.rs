@@ -74,13 +74,116 @@ fn split_markdown_table_cells(line: &str) -> Vec<String> {
     cells
 }
 
+/// Parse a structured `Takes` cell into its declared top-level keys (required and optional `?`).
+/// Accepts only a single balanced `{ key1, key2?: Type }` object or an unbraced lowercase
+/// `key1: Type, key2: Type` list where every entry has an explicit `: Type`.
+/// Returns `None` for labeled prose (`Options: fast, safe`, `Body: email, password`),
+/// union object shapes (`{ a: text } | { b: text }`), contract links, empty `{}`, or
+/// open `...` / `…` objects (with or without a preceding comma).
+fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
+    let inner = takes_cell.trim().trim_matches('`').trim();
+    let (body, is_braced, min_keys) =
+        if let Some(b) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            (b, true, 1usize)
+        } else if inner.contains(':') && inner.contains(',') {
+            (inner, false, 2usize)
+        } else {
+            return None;
+        };
+
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut parts: Vec<&str> = Vec::new();
+    let bytes = body.as_bytes();
+    for (i, ch) in body.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '{' | '[' | '(' => stack.push(ch),
+            '}' | ']' | ')' => {
+                let expected = match ch {
+                    '}' => '{',
+                    ']' => '[',
+                    ')' => '(',
+                    _ => unreachable!(),
+                };
+                if stack.pop() != Some(expected) {
+                    return None;
+                }
+            }
+            '…' if stack.is_empty() => return None,
+            '.' if stack.is_empty() && bytes[i..].starts_with(b"...") => return None,
+            ',' if stack.is_empty() => {
+                parts.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() || !stack.is_empty() {
+        return None;
+    }
+    parts.push(&body[start..]);
+
+    let mut keys = Vec::new();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let raw_key = if is_braced {
+            p.split(':').next().unwrap_or("").trim().trim_matches('`')
+        } else {
+            let Some((lhs, rhs)) = p.split_once(':') else {
+                return None;
+            };
+            if rhs.trim().is_empty() {
+                return None;
+            }
+            lhs.trim().trim_matches('`')
+        };
+        let key = raw_key.strip_suffix('?').unwrap_or(raw_key);
+        let mut chars = key.chars();
+        let valid_start = chars.next().is_some_and(|c| {
+            if is_braced {
+                c.is_ascii_alphabetic() || c == '_'
+            } else {
+                c.is_ascii_lowercase() || c == '_'
+            }
+        });
+        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if valid_start && valid_rest {
+            keys.push(key.to_string());
+        } else {
+            return None;
+        }
+    }
+    if keys.len() >= min_keys {
+        Some(keys)
+    } else {
+        None
+    }
+}
+
 /// Extract all declared top-level `Takes` keys (required and optional `?`) from a prompt's
 /// `## Interface`, `## Commands`, or `## Routes` table for `target_op`.
-/// Returns `None` for prose, contract links, empty `{}`, or open `...` objects so callers never
-/// produce false positives on untyped cells.
+/// Returns `None` for prose, contract links, union objects, empty `{}`, or open `...` objects
+/// so callers never produce false positives on untyped cells.
 fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Vec<String>> {
     let scan = scan_markdown_lines_and_fences(prompt_text);
     let mut in_table_section = false;
+    let mut in_table = false;
     let mut header_cols: Option<(usize, usize)> = None; // (op_col, takes_col)
 
     for item in scan.prose_lines() {
@@ -89,10 +192,16 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
             let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
             in_table_section =
                 h.starts_with("interface") || h.starts_with("commands") || h.starts_with("routes");
+            in_table = false;
             header_cols = None;
             continue;
         }
-        if !in_table_section || !trimmed.contains('|') {
+        if !in_table_section {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
+            in_table = false;
+            header_cols = None;
             continue;
         }
         let cells = split_markdown_table_cells(trimmed);
@@ -102,7 +211,8 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
         {
             continue;
         }
-        if header_cols.is_none() {
+        if !in_table {
+            in_table = true;
             let op_idx = cells.iter().position(|c| {
                 c.eq_ignore_ascii_case("operation")
                     || c.eq_ignore_ascii_case("op")
@@ -119,7 +229,9 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
             }
             continue;
         }
-        let (oi, ti) = header_cols.unwrap();
+        let Some((oi, ti)) = header_cols else {
+            continue;
+        };
         let op_cell = cells
             .get(oi)
             .map(|s| s.trim_matches('`').trim())
@@ -127,60 +239,8 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
         if op_cell != target_op {
             continue;
         }
-        let takes_cell = cells.get(ti).map(String::as_str).unwrap_or("").trim();
-        let inner = takes_cell.trim_matches('`').trim();
-        let (braced, min_keys) =
-            if let Some(b) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                (b, 1usize)
-            } else if inner.contains(':') && inner.contains(',') {
-                (inner, 2usize)
-            } else {
-                return None;
-            };
-        let mut depth = 0i32;
-        let mut start = 0usize;
-        let mut parts = Vec::new();
-        for (i, ch) in braced.char_indices() {
-            match ch {
-                '{' | '[' | '(' => depth += 1,
-                '}' | ']' | ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    parts.push(&braced[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        if depth != 0 {
-            return None;
-        }
-        parts.push(&braced[start..]);
-        let mut keys = Vec::new();
-        for part in parts {
-            let p = part.trim();
-            if p.is_empty() {
-                continue;
-            }
-            if p == "..." || p == "…" || p.starts_with("...") {
-                return None;
-            }
-            let raw_key = p.split(':').next().unwrap_or("").trim().trim_matches('`');
-            let key = raw_key.strip_suffix('?').unwrap_or(raw_key);
-            let mut chars = key.chars();
-            let valid_start = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-            let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-            if valid_start && valid_rest {
-                keys.push(key.to_string());
-            } else {
-                return None;
-            }
-        }
-        if keys.len() >= min_keys {
-            return Some(keys);
-        }
-        return None;
+        let takes_cell = cells.get(ti).map(String::as_str).unwrap_or("");
+        return parse_structured_takes_cell(takes_cell);
     }
     None
 }
@@ -539,5 +599,150 @@ mod tests {
             &mut findings,
         );
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn bails_out_on_labeled_prose_union_objects_open_without_comma_and_multi_table_headers() {
+        // P1-1: Labeled prose (`Options: fast, safe`, `Body: email, password`, `options: a, b`).
+        assert_eq!(parse_structured_takes_cell("Options: fast, safe"), None);
+        assert_eq!(parse_structured_takes_cell("Body: email, password"), None);
+        assert_eq!(parse_structured_takes_cell("options: fast, safe"), None);
+        assert_eq!(
+            parse_structured_takes_cell("user_id: text, limit?: int"),
+            Some(vec!["user_id".to_string(), "limit".to_string()])
+        );
+
+        // P1-2: Union object shapes (`{ a: text } | { b: text }`, nested `{ a: { x: 1 } } | { b: 2 }`).
+        assert_eq!(
+            parse_structured_takes_cell("`{ a: text } | { b: text }`"),
+            None
+        );
+        assert_eq!(
+            parse_structured_takes_cell("`{ a: { x: 1 } } | { b: 2 }`"),
+            None
+        );
+        assert_eq!(
+            parse_structured_takes_cell("`{ a: text } or { b: text }`"),
+            None
+        );
+
+        // P1-3: Open object without comma (`{ user_id: text ... }`, `{ user_id: text … }`, `{ ... }`).
+        assert_eq!(parse_structured_takes_cell("`{ user_id: text ... }`"), None);
+        assert_eq!(parse_structured_takes_cell("`{ user_id: text … }`"), None);
+        assert_eq!(parse_structured_takes_cell("`{ ... }`"), None);
+        assert_eq!(
+            parse_structured_takes_cell("`{ user_id: text, ... }`"),
+            None
+        );
+        // Closed top-level object with nested open sub-object still parses top-level keys cleanly.
+        assert_eq!(
+            parse_structured_takes_cell("`{ user_id: text, opts?: { a: int, ... } }`"),
+            Some(vec!["user_id".to_string(), "opts".to_string()])
+        );
+
+        // P1-4: Multiple Markdown tables in the same `## Interface` section must reset headers.
+        let multi_table_prompt = concat!(
+            "# Multi-table\n\n",
+            "## Interface\n\n",
+            "| Operation | Takes | Returns |\n",
+            "|---|---|---|\n",
+            "| `first_op` | `{ alpha: text }` | `{ ok: bool }` |\n",
+            "\n",
+            "| Error | Example |\n",
+            "|---|---|\n",
+            "| `second_op` | `{ not_takes: text }` |\n",
+            "\n",
+            "Additional operations:\n",
+            "| Notes | Operation | Takes |\n",
+            "|---|---|---|\n",
+            "| Reordered | `third_op` | `{ gamma: text }` |\n",
+        );
+        assert_eq!(
+            extract_interface_takes_keys(multi_table_prompt, "first_op"),
+            Some(vec!["alpha".to_string()])
+        );
+        // Second table has no Operation/Takes header; Table 1's header_cols must NOT leak into it.
+        assert_eq!(
+            extract_interface_takes_keys(multi_table_prompt, "second_op"),
+            None
+        );
+        // Third table reorders Operation/Takes into columns 1 and 2 and parses accurately.
+        assert_eq!(
+            extract_interface_takes_keys(multi_table_prompt, "third_op"),
+            Some(vec!["gamma".to_string()])
+        );
+
+        // End-to-end check: all 4 false-positive shapes produce 0 findings while genuine mismatch
+        // on the reordered third table still emits 1 error.
+        let prompt = concat!(
+            "# Safety\n\n",
+            "## Interface\n\n",
+            "| Operation | Takes | Returns |\n",
+            "|---|---|---|\n",
+            "| `labeled_opts` | Options: fast, safe | `{ ok: bool }` |\n",
+            "| `labeled_body` | Body: email, password | `{ ok: bool }` |\n",
+            "| `union_input` | `{ a: text } \\| { b: text }` | `{ ok: bool }` |\n",
+            "| `open_nocomma` | `{ user_id: text ... }` | `{ ok: bool }` |\n",
+            "\n",
+            "| Error | Example |\n",
+            "|---|---|\n",
+            "| `error_row_op` | `{ fake_key: text }` |\n",
+            "\n",
+            "| Notes | Operation | Takes |\n",
+            "|---|---|---|\n",
+            "| Reordered | `reordered_op` | `{ expected_key: text }` |\n",
+        );
+        let vis: HashSet<String> = ["prompts/svc/safety.prompt.md".to_string()].into();
+        let checks = vec![
+            FixtureArgCheck {
+                scope_label: "simulation.svc.labeled_opts".to_string(),
+                port_name: "svc.labeled_opts".to_string(),
+                arg_objects: vec![as_map(json!({ "fast": true }))],
+            },
+            FixtureArgCheck {
+                scope_label: "simulation.svc.labeled_body".to_string(),
+                port_name: "svc.labeled_body".to_string(),
+                arg_objects: vec![as_map(json!({ "email": "a@b.c", "password": "secret" }))],
+            },
+            FixtureArgCheck {
+                scope_label: "simulation.svc.union_input".to_string(),
+                port_name: "svc.union_input".to_string(),
+                arg_objects: vec![as_map(json!({ "b": "branch-b" }))],
+            },
+            FixtureArgCheck {
+                scope_label: "simulation.svc.open_nocomma".to_string(),
+                port_name: "svc.open_nocomma".to_string(),
+                arg_objects: vec![as_map(json!({ "user_id": "u1", "extra": 42 }))],
+            },
+            FixtureArgCheck {
+                scope_label: "simulation.svc.error_row_op".to_string(),
+                port_name: "svc.error_row_op".to_string(),
+                arg_objects: vec![as_map(json!({ "anything": true }))],
+            },
+            FixtureArgCheck {
+                scope_label: "simulation.svc.reordered_op".to_string(),
+                port_name: "svc.reordered_op".to_string(),
+                arg_objects: vec![as_map(json!({ "wrong_key": "nope" }))],
+            },
+        ];
+        let mut findings = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/safety.json",
+            checks,
+            &vis,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut |p| (p == "prompts/svc/safety.prompt.md").then(|| prompt.to_string()),
+            &mut findings,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code(), CODE_MOCKED_PORT_OWNER_MISMATCH);
+        assert!(
+            findings[0].detail().contains("wrong_key")
+                && findings[0].detail().contains("reordered_op"),
+            "{:?}",
+            findings[0]
+        );
     }
 }
