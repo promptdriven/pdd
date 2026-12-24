@@ -97,7 +97,7 @@ function resourceProblem(root, name, config) {
 
 // One fresh database per scenario: a seeded in-memory simulation, or a copy of the local file. The code
 // may commit or roll back, so a transaction cannot protect the file. It is only ever read.
-async function openResource(root, config) {
+async function openResource(root, config, clockShiftMs = 0) {
   const { DatabaseSync, backup } = await import('node:sqlite');
   const writable = (config.grants ?? ['read']).includes('write');
   if (config.kind === 'sqlite') {
@@ -107,14 +107,18 @@ async function openResource(root, config) {
       const source = new DatabaseSync(isAbsolute(config.database) ? config.database : join(root, config.database), { readOnly: true });
       try { await backup(source, join(dir, 'copy.db')); } finally { source.close(); }
       const db = new DatabaseSync(join(dir, 'copy.db'));
+      moveClock(DatabaseSync, db, clockShiftMs);
       if (!writable) db.exec('PRAGMA query_only = ON');
       return { db, close() { try { db.close(); } finally { remove(); } } };
     } catch (error) { remove(); throw error; }
   }
   const db = new DatabaseSync(':memory:');
+  moveClock(DatabaseSync, db, clockShiftMs);
   if (typeof config.seed.sql === 'string') db.exec(config.seed.sql);
   for (const [table, spec] of Object.entries(config.seed.tables ?? {}).sort(([a], [b]) => byString(a, b))) {
-    const columns = spec.columns.map(column => '"' + String(column).replaceAll('"', '""') + '"');
+    // A declared type decides how SQLite computes: 799 / 100 is 7 in an integer column and 7.99 without a type.
+    const typeOf = index => (/^[\w ]+(?:\([\d, ]+\))?$/.test(spec.types?.[index] ?? '') ? ' ' + spec.types[index] : '');
+    const columns = spec.columns.map((column, index) => '"' + String(column).replaceAll('"', '""') + '"' + typeOf(index));
     db.exec(`CREATE TABLE "${table.replaceAll('"', '""')}" (${columns.join(', ')})`);
     const insert = db.prepare(`INSERT INTO "${table.replaceAll('"', '""')}" VALUES (${columns.map(() => '?').join(', ')})`);
     for (const row of spec.rows ?? []) insert.run(...row);
@@ -123,7 +127,25 @@ async function openResource(root, config) {
   return { db, close() { db.close(); } };
 }
 
-// Every table of a scenario's database as `{ columns, rows }`, the shape of a simulation seed, in
+// Moves the clock of one database ahead, for local capture: `current_timestamp`, and `'now'` in SQLite's date functions.
+function moveClock(DatabaseSync, db, shiftMs) {
+  if (!shiftMs) return;
+  const real = new DatabaseSync(':memory:');
+  const now = () => new Date(Date.now() + shiftMs).toISOString().replace('T', ' ').replace('Z', '');
+  const ask = (name, args) => real.prepare(`select ${name}(${args.map(() => '?').join(', ')}) as value`).get(...args).value;
+  // The position of the first time value in each function's arguments. A missing one means now.
+  for (const [name, at] of Object.entries({ date: 0, time: 0, datetime: 0, julianday: 0, unixepoch: 0, strftime: 1, timediff: 0 })) {
+    db.function(name, { varargs: true, deterministic: true }, (...args) => {
+      const given = args.length <= at ? [...args, 'now'] : args;
+      return ask(name, given.map((value, index) => (index >= at && typeof value === 'string' && /^now$/i.test(value) ? now() : value)));
+    });
+  }
+  for (const [name, use] of [['current_timestamp', 'datetime'], ['current_date', 'date'], ['current_time', 'time']]) {
+    db.function(name, { deterministic: true }, () => ask(use, [now()]));
+  }
+}
+
+// Every table of a scenario's database as `{ columns, types?, rows }`, the shape of a simulation seed, in
 // table and row order. Only local capture reads it; it never leaves this machine.
 function dumpTables(db) {
   const tables = {};
@@ -133,11 +155,13 @@ function dumpTables(db) {
     : typeof value === 'bigint' ? (Number.isSafeInteger(Number(value)) ? Number(value) : value.toString()) : value);
   const read = sql => { const statement = db.prepare(sql); statement.setReadBigInts(true); return statement.all(); };
   for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
-    const columns = db.prepare(`PRAGMA table_info(${quote(name)})`).all().map(column => column.name);
+    const info = db.prepare(`PRAGMA table_info(${quote(name)})`).all();
+    const columns = info.map(column => column.name);
+    const types = info.map(column => column.type);
     let rows;
     try { rows = read(`SELECT * FROM ${quote(name)} ORDER BY rowid`); }
     catch { rows = read(`SELECT * FROM ${quote(name)} ORDER BY ${columns.map((_, index) => index + 1).join(', ')}`); }
-    tables[name] = { columns, rows: rows.map(row => columns.map(column => cell(row[column]))) };
+    tables[name] = { columns, ...(types.some(Boolean) ? { types } : {}), rows: rows.map(row => columns.map(column => cell(row[column]))) };
   }
   return tables;
 }
@@ -411,6 +435,32 @@ const sqlite = require('node:sqlite');
 for (const key of Object.keys(sqlite)) if (typeof sqlite[key] === 'function') sqlite[key] = offline;
 syncBuiltinESMExports();
 for (const key of ['fetch', 'WebSocket', 'EventSource']) if (key in globalThis) globalThis[key] = offline;
+// Moves the clock ahead: Date, Intl and Temporal. Capture runs a case at two times to find answers that hold a date.
+const moveClock = shift => {
+  const RealDate = Date;
+  const real = RealDate.now.bind(RealDate);
+  const now = () => real() + shift;
+  RealDate.now = now;
+  const Moved = new Proxy(RealDate, {
+    construct: (target, args, created) => Reflect.construct(target, args.length ? args : [now()], created),
+    apply: () => new RealDate(now()).toString(),
+  });
+  RealDate.prototype.constructor = Moved;
+  globalThis.Date = Moved;
+  const format = Intl.DateTimeFormat.prototype;
+  const formatOf = Object.getOwnPropertyDescriptor(format, 'format');
+  Object.defineProperty(format, 'format', { ...formatOf, get() { const run = formatOf.get.call(this); return date => run(date === undefined ? now() : date); } });
+  const parts = format.formatToParts;
+  format.formatToParts = function (date) { return parts.call(this, date === undefined ? now() : date); };
+  Object.defineProperty(performance, 'timeOrigin', { value: performance.timeOrigin + shift, configurable: true });
+  if (typeof Temporal === 'undefined') return;
+  const instant = Temporal.Now.instant.bind(Temporal.Now);
+  const zoned = zone => instant().add({ milliseconds: shift }).toZonedDateTimeISO(zone ?? Temporal.Now.timeZoneId());
+  Object.assign(Temporal.Now, { instant: () => instant().add({ milliseconds: shift }), zonedDateTimeISO: zoned,
+    plainDateTimeISO: zone => zoned(zone).toPlainDateTime(), plainDateISO: zone => zoned(zone).toPlainDate(), plainTimeISO: zone => zoned(zone).toPlainTime() });
+};
+let started = false;
+let keep = false;
 let seq = 0;
 const pending = new Map();
 let readEarly = false;
@@ -434,7 +484,7 @@ const done = given => {
   // Code can catch a refused call, or go on without waiting for a reply. What it returns then is not its real answer.
   const outcome = refused ? { status: 'refused', error: { code: 'isolation-refused', reason: 'The code tried to reach the network, files or processes.' } }
     : pending.size || readEarly ? { status: 'unknown', error: { code: 'effect-not-awaited', reason: 'The code did not wait for a resource call.' } } : given;
-  process.send({ done: outcome }, () => process.exit(0));
+  process.send({ done: outcome }, () => { if (!keep) process.exit(0); });
 };
 process.on('message', async message => {
   if (message.reply) {
@@ -445,9 +495,12 @@ process.on('message', async message => {
     else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
     return;
   }
-  const { url, name, args, adapters, pins, links, root, domain, undefinedResult } = message.start;
-  Object.defineProperty(globalThis, '__pddEffect', { value: effect });
-  registerHooks({
+  const { url, name, args, adapters, pins, links, root, domain, undefinedResult, clockShiftMs } = message.start;
+  keep = message.start.keep === true;
+  if (!started && clockShiftMs) moveClock(clockShiftMs);
+  if (!started) Object.defineProperty(globalThis, '__pddEffect', { value: effect });
+  // A process that is kept for a whole scenario loads its files once, so its memory lasts from step to step.
+  if (!started) registerHooks({
     resolve(specifier, context, next) {
       // The plan already resolved this import, including names without an extension and mapped aliases.
       const linked = links[context.parentURL]?.[specifier];
@@ -476,6 +529,7 @@ process.on('message', async message => {
       return loaded;
     },
   });
+  started = true;
   let mod;
   try { mod = await import(url); }
   catch (error) {
@@ -541,12 +595,18 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
     return null;
   }
 
-  async function openScenario() {
+  /**
+   * Local capture only (#4268): `keepProcess` runs every call of the scenario in one process, so what the code keeps
+   * in memory lasts between steps, as in the real program. `clockShiftMs` moves the clock of the code and its
+   * databases ahead.
+   */
+  async function openScenario({ keepProcess = false, clockShiftMs = 0 } = {}) {
+    const worker = keepProcess ? { child: null } : null;
     const open = new Map();
     const opening = new Map();
     // Two calls at the same time share one database.
     const acquire = name => {
-      if (!opening.has(name)) opening.set(name, openResource(rootDir, resources[name]).then(handle => { open.set(name, handle); }));
+      if (!opening.has(name)) opening.set(name, openResource(rootDir, resources[name], clockShiftMs).then(handle => { open.set(name, handle); }));
       return opening.get(name);
     };
     const receipts = [];
@@ -578,8 +638,9 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
           start: {
             url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args,
             adapters, pins, links, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
+            keep: keepProcess, clockShiftMs,
           },
-        }, { route, open, receipts, call_id, signal });
+        }, { route, open, receipts, call_id, signal, worker });
         return finish(run);
       },
       // Local capture only (#4268): the tables of each named resource as they are now.
@@ -587,12 +648,13 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         const out = {};
         for (const name of names) {
           if (!resources[name]) continue;
-          if (!open.has(name)) open.set(name, await openResource(rootDir, resources[name]));
+          if (!open.has(name)) open.set(name, await openResource(rootDir, resources[name], clockShiftMs));
           out[name] = { tables: dumpTables(open.get(name).db) };
         }
         return out;
       },
       close() {
+        try { worker?.child?.kill('SIGKILL'); } catch { /* gone */ }
         for (const handle of open.values()) handle.close();
         open.clear();
         opening.clear();
@@ -601,24 +663,32 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
     return scenario;
   }
 
-  function runChild(message, { route, open, receipts, call_id, signal }) {
+  function runChild(message, { route, open, receipts, call_id, signal, worker }) {
     return new Promise(resolvePromise => {
       let settled = false;
       let wrote = false;
       let effects = 0;
       const flags = ['--permission', '--allow-fs-read=' + rootDir];
       if (route.file.endsWith('.ts') && !process.features?.typescript) flags.push('--experimental-strip-types');
-      const child = spawn(process.execPath, [...flags, '-e', CHILD], {
+      const kept = worker?.child;
+      const child = kept ?? spawn(process.execPath, [...flags, '-e', CHILD], {
         cwd: rootDir, env: {}, stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'json',
       });
-      onSpawn?.({ path: route.module, operation: message.start.name });
+      if (worker) worker.child = child;
+      if (!kept) {
+        onSpawn?.({ path: route.module, operation: message.start.name });
+        child.stderr.on('data', () => {});
+        // A kept process can fail between two calls, when no call is listening.
+        child.on('error', () => {});
+      }
       let size = 0;
       const finish = outcome => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
-        try { child.kill('SIGKILL'); } catch { /* gone */ }
+        child.off('error', onError).off('close', onClose).off('message', onMessage);
+        if (!worker || !['returned', 'domain-error'].includes(outcome.status)) try { child.kill('SIGKILL'); } catch { /* gone */ }
         resolvePromise(outcome);
       };
       // An unknown end after a write is never retried: the write may have happened.
@@ -627,12 +697,15 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
         : { ...fault('unknown', code, 'The code did not finish.'), retry: false };
       const timer = setTimeout(() => finish(uncertain('timeout')), limits.timeMs);
       const onAbort = () => finish(wrote ? uncertain('cancelled') : fault('cancelled', 'cancelled', 'The run was cancelled.'));
+      const onError = () => finish(fault('unavailable', 'executor-failed', 'The code process could not start.'));
+      const onClose = () => finish(uncertain('executor-exited'));
       if (signal?.aborted) return onAbort();
+      if (kept && !kept.connected) return onClose();
       signal?.addEventListener('abort', onAbort, { once: true });
-      child.stderr.on('data', () => {});
-      child.on('error', () => finish(fault('unavailable', 'executor-failed', 'The code process could not start.')));
-      child.on('close', () => finish(uncertain('executor-exited')));
-      child.on('message', reply => {
+      child.on('error', onError);
+      child.on('close', onClose);
+      child.on('message', onMessage);
+      function onMessage(reply) {
         size += Buffer.byteLength(stringifyJson(reply));
         if (size > limits.outputBytes) return finish(uncertain('output-limit'));
         if (plainObject(reply?.done)) return finish(reply.done);
@@ -680,7 +753,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
           receipts.push({ ...receipt, ok: false, code });
           return answer(null, code);
         }
-      });
+      }
       child.send(message);
     });
   }

@@ -327,3 +327,68 @@ test('each case keeps its starting stock from capture through generation to disc
     assert.equal(row.vectors.length, SPECS.length);
   }
 });
+
+const pricingCases = [
+  { case_id: 'one', module: 'src/pricing.js', origin: 'request', ref: 'r', summary: 'One.', held_out: false, steps: [{ step_id: 'q', operation: 'quote', input: { lines: [{ qty: 1, price: 3 }] } }] },
+  { case_id: 'two', module: 'src/pricing.js', origin: 'challenge', ref: 'c', summary: 'Two.', held_out: true, steps: [{ step_id: 'q', operation: 'quote', input: { lines: [] } }, { step_id: 'r', operation: 'quote', input: { lines: [] } }] },
+];
+const quoteWith = body => `const loaded = Date.now();\nexport function quote(lines) {\n  ${body}\n}\n`;
+const capturePricing = (t, code) => {
+  const root = repo(t);
+  return captureCases({ root, plan: edit(root, plan('expected-pricing.json'), 'src/pricing.js', code), batch: PRICING, cases: pricingCases });
+};
+
+test('every way to read the clock is found, and the diagnostic names the clock', { skip }, async t => {
+  const ways = {
+    'new Date': 'return new Date().getFullYear();', 'Date()': 'return Date().slice(0, 10);', 'Date.now at load': 'return Math.floor(loaded / 6e6);',
+    'a subclass': 'class D extends Date {} return new D().getUTCDay();', 'the constructor of a date': 'return new (new Date(0).constructor)().getMonth();',
+    Intl: "return new Intl.DateTimeFormat('en').format();", timeOrigin: 'return Math.floor(performance.timeOrigin / 6e6);',
+    ...(typeof Temporal === 'undefined' ? {} : { Temporal: 'return Temporal.Now.plainDateISO().toString();' }),
+  };
+  for (const [name, body] of Object.entries(ways)) {
+    const out = await capturePricing(t, quoteWith(body));
+    assert.deepEqual(out.diagnostics.map(d => [d.code, d.cause]), [['unstable-case', 'clock'], ['unstable-case', 'clock']], name);
+  }
+  const random = await capturePricing(t, quoteWith('return Math.random();'));
+  assert.deepEqual(random.diagnostics.map(d => [d.code, d.cause]), [['unstable-case', undefined], ['unstable-case', undefined]]);
+});
+
+test('a date the case gives is not the clock', { skip }, async t => {
+  const out = await capturePricing(t, quoteWith("const d = new Date('2026-03-01T00:00:00Z'); return [d instanceof Date, d.toISOString(), Date.UTC(2026, 0), new Intl.DateTimeFormat('en', { timeZone: 'UTC' }).format(d)];"));
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  assert.deepEqual(out.inventory.cases[0].steps[0].outcome.result, [true, '2026-03-01T00:00:00.000Z', 1767225600000, '3/1/2026']);
+});
+
+test('a program that crashes after its first answer is not frozen', { skip }, async t => {
+  // The first step answers and then crashes. The second step waits long enough for the crash to reach it.
+  const out = await capturePricing(t, quoteWith("if (globalThis.asked) return new Promise(done => setTimeout(done, 1000, 1)); globalThis.asked = true; setTimeout(() => { throw new Error('late'); }, 0); return 1;"));
+  assert.deepEqual(out.diagnostics.map(d => [d.code, d.case, d.step, d.error]), [['capture-failed', 'two', 'r', 'executor-exited']]);
+});
+
+// `src/db.js` runs in the host, so the SQL below reaches the case's own database.
+const sqlShop = (t, sql, seed) => {
+  const root = repo(t);
+  const record = edit(root, plan('expected-checkout.json'), 'src/inventory.js', `import { query } from './db.js';\nexport async function reserve() {\n  return (await query(${JSON.stringify(sql)}))[0].v;\n}\n`);
+  const code = "import { reserve } from './inventory.js';\nexport async function checkout(cart) {\n  return { total: await reserve() };\n}\n";
+  const cases = [spec('one', 'default', [buy('a', cart(tea(1, 7)))]), spec('two', 'default', [buy('a', cart(tea(2, 7)))], { origin: 'challenge', ref: 'c', held_out: true })];
+  const resourceSets = { default: { 'inventory-db': { kind: 'simulation', adapter: 'src/db.js', grants: ['read', 'write'], seed } } };
+  return captureCases({ root, plan: edit(root, record, 'src/checkout.js', code), batch: CHECKOUT, cases, resourceSets });
+};
+
+test('the clock of the database moves too', { skip }, async t => {
+  for (const sql of ['select current_date as v', "select strftime('%Y') as v", "select date('now', '+1 day') as v", 'select at as v from log']) {
+    const out = await sqlShop(t, sql, { sql: 'create table log (id integer, at text default current_date); insert into log (id) values (1)' });
+    assert.deepEqual(out.diagnostics.map(d => [d.code, d.cause]).at(0), ['unstable-case', 'clock'], sql);
+  }
+  const fixed = await sqlShop(t, "select date('2026-01-31', '+1 day') as v", { sql: 'create table log (id integer)' });
+  assert.equal(fixed.inventory?.cases[0].steps[0].outcome.result.total, '2026-02-01', JSON.stringify(fixed.diagnostics));
+});
+
+test('column types are recorded, so the recorded rows give the same answer again', { skip }, async t => {
+  const sql = 'select cents / 100 as v from prices';
+  const first = await sqlShop(t, sql, { sql: 'create table prices (cents integer, name text); insert into prices values (799, null)' });
+  const [recorded] = first.inventory.cases[0].resources;
+  assert.deepEqual(recorded.tables.prices, { columns: ['cents', 'name'], types: ['INTEGER', 'TEXT'], rows: [[799, null]] });
+  const again = await sqlShop(t, sql, { tables: recorded.tables });
+  assert.deepEqual([first, again].map(out => out.inventory.cases[0].steps[0].outcome.result.total), [7, 7]);
+});

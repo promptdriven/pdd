@@ -74,7 +74,7 @@ A code route also has an `evidence_key`: the sha256 of its plan pins, the build 
 
 | `kind` | Setting | Each scenario gets |
 |---|---|---|
-| `simulation` | `seed.tables` (`columns`, `rows`) or `seed.sql` | A new in-memory SQLite database built from the seed |
+| `simulation` | `seed.tables` (`columns`, `types?`, `rows`) or `seed.sql` | A new in-memory SQLite database built from the seed |
 | `sqlite` | `database`, a local file | A copy of the file, deleted when the scenario closes. The file itself is only read, so code that commits cannot change it |
 | `remote` | `url` | Nothing: it is refused before any offline run |
 
@@ -111,7 +111,9 @@ Each import loads from the file the plan resolved it to, which `links` lists by 
 
 Receipts list each resource call with its call ID, `binding_id`, access, a statement digest and a row or change count. They hold no SQL text, parameters or rows.
 
-Case capture needs more, and only on this machine. With `trace: true`, each receipt also keeps `args`, the statement's parameters, and `result`, the rows or `{ "changes": n }` it gave back. A scenario's `snapshot(names)` returns each named resource's tables as `{ columns, rows }`, the shape of a simulation seed, in table and row order. Neither is part of the bindings, so no parameter or row leaves the host.
+Case capture needs more, and only on this machine. With `trace: true`, each receipt also keeps `args`, the statement's parameters, and `result`, the rows or `{ "changes": n }` it gave back. A scenario's `snapshot(names)` returns each named resource's tables as `{ columns, types?, rows }`, the shape of a simulation seed, in table and row order. Neither is part of the bindings, so no parameter or row leaves the host.
+
+`openScenario({ keepProcess: true })` runs all calls of the scenario in one process, so what the code keeps in memory lasts from step to step. Without it, each call has its own process. `clockShiftMs` moves the clock ahead for the code and its databases. A kept process ends with the scenario, or with the first call that gives no result and no domain error.
 
 ## Who routes the calls
 

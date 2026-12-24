@@ -11,7 +11,7 @@ If tests came from the model that writes the prompt, a wrong prompt could pass i
 
 **In short**
 - Starts when a host calls `captureCases` with a [MigrationPlan](../../contracts/lint-and-prove.md#migrationplan), a batch ID and case specs. There is no CLI command.
-- Limits: each case runs `2` times by default, never fewer. Each run uses a new process and a new copy of its resources.
+- Limits: each case runs `2` times by default, never fewer. Each run uses a new process, a new copy of its resources and a later clock.
 - When it says no: no record is frozen. The result has `ok: false`, `inventory: null` and one diagnostic per problem.
 
 ![Inputs, outputs and dependencies of cli/case-capture](../../.pdd/cards/cli/case-capture.prompt.svg)
@@ -46,7 +46,7 @@ Mina wants to move `src/checkout.js` into a prompt. She gives six case specs and
 
 These cases tell apart six simple bugs: subtracting one instead of the quantity, refusing exactly the remaining stock, writing the wrong product, ignoring the second line, selling an unknown product, and skipping the write. Each one changes an outcome, a call's parameters or the stock left.
 
-Each case runs twice, each time in a new process with a new copy of its database. Both runs match, so the result is `ok: true` with a frozen `pdd.case-inventory.v1` record. Capturing again with the same code and specs gives the same `inventory_id`. The migration batch then generates checkout's prompt from it.
+Each case runs twice, each time in a new process with a new copy of its database, and the second time with the clock more than a year ahead. Both runs match, so the result is `ok: true` with a frozen `pdd.case-inventory.v1` record. Capturing again with the same code and specs gives the same `inventory_id`. The migration batch then generates checkout's prompt from it.
 
 ## What a case spec gives
 
@@ -68,7 +68,11 @@ A module the batch imports from a prerequisite batch, such as `pricing` selected
 
 ## Freezing only what repeats
 
-**A case is frozen only when every run finishes with a result or a domain error, and every run gives the same outcomes, resource calls and resulting state.** Each run of a case opens a new scenario: a new process for each step, and a new copy of each resource. Steps of one case share that scenario, so a second purchase sees the first one's write.
+**A case is frozen only when every run finishes with a result or a domain error, and every run gives the same outcomes, resource calls and resulting state.** Each run of a case opens a new scenario: a new process, and a new copy of each resource. Steps of one case share both, so a second purchase sees the first one's write, and a counter that the code keeps in memory goes on counting.
+
+**Each further run has a later clock, so an answer that holds a date is not frozen as a fact.** The clock moves by 400 days, 5 hours, 7 minutes and 11 seconds per run, so the year, month, day, weekday, hour and minute all differ. It moves for `Date`, `Intl`, `Temporal` and `performance.timeOrigin` in the code, and for `current_timestamp` and `'now'` in SQLite. A date that the case itself gives stays as it is. When the runs differ, one more run at the first run's time shows whether the clock is the reason.
+
+For example: a `quote` that returns today's date with the total gives two different dates. It gives `unstable-case` with `cause: "clock"`.
 
 **Counts are not enough.** Subtracting one instead of the quantity still reads once and writes once. So capture runs the executor with `trace: true` and keeps, for each step:
 
@@ -90,7 +94,7 @@ It says no when:
 - the batch is blocked in the plan → `batch-blocked`, and a binding fails → its code, such as `resource-unavailable` or `remote-binding-offline`; no process starts
 - a route of the batch is blocked, such as by `prompt-dependency` → `capture-blocked`; no process starts
 - a step is refused, times out or throws an error that is not a domain error → `capture-failed`, with the executor's code, such as `source-changed` or `isolation-refused`
-- the runs of a case differ → `unstable-case`
+- the runs of a case differ → `unstable-case`, with `cause: "clock"` when only the time made them differ
 - a step's outcome differs from its `expect` → `observation-conflict`, listing both
 
 **An approved expectation is never overwritten by what the code does now.** A conflict keeps the approved value, shows the observed one next to it, and freezes nothing, so a person decides whether the code or the expectation is wrong.
@@ -103,7 +107,7 @@ Each case also keeps its starting state in `resources` and its resulting state i
 
 - `resource` and `mode`, and in `resources` the binding `digest`.
 - `state_digest`: the sha256 of the resource's tables, so the two states compare directly. A refusal leaves it unchanged.
-- `tables`: the rows themselves, as `{ columns, rows }`, only for a `simulation`. Its seed is declared test data. A local database is kept as a digest only, and a path is never kept.
+- `tables`: the rows themselves, as `{ columns, types?, rows }`, only for a `simulation`. `types` are the declared column types, because SQLite computes with them: `799 / 100` is `7` in an integer column and `7.99` in one without a type. Its seed is declared test data. A local database is kept as a digest only, and a path is never kept.
 
 The migration batch copies these into the local comparison record beside each staged test, so discovery can give each vector its own starting stock.
 

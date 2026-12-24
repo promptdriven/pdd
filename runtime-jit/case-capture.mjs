@@ -12,6 +12,8 @@ import { createCodeExecutor, paramNames, resolveHybrid } from './hybrid-host.mjs
 
 export const CAPTURE_SCHEMA = 'pdd.case-capture.v1';
 export const DEFAULT_RUNS = 2;
+// How far ahead the clock of each further run is. Year, month, day, weekday, hour and minute all change.
+export const CLOCK_SHIFT_MS = ((400 * 24 + 5) * 60 + 7) * 60_000 + 11_000;
 
 const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const sha256 = text => createHash('sha256').update(text).digest('hex');
@@ -70,9 +72,9 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
 }
 
 // One run of a case: a fresh scenario, its steps in order, what each step returned and touched,
-// and the tables of each resource before the first step and after the last.
-async function runCase(executor, spec, names, used) {
-  const scenario = await executor.openScenario();
+// and the tables of each resource before the first step and after the last. All steps share one process.
+async function runCase(executor, spec, names, used, clockShiftMs) {
+  const scenario = await executor.openScenario({ keepProcess: true, clockShiftMs });
   const steps = [];
   let start;
   let end;
@@ -193,7 +195,7 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     const route = capture.routes[`${spec.module}#${spec.steps[0].operation}`];
     const used = route.resources;
     const observed = [];
-    for (let run = 0; run < runs; run += 1) observed.push(await runCase(executor, spec, names, used));
+    for (let run = 0; run < runs; run += 1) observed.push(await runCase(executor, spec, names, used, run * CLOCK_SHIFT_MS));
 
     const failed = observed.flatMap(seen => seen.steps).find(step => step.outcome.status !== 'returned' && step.outcome.status !== 'domain-error');
     if (failed) {
@@ -202,8 +204,11 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
       continue;
     }
     if (!observed.every(seen => isDeepStrictEqual(seen, observed[0]))) {
-      diagnostics.push(diag('unstable-case', `Case ${spec.case_id} gave different results from the same clean state. Make it deterministic or review a comparison rule before freezing it.`,
-        { case: spec.case_id }));
+      // The runs differ in their clock. When a run at the first run's time agrees with it, the clock is the reason.
+      const clock = isDeepStrictEqual(await runCase(executor, spec, names, used, 0), observed[0]);
+      const reason = clock ? 'gives a different result on another date or at another time' : 'gave different results from the same clean state';
+      diagnostics.push(diag('unstable-case', `Case ${spec.case_id} ${reason}. Make it deterministic or review a comparison rule before freezing it.`,
+        { case: spec.case_id, ...(clock ? { cause: 'clock' } : {}) }));
       continue;
     }
     const { steps, start, end } = observed[0];

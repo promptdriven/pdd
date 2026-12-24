@@ -55,14 +55,14 @@ const HELD = { origin: 'challenge', ref: 'challenge', held_out: true };
 const quote = (step_id, qty) => ({ step_id, operation: 'quote', input: { lines: [{ qty, price: 5 }] } });
 const capturePricing = (root, code, cases) => captureCases({ root, plan: edit(root, plan('expected-pricing.json'), 'src/pricing.js', code), batch: 'batch:src/pricing.js', cases });
 
-test('3. a value the code keeps in memory between steps is not lost', { skip, todo: 'one process per case is not designed yet' }, async t => {
+test('3. a value the code keeps in memory between steps is not lost', { skip }, async t => {
   const out = await capturePricing(shop(t), 'let orders = 0;\nexport function quote(lines) {\n  orders += lines.length;\n  return orders;\n}\n',
     [kase('two-orders', 'src/pricing.js', [quote('first', 1), quote('second', 2)]), kase('one-order', 'src/pricing.js', [quote('only', 3)], HELD)]);
   if (!out.ok) return; // refusing to freeze it is fine too
   assert.deepEqual(out.inventory.cases[0].steps.map(s => s.outcome.result), [1, 2]);
 });
 
-test('4. an answer that contains today\'s date is not frozen as a fact', { skip, todo: 'the second run needs a moved clock' }, async t => {
+test('4. an answer that contains today\'s date is not frozen as a fact', { skip }, async t => {
   const out = await capturePricing(shop(t), "export function quote(lines) {\n  return new Date().toISOString().slice(0, 10) + ' x' + lines.length;\n}\n",
     [kase('today', 'src/pricing.js', [quote('only', 1)]), kase('today-two', 'src/pricing.js', [quote('only', 2)], HELD)]);
   assert.equal(out.ok, false, `frozen as ${out.inventory?.cases[0].steps[0].outcome.result}`);
