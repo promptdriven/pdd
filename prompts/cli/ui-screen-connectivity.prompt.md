@@ -18,7 +18,7 @@ The Prompt Interpreter derives allowed screen transitions strictly from Markdown
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `check_ui_screen_connectivity` | `{ root: text, files: text[], prompt_paths: text[], entry_paths?: text[] }` | `{ findings: LintFinding[], surfaces: { surface: text, entry_paths: text[], screen_count: int, reachable_count: int }[] }` | — | `screen_files.read` |
+| `check_ui_screen_connectivity` | `{ root: text, files: text[], prompt_paths: text[], entry_paths?: text[], surface_roots?: text[] }` | `{ findings: LintFinding[], surfaces: { surface: text, entry_paths: text[], screen_count: int, reachable_count: int }[] }` | — | `screen_files.read` |
 | `classify_ui_navigation_edges` | `{ caller_path: text, caller_is_ui_screen: bool, targets: { path: text, is_ui_screen: bool, bytes: int, external_ports?: text[] }[] }` | `{ navigation_edges: text[], contract_dependencies: text[], cycle_edges: text[], accounted_bytes: int, imported_ports: text[] }` | — | — |
 
 ## External ports
@@ -57,12 +57,23 @@ flowchart TD
 
 To discover UI screens, inspect every `.prompt.md` path in `prompt_paths`. Consider only paths also in `files`. Skip any path under `.pdd/` or fixture subprojects (`fixtures/` or `testdata/`, at root or nested under any directory), and ignore paths that do not end with `.prompt.md`. Call `screen_files.read` with `{ path }` for each remaining prompt and read `content` (falling back to `text`; skip the path if `screen_files.read` returns `null` or no text). A prompt is a UI screen if and only if either (1) its `## Appearance` section (from the `## Appearance` heading until the next `# ` or `## ` heading or end of file, outside fenced code blocks) contains at least one `.ui.svg` image (`![...](...)`) or Markdown link (`[...](...)`) outside fenced code blocks (` ``` ` or `~~~`), or (2) its leading YAML frontmatter (`---` ... `---` at the top of the file) declares `kind: screen`. Record `appearance_line` as the 1-based line number of that first `.ui.svg` reference under `## Appearance`, or `1` when a `kind: screen` prompt has no `.ui.svg` reference under `## Appearance`. Ignore `kind: native-only` and other non-UI prompts completely; they never appear in `surfaces` and never emit findings.
 
-Group discovered UI screens by UI surface directory:
+Normalize any supplied `entry_paths` by trimming whitespace and stripping one leading `./`, and normalize any supplied `surface_roots` by trimming whitespace, stripping one leading `./`, and stripping trailing `/` characters (ignoring empty strings).
 
-- For `prompts/<part>/.../<name>.prompt.md` (when `<part>` is a subdirectory directly under `prompts/`), the surface is `prompts/<part>`.
-- For `prompts/<name>.prompt.md` directly under `prompts/`, the surface is `prompts`.
+Group discovered UI screens into surfaces in two steps:
 
-For other prompt paths, use their containing directory as the surface.
+1. **Explicit surface roots:** If `surface_roots` is supplied and one or more roots are directory ancestors of a screen path (`<root>/...`), assign that screen to the longest matching root in `surface_roots`. Explicit surface root buckets are never auto-split further.
+2. **Default and nested directory grouping:** For every remaining screen, assign an initial coarse bucket:
+   - For `prompts/<part>/.../<name>.prompt.md` (when `<part>` is a subdirectory directly under `prompts/`), the initial bucket is `prompts/<part>`.
+   - For `prompts/<name>.prompt.md` directly under `prompts/`, the surface is `prompts`.
+   - For other prompt paths, use their containing directory as the surface.
+
+   Then recursively refine each coarse bucket under `prompts/<part>` (those not assigned by `surface_roots`):
+   - If any screen in the bucket lives directly inside the bucket directory (`<dir>/<name>.prompt.md`), stop and keep `<dir>` as one surface.
+   - Otherwise partition the bucket's screens by their immediate child directory (`<dir>/<child>`):
+     - If there is only one child directory, recurse on `<dir>/<child>`. If that recursive refinement produces `2` or more surfaces, use those nested surfaces; otherwise keep the outer bucket name `<dir>`.
+     - If there are `2` or more child directories, split `<dir>` into its child directories if and only if: (a) zero resolved screen navigation links cross between screens in different child directories, and (b) every child directory either contains at least one path in `entry_paths`, contains at least one screen whose filename stem (stripping `.prompt.md`, case-insensitive) matches a preferred home stem (`home`, `index`, `main`, `inbox`, `start`, `app`, `landing`, `overview`), or recursively refines into `2` or more surfaces. When both hold, recursively refine each child directory to produce the final nested surfaces; otherwise keep `<dir>` as one surface.
+
+For example: `prompts/v2/workspace/home.prompt.md` and `prompts/v2/visitor/home.prompt.md` have no screens directly under `prompts/v2/`, no links crossing between `workspace/` and `visitor/`, and a preferred home stem in each child directory, so they split into `prompts/v2/visitor` and `prompts/v2/workspace`. By contrast, `prompts/app/tabs/home.prompt.md` and `prompts/app/modals/confirm.prompt.md` do not split because `modals/` has neither a home stem nor an explicit entry, so the unlinked modal stays in `prompts/app` and still warns `ui-unreachable-screen`. Similarly, if `prompts/flow/tabs/home.prompt.md` links one-way to `prompts/flow/settings/index.prompt.md`, the cross-directory link keeps both in `prompts/flow` so `settings/index.prompt.md` still warns `ui-dead-end-screen`.
 
 For a single-screen surface (`screen_count: 1`), include it in `surfaces` with `entry_paths` containing that single screen path, `screen_count: 1`, and `reachable_count: 1`, and emit zero findings.
 
@@ -84,7 +95,6 @@ From the surface's `entry_paths`, run breadth-first search across outgoing scree
 |---|---|---|---|---|
 | `ui-unreachable-screen` | `warn` | `svg layout` | A screen in a multi-screen surface is not reached from `entry_paths` | Names the surface's entry screen(s) and the exact relative Markdown link to add so a person can reach this screen |
 | `ui-dead-end-screen` | `warn` | `svg layout` | A reachable screen in a multi-screen surface has 0 outgoing links to other screens in that surface and is not marked terminal | Suggests adding a relative Markdown link back to the entry, parent, or sibling screen, or adding `<!-- pdd:terminal-screen -->` if intentionally terminal |
-
 | `ui-one-way-screen` | `warn` | `svg layout` | A reachable nonterminal screen has outgoing sibling links but no route back to any entry | Suggests adding a relative Markdown link back to an entry or to a screen that can return to an entry |
 
 Emit at most one finding per screen. Marking a screen terminal exempts it from dead-end and return-route checks. Multiple links may form a valid return route. For example: if `inbox` and `start-work` link each other while `settings` is left out, `settings` gets only `ui-unreachable-screen` and `reachable_count` is `2`.

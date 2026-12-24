@@ -165,3 +165,122 @@ fn two_way_navigation_preserves_entry_fresh_open_and_real_dependency_cycles() {
         "{cycle:#}"
     );
 }
+
+#[test]
+fn nested_multi_surface_layouts_and_multi_entry_pdd_json_isolate_without_hiding_defects() {
+    // 1. Zero-config nested surfaces with home stems under prompts/v2/ (single + paired).
+    let sandbox = Sandbox::new();
+    sandbox.init("main");
+    let a_home = "prompts/v2/surface_a/home.prompt.md";
+    let a_detail = "prompts/v2/surface_a/detail.prompt.md";
+    let b_home = "prompts/v2/surface_b/home.prompt.md";
+    screen(&sandbox, a_home, "An independent view.");
+    screen(&sandbox, b_home, "An independent view.");
+    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
+    assert_eq!(check.code, 0, "{check:?}");
+
+    screen(&sandbox, a_home, "[Detail](detail.prompt.md)");
+    screen(&sandbox, a_detail, "[Home](home.prompt.md)");
+    let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
+    assert_eq!(check.code, 0, "{check:?}");
+
+    // Targeting a nested surface screen with repeated slashes on CLI terminates cleanly.
+    let slash_check = sandbox.run(&[
+        "lint",
+        "prompts/v2//surface_a/home.prompt.md",
+        "--json",
+        "--fail-on-warning",
+    ]);
+    assert_eq!(slash_check.code, 0, "{slash_check:?}");
+
+    // Adding an unlinked screen inside surface_a STILL warns inside surface_a only.
+    let a_orphan = "prompts/v2/surface_a/orphan.prompt.md";
+    screen(&sandbox, a_orphan, "Unlinked screen.");
+    let doc = sandbox.run(&["lint", "--json"]).json();
+    assert!(
+        has_finding(&doc, "ui-unreachable-screen", a_orphan),
+        "{doc:#}"
+    );
+    assert!(!has_finding(&doc, "ui-dead-end-screen", b_home), "{doc:#}");
+    assert!(
+        !has_finding(&doc, "ui-unreachable-screen", b_home),
+        "{doc:#}"
+    );
+
+    // 2. Non-home-stem nested surfaces configured via pdd.json `entries` (array & object) and `surfaces`.
+    let multi = Sandbox::new();
+    multi.init("main");
+    let a_canvas = "prompts/v2/surface_a/canvas.prompt.md";
+    let a_inspector = "prompts/v2/surface_a/inspector.prompt.md";
+    let b_lobby = "prompts/v2/surface_b/lobby.prompt.md";
+    screen(&multi, a_canvas, "[Inspector](inspector.prompt.md)");
+    screen(&multi, a_inspector, "[Canvas](canvas.prompt.md)");
+    screen(&multi, b_lobby, "Independent visitor screen.");
+
+    for config in [
+        json!({ "entries": [a_canvas, b_lobby] }),
+        json!({ "entries": { "workspace": a_canvas, "visitor": b_lobby } }),
+        json!({
+            "entry": a_canvas,
+            "surfaces": {
+                "workspace": { "root": "prompts/v2/surface_a", "entry": a_canvas },
+                "visitor": { "root": "prompts/v2/surface_b", "entry": b_lobby }
+            }
+        }),
+        json!({ "surfaces": ["prompts/v2/surface_a", "prompts/v2/surface_b"] }),
+    ] {
+        multi.write_json("pdd.json", &config);
+        let check = multi.run(&["lint", "--json", "--fail-on-warning"]);
+        assert_eq!(check.code, 0, "config={config}\n{check:?}");
+    }
+
+    // Intra-surface dead end is STILL caught even with explicit `surfaces`.
+    let b_dead = "prompts/v2/surface_b/dead.prompt.md";
+    screen(&multi, b_lobby, "[Dead](dead.prompt.md)");
+    screen(&multi, b_dead, "No way back.");
+    let doc = multi.run(&["lint", "--json"]).json();
+    assert!(has_finding(&doc, "ui-dead-end-screen", b_dead), "{doc:#}");
+    assert!(
+        !has_finding(&doc, "ui-unreachable-screen", a_canvas),
+        "{doc:#}"
+    );
+
+    // Malformed `entries` or traversal in `surfaces` fails closed with pdd-config-invalid.
+    multi.write_json(
+        "pdd.json",
+        &json!({ "surfaces": { "bad": { "root": "../escape" } } }),
+    );
+    let bad = multi.run(&["lint", "--json"]);
+    assert_eq!(bad.code, 1, "{bad:?}");
+    assert!(has_finding(&bad.json(), "pdd-config-invalid", "pdd.json"));
+}
+
+#[test]
+fn unlinked_non_home_subfolder_and_cross_linked_subfolders_keep_catching_defects() {
+    let sandbox = Sandbox::new();
+    sandbox.init("main");
+    screen(
+        &sandbox,
+        "prompts/app/tabs/home.prompt.md",
+        "[List](list.prompt.md)",
+    );
+    screen(
+        &sandbox,
+        "prompts/app/tabs/list.prompt.md",
+        "[Home](home.prompt.md)",
+    );
+    let modal = "prompts/app/modals/confirm.prompt.md";
+    screen(&sandbox, modal, "Forgotten modal.");
+
+    screen(
+        &sandbox,
+        "prompts/flow/tabs/home.prompt.md",
+        "[Settings](../settings/index.prompt.md)",
+    );
+    let dead = "prompts/flow/settings/index.prompt.md";
+    screen(&sandbox, dead, "Missing return link.");
+
+    let doc = sandbox.run(&["lint", "--json"]).json();
+    assert!(has_finding(&doc, "ui-unreachable-screen", modal), "{doc:#}");
+    assert!(has_finding(&doc, "ui-dead-end-screen", dead), "{doc:#}");
+}
