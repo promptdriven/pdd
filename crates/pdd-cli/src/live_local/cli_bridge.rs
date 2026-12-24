@@ -283,15 +283,26 @@ fn evaluate_local_proof_gate(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> L
         };
     }
     let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let decl = load_repo_live_local_declarations(&repo_root);
-    if !decl.is_valid() {
+    let raw_pdd = pdd_infra::fs_safe::read_safe_utf8(
+        &repo_root,
+        "pdd.json",
+        pdd_infra::fs_safe::DEFAULT_MAX_FILE_BYTES,
+    );
+    let pdd_json_syntax_ok = raw_pdd
+        .as_deref()
+        .is_some_and(|raw| serde_json::from_str::<serde_json::Value>(raw).is_ok());
+    let decl = match raw_pdd.as_deref() {
+        Some(raw) => parse_live_local_declarations(raw),
+        None => LiveLocalDeclarations::default(),
+    };
+    if pdd_json_syntax_ok && decl.is_declared() && !decl.is_valid() {
         return LocalProofGate {
             enabled: true,
             has_explicit_local,
             has_incompatible,
         };
     }
-    if !decl.has_live_clauses() {
+    if !decl.is_valid() || !decl.has_live_clauses() {
         return LocalProofGate {
             enabled: false,
             has_explicit_local,

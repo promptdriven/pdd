@@ -35,8 +35,6 @@ use crate::runners::{
 };
 use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
-use pdd_core::runtime_scope::load_runtime_upload_policy;
-use pdd_core::verification_records::{VerificationRun, VerificationScope};
 use pdd_infra::git::git_root;
 use pdd_infra::redact::redact_secrets;
 use pdd_infra::subprocess::{lookup_env_ci, lookup_path_env, write_stdout_epipe_safe};
@@ -53,7 +51,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use verification::is_verification;
 
 pub const RUNTIME_RUNNER_PATH_ENV: &str = "PDD_RUNTIME_RUNNER_PATH";
 pub const RUNTIME_RUNNER_RELATIVE_PATH: &str = "runtime-jit/runtime-runner.mjs";
@@ -120,6 +117,9 @@ pub struct CheckOptionsExt {
     pub live_local: LiveLocalOptions,
     pub skip_auto_reconcile: bool,
     pub suppress_stdout: bool,
+    /// Preserves whole-repo fixture exclusion when a whole-repo local-proof run dispatches
+    /// individual Stories sequentially.
+    pub whole_repo_verification: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -997,22 +997,7 @@ pub fn run_check(
     run_check_ext(cwd, words, &ext, env)
 }
 
-/// Captured outcome from a hosted Check run so callers can merge `live_local` JSON fields
-/// and persist `prompt` verification records only after the full local-proof run passes.
-pub struct CapturedCheckRun {
-    pub exit_code: i32,
-    pub stdout: Option<String>,
-    pub passed_tests: BTreeSet<String>,
-    pub verification: Option<VerificationRun>,
-}
-
-impl CapturedCheckRun {
-    pub fn save_prompt_verification(&mut self) {
-        if let Some(verification) = self.verification.take() {
-            verification.save_passed(VerificationScope::Prompt, &self.passed_tests);
-        }
-    }
-}
+pub use verification::CapturedCheckRun;
 
 pub fn run_check_ext_captured(
     cwd: &Path,
@@ -1020,26 +1005,7 @@ pub fn run_check_ext_captured(
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
 ) -> CapturedCheckRun {
-    let verification = if is_verification(ext) {
-        git_root(cwd).and_then(|root| {
-            let exclude_fixture_projects = words.is_empty();
-            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
-            let found = discover_project_with_runtime_policy(
-                &root,
-                exclude_fixture_projects,
-                &runtime_policy,
-            )
-            .ok()?;
-            Some(VerificationRun::capture(
-                &found,
-                found.tests(),
-                false,
-                exclude_fixture_projects,
-            ))
-        })
-    } else {
-        None
-    };
+    let verification = verification::capture_verification_run(cwd, words, ext);
     let receipt = verification.as_ref().and_then(|_| {
         let path =
             std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
@@ -1178,7 +1144,28 @@ fn run_check_command(
     }
     let (policy_root, runtime_policy) = match load_runtime_policy_for_cwd(cwd) {
         Ok(loaded) => loaded,
-        Err(err) => return write_runtime_scope_error(&err, ext.base.json),
+        Err(err) => {
+            if ext.suppress_stdout && ext.base.json {
+                if let Some(slot) = check_output.as_ref() {
+                    let payload = json!({
+                        "exit_code": err.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": err.code(),
+                            "section": "runtime",
+                            "message": err.message(),
+                        }],
+                    });
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(format!("{payload}\n"));
+                    }
+                    return err.exit_code();
+                }
+            }
+            return write_runtime_scope_error(&err, ext.base.json);
+        }
     };
     let non_path_words = ext.base.read.is_some()
         || ext.base.retry.is_some()
@@ -1191,6 +1178,25 @@ fn run_check_command(
             words,
             &runtime_policy,
         ) {
+            if ext.suppress_stdout && ext.base.json {
+                if let Some(slot) = check_output.as_ref() {
+                    let payload = json!({
+                        "exit_code": err.exit_code(),
+                        "ok": false,
+                        "rows": [],
+                        "problems": [{
+                            "path": "pdd.json",
+                            "code": err.code(),
+                            "section": "runtime",
+                            "message": err.message(),
+                        }],
+                    });
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(format!("{payload}\n"));
+                    }
+                    return err.exit_code();
+                }
+            }
             return write_runtime_scope_error(&err, ext.base.json);
         }
     }

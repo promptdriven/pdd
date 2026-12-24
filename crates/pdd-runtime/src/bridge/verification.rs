@@ -1,8 +1,52 @@
 // Prompt: prompts/cli/runtime-seam.prompt.md
 
 use super::CheckOptionsExt;
+use pdd_core::discovery::discover_project_with_runtime_policy;
+use pdd_core::runtime_scope::load_runtime_upload_policy;
+use pdd_core::verification_records::{VerificationRun, VerificationScope};
+use pdd_infra::git::git_root;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Captured outcome from a hosted Check run so callers can merge `live_local` JSON fields
+/// and persist `prompt` verification records only after the full local-proof run passes.
+pub struct CapturedCheckRun {
+    pub exit_code: i32,
+    pub stdout: Option<String>,
+    pub passed_tests: BTreeSet<String>,
+    pub verification: Option<VerificationRun>,
+}
+
+impl CapturedCheckRun {
+    pub fn save_prompt_verification(&mut self) {
+        if let Some(verification) = self.verification.take() {
+            verification.save_passed(VerificationScope::Prompt, &self.passed_tests);
+        }
+    }
+}
+
+pub(super) fn capture_verification_run(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+) -> Option<VerificationRun> {
+    if !is_verification(ext) {
+        return None;
+    }
+    let root = git_root(cwd)?;
+    let exclude_fixture_projects = words.is_empty() || ext.whole_repo_verification;
+    let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+    let found =
+        discover_project_with_runtime_policy(&root, exclude_fixture_projects, &runtime_policy)
+            .ok()?;
+    Some(VerificationRun::capture(
+        &found,
+        found.tests(),
+        false,
+        exclude_fixture_projects,
+    ))
+}
 
 pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
     // Historical --request lookups use run_request_mode and never enter this check path.

@@ -1202,15 +1202,22 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         live_local_exit = Some(EXIT_USAGE);
     } else if active_live_decl.has_live_clauses() || opts.explicit_local_proof {
         if opts.mock {
-            let blocked: BTreeSet<String> =
-                active_live_decl.proof_clauses().keys().cloned().collect();
+            let mut blocked = BTreeSet::new();
+            let mut sim_evidence = Vec::new();
             let mut reasons = std::collections::BTreeMap::new();
+            let base_checks_ok = config_errors.is_empty() && lint_ok && diff_ok;
             for (cid, clause) in active_live_decl.proof_clauses() {
                 if clause.level() == pdd_core::live_local::ProofLevel::LiveLocal {
+                    blocked.insert(cid.clone());
                     reasons.insert(cid.clone(), "Skipped local proof (--mock).".to_string());
+                } else if base_checks_ok {
+                    for part in clause.parts() {
+                        sim_evidence.push(pdd_core::live_local::EvidenceItem::passed(cid, part));
+                    }
                 }
             }
-            let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);
+            let (rep, code) =
+                build_live_report(&active_live_decl, &sim_evidence, &[], &blocked, true);
             live_local_report = Some(rep.with_reasons(reasons));
             live_local_exit = Some(code);
             not_proved_reasons.push(

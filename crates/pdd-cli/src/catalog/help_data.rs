@@ -493,7 +493,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  pdd test --files [STORY...]        List exact upload files (offline)\n",
             "  pdd test --read [BATCH]            Read saved test results (online)\n",
             "  pdd test --screen URL --drawing P  Compare page vs .ui.svg (offline)\n",
-            "  pdd test --mock [STORY...]         Mocked-only check (skip local needs)\n",
+            "  pdd test --mock [STORY...]         Mocked-only check (skip local proof)\n",
             "\n",
             "Common options:\n",
             "  --step ID        Run selected step IDs only (diagnostic, not a full pass).\n",

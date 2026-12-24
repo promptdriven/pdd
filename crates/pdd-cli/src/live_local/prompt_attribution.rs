@@ -411,24 +411,22 @@ pub(super) fn extract_calls_used_from_json(raw: &str) -> u64 {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
         return 0;
     };
-    if let Some(n) = val
-        .get("calls_used")
-        .or_else(|| val.get("total_calls"))
-        .and_then(|v| v.as_u64())
-    {
+    let read_calls = |obj: &serde_json::Value| -> Option<u64> {
+        obj.get("calls")
+            .or_else(|| obj.get("ai_calls"))
+            .or_else(|| obj.get("calls_used"))
+            .or_else(|| obj.get("total_calls"))
+            .or_else(|| obj.pointer("/usage/calls"))
+            .or_else(|| obj.pointer("/usage/ai_calls"))
+            .or_else(|| obj.pointer("/result/calls"))
+            .and_then(|v| v.as_u64())
+    };
+    if let Some(n) = read_calls(&val) {
         return n;
     }
     val.get("rows")
         .and_then(|v| v.as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| {
-                    r.get("calls_used")
-                        .or_else(|| r.get("calls"))
-                        .and_then(|v| v.as_u64())
-                })
-                .sum()
-        })
+        .map(|rows| rows.iter().filter_map(read_calls).sum())
         .unwrap_or(0)
 }
 

@@ -1021,3 +1021,83 @@ fn p2_2_mock_conflicts_with_alt_modes_and_preserves_prompt_file_passthrough() {
     // Sanity check log helper stays exercised cleanly.
     let _ = read_log(&PathBuf::from("/nonexistent-log"));
 }
+
+#[test]
+fn p1_7_multi_story_local_proof_shares_max_total_calls_in_plain_and_json() {
+    let _slot = super::acquire_docker_test_slot();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("multi-story-budget");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"git": {"kind": "tool", "binary": "git"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "story-a": {"parts": ["app"], "level": "Live-local", "needs": ["git"]},
+    "story-b": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}
+  }
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "story-a", "a", true);
+    add_story(&repo, "story-b", "b", true);
+    commit_all(&repo, "init multi-story");
+    approve_repo(&repo, &state);
+
+    // 1. Plain-text multi-Story run with `--max-total-calls 5`:
+    //    Sum of per-Story `--max-total-calls` forwarded across both Stories MUST be <= 5 (not 5 + 5 = 10)!
+    let _ = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "--max-total-calls", "5"],
+        &[],
+    );
+    let entries_plain = read_log(&log_file);
+    assert_eq!(
+        entries_plain.len(),
+        2,
+        "expected 2 Story runs: {entries_plain:?}"
+    );
+    let sum_plain: u64 = entries_plain
+        .iter()
+        .filter_map(|e| e["options"]["--max-total-calls"].as_u64())
+        .sum();
+    assert!(
+        sum_plain <= 5,
+        "plain-text multi-Story run multiplied --max-total-calls! entries={entries_plain:?}"
+    );
+
+    // 2. JSON multi-Story run with `--max-total-calls 5` (fake client reports 2 calls/Story):
+    //    First Story gets 5, second Story gets 5 - 2 = 3 (strictly decremented, never 5 again)!
+    fs::write(&log_file, "").unwrap();
+    let (_, o_json, _) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "--json", "--max-total-calls", "5"],
+        &[],
+    );
+    let entries_json = read_log(&log_file);
+    assert_eq!(
+        entries_json.len(),
+        2,
+        "expected 2 Story runs: {entries_json:?}"
+    );
+    assert_eq!(entries_json[0]["options"]["--max-total-calls"], 5);
+    assert_eq!(entries_json[1]["options"]["--max-total-calls"], 3);
+    let merged: Value = serde_json::from_str(o_json.trim()).expect("one valid merged JSON doc");
+    assert_eq!(merged["batch_id"], "20261224-040000-fake");
+    assert_eq!(merged["rows"].as_array().map(|a| a.len()), Some(2));
+}

@@ -970,6 +970,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     live_local: ll,
                     skip_auto_reconcile: false,
                     suppress_stdout: json_flag,
+                    whole_repo_verification: plan.operands.is_empty(),
                 };
                 let captured = run_check_ext_captured(opts.cwd, scoped_operands, &ext, bridge_env);
                 PromptBridgeRunOutput {
@@ -1009,25 +1010,28 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 live_local,
                 skip_auto_reconcile: false,
                 suppress_stdout: true,
+                whole_repo_verification: plan.operands.is_empty(),
             };
             let mut captured = run_check_ext_captured(opts.cwd, &plan.operands, &ext, opts.env);
             if captured.exit_code == 0 {
                 captured.save_prompt_verification();
             }
-            if let Some(sim_report) = build_selected_simulated_report(
-                opts.cwd,
-                &plan.operands,
-                opts.env,
-                captured.exit_code,
-            ) {
-                let merged = merge_live_local_into_json_stdout(
-                    captured.stdout.as_deref(),
-                    &sim_report,
+            if let Some(ref raw) = captured.stdout {
+                if let Some(sim_report) = build_selected_simulated_report(
+                    opts.cwd,
+                    &plan.operands,
+                    opts.env,
                     captured.exit_code,
-                );
-                let _ = write_stdout_epipe_safe(&merged);
-            } else if let Some(ref raw) = captured.stdout {
-                let _ = write_stdout_epipe_safe(raw);
+                ) {
+                    let merged = merge_live_local_into_json_stdout(
+                        Some(raw.as_str()),
+                        &sim_report,
+                        captured.exit_code,
+                    );
+                    let _ = write_stdout_epipe_safe(&merged);
+                } else {
+                    let _ = write_stdout_epipe_safe(raw);
+                }
             }
             return captured.exit_code;
         }
@@ -1037,6 +1041,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             live_local,
             skip_auto_reconcile: false,
             suppress_stdout: false,
+            whole_repo_verification: false,
         };
         let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
         if exit_code == 0 && !json_flag && !is_diagnostic {

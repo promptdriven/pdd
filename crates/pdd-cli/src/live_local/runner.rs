@@ -1409,24 +1409,41 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                             // snapshotting & resetting telemetry per Story so two Stories
                             // sharing the same command (e.g. `git.branch`) never bleed credit,
                             // while sharing a single `--max-total-calls` budget across Stories.
-                            for target in &story_targets {
+                            for (idx, target) in story_targets.iter().enumerate() {
                                 if remaining_max_total_calls == Some(0) {
                                     unmapped_story_errored = true;
                                     break;
                                 }
+                                let remaining_stories =
+                                    story_targets.len().saturating_sub(idx).max(1) as u64;
+                                // Share a single `--max-total-calls` budget across Stories in BOTH
+                                // JSON and plain-text runs: in JSON mode deduct exact observed calls
+                                // (at least 1 per Story); in plain-text mode partition the remaining
+                                // budget evenly so sum(per_story_cap) <= budget.
+                                let per_story_cap = remaining_max_total_calls.map(|rem| {
+                                    if req.json {
+                                        rem
+                                    } else {
+                                        (rem / remaining_stories).max(1).min(rem)
+                                    }
+                                });
                                 let scoped = [target.test_path.clone()];
                                 let out = (bridge_cfg.run_fn)(
                                     Some(bridge.manifest_path()),
                                     &scoped,
                                     &bridge_env,
-                                    remaining_max_total_calls,
+                                    per_story_cap,
                                 );
                                 if let Some(ref raw) = out.stdout_json {
                                     if let Some(ref mut rem) = remaining_max_total_calls {
-                                        *rem =
-                                            rem.saturating_sub(extract_calls_used_from_json(raw));
+                                        let used = extract_calls_used_from_json(raw).max(1);
+                                        *rem = rem.saturating_sub(used);
                                     }
                                     hosted_json_outputs.push(raw.clone());
+                                } else if let (Some(ref mut rem), Some(share)) =
+                                    (&mut remaining_max_total_calls, per_story_cap)
+                                {
+                                    *rem = rem.saturating_sub(share);
                                 }
                                 all_passed_tests.extend(out.passed_tests);
                                 if pending_verification.is_none() {
