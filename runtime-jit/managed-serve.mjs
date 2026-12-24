@@ -479,6 +479,9 @@ export function planManagedServe(input = {}) {
     if (!isPlainObject(trustedHostConfig)) {
       return failPlan('missing_pin', 2);
     }
+    if (surfaces && surfaces.length > 0 && !Array.isArray(trustedHostConfig.views)) {
+      return failPlan('missing_pin', 2);
+    }
     const hostAudience = typeof trustedHostConfig.audience === 'string' ? trustedHostConfig.audience : undefined;
     const rawHostFrames = trustedHostConfig.frameAncestors
       ?? trustedHostConfig.frame_ancestors
@@ -536,6 +539,11 @@ export function planManagedServe(input = {}) {
   }
 
   // hostMode === 'web' or surfaces-only without --host-mode
+  if (surfaces && surfaces.length > 0) {
+    if (!isPlainObject(trustedHostConfig) || !Array.isArray(trustedHostConfig.views)) {
+      return failPlan('missing_pin', 2);
+    }
+  }
   let admittedSurfaces = surfaces ? [...surfaces] : [];
   let surfaceProfile;
   if (isPlainObject(trustedHostConfig)) {
@@ -697,9 +705,13 @@ function diagnosticForPlanFailure(errorCode, { hostMode, clientVersion }) {
     case 'isolated_listener_required':
       return '--host-mode mcp-app requires an isolated listener (omit --trust-proxy, --allow-origins, and surfaceProfile).';
     case 'missing_pin':
-      return hostMode === 'embed'
-        ? '--host-mode embed requires trusted host frameAncestors origins (set PDD_TRUSTED_HOST_CONFIG or PDD_TRUSTED_HOST_CONFIG_FILE).'
-        : '--host-mode mcp-app requires valid trusted host pins (hostOrigin, endpoint, surfaceId, audience, principal_session_id via PDD_TRUSTED_HOST_CONFIG or PDD_TRUSTED_HOST_CONFIG_FILE).';
+      if (hostMode === 'embed') {
+        return '--host-mode embed requires trusted host frameAncestors origins (and views when --surfaces is set) via PDD_TRUSTED_HOST_CONFIG or PDD_TRUSTED_HOST_CONFIG_FILE.';
+      }
+      if (hostMode === 'mcp-app') {
+        return '--host-mode mcp-app requires valid trusted host pins (hostOrigin, endpoint, surfaceId, audience, principal_session_id via PDD_TRUSTED_HOST_CONFIG or PDD_TRUSTED_HOST_CONFIG_FILE).';
+      }
+      return '--surfaces requires a trusted host config with admitted views (set PDD_TRUSTED_HOST_CONFIG or PDD_TRUSTED_HOST_CONFIG_FILE) so unselected surfaces are never exposed.';
     case 'mismatched_audience':
       return 'Refused managed serve startup: requested surface or pin audience does not match the trusted host audience.';
     case 'surface_not_admitted':
@@ -713,6 +725,79 @@ function diagnosticForPlanFailure(errorCode, { hostMode, clientVersion }) {
     default:
       return `Refused managed serve startup (${errorCode}).`;
   }
+}
+
+export function withAdmittedSurfaceFilter(baseFetch, admittedSurfaces) {
+  if (typeof baseFetch !== 'function' || !Array.isArray(admittedSurfaces) || admittedSurfaces.length === 0) {
+    return baseFetch;
+  }
+  const admittedSet = new Set(admittedSurfaces);
+  return async function filteredSurfaceFetch(url, init) {
+    let pathname = '';
+    try {
+      pathname = new URL(typeof url === 'string' ? url : String(url)).pathname;
+    } catch {
+      pathname = String(url ?? '');
+    }
+    const viewOrSlotMatch = /\/api\/surfaces\/(?:views|slots)\/([^/?#]+)/.exec(pathname);
+    if (viewOrSlotMatch) {
+      let requestedSurface;
+      try {
+        requestedSurface = decodeURIComponent(viewOrSlotMatch[1]);
+      } catch {
+        requestedSurface = viewOrSlotMatch[1];
+      }
+      if (!admittedSet.has(requestedSurface)) {
+        return new Response(JSON.stringify({ error: { code: 'surface-unavailable' } }), {
+          status: 404,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        });
+      }
+    }
+    const response = await baseFetch(url, init);
+    if (!/\/api\/surfaces\/discovery\/?$/.test(pathname) || !response || response.status !== 200) {
+      return response;
+    }
+    let bodyText;
+    try {
+      bodyText = await response.clone().text();
+    } catch {
+      return response;
+    }
+    let doc;
+    try {
+      doc = JSON.parse(bodyText);
+    } catch {
+      return response;
+    }
+    if (!isPlainObject(doc) || !Array.isArray(doc.views)) {
+      return response;
+    }
+    const filteredViews = doc.views.filter(view => {
+      const sid = viewSurfaceId(view);
+      return sid !== null && admittedSet.has(sid);
+    });
+    const allowedEndpoints = new Set(filteredViews.map(v => v?.endpoint).filter(Boolean));
+    const filteredEndpoints = Array.isArray(doc.endpoints)
+      ? doc.endpoints.filter(ep => allowedEndpoints.has(ep?.id))
+      : doc.endpoints;
+    const filteredDoc = {
+      ...doc,
+      views: filteredViews,
+      endpoints: filteredEndpoints,
+    };
+    if (typeof filteredDoc.primary_view === 'string' && !admittedSet.has(filteredDoc.primary_view)) {
+      delete filteredDoc.primary_view;
+    }
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    headers.set('content-type', 'application/json; charset=utf-8');
+    return new Response(JSON.stringify(filteredDoc), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  };
 }
 
 export function prepareManagedServeRun({ mod, located, payload = {}, ports = {}, env = process.env } = {}) {
@@ -815,6 +900,12 @@ export function prepareManagedServeRun({ mod, located, payload = {}, ports = {},
       surfaces: Object.freeze([...(plan.admitted_surfaces ?? [])]),
       ...(plan.surface_profile ? { surfaceProfile: Object.freeze({ ...plan.surface_profile }) } : {}),
     });
+  }
+
+  if (plan.host_mode !== 'mcp-app' && Array.isArray(plan.admitted_surfaces) && plan.admitted_surfaces.length > 0) {
+    if (typeof nextPorts.fetch === 'function') {
+      nextPorts.fetch = withAdmittedSurfaceFilter(nextPorts.fetch, plan.admitted_surfaces);
+    }
   }
 
   return {

@@ -552,6 +552,26 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         "runTry must not be called on excluded surface"
     );
 
+    // 8b. Fail-closed: --surfaces without trusted host config -> exit 2, runTry NOT called.
+    let (code, _, stderr) = run_pdd(
+        &client_ok,
+        None,
+        &[
+            ".",
+            "--serve",
+            "4317",
+            "--host-mode",
+            "web",
+            "--surfaces",
+            "admin",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    assert!(
+        !capture_path.exists(),
+        "runTry must not be called when --surfaces has no trusted host views"
+    );
+
     // 9. Fail-closed: ambiguous multi-surface selection under mcp-app -> exit 2, runTry NOT called.
     let (code, _, stderr) = run_pdd(
         &client_ok,

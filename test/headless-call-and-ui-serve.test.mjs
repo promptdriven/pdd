@@ -32,6 +32,7 @@ import {
   planManagedServe,
   prepareManagedServeRun,
   runtimeSupportsMcpAppPreview,
+  withAdmittedSurfaceFilter,
 } from '../runtime-jit/managed-serve.mjs';
 
 test('planHeadlessCall validates inputs, exclusivity, prompt paths, and call budget', () => {
@@ -711,6 +712,34 @@ test('planManagedServe and prepareManagedServeRun enforce capability, version, p
     }).error_code,
     'surface_not_admitted',
   );
+  // P1-1 fail-closed: --surfaces without trusted_host_config.views must refuse (zero silent web fallback).
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'web',
+      surfaces_csv: 'admin',
+      client_version: '2.6.2',
+    }).error_code,
+    'missing_pin',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      surfaces_csv: 'admin',
+      client_version: '2.6.2',
+    }).error_code,
+    'missing_pin',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'embed',
+      surfaces_csv: 'player',
+      client_version: '2.6.2',
+      trusted_host_config: { frameAncestors: ['https://embed.example.com'] },
+    }).error_code,
+    'missing_pin',
+  );
 
   // Trusted host config file loader: rejects both-set and symlinks.
   const bothEnv = loadTrustedHostConfig({
@@ -743,4 +772,48 @@ test('planManagedServe and prepareManagedServeRun enforce capability, version, p
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('withAdmittedSurfaceFilter strips excluded surfaces from discovery and blocks excluded view/slot requests', async () => {
+  const upstreamCalls = [];
+  const fakeFetch = async url => {
+    upstreamCalls.push(String(url));
+    if (String(url).endsWith('/api/surfaces/discovery')) {
+      return new Response(
+        JSON.stringify({
+          endpoints: [
+            { id: 'player-web', kind: 'web' },
+            { id: 'admin-web', kind: 'web' },
+          ],
+          views: [
+            { endpoint: 'player-web', surface_id: 'player', host_modes: ['web'] },
+            { endpoint: 'admin-web', surface_id: 'admin', host_modes: ['web'] },
+          ],
+          primary_view: 'admin',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const filtered = withAdmittedSurfaceFilter(fakeFetch, ['player']);
+
+  const discRes = await filtered('http://127.0.0.1:9999/s/abc/api/surfaces/discovery');
+  assert.equal(discRes.status, 200);
+  const disc = await discRes.json();
+  assert.deepEqual(disc.views.map(v => v.surface_id), ['player']);
+  assert.deepEqual(disc.endpoints.map(e => e.id), ['player-web']);
+  assert.equal(disc.primary_view, undefined);
+
+  const adminView = await filtered('http://127.0.0.1:9999/s/abc/api/surfaces/views/admin');
+  assert.equal(adminView.status, 404);
+  const adminSlot = await filtered('http://127.0.0.1:9999/s/abc/api/surfaces/slots/admin/s1');
+  assert.equal(adminSlot.status, 404);
+  assert.equal(upstreamCalls.some(u => u.includes('/admin')), false);
+
+  const playerView = await filtered('http://127.0.0.1:9999/s/abc/api/surfaces/views/player');
+  assert.equal(playerView.status, 200);
 });

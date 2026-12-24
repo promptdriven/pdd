@@ -69,7 +69,6 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--trust-proxy",
     "--serve-token",
     "--serve-header",
-    "--auto-rollover",
     "--data",
     "--show-data",
     "--quiet",
