@@ -8,8 +8,12 @@ use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
     extract_extra_credits_display, extract_reset_credits_mode, format_expiry_remaining,
-    format_seat_access, format_status_quota, format_utc_timestamp, sanitize_status_text,
-    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
+    format_seat_access, format_status_quota, format_utc_timestamp, sanitize_label,
+    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
+    ExtraCreditsIndicator,
+};
+use super::listing::sessions::{
+    collect_live_local_sessions_with_checker, format_live_local_sessions_section, LiveLocalSession,
 };
 use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
@@ -24,16 +28,25 @@ use crate::cloud::state::{
     is_cloud_accounts_active, lock_cloud_accounts_state, managed_codex_auth_path,
     managed_codex_config_path, mark_local_account_reauth_required, pdd_managed_codex_home,
     read_cloud_accounts_state, reauth_recorded_since, write_cloud_accounts_state,
-    write_locked_cloud_accounts_state, CloudAccountsState, StateUpdate,
+    write_locked_cloud_accounts_state, write_locked_cloud_accounts_state_pruning_clearances,
+    CloudAccountsState, StateUpdate,
 };
+use crate::codex_proxy::codex_cache_dir_path;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms};
 use crate::leases::{lease_cloud_account, LeaseRequest};
+use crate::wrappers::claude::{
+    resolve_claude_runtime_root, shared_claude_runtime_dir, SHARED_CLAUDE_RUNTIME_VERSION,
+};
+use crate::wrappers::codex_session::{resolve_codex_runtime_root, shared_codex_runtime_dir_path};
 use crate::wrappers::seat_visibility::summarize_codex_runtime_status;
 use crate::wrappers::session::{
-    read_live_codex_runtime_leases_with_options, ReadLiveCodexLeasesOptions,
+    default_is_pid_alive, has_live_pids_readonly, is_safe_readable_dir,
+    read_live_codex_runtime_leases_with_options, read_safe_json_regular_file,
+    ReadLiveCodexLeasesOptions,
 };
+use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
 use pdd_infra::redact::{redact_json_value, redact_secrets};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -637,6 +650,7 @@ struct StatusRenderContext<'a> {
     pending_invites: &'a [Value],
     cloud_reachable: bool,
     active_auto_profiles: &'a [String],
+    live_local_sessions: &'a [LiveLocalSession],
     codex_runtime_lines: &'a [String],
     reauth_required: &'a [Value],
     reset_summary: &'a ResetStatusSummary,
@@ -888,6 +902,10 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
         format!("  {:<12}  {status_value}", "Status:"),
         format!("  {:<12}  {auto_switch_value}", "Auto-switch:"),
     ]];
+
+    if let Some(live_section) = format_live_local_sessions_section(ctx.live_local_sessions) {
+        sections.push(live_section);
+    }
 
     if !ctx.codex_runtime_lines.is_empty() {
         let mut rt_section = vec!["Running pdd-codex".to_string()];
@@ -1318,6 +1336,12 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
     });
     let runtime_summary =
         summarize_codex_runtime_status(&runtime_leases, &accessible, current.active().get("codex"));
+    let live_local_sessions = collect_live_local_sessions_with_checker(
+        opts.env,
+        now,
+        opts.is_pid_alive
+            .unwrap_or(&crate::wrappers::session::default_is_pid_alive),
+    );
 
     let mut reauth_required: Vec<Value> = Vec::new();
     for acc in &accessible {
@@ -1439,6 +1463,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "profiles": active_auto_profiles,
             },
             "codex_runtime": runtime_summary.codex_runtime(),
+            "live_sessions": live_local_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
             "active": with_left_percent_active_map(current.active(), &[]),
             "cooling": current.cooling(),
             "reauth_required": reauth_required,
@@ -1460,6 +1485,7 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
         pending_invites: &pending_invites,
         cloud_reachable,
         active_auto_profiles: &active_auto_profiles,
+        live_local_sessions: &live_local_sessions,
         codex_runtime_lines: runtime_summary.lines(),
         reauth_required: &reauth_required,
         reset_summary: &reset_summary,
@@ -1472,10 +1498,31 @@ pub fn sync_state_after_account_removal(
     account: &Value,
     accounts: &[Value],
     env: &BTreeMap<String, String>,
-) {
+) -> Result<(), Vec<String>> {
+    sync_state_after_account_removal_with_retry(account, accounts, env, false)
+}
+
+pub(super) fn sync_state_after_account_removal_with_retry(
+    account: &Value,
+    accounts: &[Value],
+    env: &BTreeMap<String, String>,
+    retain_removed_active_for_retry: bool,
+) -> Result<(), Vec<String>> {
+    let mut failures = Vec::new();
+    let lock = match lock_cloud_accounts_state(env) {
+        Ok(lock) => lock,
+        Err(_) => {
+            failures.push("accounts state lock".to_string());
+            return Err(failures);
+        }
+    };
     let current = read_cloud_accounts_state(env);
     let removed_id = account
         .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let removed_provider = account
+        .get("provider")
         .and_then(Value::as_str)
         .unwrap_or("");
     let remaining: Vec<&Value> = accounts
@@ -1511,23 +1558,86 @@ pub fn sync_state_after_account_removal(
         }
     }
 
-    if let Some(prev_codex) = current.active_for("codex") {
-        let next_codex = next_active.get("codex").and_then(Value::as_object);
-        let prev_gw = prev_codex
-            .get("managed_codex_gateway")
-            .and_then(Value::as_bool)
-            == Some(true);
-        let next_gw = next_codex
-            .and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
-            == Some(true);
-        if next_codex.is_none() || (prev_gw && !next_gw) {
-            let prev_prov = prev_codex
-                .get("previous_codex_model_provider")
-                .and_then(Value::as_str);
-            let _ = restore_local_codex_gateway_config(env, prev_prov, next_codex.is_none());
+    let mut retained_uncleaned_active = false;
+    let make_retry_entry = |provider: &str| {
+        let mut obj = Map::new();
+        obj.insert(
+            "account_id".to_string(),
+            Value::String(removed_id.to_string()),
+        );
+        let lbl = account
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(removed_id);
+        obj.insert("label".to_string(), Value::String(lbl.to_string()));
+        obj.insert("provider".to_string(), Value::String(provider.to_string()));
+        if let Some(owner) = account.get("is_owner").and_then(Value::as_bool) {
+            obj.insert("is_owner".to_string(), Value::Bool(owner));
+        }
+        Value::Object(obj)
+    };
+    let prev_codex = current.active_for("codex");
+    let prev_codex_matches_removed =
+        prev_codex.and_then(|c| c.get("account_id").and_then(Value::as_str)) == Some(removed_id);
+    let next_codex = next_active.get("codex").and_then(Value::as_object);
+    let prev_gw = prev_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
+        == Some(true);
+    let next_gw = next_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
+        == Some(true);
+    if (next_codex.is_none() && (removed_provider == "codex" || prev_codex_matches_removed))
+        || (prev_gw && !next_gw && (removed_provider == "codex" || prev_codex_matches_removed))
+    {
+        let prev_prov = prev_codex.and_then(|c| {
+            c.get("previous_codex_model_provider")
+                .and_then(Value::as_str)
+        });
+        if restore_local_codex_gateway_config(env, prev_prov, next_codex.is_none()).is_err() {
+            failures.push("managed Codex credentials".to_string());
+            if !next_active.contains_key("codex") {
+                let retained = prev_codex
+                    .map(|p| Value::Object(p.clone()))
+                    .unwrap_or_else(|| make_retry_entry("codex"));
+                next_active.insert("codex".to_string(), retained);
+                if !next_providers.iter().any(|p| p == "codex") {
+                    next_providers.push("codex".to_string());
+                }
+                retained_uncleaned_active = true;
+            }
         }
     }
-    let _ = restore_local_claude_gateway_config(env, None, !next_active.contains_key("claude"));
+    let prev_claude = current.active_for("claude");
+    let prev_claude_matches_removed =
+        prev_claude.and_then(|c| c.get("account_id").and_then(Value::as_str)) == Some(removed_id);
+    if !next_active.contains_key("claude")
+        && (removed_provider == "claude" || prev_claude_matches_removed)
+        && restore_local_claude_gateway_config(env, None, true).is_err()
+    {
+        failures.push("managed Claude credentials".to_string());
+        let retained = prev_claude
+            .map(|p| Value::Object(p.clone()))
+            .unwrap_or_else(|| make_retry_entry("claude"));
+        next_active.insert("claude".to_string(), retained);
+        if !next_providers.iter().any(|p| p == "claude") {
+            next_providers.push("claude".to_string());
+        }
+        retained_uncleaned_active = true;
+    }
+
+    if retain_removed_active_for_retry
+        && !removed_provider.is_empty()
+        && !next_active.contains_key(removed_provider)
+    {
+        if let Some(prev) = current.active_for(removed_provider) {
+            if prev.get("account_id").and_then(Value::as_str) == Some(removed_id) {
+                next_active.insert(removed_provider.to_string(), Value::Object(prev.clone()));
+                if !next_providers.iter().any(|p| p == removed_provider) {
+                    next_providers.push(removed_provider.to_string());
+                }
+                retained_uncleaned_active = true;
+            }
+        }
+    }
 
     let mut next_cooling = Map::new();
     for (prov, val) in current.cooling() {
@@ -1542,16 +1652,215 @@ pub fn sync_state_after_account_removal(
         }
     }
 
-    let _ = write_cloud_accounts_state(
-        &StateUpdate {
-            enrolled: !remaining.is_empty(),
-            providers: next_providers,
-            active: next_active,
-            cooling: next_cooling,
-            reauth: Some(next_reauth),
-            managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
-        },
-        env,
-        None,
-    );
+    let update = StateUpdate {
+        enrolled: !remaining.is_empty() || retained_uncleaned_active,
+        providers: next_providers,
+        active: next_active,
+        cooling: next_cooling,
+        reauth: Some(next_reauth),
+        managed_claude_token_hashes: Some(current.managed_claude_token_hashes().to_vec()),
+    };
+    if write_locked_cloud_accounts_state_pruning_clearances(&lock, &update, env, &remaining_ids)
+        .is_err()
+    {
+        failures.push("accounts state".to_string());
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures)
+    }
+}
+
+fn target_matches_local_seat(target: &str, account_id: Option<&str>, label: Option<&str>) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if account_id.is_some_and(|id| id == target) {
+        return true;
+    }
+    let Some(lbl) = label.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if lbl == target || lbl.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let sanitized = sanitize_label(target, "");
+    !sanitized.is_empty()
+        && (lbl.to_ascii_lowercase() == sanitized || sanitize_label(lbl, "") == sanitized)
+}
+
+fn collect_local_stale_candidates(
+    target: &str,
+    provider_filter: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let uid = Some(current_uid());
+    let state = read_cloud_accounts_state(env);
+
+    for (prov, entry) in state.active() {
+        if provider_filter.is_some_and(|p| p != prov) {
+            continue;
+        }
+        let aid = entry.get("account_id").and_then(Value::as_str);
+        let lbl = entry.get("label").and_then(Value::as_str);
+        if target_matches_local_seat(target, aid, lbl) {
+            let mut val = entry.clone();
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("provider".to_string())
+                    .or_insert_with(|| Value::String(prov.clone()));
+            }
+            out.push(val);
+        }
+    }
+
+    if out.is_empty()
+        && (state.reauth().contains_key(target) || state.sign_in_clearances().contains_key(target))
+    {
+        out.push(json!({
+            "account_id": target,
+            "label": target,
+            "provider": provider_filter.unwrap_or(""),
+        }));
+    }
+
+    let mut push_from_lease = |provider: &str, meta: &Map<String, Value>| {
+        if provider_filter.is_some_and(|p| p != provider) {
+            return;
+        }
+        let aid = meta.get("account_id").and_then(Value::as_str);
+        let lbl = meta.get("label").and_then(Value::as_str);
+        if target_matches_local_seat(target, aid, lbl) {
+            let id = aid.unwrap_or(target);
+            let already = out.iter().any(|existing| {
+                existing.get("provider").and_then(Value::as_str) == Some(provider)
+                    && existing.get("account_id").and_then(Value::as_str) == Some(id)
+            });
+            if !already {
+                let mut obj = Map::new();
+                obj.insert("account_id".to_string(), Value::String(id.to_string()));
+                obj.insert(
+                    "label".to_string(),
+                    Value::String(lbl.unwrap_or(id).to_string()),
+                );
+                obj.insert("provider".to_string(), Value::String(provider.to_string()));
+                if let Some(owner) = meta.get("is_owner").and_then(Value::as_bool) {
+                    obj.insert("is_owner".to_string(), Value::Bool(owner));
+                }
+                out.push(Value::Object(obj));
+            }
+        }
+    };
+
+    if provider_filter.is_none_or(|p| p == "codex") {
+        let codex_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+        let codex_shared = shared_codex_runtime_dir_path(env, None, uid);
+        if is_safe_readable_dir(&codex_root, uid) && is_safe_readable_dir(&codex_shared, uid) {
+            if let Some(meta) = read_safe_json_regular_file(&codex_shared.join("lease.json"), uid) {
+                push_from_lease("codex", &meta);
+            }
+        }
+        let cache_dir = codex_cache_dir_path(env);
+        if is_safe_readable_dir(&cache_dir, uid) {
+            if let Ok(entries) = fs::read_dir(&cache_dir) {
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(".json") || name == "epochs.json" {
+                        continue;
+                    }
+                    if let Some(meta) = read_safe_json_regular_file(&ent.path(), uid) {
+                        if meta.get("account_id").and_then(Value::as_str) == Some(target) {
+                            push_from_lease("codex", &meta);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if provider_filter.is_none_or(|p| p == "claude") {
+        let claude_root = resolve_claude_runtime_root(env);
+        let claude_shared = shared_claude_runtime_dir(env, None);
+        if is_safe_readable_dir(&claude_root, uid) && is_safe_readable_dir(&claude_shared, uid) {
+            for path in [
+                claude_shared
+                    .join(SHARED_CLAUDE_RUNTIME_VERSION)
+                    .join("lease.json"),
+                claude_shared.join("lease.json"),
+            ] {
+                if let Some(meta) = read_safe_json_regular_file(&path, uid) {
+                    push_from_lease("claude", &meta);
+                }
+            }
+        }
+    }
+
+    if provider_filter.is_none_or(|p| p == "agy") {
+        let agy_root = resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"));
+        if is_safe_readable_dir(&agy_root, uid) {
+            let shared_group = read_safe_json_regular_file(&agy_root.join("shared.json"), uid)
+                .and_then(|m| {
+                    m.get("group")
+                        .and_then(Value::as_str)
+                        .map(|g| format!("lease-{g}"))
+                });
+            if let Ok(entries) = fs::read_dir(&agy_root) {
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("lease-") {
+                        continue;
+                    }
+                    let dir = ent.path();
+                    if !is_safe_readable_dir(&dir, uid) {
+                        continue;
+                    }
+                    let is_shared_ptr = shared_group.as_deref() == Some(name.as_str());
+                    let is_live = matches!(
+                        has_live_pids_readonly(&dir.join("pids"), &default_is_pid_alive),
+                        Ok(true)
+                    );
+                    if !is_shared_ptr && is_live {
+                        continue;
+                    }
+                    if let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), uid) {
+                        push_from_lease("agy", &meta);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub(super) fn find_local_stale_account_for_cleanup(
+    target: &str,
+    provider_filter: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Option<Value> {
+    let candidates = collect_local_stale_candidates(target, provider_filter, env);
+    if candidates.len() == 1 {
+        return candidates.into_iter().next();
+    }
+    None
+}
+
+pub(super) fn has_local_reference_to_account(
+    account: &Value,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    let provider = account
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let aid = account
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lbl = account.get("label").and_then(Value::as_str).unwrap_or("");
+    (!aid.is_empty() && !collect_local_stale_candidates(aid, provider, env).is_empty())
+        || (!lbl.is_empty() && !collect_local_stale_candidates(lbl, provider, env).is_empty())
 }

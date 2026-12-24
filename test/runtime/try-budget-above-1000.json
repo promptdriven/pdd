@@ -1,0 +1,479 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "try-1000-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 1000
+      },
+      "checks": {
+        "try-accepts-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            1000
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "try-1001-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 1001
+      },
+      "checks": {
+        "try-accepts-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            1001
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "try-2000-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 2000
+      },
+      "checks": {
+        "try-accepts-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            2000
+          ],
+          [
+            "result",
+            "/forward_auto_rollover",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "try-10000-boundary-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 10000
+      },
+      "checks": {
+        "try-accepts-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "try-zero-rejected",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 0
+      },
+      "checks": {
+        "try-rejects-out-of-range": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "invalid_max_calls"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "try-10001-rejected",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 10001
+      },
+      "checks": {
+        "try-rejects-out-of-range": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "invalid_max_calls"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "check-1000-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "check",
+        "max_calls": 1000
+      },
+      "checks": {
+        "check-ceiling-unchanged": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            1000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            1000
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "check-1001-rejected",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "check",
+        "max_calls": 1001
+      },
+      "checks": {
+        "check-ceiling-unchanged": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            1000
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "invalid_max_calls"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lint-1001-rejected",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "lint",
+        "max_calls": 1001
+      },
+      "checks": {
+        "check-ceiling-unchanged": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            1000
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "invalid_max_calls"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "headless-call-2000-ok",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "max_calls": 2000
+      },
+      "checks": {
+        "headless-call-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/input_source",
+            "=",
+            "default"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "headless-call-10001-rejected",
+      "op": "plan_headless_call",
+      "input": {
+        "target": "place-order",
+        "operation": "place_order",
+        "max_calls": 10001
+      },
+      "checks": {
+        "headless-call-above-1000": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "invalid_max_calls"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "serve-auto-rollover-ok",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 2000,
+        "serve": true,
+        "auto_rollover": true
+      },
+      "checks": {
+        "auto-rollover-requires-serve": [
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/ceiling",
+            "=",
+            10000
+          ],
+          [
+            "result",
+            "/max_calls",
+            "=",
+            2000
+          ],
+          [
+            "result",
+            "/forward_auto_rollover",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "non-serve-auto-rollover-rejected",
+      "op": "validate_max_calls_budget",
+      "input": {
+        "mode": "try",
+        "max_calls": 2000,
+        "serve": false,
+        "auto_rollover": true
+      },
+      "checks": {
+        "auto-rollover-requires-serve": [
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/forward_auto_rollover",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error_code",
+            "=",
+            "auto_rollover_requires_serve"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ]
+        ]
+      }
+    }
+  ]
+}

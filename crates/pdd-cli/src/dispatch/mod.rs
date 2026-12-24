@@ -3,6 +3,7 @@
 //! Top-level CLI dispatcher wiring argument parsing, direct-target resolution,
 //! PATH diagnostics, all subcommands across M1–M6, and post-command skill sync / release notice.
 
+mod affected_test;
 mod ai_lint;
 mod authoring;
 mod autopilot;
@@ -711,6 +712,11 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     }
 
     if plan.local == "tool" {
+        if plan.options.contains_key("--agent-sandbox") {
+            return crate::live_local::cli_bridge::dispatch_sandboxed_agent_tool(
+                &plan, opts.cwd, opts.env,
+            );
+        }
         use pdd_accounts::wrappers::{
             agy::run_pdd_agy_subcommand, claude::run_pdd_claude_subcommand,
             codex::run_pdd_codex_subcommand,
@@ -778,6 +784,9 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         "draw" => dispatch_draw(&plan, opts),
         "vector-export" => dispatch_vector_export(&plan, opts),
         "prove" => dispatch_prove(&plan, opts),
+        "live-local-connect" | "live-local-auto-approve" | "live-local-approvals" => {
+            crate::live_local::cli_bridge::dispatch_live_local_access(&plan, opts.cwd, opts.env)
+        }
         "runtime-check" => {
             if let Err(message) = validate_scenario_only(&plan, opts.cwd, false) {
                 write_stderr_safe(&format!("{message}\n"));

@@ -28,9 +28,7 @@ const PROFILE_BRANCHES: &[&str] = &[
     ".gemini/antigravity-cli",
     ".gemini/antigravity-cli/cache",
     ".gemini/antigravity",
-    ".gemini/antigravity/cache",
     ".gemini/config",
-    ".gemini/config/cache",
 ];
 
 const DATA_DIRS: &[&str] = &[
@@ -46,11 +44,16 @@ const DATA_DIRS: &[&str] = &[
     ".gemini/antigravity-cli/annotations",
     ".gemini/antigravity-cli/implicit",
     ".gemini/antigravity-cli/scratch",
+    ".gemini/antigravity-cli/media_cas",
+    ".gemini/antigravity-cli/bin",
+    ".gemini/antigravity-cli/builtin",
     ".gemini/antigravity-browser-profile",
+    ".gemini/antigravity/cache",
     ".gemini/antigravity/conversations",
     ".gemini/antigravity/conversations_precompact",
     ".gemini/antigravity/brain",
     ".gemini/antigravity/skills",
+    ".gemini/config/cache",
     ".gemini/config/skills",
     ".gemini/config/plugins",
     ".gemini/config/projects",
@@ -59,6 +62,89 @@ const DATA_DIRS: &[&str] = &[
 ];
 
 pub(super) type ResumeIndex = BTreeMap<String, String>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ResumeFileFingerprint {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub len: u64,
+}
+
+impl ResumeFileFingerprint {
+    pub(super) fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mtime_sec: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                len: meta.len(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let to_parts = |time: io::Result<std::time::SystemTime>| -> (i64, i64) {
+                time.ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            };
+            let (mtime_sec, mtime_nsec) = to_parts(meta.modified());
+            let (ctime_sec, ctime_nsec) = to_parts(meta.created());
+            Self {
+                dev: 0,
+                ino: 0,
+                mtime_sec,
+                mtime_nsec,
+                ctime_sec,
+                ctime_nsec,
+                len: meta.len(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ResumeReadDecision {
+    pub should_read: bool,
+    pub reason: &'static str,
+}
+
+pub(super) fn should_read_resume_index(
+    previous_fingerprint: Option<ResumeFileFingerprint>,
+    current_fingerprint: Option<ResumeFileFingerprint>,
+    force_final_check: bool,
+) -> ResumeReadDecision {
+    let Some(current) = current_fingerprint else {
+        return ResumeReadDecision {
+            should_read: false,
+            reason: "file_absent",
+        };
+    };
+    if force_final_check {
+        return ResumeReadDecision {
+            should_read: true,
+            reason: "forced_final",
+        };
+    }
+    if previous_fingerprint == Some(current) {
+        return ResumeReadDecision {
+            should_read: false,
+            reason: "unchanged",
+        };
+    }
+    ResumeReadDecision {
+        should_read: true,
+        reason: "changed",
+    }
+}
 
 pub(crate) fn isolated_agy_env(
     env: &BTreeMap<String, String>,
@@ -581,6 +667,35 @@ impl Profile {
         read_resume_index(&self.isolated)
     }
 
+    pub(super) fn resume_index_fingerprint(&self) -> io::Result<Option<ResumeFileFingerprint>> {
+        let relative = Path::new(RESUME_PATH);
+        match regular_file(&self.isolated, relative) {
+            Ok(Some(meta)) => Ok(Some(ResumeFileFingerprint::from_metadata(&meta))),
+            Ok(None) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Checks `stat()` metadata before opening or JSON-parsing `last_conversations.json`,
+    /// eliminating idle wrapper CPU burn when the file is absent or unchanged.
+    pub(super) fn resume_index_if_changed(
+        &self,
+        last_fingerprint: &mut Option<ResumeFileFingerprint>,
+        force_final_check: bool,
+    ) -> io::Result<Option<ResumeIndex>> {
+        let current_fp = self.resume_index_fingerprint()?;
+        let decision = should_read_resume_index(*last_fingerprint, current_fp, force_final_check);
+        if !decision.should_read {
+            if current_fp.is_none() {
+                *last_fingerprint = None;
+            }
+            return Ok(None);
+        }
+        *last_fingerprint = current_fp;
+        read_resume_index(&self.isolated)
+    }
+
     pub(super) fn merge_resume_index(
         &self,
         previous: &ResumeIndex,
@@ -948,5 +1063,119 @@ mod tests {
             profile.child_env(&env)["GIT_CONFIG_GLOBAL"],
             "explicit-git-config"
         );
+    }
+
+    #[test]
+    fn stat_fingerprint_skips_unchanged_resume_reads_and_detects_rename_and_final_check() {
+        let fp1 = ResumeFileFingerprint {
+            dev: 1,
+            ino: 500,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 123,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 123,
+            len: 398_000,
+        };
+        let fp2 = ResumeFileFingerprint { ino: 501, ..fp1 };
+
+        // Absent file skips even on force_final_check.
+        assert_eq!(
+            should_read_resume_index(None, None, true),
+            ResumeReadDecision {
+                should_read: false,
+                reason: "file_absent",
+            }
+        );
+        // Unchanged fingerprint skips read (zero idle I/O).
+        assert_eq!(
+            should_read_resume_index(Some(fp1), Some(fp1), false),
+            ResumeReadDecision {
+                should_read: false,
+                reason: "unchanged",
+            }
+        );
+        // Forced final check reads once on exit.
+        assert_eq!(
+            should_read_resume_index(Some(fp1), Some(fp1), true),
+            ResumeReadDecision {
+                should_read: true,
+                reason: "forced_final",
+            }
+        );
+        // Changed inode triggers read.
+        assert_eq!(
+            should_read_resume_index(Some(fp1), Some(fp2), false),
+            ResumeReadDecision {
+                should_read: true,
+                reason: "changed",
+            }
+        );
+
+        // End-to-end Profile::resume_index_if_changed on real filesystem!
+        let temp = tempfile::tempdir().unwrap();
+        let personal = temp.path().join("personal");
+        let isolated = temp.path().join("session");
+        fs::create_dir_all(personal.join(".gemini/antigravity-cli/cache")).unwrap();
+        fs::write(
+            personal.join(RESUME_PATH),
+            r#"{"/work/repo":"conv-initial"}"#,
+        )
+        .unwrap();
+
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let mut last_fp = profile.resume_index_fingerprint().unwrap();
+        assert!(last_fp.is_some());
+
+        // Idle poll with unchanged file returns None without reading.
+        assert!(profile
+            .resume_index_if_changed(&mut last_fp, false)
+            .unwrap()
+            .is_none());
+
+        // Atomic rename replacement changes inode and triggers read.
+        let tmp_file = isolated.join(".gemini/antigravity-cli/cache/last.tmp");
+        fs::write(&tmp_file, r#"{"/work/repo":"conv-updated"}"#).unwrap();
+        fs::rename(&tmp_file, isolated.join(RESUME_PATH)).unwrap();
+        let updated = profile
+            .resume_index_if_changed(&mut last_fp, false)
+            .unwrap()
+            .expect("rename must trigger read");
+        assert_eq!(
+            updated.get("/work/repo").map(String::as_str),
+            Some("conv-updated")
+        );
+
+        // Next idle poll skips again.
+        assert!(profile
+            .resume_index_if_changed(&mut last_fp, false)
+            .unwrap()
+            .is_none());
+
+        // Final check reads once on exit.
+        let final_read = profile
+            .resume_index_if_changed(&mut last_fp, true)
+            .unwrap()
+            .expect("forced final check must read");
+        assert_eq!(
+            final_read.get("/work/repo").map(String::as_str),
+            Some("conv-updated")
+        );
+
+        // Verify new DATA_DIRS and direct cache directory symlinks.
+        for rel in [
+            ".gemini/antigravity-cli/media_cas",
+            ".gemini/antigravity-cli/bin",
+            ".gemini/antigravity-cli/builtin",
+            ".gemini/antigravity/cache",
+            ".gemini/config/cache",
+        ] {
+            assert!(
+                fs::symlink_metadata(isolated.join(rel))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{rel} must be symlinked directly"
+            );
+        }
     }
 }

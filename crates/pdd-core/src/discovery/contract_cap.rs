@@ -2,6 +2,7 @@
 
 use super::contract_sections::{format_bytes, MarkdownSections};
 use super::markdown_refs::is_navigation_screen;
+use super::operations::{extract_interface_operations, unfenced_prose};
 use super::PreflightProblem;
 use crate::prompt_meta::interface_blocks;
 use crate::workspace::WorkspacePolicy;
@@ -32,7 +33,7 @@ static TRAILING_SPACES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)[ \t]+(?:\r?
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| re(r"\n{3,}"));
 static EXECUTABLE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?im)^##\s+(?:public\s+)?(?:operations?|interface|commands?|controls?|routes?|triggers?|port\s+bindings|external\s+ports|screen\s+state|shared\s+state)\b|^###\s+`[a-z][a-z0-9_-]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>|^\|\s*(?:Operation|Command|Control|Route|Trigger)\s*\|",
+        r"(?im)^ {0,3}##[ \t]+(?:public[ \t]+)?(?:operations?(?:[ \t]+(?:and|&)[ \t]+ports)?|commands?|controls?|routes?|triggers?|port[ \t]+bindings|external[ \t]+ports|screen[ \t]+state|shared[ \t]+state)(?:[ \t]+#+)?[ \t]*$|^###[ \t]+`[a-z][a-z0-9_-]*`[ \t]*$|^-[ \t]+\*\*(?:required[ \t]+)?input\b|^own[ \t]+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>",
     )
 });
 
@@ -79,12 +80,19 @@ fn is_inline_policy(raw: &str, clean: &str) -> bool {
                     .unwrap_or(iface)
             })
     };
-    !interface
+    if interface
         .as_ref()
         .and_then(|value| value.get("entries"))
         .and_then(Value::as_array)
         .is_some_and(|entries| !entries.is_empty())
-        && !EXECUTABLE.is_match(clean)
+    {
+        return false;
+    }
+    let prose = unfenced_prose(clean);
+    if EXECUTABLE.is_match(&prose) {
+        return false;
+    }
+    extract_interface_operations(raw).is_empty()
 }
 
 #[derive(Default)]
@@ -747,5 +755,256 @@ mod tests {
         budget.check(under_prompt);
         assert!(budget.selections["docs/small_a.md"].whole);
         assert_eq!(budget.loaded["docs/small_a.md"], small_a.trim().len());
+    }
+
+    #[test]
+    fn prose_operation_table_outside_interface_is_counted_and_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("contracts")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+
+        let base_contract = format!("# Base\n\n{}", "b".repeat(56_000));
+        let store_prompt = format!(
+            "---\nkind: native-only\nreason: Persists immutable profile bindings.\n---\n\n# Bridge store\n\n### Track 5c immutable profile binding\n\nSee [Lease transitions](lease.prompt.md#track-5c-signed-metadata-and-lease-transitions).\n\n| Operation | Ordered durable commits under the shared fences |\n|---|---|\n| `save_profile` | Writes binding row then increments epoch |\n\n{}\n",
+            "Durable profile fence rule.\n".repeat(260)
+        );
+        let lease_prompt = format!(
+            "# Lease continuity\n\n### Track 5c signed metadata and lease transitions\n\n{}\n",
+            "Signed metadata lease rule.\n".repeat(140)
+        );
+        let caller = "# Render topology\n\n## Operations\n\n### `render`\n\nSee [Base](../contracts/base.md) and [Store](store.prompt.md#track-5c-immutable-profile-binding).\n";
+
+        fs::write(root.join("contracts/base.md"), &base_contract).unwrap();
+        fs::write(root.join("prompts/store.prompt.md"), &store_prompt).unwrap();
+        fs::write(root.join("prompts/lease.prompt.md"), &lease_prompt).unwrap();
+
+        let visible: HashSet<String> = [
+            "contracts/base.md",
+            "prompts/store.prompt.md",
+            "prompts/lease.prompt.md",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let workspace = WorkspacePolicy::default();
+
+        let store_clean = strip_interface(&store_prompt);
+        let lease_clean = strip_interface(&lease_prompt);
+        assert!(is_inline_policy(&store_prompt, &store_clean));
+        assert!(is_inline_policy(&lease_prompt, &lease_clean));
+
+        let store_bytes = MarkdownSections::new(&store_clean)
+            .accounted_excerpt(
+                "prompts/store.prompt.md",
+                &["track-5c-immutable-profile-binding".to_owned()],
+            )
+            .unwrap()
+            .len();
+        let lease_bytes = MarkdownSections::new(&lease_clean)
+            .accounted_excerpt(
+                "prompts/lease.prompt.md",
+                &["track-5c-signed-metadata-and-lease-transitions".to_owned()],
+            )
+            .unwrap()
+            .len();
+        let expected_total = base_contract.trim().len() + store_bytes + lease_bytes;
+        assert!(expected_total > CAP);
+
+        let mut cache = ContractCapCache::default();
+        let prob = cache
+            .problem(
+                root,
+                &visible,
+                &workspace,
+                "prompts/caller.prompt.md",
+                caller,
+            )
+            .expect("prose | Operation | table outside ## Interface must be counted and overflow");
+        assert_eq!(prob.code(), CONTRACT_CAP_REFUSAL);
+        assert!(
+            prob.message()
+                .contains(&format!("total {} B", format_bytes(expected_total))),
+            "expected exact total {} B in: {}",
+            format_bytes(expected_total),
+            prob.message()
+        );
+        assert!(
+            prob.message().contains("prompts/store.prompt.md"),
+            "store must be accounted: {}",
+            prob.message()
+        );
+        assert!(
+            prob.message().contains("prompts/lease.prompt.md"),
+            "transitive lease must be accounted: {}",
+            prob.message()
+        );
+
+        // Under cap (without the large base contract), both store and transitive lease are loaded
+        // with exact section byte counts.
+        let small_caller = "# Render topology\n\n## Operations\n\n### `render`\n\nSee [Store](store.prompt.md#track-5c-immutable-profile-binding).\n";
+        let mut budget = Budget::new(
+            "prompts/small_caller.prompt.md",
+            root,
+            &visible,
+            &workspace,
+            &mut cache,
+        );
+        budget.check(small_caller);
+        assert_eq!(
+            budget.loaded.get("prompts/store.prompt.md"),
+            Some(&store_bytes)
+        );
+        assert_eq!(
+            budget.loaded.get("prompts/lease.prompt.md"),
+            Some(&lease_bytes)
+        );
+        assert_eq!(budget.used, store_bytes + lease_bytes);
+
+        // Unscoped prose tables with Operation, Command, Control, Route, or Trigger outside
+        // ## Interface are all inline policy.
+        for header in ["Operation", "Command", "Control", "Route", "Trigger"] {
+            let doc = format!(
+                "# Policy\n\n### Notes\n\n| {header} | Summary |\n|---|---|\n| `run` | Does work |\n"
+            );
+            let clean = strip_interface(&doc);
+            assert!(
+                is_inline_policy(&doc, &clean),
+                "unscoped | {header} | table under ### Notes must remain inline policy"
+            );
+        }
+    }
+
+    #[test]
+    fn interface_operation_tables_and_declarations_are_executable_while_edge_cases_stay_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("contracts")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+
+        let huge_contract = format!("# Huge\n\n{}", "x".repeat(70_000));
+        fs::write(root.join("contracts/huge.md"), &huge_contract).unwrap();
+        let visible: HashSet<String> = ["contracts/huge.md", "prompts/peer.prompt.md"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let workspace = WorkspacePolicy::default();
+        let caller = "# Caller\n\n## Operations\n\n### `run`\n\nSee [Peer](peer.prompt.md).\n";
+
+        let table = "| Operation | Summary |\n| --- | --- |\n| render | Renders. |";
+        let ticked_table =
+            "| Operation | Takes | Returns |\n|---|---|---|\n| `render` | Object | Object |";
+
+        // Executable prompts: 0 bytes charged, transitive huge contract not expanded.
+        for (label, peer_text) in [
+            ("interface table", format!("# Peer\n\n## Interface\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("interface ticked table", format!("# Peer\n\n## Interface\n\n{ticked_table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("public interface table", format!("# Peer\n\n## Public Interface\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("interface command multi-word table", "# Peer\n\n## Interface\n\n| Command | Takes | Returns |\n|---|---|---|\n| `pdd lint` | paths | findings |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface control table", "# Peer\n\n## Interface\n\n| Control | Tag#id | Action |\n|---|---|---|\n| Save | `button#save` | saves |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface route table", "# Peer\n\n## Interface\n\n| Route | Takes | Returns |\n|---|---|---|\n| `GET /items` | query | list |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface single-char backticked root route", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface single-char plain root route", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| / | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface subheading controls table", "# Peer\n\n## Interface\n\n### Controls\n\n| Control | Tag#id | Action |\n|---|---|---|\n| Save | `button#save` | saves |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface subheading routes root slash", "# Peer\n\n## Interface\n\n### Routes\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface trigger table", "# Peer\n\n## Interface\n\n| Trigger | Takes | Returns |\n|---|---|---|\n| `on_push` | event | status |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface crlf and bom", "\u{feff}# Peer\r\n\r\n## Interface\r\n\r\n| Operation | Summary |\r\n| --- | --- |\r\n| render | Renders. |\r\n\r\n[Huge](../contracts/huge.md)\r\n".to_owned()),
+            ("interface backtick bullet", "# Peer\n\n## Interface\n\n- `render`\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface call bullet", "# Peer\n\n## Interface\n\n- render()\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface call bullet with args and desc", "# Peer\n\n## Interface\n\n- render(id) — renders item\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface subheading", "# Peer\n\n## Interface\n\n### render()\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("operations heading", "# Peer\n\n## Operations\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("operations and ports heading", "# Peer\n\n## Operations and ports\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("operations heading with closing hashes", "# Peer\n\n## Operations ##\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("pdd-interface json entries", "# Peer\n\n<pdd-interface>{\"entries\":[{\"operation\":\"render\"}]}</pdd-interface>\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+        ] {
+            let clean = strip_interface(&peer_text);
+            assert!(
+                !is_inline_policy(&peer_text, &clean),
+                "{label}: expected executable"
+            );
+            fs::write(root.join("prompts/peer.prompt.md"), &peer_text).unwrap();
+            let mut cache = ContractCapCache::default();
+            let problem = cache.problem(root, &visible, &workspace, "prompts/caller.prompt.md", caller);
+            assert!(problem.is_none(), "{label}: unexpected cap refusal {problem:?}");
+        }
+
+        // Inline policy edge cases (scoped ## Interface rules and fenced code blocks):
+        // must be counted and transitively pull in contracts/huge.md (>64 KiB).
+        for (label, peer_text) in [
+            ("no data row", "# Peer\n\n## Interface\n\n| Operation | Summary |\n| --- | --- |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("missing separator", "# Peer\n\n## Interface\n\n| Operation | Summary |\n| render | Renders. |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("field table", "# Peer\n\n## Interface\n\n| Field | Summary |\n| --- | --- |\n| render | Renders. |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("invalid multi-word op", "# Peer\n\n## Interface\n\n| Operation | Summary |\n| --- | --- |\n| two words | Renders. |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("fenced tilde table in interface", format!("# Peer\n\n## Interface\n\n~~~\n{table}\n~~~\n\n[Huge](../contracts/huge.md)\n")),
+            ("fenced backtick table in interface", format!("# Peer\n\n## Interface\n\n```markdown\n{table}\n```\n\n[Huge](../contracts/huge.md)\n")),
+            ("unrelated section after interface", format!("# Peer\n\n## Interface\n\n## Policy\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("details closes interface", format!("# Peer\n\n<details>\n<summary>Notes</summary>\n\n## Interface\n\n</details>\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("plural heading Interfaces", format!("# Peer\n\n## Interfaces\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("prose mentioning operation in interface", "# Peer\n\n## Interface\n\nOperation `render` must retain the policy.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("fenced operations heading", format!("# Peer\n\n```markdown\n## Operations\n\n{table}\n```\n\n[Huge](../contracts/huge.md)\n")),
+            ("fenced summary tag", "# Peer\n\n```\n<summary>Inputs, outputs &amp; dependencies</summary>\n```\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("setext interface heading", format!("# Peer\n\nInterface\n---------\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("unclosed fence before interface", format!("# Peer\n\n```markdown\nexample\n## Interface\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
+            ("crlf bom prose table outside interface", "\u{feff}---\r\nkind: native-only\r\nreason: Policy.\r\n---\r\n\r\n# Peer\r\n\r\n### Notes\r\n\r\n| Operation | Summary |\r\n| --- | --- |\r\n| render | Renders. |\r\n\r\n[Huge](../contracts/huge.md)\r\n".to_owned()),
+            ("policy prefix heading operation ordering", "# Peer\n\n## Operation ordering\n\nAlways apply writes in order.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading command history", "# Peer\n\n## Command history\n\nRetain thirty days.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading control plane invariants", "# Peer\n\n## Control plane invariants\n\nFail closed.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading route selection notes", "# Peer\n\n## Route selection notes\n\nPrefer local.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading trigger conditions", "# Peer\n\n## Trigger conditions\n\nRetry with backoff.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface prose bullet with parenthetical", "# Peer\n\n## Interface\n\n- retention (30 days) applies to archived records\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface unclosed call bullet", "# Peer\n\n## Interface\n\n- render(\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface call bullet missing boundary", "# Peer\n\n## Interface\n\n- render()extra\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface route backticked dash placeholder", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `-` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface route backticked question placeholder", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `?` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface control plain dash placeholder", "# Peer\n\n## Interface\n\n| Control | Action |\n|---|---|\n| - | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface command single slash rejected", "# Peer\n\n## Interface\n\n| Command | Action |\n|---|---|\n| `/` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface empty controls subheading", "# Peer\n\n## Interface\n\n### Controls\n\nNo interactive controls.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface empty routes subheading", "# Peer\n\n## Interface\n\n### Routes\n\nNo routes exposed.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+        ] {
+            let clean = strip_interface(&peer_text);
+            assert!(
+                is_inline_policy(&peer_text, &clean),
+                "{label}: expected inline policy"
+            );
+            fs::write(root.join("prompts/peer.prompt.md"), &peer_text).unwrap();
+            let mut cache = ContractCapCache::default();
+            let problem = cache.problem(root, &visible, &workspace, "prompts/caller.prompt.md", caller);
+            assert_eq!(
+                problem.as_ref().map(PreflightProblem::code),
+                Some(CONTRACT_CAP_REFUSAL),
+                "{label}: expected inline policy to expand huge.md and hit cap"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_executable_prompts_all_remain_exempt_from_inline_policy() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let prompts_dir = repo_root.join("prompts");
+        let mut stack = vec![prompts_dir];
+        let mut checked = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.to_string_lossy().ends_with(".prompt.md") {
+                    let raw = fs::read_to_string(&path)
+                        .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+                    let clean = strip_interface(&raw);
+                    assert!(
+                        !is_inline_policy(&raw, &clean) || is_navigation_screen(&raw),
+                        "real repo prompt must remain classified as executable: {}",
+                        path.display()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(
+            checked >= 50,
+            "expected full repo prompt corpus, checked {checked}"
+        );
     }
 }

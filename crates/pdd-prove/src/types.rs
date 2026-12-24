@@ -3,13 +3,59 @@
 //! Shared request/option/output types, exit codes, and worktree/git helpers for `pdd-prove`.
 
 use crate::exec::DEFAULT_TIMEOUT_MS;
+use pdd_core::live_local::LiveLocalReport;
 use pdd_infra::git::{git_exec, split_null_tokens};
 use pdd_infra::path::is_canonical_repo_path;
 use pdd_infra::redact::{cause_text, format_teaching_detail};
 use pdd_infra::subprocess::write_stderr_safe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+
+/// Outcome returned by the optional native live-local proof stage hook.
+#[derive(Debug, Clone)]
+pub struct LiveLocalProveOutcome {
+    pub exit_code: i32,
+    pub report: LiveLocalReport,
+}
+
+type LiveLocalHookFn =
+    dyn Fn(&Path, Option<&str>, &BTreeMap<String, String>) -> LiveLocalProveOutcome + Send + Sync;
+
+/// Cloneable callback invoked by `pdd prove` to run sandboxed live-local proof.
+#[derive(Clone)]
+pub struct LiveLocalProveHook {
+    func: Arc<LiveLocalHookFn>,
+}
+
+impl LiveLocalProveHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&Path, Option<&str>, &BTreeMap<String, String>) -> LiveLocalProveOutcome
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self { func: Arc::new(f) }
+    }
+
+    pub fn run(
+        &self,
+        repo_root: &Path,
+        git_ref: Option<&str>,
+        env: &BTreeMap<String, String>,
+    ) -> LiveLocalProveOutcome {
+        (self.func)(repo_root, git_ref, env)
+    }
+}
+
+impl fmt::Debug for LiveLocalProveHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LiveLocalProveHook(..)")
+    }
+}
 
 pub const OUTCOME_PROVED: &str = "Proved";
 pub const OUTCOME_FAILED: &str = "Failed";
@@ -62,6 +108,8 @@ pub struct ProveOptions {
     pub explicit_timeout_minutes: Option<i32>,
     /// Optional sub-minute timeout override (for tests).
     pub timeout_ms_override: Option<u64>,
+    /// Optional sandboxed live-local proof stage hook supplied by `pdd-cli`.
+    pub live_local_hook: Option<LiveLocalProveHook>,
 }
 
 #[derive(Debug, Clone)]

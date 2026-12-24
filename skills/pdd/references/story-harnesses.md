@@ -106,10 +106,34 @@ Pair this scenario with the [task Story](stories.md#2-story-structure).
 }
 ```
 
-## Owner-local runs
+## Live-local proof (`pdd.json`)
 
-Run `pdd test <STORY> --live-local --command-manifest <path>` for allow-listed local commands. Keep the manifest outside Git. Add `--allow-live-writes` for confirmed writes. See `pdd test --help --all`.
+**Draft and maintain `pdd.json` automatically from the user's request or PRD—never ask the user to edit `pdd.json` by hand.** Run `pdd doctor` to check readiness and surface any required `You need to do once:` action (repo approval, missing tool install, Linux `bwrap` AppArmor fix, `pdd connect <need>` for human credentials/limits) or manual `--real <need>` step.
+
+```json
+{
+  "runtime_parts": ["app", "worker"],
+  "needs": {
+    "postgres": {"kind": "spawn", "image": "postgres"},
+    "git": {"kind": "tool", "binary": "git"},
+    "api-test": {"kind": "test-api", "hosts": ["api.example.com"], "limits": {"max_calls_per_run": 10, "max_calls_per_24h": 50}, "human": "Create a test-mode API key."},
+    "device": {"kind": "real", "target": "test-device-01", "limits": {"max_calls_per_run": 1, "max_calls_per_24h": 5}}
+  },
+  "proof_clauses": {"sync": {"parts": ["app", "worker"], "level": "Live-local", "needs": ["postgres", "git"]}}
+}
+```
+
+- Built-in catalog `spawn` images: `postgres`, `redis`, `mailpit`, `localstack` (or repo-local `{"kind": "spawn", "program": "scripts/svc.py", "args": [...], "ports": {"http": 18080}}`). Never put secrets, mounts, `privileged`, or `must_match` in `pdd.json`.
+- `pdd test <STORY> --live-local` and `pdd <STORY|.> --live-local` work directly in pure Prompt Space (zero implementation code, zero manual `--command-manifest`): PDD auto-synthesizes local bindings from eligible `needs` and `.prompt.md` `## External ports`, running every call inside its throwaway sandbox with spawned services and the outside-sandbox `test-api` proxy.
+- `--command-manifest <path>` (outside Git) stays optional as a strict narrowing filter (add `--allow-live-writes` for confirmed writes). `pdd prove` runs Code Space `verify.checks` inside the same sandbox. See `pdd test --help --all`.
 
 ## Cross-space changes and CI
 
 Edit the paired `tests/<slug>.json` in place. Prompt-only PRs run `pdd test` without requiring `--target code` against untouched code. Code PRs run `pdd test --target code --affected` for changed modules. Avoid `.delta.json` forks. If a mixed-module change temporarily adds a step ahead of its implementation, set `"target": "prompt"` on the step only and remove it when Code Space implements it. Offline `pdd lint --diff` rejects silent removal of negative or security probes on surviving criteria (`dropped-negative-probes`).
+
+## Coverage checklists for high-signal scenarios
+
+- **Refusals & forbidden actors:** For every role restriction, guard precedence rule, disabled toggle, or budget/rate cap, add a negative step asserting the refusal code plus `["calls", "<downstream>", "=", 0]` and unchanged `world`.
+- **Leak & redaction probes:** For every credential-exclusion or masking invariant, seed a synthetic sentinel secret in input/output and assert `not_contains` across persisted state, logs, and outward responses.
+- **Secondary UI & state transitions:** Never stop after opening a screen or saving a setting. Exercise every declared screen state, error/stale banner, Back/Cancel/Revert control, and multi-step cycle (for example: disable → trigger event → verify suppressed; pause → resume → verify re-selected; replay same key → verify zero duplicate write).
+- **Backed world & clean isolation:** Bind explicit storage ports (`world.read`/`world.write`, `kv.get`/`kv.put`) for every non-empty `initial_world` container (never rely on prose `## Shared state` alone), and never enter a prompt operation directly while `simulation` self-binds `port.prompt` to that same operation.

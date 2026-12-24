@@ -230,17 +230,7 @@ impl AiLintModelRunner for MockAiRunner {
 
 #[test]
 fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
-    assert_eq!(
-        REVIEW_CHECKLISTS,
-        &[
-            "contract",
-            "interfaces",
-            "trace",
-            "abuse",
-            "design",
-            "architecture"
-        ]
-    );
+    assert_eq!(REVIEW_CHECKLISTS, &["contracts", "coverage", "security"]);
 
     let dir = tempdir().expect("tempdir");
     let root = dir.path();
@@ -287,7 +277,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     // 5 checklists triggered (no boundaries or architecture doc, so no `architecture`): contract (always), interfaces (outgoing_links), trace (paired_stories/scenarios), abuse (auth_trust + money_pricing), design (is_new)
     assert_eq!(
         selected.checklists(),
-        &["contract", "interfaces", "trace", "abuse", "design"]
+        &["contracts", "coverage", "security"]
     );
 
     // Candidate quote verification:
@@ -297,7 +287,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
     // - C4 interfaces finding missing cross_file quote -> dropped
     let raw_candidates = vec![
         json!({
-            "checklist": "abuse",
+            "checklist": "security",
             "severity": "high",
             "file": "prompts/auth.prompt.md",
             "line": 4,
@@ -307,7 +297,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
             "test_idea": "Send X-Role: admin with a guest JWT and assert 403."
         }),
         json!({
-            "checklist": "interfaces",
+            "checklist": "contracts",
             "severity": "medium",
             "file": "prompts/auth.prompt.md",
             "line": 3,
@@ -319,7 +309,7 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
             "suggestion": "State minor units explicitly in auth.prompt.md."
         }),
         json!({
-            "checklist": "contract",
+            "checklist": "contracts",
             "severity": "high",
             "file": "prompts/auth.prompt.md",
             "line": 1,
@@ -328,11 +318,12 @@ fn pr3751_adaptive_ai_lint_checklists_quote_verification_verifier_and_cache() {
             "suggestion": "None"
         }),
         json!({
-            "checklist": "interfaces",
+            "checklist": "contracts",
             "severity": "low",
             "file": "prompts/auth.prompt.md",
             "line": 3,
             "quote": "Verifies JWT bearer token",
+            "cross_file": "prompts/ledger.prompt.md",
             "message": "Missing cross-file quote must be dropped.",
             "suggestion": "None"
         }),

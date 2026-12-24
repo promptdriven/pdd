@@ -1,8 +1,5 @@
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsCliResult};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::RwLock;
@@ -15,15 +12,11 @@ static SCRIPT_EXEC_LOCK: RwLock<()> = RwLock::new(());
 pub(super) fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
     let _write_guard = SCRIPT_EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(name);
-    let tmp = dir.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
-    {
-        let mut file = fs::File::create(&tmp).unwrap();
-        file.write_all(format!("#!/bin/sh\nset -eu\n{script}\n").as_bytes())
-            .unwrap();
-        file.set_permissions(fs::Permissions::from_mode(0o700))
-            .unwrap();
-    }
-    fs::rename(&tmp, &path).unwrap();
+    crate::test_executable::write_executable(
+        &path,
+        format!("#!/bin/sh\nset -eu\n{script}\n"),
+        0o700,
+    );
     path
 }
 

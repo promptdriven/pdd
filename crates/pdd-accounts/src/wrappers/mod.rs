@@ -4,7 +4,6 @@
 pub mod agy;
 pub(crate) mod agy_profile;
 mod agy_proxy;
-pub(crate) mod agy_selection;
 pub mod claude;
 pub mod claude_args;
 pub mod codex;
