@@ -174,11 +174,17 @@ pub(crate) fn purge_idle_agy_leases_for_account(
         Err(err) => return Err(io_error(err)),
     }
     locked(&root, || {
-        let Ok(entries) = fs::read_dir(&root) else {
-            return Ok(());
-        };
+        let entries = fs::read_dir(&root).map_err(io_error)?;
         let uid = Some(current_uid());
-        for entry in entries.flatten() {
+        let mut first_err: Option<CloudAccountsError> = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    first_err.get_or_insert_with(|| io_error(err));
+                    continue;
+                }
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with("lease-") {
                 continue;
@@ -199,10 +205,17 @@ pub(crate) fn purge_idle_agy_leases_for_account(
                 continue;
             }
             if sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty() {
-                let _ = fs::remove_dir_all(&dir);
+                if let Err(err) = fs::remove_dir_all(&dir) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        first_err.get_or_insert_with(|| io_error(err));
+                    }
+                }
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     })
 }
 

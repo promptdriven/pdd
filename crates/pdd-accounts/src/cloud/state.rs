@@ -598,6 +598,10 @@ impl CloudAccountsState {
         &self.reauth
     }
 
+    pub(crate) fn sign_in_clearances(&self) -> &BTreeMap<String, i64> {
+        &self.sign_in_clearances
+    }
+
     pub(crate) fn sign_in_supersedes_fetch(&self, id: &str, fetch_started_ms: i64) -> bool {
         self.sign_in_clearances
             .get(id)

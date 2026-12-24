@@ -1501,10 +1501,17 @@ pub fn restore_local_codex_gateway_config(
 
     if remove_auth_file {
         assert_no_symlink_codex_path(&auth_path)?;
-        if fs::metadata(&auth_path).is_ok_and(|m| m.file_type().is_file())
-            && fs::remove_file(&auth_path).is_ok()
-        {
-            removed_auth = true;
+        if fs::metadata(&auth_path).is_ok_and(|m| m.file_type().is_file()) {
+            match fs::remove_file(&auth_path) {
+                Ok(()) => removed_auth = true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(CloudAccountsError::new(
+                        format!("remove {}: {err}", auth_path.display()),
+                        "io_error",
+                    ));
+                }
+            }
         }
     }
 

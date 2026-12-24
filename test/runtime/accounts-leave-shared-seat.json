@@ -43,8 +43,16 @@
   "simulation": {
     "credentials.read_bundle": "port.write(/side_effects)",
     "fs.clear_reauth": "port.write(/side_effects)",
-    "fs.lock": "port.write(/side_effects)",
-    "fs.unlink_shared_lease": "port.write(/unlinked_leases)",
+    "fs.lock": {
+      "action": "port.write",
+      "world_pointer": "/side_effects",
+      "result_template": { "ok": true }
+    },
+    "fs.unlink_shared_lease": {
+      "action": "port.write",
+      "world_pointer": "/unlinked_leases",
+      "result_template": { "ok": true }
+    },
     "fs.read": "port.write(/side_effects)",
     "fs.write": "port.write(/side_effects)",
     "process.spawn": "port.write(/side_effects)",
@@ -97,6 +105,25 @@
           }
         },
         {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/owned-billing-403" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_owned_billed", "label": "owned-billed", "provider": "codex", "is_owner": true, "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "DELETE", "path": "/v1/accounts/acc_owned_billed", "env": { "PDD_STATE_DIR": "/state/owned-billing-403" } },
+          "result": {
+            "status": 403,
+            "data": { "error": { "code": "billing_locked", "message": "Account deletion is blocked by billing policy." } }
+          }
+        },
+        {
           "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-codex" } },
           "result": {
             "status": 200,
@@ -115,7 +142,7 @@
           "result": { "status": 200, "data": { "ok": true } }
         },
         {
-          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-agy" } },
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-agy-fail-cleanup" } },
           "result": {
             "status": 200,
             "data": {
@@ -128,8 +155,20 @@
           }
         },
         {
-          "args": { "method": "POST", "path": "/v1/accounts/acc_org_agy/leave", "body": {}, "env": { "PDD_STATE_DIR": "/state/leave-agy" } },
+          "args": { "method": "POST", "path": "/v1/accounts/acc_org_agy/leave", "body": {}, "env": { "PDD_STATE_DIR": "/state/leave-agy-fail-cleanup" } },
           "result": { "status": 200, "data": { "ok": true } }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-agy-retry" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_team_claude", "label": "team-claude", "provider": "claude", "is_owner": false, "shared": true, "owner_login": "owner-a", "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
         },
         {
           "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/leave-claude-fail" } },
@@ -194,6 +233,27 @@
       }
     },
     {
+      "id": "remove-owned-unrelated-403-no-leave-hint",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.remove",
+        "operands": ["owned-billed"],
+        "options": {},
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/owned-billing-403" }
+      },
+      "checks": {
+        "remove-org-shared-403-hint": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "billing policy"],
+          ["result", "/message", "not_contains", "pdd accounts leave"],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 0],
+          ["calls", "fs.unlink_shared_lease", "=", 0]
+        ]
+      }
+    },
+    {
       "id": "leave-direct-shared-codex",
       "op": "run_accounts_cli",
       "input": {
@@ -218,20 +278,65 @@
       }
     },
     {
-      "id": "leave-org-shared-agy",
+      "id": "leave-org-shared-agy-cleanup-failure",
       "op": "run_accounts_cli",
       "input": {
         "command_id": "accounts.leave",
         "operands": ["org-agy"],
         "options": { "--provider": "agy" },
         "cwd": "/work",
-        "env": { "PDD_STATE_DIR": "/state/leave-agy" }
+        "env": { "PDD_STATE_DIR": "/state/leave-agy-fail-cleanup" }
+      },
+      "simulation_overrides": [
+        {
+          "operation": "fs.lock",
+          "criterion_id": "leave-org-share-clears-agy-state",
+          "failure_quote": "the state lock and shared lease unlink fail",
+          "reason": "Simulate unwritable state directory refusing the accounts-state lock",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/side_effects",
+            "result_template": { "ok": false }
+          }
+        },
+        {
+          "operation": "fs.unlink_shared_lease",
+          "criterion_id": "leave-org-share-clears-agy-state",
+          "failure_quote": "the state lock and shared lease unlink fail",
+          "reason": "Simulate unwritable shared agy lease cache during local cleanup",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/unlinked_leases",
+            "result_template": { "ok": false }
+          }
+        }
+      ],
+      "checks": {
+        "leave-org-share-clears-agy-state": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/message", "contains", "Left shared account \"org-agy\" in PDD Cloud, but local cleanup failed"],
+          ["result", "/message", "contains", "pdd accounts leave org-agy --provider agy"],
+          ["calls", "http.accounts_request", "=", 2],
+          ["calls", "accounts_state.write", "=", 0],
+          ["world", "/state/active/agy/account_id", "=", "acc_org_agy"]
+        ]
+      }
+    },
+    {
+      "id": "leave-org-shared-agy-idempotent-retry",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.leave",
+        "operands": ["org-agy"],
+        "options": { "--provider": "agy" },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/leave-agy-retry" }
       },
       "checks": {
         "leave-org-share-clears-agy-state": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/message", "=", "Left shared account \"org-agy\"."],
-          ["calls", "http.accounts_request", "=", 2],
+          ["result", "/message", "=", "Account \"org-agy\" was already left in PDD Cloud; cleared remaining local state."],
+          ["calls", "http.accounts_request", "=", 1],
           ["calls", "accounts_state.write", "=", 1],
           ["calls", "fs.unlink_shared_lease", "=", 1],
           ["world", "/state/active/claude/account_id", "=", "acc_team_claude"]

@@ -165,15 +165,79 @@ pub(super) fn is_existing_safe_cache_dir(cache_dir: &Path) -> bool {
 }
 
 pub fn purge_codex_catalog_cache_for_account(env: &BTreeMap<String, String>, account_id: &str) {
+    let _ = purge_codex_catalog_cache_for_account_checked(env, account_id);
+}
+
+pub fn purge_codex_catalog_cache_for_account_checked(
+    env: &BTreeMap<String, String>,
+    account_id: &str,
+) -> Result<(), String> {
     let trimmed = account_id.trim();
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
     let cache_dir = codex_cache_dir_path(env);
-    if !is_existing_safe_cache_dir(&cache_dir) {
-        return;
+    match fs::symlink_metadata(&cache_dir) {
+        Ok(_) => {
+            assert_safe_private_dir(&cache_dir, true, Some(current_uid()), "PDD Codex cache")?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
     }
-    purge_account_in_dir(&cache_dir, trimmed);
+    let opts = DirectoryLockOptions::standard("lock", "lock_timeout", "PDD Codex cache");
+    with_directory_lock(&cache_dir, &opts, || {
+        let mut first_err: Option<String> = None;
+        let mut epochs = read_epochs_unlocked(&cache_dir);
+        let key = format!("acc:{trimmed}");
+        let next = epochs.get(&key).and_then(Value::as_u64).unwrap_or(0) + 1;
+        epochs.insert(key, json!(next));
+        let epochs_path = cache_dir.join(CACHE_EPOCHS_FILE);
+        if fs::symlink_metadata(&epochs_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(crate::core::types::CloudAccountsError::new(
+                "refusing symlink at epochs file",
+                "io_error",
+            ));
+        }
+        let body = Value::Object(epochs).to_string();
+        if let Err(err) = write_atomic_private(&epochs_path, body.as_bytes(), 0o700, 0o600) {
+            return Err(crate::core::types::CloudAccountsError::new(err, "io_error"));
+        }
+        match fs::read_dir(&cache_dir) {
+            Ok(entries) => {
+                for ent in entries {
+                    let ent = match ent {
+                        Ok(ent) => ent,
+                        Err(err) => {
+                            first_err.get_or_insert_with(|| err.to_string());
+                            continue;
+                        }
+                    };
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if !name.ends_with(".json") || name == CACHE_EPOCHS_FILE {
+                        continue;
+                    }
+                    let path = ent.path();
+                    if let Some(entry) = read_cache_entry_file(&path) {
+                        if entry.account_id == trimmed {
+                            if let Err(err) = fs::remove_file(&path) {
+                                if err.kind() != std::io::ErrorKind::NotFound {
+                                    first_err.get_or_insert_with(|| err.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert_with(|| err.to_string());
+            }
+        }
+        match first_err {
+            Some(msg) => Err(crate::core::types::CloudAccountsError::new(msg, "io_error")),
+            None => Ok(()),
+        }
+    })
+    .map_err(|err| err.message().to_string())
 }
 
 pub fn purge_all_codex_catalog_cache(env: &BTreeMap<String, String>) {

@@ -703,16 +703,66 @@ fn non_owner_remove_returns_leave_hint_preflight_and_on_server_403_without_mutat
         );
     }
 
-    // 3. Waitlist 403 must NOT falsely emit a `leave` hint
-    let wl = run_pdd(
-        &home,
-        &state_dir,
-        &cloud.origin,
-        &["accounts", "remove", "waitlist-seat"],
-    );
-    assert_eq!(wl.code, 1);
-    assert!(wl.stderr.contains("Waitlist approval required"));
-    assert!(!wl.stderr.contains("pdd accounts leave"));
+    // 3. Unrelated 403s on owned seats (waitlist, billing policy, generic forbidden)
+    // must NEVER emit the non-owner `pdd accounts leave` hint.
+    cloud.state.lock().unwrap().accounts.extend([
+        json!({
+            "account_id": "acc_billing_owned",
+            "label": "billing-owned",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "revoked": false
+        }),
+        json!({
+            "account_id": "acc_generic_403_owned",
+            "label": "generic-403-owned",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "revoked": false
+        }),
+    ]);
+    {
+        let mut st = cloud.state.lock().unwrap();
+        st.delete_override.insert(
+            "acc_billing_owned".into(),
+            (
+                403,
+                json!({ "error": { "code": "billing_locked", "message": "Account deletion is blocked by billing policy." } }),
+            ),
+        );
+        st.delete_override.insert(
+            "acc_generic_403_owned".into(),
+            (
+                403,
+                json!({ "error": { "code": "forbidden", "message": "Forbidden" } }),
+            ),
+        );
+    }
+    for (label, expected_err) in [
+        ("waitlist-seat", "Waitlist approval required"),
+        ("billing-owned", "billing policy"),
+        ("generic-403-owned", "Forbidden"),
+    ] {
+        let out = run_pdd(
+            &home,
+            &state_dir,
+            &cloud.origin,
+            &["accounts", "remove", label],
+        );
+        assert_eq!(out.code, 1, "label={label} stderr={}", out.stderr);
+        assert!(
+            out.stderr.contains(expected_err),
+            "label={label} stderr={}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("pdd accounts leave"),
+            "owned seat {label} must never receive non-owner leave hint: {}",
+            out.stderr
+        );
+    }
 
     // 4. Local state and caches must be completely untouched
     assert_eq!(fs::read_to_string(&paths.state_file).unwrap(), state_before);
@@ -721,6 +771,16 @@ fn non_owner_remove_returns_leave_hint_preflight_and_on_server_403_without_mutat
     assert!(paths.claude_v2_lease.exists());
     assert!(paths.agy_shared_ptr.exists());
     assert!(paths.agy_idle_lease_dir.exists());
+
+    // 5. Removing an owned seat still succeeds cleanly.
+    let owned_rm = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "remove", "acc_dup_owned", "--provider", "codex"],
+    );
+    assert_eq!(owned_rm.code, 0, "stderr={}", owned_rm.stderr);
+    assert_eq!(owned_rm.stdout.trim(), "Removed account \"dup-seat\".");
 }
 
 #[test]
@@ -967,4 +1027,229 @@ fn leave_clears_all_local_state_caches_and_pointers_for_codex_claude_and_agy() {
         "sync after leave must not reference left account_id: {}",
         lease_reqs[0]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn leave_surfaces_local_cleanup_failures_and_supports_idempotent_retry_on_404_or_missing() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    // Scenario A: unwritable PDD_STATE_DIR causes accounts-state lock failure (must never
+    // silently exit 0 or skip sign_in_clearances pruning), and retry after fixing permissions
+    // clears all remaining local state cleanly when remote no longer lists the seat.
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let paths = seed_all_provider_local_state(&home, &state_dir);
+    let agy_rt = state_dir.join("agy-runtime");
+
+    let cloud = LeaveFakeCloud::start(vec![
+        json!({
+            "account_id": "acc_org_agy",
+            "label": "org-agy",
+            "provider": "agy",
+            "state": "ready",
+            "is_owner": false,
+            "shared": true,
+            "access_type": "org_share",
+            "owner_login": "owner-b",
+            "revoked": false
+        }),
+        json!({
+            "account_id": "acc_team_codex",
+            "label": "team-codex",
+            "provider": "codex",
+            "state": "cooling",
+            "is_owner": false,
+            "shared": true,
+            "owner_login": "owner-a",
+            "revoked": false
+        }),
+    ]);
+
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let first = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "org-agy", "--provider", "agy"],
+    );
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        first.code, 1,
+        "local cleanup failure must exit 1, stdout={} stderr={}",
+        first.stdout, first.stderr
+    );
+    assert_eq!(first.stdout, "");
+    assert!(
+        first
+            .stderr
+            .contains("Left shared account \"org-agy\" in PDD Cloud, but local cleanup failed"),
+        "stderr: {}",
+        first.stderr
+    );
+    assert!(
+        first.stderr.contains("accounts state lock"),
+        "stderr must name failed state lock step: {}",
+        first.stderr
+    );
+    assert!(
+        first
+            .stderr
+            .contains("pdd accounts leave org-agy --provider agy"),
+        "stderr must include exact retry command: {}",
+        first.stderr
+    );
+
+    // State was NOT partially overwritten without pruning sign_in_clearances.
+    let st_mid: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.state_file).unwrap()).unwrap();
+    assert_eq!(st_mid["active"]["agy"]["account_id"], "acc_org_agy");
+    assert!(st_mid["sign_in_clearances"].get("acc_org_agy").is_some());
+
+    // Now retry after fixing permissions; remote GET /v1/accounts no longer contains org-agy.
+    let retry = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "org-agy", "--provider", "agy"],
+    );
+    assert_eq!(retry.code, 0, "stderr: {}", retry.stderr);
+    assert_eq!(
+        retry.stdout.trim(),
+        "Account \"org-agy\" was already left in PDD Cloud; cleared remaining local state."
+    );
+    assert!(!paths.agy_shared_ptr.exists());
+    assert!(!paths.agy_idle_lease_dir.exists());
+    assert!(paths.agy_live_lease_dir.exists());
+    let st_after: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.state_file).unwrap()).unwrap();
+    assert!(st_after["active"].get("agy").is_none());
+    assert!(st_after["reauth"].get("acc_org_agy").is_none());
+    assert!(st_after["sign_in_clearances"].get("acc_org_agy").is_none());
+
+    // Third run when neither remote nor local references org-agy must return normal not_found.
+    let third = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "org-agy", "--provider", "agy"],
+    );
+    assert_eq!(third.code, 1);
+    assert!(
+        third.stderr.contains("was not found"),
+        "stderr: {}",
+        third.stderr
+    );
+
+    // Scenario B: unwritable codex-home and unsafe symlinked codex-cache/epochs.json surface
+    // exact step names while remote returns 404 on POST /leave retry if still listed remotely.
+    let codex_home = state_dir.join("codex-home");
+    let codex_cache = state_dir.join("codex-cache");
+    let epochs_symlink = codex_cache.join("epochs.json");
+    let outside_target = tmp.path().join("outside-epochs.json");
+    fs::write(&outside_target, "{}").unwrap();
+    std::os::unix::fs::symlink(&outside_target, &epochs_symlink).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o500)).unwrap();
+    let cx_fail = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "team-codex"],
+    );
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = fs::remove_file(&epochs_symlink);
+
+    assert_eq!(cx_fail.code, 1, "stderr: {}", cx_fail.stderr);
+    assert!(
+        cx_fail.stderr.contains("managed Codex credentials"),
+        "stderr: {}",
+        cx_fail.stderr
+    );
+    assert!(
+        cx_fail.stderr.contains("Codex catalog cache"),
+        "stderr: {}",
+        cx_fail.stderr
+    );
+    // Re-add team-codex to remote list with POST /leave returning 404 to test 404 recovery path
+    cloud.state.lock().unwrap().accounts.push(json!({
+        "account_id": "acc_team_codex",
+        "label": "team-codex",
+        "provider": "codex",
+        "state": "cooling",
+        "is_owner": false,
+        "shared": true,
+        "owner_login": "owner-a",
+        "revoked": false
+    }));
+    cloud.state.lock().unwrap().leave_override.insert(
+        "acc_team_codex".into(),
+        (
+            404,
+            json!({ "error": { "code": "not_found", "message": "Account not found" } }),
+        ),
+    );
+    let cx_retry_404 = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "team-codex"],
+    );
+    assert_eq!(cx_retry_404.code, 0, "stderr: {}", cx_retry_404.stderr);
+    assert_eq!(
+        cx_retry_404.stdout.trim(),
+        "Account \"team-codex\" was already left in PDD Cloud; cleared remaining local state."
+    );
+    assert!(!paths.codex_managed_auth.exists());
+    assert!(!paths.codex_cache_left.exists());
+
+    // Scenario C: unwritable agy-runtime/lease-* removal error is surfaced (not swallowed).
+    let agy_idle_again = agy_rt.join("lease-33333333-3333-3333-3333-333333333333");
+    make_private_dir(&agy_idle_again);
+    make_private_dir(&agy_idle_again.join("pids"));
+    write_private_file(
+        &agy_idle_again.join("lease.json"),
+        &json!({
+            "lease_id": "lse_agy_idle_3",
+            "account_id": "acc_agy_perm",
+            "label": "agy-perm",
+            "expires_at": "2030-01-01T00:00:00Z"
+        })
+        .to_string(),
+    );
+    cloud.state.lock().unwrap().accounts.push(json!({
+        "account_id": "acc_agy_perm",
+        "label": "agy-perm",
+        "provider": "agy",
+        "state": "ready",
+        "is_owner": false,
+        "shared": true,
+        "owner_login": "owner-b",
+        "revoked": false
+    }));
+    fs::set_permissions(&agy_idle_again, fs::Permissions::from_mode(0o500)).unwrap();
+    let agy_fail = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "agy-perm", "--provider", "agy"],
+    );
+    fs::set_permissions(&agy_idle_again, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(agy_fail.code, 1, "stderr: {}", agy_fail.stderr);
+    assert!(
+        agy_fail.stderr.contains("idle Antigravity lease cache"),
+        "stderr: {}",
+        agy_fail.stderr
+    );
+    let agy_retry = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "agy-perm", "--provider", "agy"],
+    );
+    assert_eq!(agy_retry.code, 0, "stderr: {}", agy_retry.stderr);
+    assert!(!agy_idle_again.exists());
 }
