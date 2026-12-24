@@ -115,7 +115,7 @@ sequenceDiagram
 
 - `pdd accounts` enrolls, imports, lists, shares, pauses, and audits Codex, Claude Code, and Antigravity (`agy`) seats while keeping `~/.codex`, `~/.claude`, and personal Antigravity profiles untouched.
 - `pdd codex`, `pdd claude`, and `pdd agy` materialize credentials exclusively into PDD-managed isolated homes (or ephemeral `agy` session directories with localhost-only proxy) and rotate to the next ready seat on quota exhaustion.
-- PDD never spends a usage-reset credit automatically; spending a credit requires explicit `pdd accounts reset LABEL --yes`.
+- The CLI spends a usage-reset credit only for an explicit `pdd accounts reset LABEL --yes`. PDD Cloud may use one of a Codex seat by itself, until the owner sets the reset mode to `manual`.
 
 ### J4 — `/autopilot`, offline safety gates, and `pdd metrics` throughput reporting (Built)
 

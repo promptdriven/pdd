@@ -236,7 +236,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD uses a saved usage reset only with the owner's permission: when a person runs `pdd accounts reset LABEL`, or when the owner has set the reset mode of that account to `expiring` or `auto`. The mode is `manual` until the owner changes it.
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD Cloud may use the saved usage resets of Codex accounts by itself, because a reset that nobody uses is lost at its end date. The reset mode of an account is `auto` until its owner changes it. To turn this off for all your Codex accounts, run `pdd accounts policy --all --reset-credits manual`. The owner can also use a saved reset at any time with `pdd accounts reset LABEL`.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |
@@ -270,8 +270,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts accept INVITE` | Accept a pending Cloud account share invite. |
 | `pdd accounts unshare LABEL [--provider codex\|claude\|agy] --user USER` | Revoke shared access to LABEL for USER. |
 | `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude\|agy] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
-| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account. |
-| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete LABEL from PDD Cloud and revoke active leases. |
+| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account (direct or org/team share) without affecting the owner. |
+| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete an owned seat from PDD Cloud and revoke active leases (use leave for shared seats). |
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 

@@ -18,6 +18,8 @@ mod accounts_verify;
 
 #[path = "parity/accounts/accounts_claude_reset.rs"]
 mod accounts_claude_reset;
+#[path = "parity/accounts/accounts_leave_ux.rs"]
+mod accounts_leave_ux;
 #[path = "parity/accounts/accounts_policy_switches.rs"]
 mod accounts_policy_switches;
 

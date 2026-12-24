@@ -1913,3 +1913,4 @@ fn cli_post_command_skill_sync_emits_skew_warning_on_tty_and_stays_quiet_non_tty
 
 mod autopilot_watch_chaos;
 mod autopilot_watch_chaos_security;
+mod indexed_fixture_refusals;

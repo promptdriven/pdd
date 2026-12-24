@@ -19,6 +19,7 @@ with subprocess.Popen([binary, *args], stdin=slave, stdout=slave, stderr=slave) 
     answered_agent_install = False
     answered_mcp = False
     answered_global_ps = False
+    answered_telemetry = False
     answered = False
     deadline = time.monotonic() + 30
     try:
@@ -47,6 +48,9 @@ with subprocess.Popen([binary, *args], stdin=slave, stdout=slave, stderr=slave) 
             if not answered_global_ps and b"Start in Prompt Space by default in " in transcript:
                 os.write(master, b"n\n")
                 answered_global_ps = True
+            if not answered_telemetry and b"recommended: on)? [Y/n] " in transcript:
+                os.write(master, b"\n")
+                answered_telemetry = True
             if not answered and question in transcript:
                 if changed_file:
                     Path(changed_file).write_bytes(b"Edited during preview\n")

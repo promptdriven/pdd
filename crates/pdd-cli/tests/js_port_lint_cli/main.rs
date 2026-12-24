@@ -1403,6 +1403,7 @@ mod ai_lint_security_delta;
 mod app_maps;
 mod lint_fix;
 mod lint_graph;
+mod mocked_port_takes_parity;
 mod negative_probe_retention;
 mod runtime_upload_scope;
 mod sparse_checkout;

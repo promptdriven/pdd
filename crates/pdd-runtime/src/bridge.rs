@@ -1203,10 +1203,34 @@ fn run_check_command(
             ]
             .iter()
             .any(|flag| options_map.contains_key(*flag));
+            // A refused compact scenario has no compiled overlay. Delegating it
+            // would diagnose the raw document as a malformed canonical scenario.
+            // Client-narrowed runs (--affected or multi-Story --lf) may drop a
+            // malformed scenario in the runtime client, so only refuse when the
+            // bridge owns the final selection. Two tests without a Story
+            // (story_path == None) are unrelated and never count as one Story.
+            let single_story_lf = ext.base.last_failed
+                && selected
+                    .first()
+                    .and_then(|first| first.story_path())
+                    .is_some_and(|story| {
+                        selected.iter().all(|test| test.story_path() == Some(story))
+                    });
+            let client_narrows = ext.base.affected || (ext.base.last_failed && !single_story_lf);
+            let refused_binding = !client_narrows
+                && (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                && selected.iter().any(|test| {
+                    test.short_refusal()
+                        .is_some_and(|r| r.code() == "invalid-simulation-binding")
+                });
             let all: Vec<_> = found.tests().iter().collect();
             let plan = plan(
                 &found,
-                if ordinary || is_step { &selected } else { &all },
+                if ordinary || is_step || refused_binding {
+                    &selected
+                } else {
+                    &all
+                },
                 PlanOptions {
                     include_documents: true,
                     explicit_file: ordinary
@@ -1226,8 +1250,8 @@ fn run_check_command(
                     }
                 }
             }
-            if ordinary {
-                if plan.migration_warning() {
+            if ordinary || refused_binding {
+                if ordinary && plan.migration_warning() {
                     write_err(&format!("Warning: {MIGRATION_WARNING}\n"));
                 }
                 let problems: Vec<_> = plan
@@ -1239,6 +1263,7 @@ fn run_check_command(
                     .chain(
                         plan.stories
                             .keys()
+                            .filter(|_| ordinary)
                             .filter_map(|path| plan.coverage_problem(path)),
                     )
                     .collect();
@@ -1257,6 +1282,7 @@ fn run_check_command(
                                     .chain(
                                         file.test
                                             .story_path()
+                                            .filter(|_| ordinary)
                                             .and_then(|story| plan.coverage_problem(story)),
                                     )
                                     .map(|problem| hosted_refusal(&problem))

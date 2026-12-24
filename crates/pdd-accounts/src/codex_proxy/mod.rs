@@ -51,6 +51,7 @@ mod tests;
 
 pub use cache::{
     codex_cache_dir_path, purge_all_codex_catalog_cache, purge_codex_catalog_cache_for_account,
+    purge_codex_catalog_cache_for_account_checked,
 };
 pub use server::{CodexCatalogProxy, CodexCatalogProxyConfig};
 

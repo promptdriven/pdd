@@ -955,3 +955,220 @@ fs.appendFileSync({log:?}, JSON.stringify({{ sub, arch_graph_path: payload.arch_
     assert_eq!(lines[3]["arch_graph_path"], ".pdd/arch-graph.json");
     assert_eq!(lines[4]["arch_graph_path"], ".pdd/arch-graph.json");
 }
+
+#[test]
+fn indexed_fixture_refusal_stops_selected_checks_before_runner() {
+    use pdd_runtime::bridge::{run_check, CheckOptions};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.2.0");
+    let runner = root.join("probe.mjs");
+    fs::write(&runner, "process.exit(42);").unwrap();
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    let story: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    for dir in ["tests", "prompts", "user_stories"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("prompts/worker.prompt.md"),
+        "# Worker\n\n### `run`\n\nRead the clock.\n",
+    )
+    .unwrap();
+    for (name, index) in [("bad", 0), ("good", 3)] {
+        let input = &story["steps"][index]["input"];
+        fs::write(
+            root.join(format!("tests/{name}.json")),
+            input["doc"].to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("user_stories/{name}.md")),
+            input["storySource"].as_str().unwrap(),
+        )
+        .unwrap();
+    }
+    let preview = CheckOptions {
+        files: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &["good".into()], &preview, &env), 42);
+    assert_eq!(run_check(root, &["bad".into()], &preview, &env), 4);
+    assert_eq!(
+        run_check(
+            root,
+            &["bad".into()],
+            &CheckOptions {
+                steps: vec!["read".into()],
+                ..Default::default()
+            },
+            &env
+        ),
+        4
+    );
+}
+
+#[test]
+fn client_narrowed_and_unpaired_lf_checks_do_not_refuse_in_bridge() {
+    use pdd_runtime::bridge::{
+        run_check, run_check_ext, CheckOptions, CheckOptionsExt, LiveLocalOptions,
+    };
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let client = root.join("client");
+    write_fake_runtime_client(&client, "2.2.0");
+    let runner = root.join("probe.mjs");
+    fs::write(&runner, "process.exit(42);").unwrap();
+    let env = BTreeMap::from([
+        (
+            RUNTIME_CLIENT_PATH_ENV.to_string(),
+            client.display().to_string(),
+        ),
+        (
+            RUNTIME_RUNNER_PATH_ENV.to_string(),
+            runner.display().to_string(),
+        ),
+    ]);
+    let story: serde_json::Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    for dir in ["tests", "prompts", "user_stories"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(
+        root.join("prompts/worker.prompt.md"),
+        "# Worker\n\n### `run`\n\nRead the clock.\n",
+    )
+    .unwrap();
+    for (name, index) in [("bad", 0), ("good", 3)] {
+        let input = &story["steps"][index]["input"];
+        fs::write(
+            root.join(format!("tests/{name}.json")),
+            input["doc"].to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("user_stories/{name}.md")),
+            input["storySource"].as_str().unwrap(),
+        )
+        .unwrap();
+    }
+
+    // P1-1: Client-narrowed runs (--affected or multi-Story --lf) combined with --files
+    // or --live-local must delegate to the client rather than refusing unselected bindings.
+    let affected_files = CheckOptions {
+        files: true,
+        affected: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &[], &affected_files, &env), 42);
+
+    let multi_story_lf_files = CheckOptions {
+        files: true,
+        last_failed: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &[], &multi_story_lf_files, &env), 42);
+
+    let live_local_affected = CheckOptionsExt {
+        base: CheckOptions {
+            affected: true,
+            ..Default::default()
+        },
+        live_local: LiveLocalOptions {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(run_check_ext(root, &[], &live_local_affected, &env), 42);
+
+    let live_local_multi_lf = CheckOptionsExt {
+        base: CheckOptions {
+            last_failed: true,
+            ..Default::default()
+        },
+        live_local: LiveLocalOptions {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(run_check_ext(root, &[], &live_local_multi_lf, &env), 42);
+
+    // Non-narrowed --live-local on the broken Story still refuses before delegation.
+    let live_local_direct = CheckOptionsExt {
+        base: CheckOptions::default(),
+        live_local: LiveLocalOptions {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        run_check_ext(root, &["bad".into()], &live_local_direct, &env),
+        4
+    );
+
+    // Single-Story --lf (with Some(story_path)) still refuses before delegation.
+    let single_story_lf = CheckOptions {
+        last_failed: true,
+        ..Default::default()
+    };
+    assert_eq!(run_check(root, &["bad".into()], &single_story_lf, &env), 4);
+
+    // P1-4: Two unrelated orphan tests with story_path() == None must NOT be treated
+    // as a single Story under --lf (None == None).
+    let orphan_tmp = tempdir().unwrap();
+    let orphan_root = orphan_tmp.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(orphan_root)
+        .status()
+        .unwrap()
+        .success());
+    for dir in ["tests", "prompts"] {
+        fs::create_dir_all(orphan_root.join(dir)).unwrap();
+    }
+    fs::write(
+        orphan_root.join("prompts/worker.prompt.md"),
+        "# Worker\n\n### `run`\n\nRead the clock.\n",
+    )
+    .unwrap();
+    fs::write(
+        orphan_root.join("tests/orphan_bad.json"),
+        story["steps"][0]["input"]["doc"].to_string(),
+    )
+    .unwrap();
+    fs::write(
+        orphan_root.join("tests/orphan_good.json"),
+        story["steps"][3]["input"]["doc"].to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        run_check(orphan_root, &[], &single_story_lf, &env),
+        42,
+        "two unpaired tests (story_path == None) must not count as one Story under --lf"
+    );
+}

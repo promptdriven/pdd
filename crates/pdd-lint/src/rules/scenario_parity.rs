@@ -9,6 +9,11 @@
 //! Every rule supports clean suppression via scenario JSON `"lint_suppress": ["<code>"]`
 //! or prompt Markdown `<!-- pdd-lint-disable <code> -->`.
 
+pub use crate::rules::scenario_takes_parity::CODE_MOCKED_PORT_OWNER_MISMATCH;
+use crate::rules::scenario_takes_parity::{
+    collect_mocked_port_takes_findings, normalize_prompt_path, prompt_matches_part_prefix,
+    prompt_part_dir, FixtureArgCheck,
+};
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
@@ -24,12 +29,6 @@ pub const CODE_UNBACKED_WORLD_MUTATION: &str = "unbacked-world-mutation";
 pub const CODE_UNBACKED_WORLD_SEED: &str = "unbacked-world-seed";
 pub const CODE_UNDECLARED_HTML_SELECTOR: &str = "undeclared-html-selector";
 pub const CODE_UNDECLARED_SCREEN_ACTION: &str = "undeclared-screen-action";
-pub const CODE_MOCKED_PORT_OWNER_MISMATCH: &str = "mocked-port-owner-mismatch";
-
-fn normalize_prompt_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix("./").unwrap_or(trimmed).to_string()
-}
 
 fn scenario_suppresses(doc: &Value, code: &str) -> bool {
     for key in ["lint_suppress", "pdd_lint_suppress"] {
@@ -73,6 +72,7 @@ struct ParsedBinding {
     write_pointers: Vec<String>,
     is_mock: bool,
     mock_return_objects: Vec<serde_json::Map<String, Value>>,
+    mock_arg_objects: Vec<serde_json::Map<String, Value>>,
 }
 
 fn parse_shorthand_first_arg(inner: &str) -> Option<String> {
@@ -108,6 +108,7 @@ fn parse_binding(val: &Value) -> Option<ParsedBinding> {
                 write_pointers: vec!["/clock".to_string()],
                 is_mock: false,
                 mock_return_objects: Vec::new(),
+                mock_arg_objects: Vec::new(),
             });
         }
         let (head, inner) = if let Some((h, rest)) = s.split_once('(') {
@@ -182,6 +183,7 @@ fn parse_binding(val: &Value) -> Option<ParsedBinding> {
             write_pointers,
             is_mock,
             mock_return_objects: Vec::new(),
+            mock_arg_objects: Vec::new(),
         });
     }
 
@@ -199,6 +201,7 @@ fn parse_binding(val: &Value) -> Option<ParsedBinding> {
     let mut target_prompt = None;
     let mut target_op = None;
     let mut mock_return_objects = Vec::new();
+    let mut mock_arg_objects = Vec::new();
 
     if matches!(
         action.as_str(),
@@ -302,6 +305,15 @@ fn parse_binding(val: &Value) -> Option<ParsedBinding> {
                 if let Some(res) = c.get("result").and_then(Value::as_object) {
                     mock_return_objects.push(res.clone());
                 }
+                if action == "fixture.lookup" {
+                    if let Some(args) = c
+                        .get("args")
+                        .and_then(Value::as_object)
+                        .filter(|m| !m.is_empty())
+                    {
+                        mock_arg_objects.push(args.clone());
+                    }
+                }
             }
         }
         if let Some(rt) = obj.get("result_template").and_then(Value::as_object) {
@@ -317,6 +329,7 @@ fn parse_binding(val: &Value) -> Option<ParsedBinding> {
         write_pointers,
         is_mock,
         mock_return_objects,
+        mock_arg_objects,
     })
 }
 
@@ -330,7 +343,11 @@ fn collect_step_overrides(step: &Value) -> Vec<(String, Value)> {
         }
         Some(Value::Array(arr)) => {
             for item in arr {
-                if let Some(port) = item.get("port").and_then(Value::as_str) {
+                if let Some(port) = item
+                    .get("port")
+                    .or_else(|| item.get("operation"))
+                    .and_then(Value::as_str)
+                {
                     if let Some(binding) = item.get("binding") {
                         out.push((port.to_string(), binding.clone()));
                     }
@@ -772,28 +789,6 @@ fn extract_interface_required_return_keys(
         return None;
     }
     None
-}
-
-fn prompt_part_dir(prompt_path: &str) -> Option<&str> {
-    let rest = prompt_path.strip_prefix("prompts/").unwrap_or(prompt_path);
-    rest.split_once('/').map(|(part, _)| part)
-}
-
-fn prompt_matches_part_prefix(prompt_path: &str, prefix: &str) -> bool {
-    let lower_prefix = prefix.to_ascii_lowercase();
-    let lower_path = prompt_path.to_ascii_lowercase();
-    if lower_path.contains(&format!("/{lower_prefix}/"))
-        || lower_path.starts_with(&format!("{lower_prefix}/"))
-    {
-        return true;
-    }
-    let stem = lower_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .strip_suffix(".prompt.md")
-        .unwrap_or("");
-    stem == lower_prefix || stem.ends_with(&format!("-{lower_prefix}"))
 }
 
 /// Extract static `Calls` targets for `op` from a prompt's `## Interface` table.
@@ -1328,7 +1323,7 @@ pub fn collect_scenario_parity_findings<F>(
     // =========================================================================
     // GUARD 4: Structural `mocked-port-owner-mismatch` (error)
     // =========================================================================
-    if !suppressed(CODE_MOCKED_PORT_OWNER_MISMATCH) && !top_parsed.is_empty() {
+    if !suppressed(CODE_MOCKED_PORT_OWNER_MISMATCH) {
         let mut entry_prompts: HashSet<String> = HashSet::new();
         if let Some(ep) = &top_entry {
             entry_prompts.insert(ep.clone());
@@ -1349,111 +1344,161 @@ pub fn collect_scenario_parity_findings<F>(
             })
             .unwrap_or_default();
 
-        let entry_parts: HashSet<String> = entry_prompts
-            .iter()
-            .filter_map(|p| prompt_part_dir(p).map(String::from))
-            .collect();
+        let mut reported_shadow_ports: HashSet<String> = HashSet::new();
 
-        // Preload operations and structured return keys for linked + entry prompts
-        let mut candidate_owners: BTreeSet<String> = linked_prompts.into_iter().collect();
-        for ep in &entry_prompts {
-            candidate_owners.insert(ep.clone());
-        }
-        let mut owner_info: Vec<(String, BTreeSet<String>, String)> = Vec::new();
-        for lp in &candidate_owners {
-            if let Some(text) = read_file(lp) {
-                let ops = extract_prose_operations(&text);
-                owner_info.push((lp.clone(), ops, text));
+        if !top_parsed.is_empty() {
+            let entry_parts: HashSet<String> = entry_prompts
+                .iter()
+                .filter_map(|p| prompt_part_dir(p).map(String::from))
+                .collect();
+
+            // Preload operations and structured return keys for linked + entry prompts
+            let mut candidate_owners: BTreeSet<String> = linked_prompts.iter().cloned().collect();
+            for ep in &entry_prompts {
+                candidate_owners.insert(ep.clone());
             }
-        }
-
-        let entry_texts_joined: String = entry_prompts
-            .iter()
-            .filter_map(|ep| read_file(ep))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let mut reported_ports: HashSet<String> = HashSet::new();
-        for (port_name, pb) in &top_parsed {
-            if !pb.is_mock {
-                continue;
+            let mut owner_info: Vec<(String, BTreeSet<String>, String)> = Vec::new();
+            for lp in &candidate_owners {
+                if let Some(text) = read_file(lp) {
+                    let ops = extract_prose_operations(&text);
+                    owner_info.push((lp.clone(), ops, text));
+                }
             }
-            let Some((prefix, op)) = port_name.split_once('.') else {
-                continue;
-            };
-            let entry_declares_port = entry_texts_joined.contains(port_name.as_str());
-            for (lp, ops, text) in &owner_info {
-                if !prompt_matches_part_prefix(lp, prefix) || !ops.contains(op) {
+
+            let entry_texts_joined: String = entry_prompts
+                .iter()
+                .filter_map(|ep| read_file(ep))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let mut reported_ports: HashSet<String> = HashSet::new();
+            for (port_name, pb) in &top_parsed {
+                if !pb.is_mock {
                     continue;
                 }
-                let same_part = prompt_part_dir(lp).is_some_and(|part| entry_parts.contains(part));
-                let is_entry = entry_prompts.contains(lp);
-
-                // (a) Direct-entry or undeclared same-part linked owner conflict: mocking a prompt that is
-                //     directly entered in this scenario, or mocking a same-part sibling owner not declared as
-                //     an external/called port of any entry prompt, shadows its real owner!
-                if (is_entry || (same_part && !entry_declares_port))
-                    && reported_ports.insert(port_name.clone())
-                {
-                    findings.push(
-                        RawFinding::new(
-                            rel_path,
-                            1,
-                            14,
-                            CODE_MOCKED_PORT_OWNER_MISMATCH,
-                            "scenario",
-                            "error",
-                            format!(
-                                "(simulation.{port_name}) Port `{port_name}` is mocked with `{}`, conflicting with real owner `{lp}#{op}` in the same scenario/part.",
-                                pb.action
-                            ),
-                            Some(format!(
-                                "Bind `{port_name}` via `port.prompt({lp}#{op})` or remove `{lp}` from direct entry / same-part dependencies."
-                            )),
-                        )
-                        .with_rerun("pdd lint"),
-                    );
+                let Some((prefix, op)) = port_name.split_once('.') else {
                     continue;
-                }
-                // (b) Cross-part linked owner: mocking is allowed in unit tests ONLY if return keys
-                //     match all required top-level `Returns` keys declared by the linked owner!
-                if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
-                    for ret_obj in &pb.mock_return_objects {
-                        if ret_obj
-                            .get("error")
-                            .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
-                        {
-                            continue;
-                        }
-                        let missing: Vec<&str> = req_keys
-                            .iter()
-                            .filter(|k| !ret_obj.contains_key(k.as_str()))
-                            .map(String::as_str)
-                            .collect();
-                        if !missing.is_empty() && reported_ports.insert(port_name.clone()) {
-                            findings.push(
-                                RawFinding::new(
-                                    rel_path,
-                                    1,
-                                    14,
-                                    CODE_MOCKED_PORT_OWNER_MISMATCH,
-                                    "scenario",
-                                    "error",
-                                    format!(
-                                        "(simulation.{port_name}) Mock return object is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
-                                        missing.join(", ")
-                                    ),
-                                    Some(format!(
-                                        "Align mock return keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
-                                    )),
-                                )
-                                .with_rerun("pdd lint"),
-                            );
+                };
+                let entry_declares_port = entry_texts_joined.contains(port_name.as_str());
+                for (lp, ops, text) in &owner_info {
+                    if !prompt_matches_part_prefix(lp, prefix) || !ops.contains(op) {
+                        continue;
+                    }
+                    let same_part =
+                        prompt_part_dir(lp).is_some_and(|part| entry_parts.contains(part));
+                    let is_entry = entry_prompts.contains(lp);
+
+                    // (a) Direct-entry or undeclared same-part linked owner conflict: mocking a prompt that is
+                    //     directly entered in this scenario, or mocking a same-part sibling owner not declared as
+                    //     an external/called port of any entry prompt, shadows its real owner!
+                    if (is_entry || (same_part && !entry_declares_port))
+                        && reported_ports.insert(port_name.clone())
+                    {
+                        reported_shadow_ports.insert(port_name.clone());
+                        findings.push(
+                            RawFinding::new(
+                                rel_path,
+                                1,
+                                14,
+                                CODE_MOCKED_PORT_OWNER_MISMATCH,
+                                "scenario",
+                                "error",
+                                format!(
+                                    "(simulation.{port_name}) Port `{port_name}` is mocked with `{}`, conflicting with real owner `{lp}#{op}` in the same scenario/part.",
+                                    pb.action
+                                ),
+                                Some(format!(
+                                    "Bind `{port_name}` via `port.prompt({lp}#{op})` or remove `{lp}` from direct entry / same-part dependencies."
+                                )),
+                            )
+                            .with_rerun("pdd lint"),
+                        );
+                        continue;
+                    }
+                    // (b) Cross-part linked owner: mocking is allowed in unit tests ONLY if return keys
+                    //     match all required top-level `Returns` keys declared by the linked owner!
+                    if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
+                        for ret_obj in &pb.mock_return_objects {
+                            if ret_obj
+                                .get("error")
+                                .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
+                            {
+                                continue;
+                            }
+                            let missing: Vec<&str> = req_keys
+                                .iter()
+                                .filter(|k| !ret_obj.contains_key(k.as_str()))
+                                .map(String::as_str)
+                                .collect();
+                            if !missing.is_empty() && reported_ports.insert(port_name.clone()) {
+                                findings.push(
+                                    RawFinding::new(
+                                        rel_path,
+                                        1,
+                                        14,
+                                        CODE_MOCKED_PORT_OWNER_MISMATCH,
+                                        "scenario",
+                                        "error",
+                                        format!(
+                                            "(simulation.{port_name}) Mock return object is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
+                                            missing.join(", ")
+                                        ),
+                                        Some(format!(
+                                            "Align mock return keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
+                                        )),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+
+        // (c) Deterministic `Takes` argument-key parity check for `fixture.lookup` `cases[].args`
+        //     across top-level `simulation` and step `simulation_overrides`.
+        let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
+        for (port_name, pb) in &top_parsed {
+            if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
+                fixture_arg_checks.push(FixtureArgCheck {
+                    scope_label: format!("simulation.{port_name}"),
+                    port_name: port_name.clone(),
+                    arg_objects: pb.mock_arg_objects.clone(),
+                });
+            }
+        }
+        for (idx, step) in steps.iter().enumerate() {
+            let step_id = step
+                .get("id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| format!("step[{idx}]"));
+            for (port_name, val) in collect_step_overrides(step) {
+                if let Some(pb) = parse_binding(&val) {
+                    if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
+                        fixture_arg_checks.push(FixtureArgCheck {
+                            scope_label: format!(
+                                "steps.{step_id}.simulation_overrides.{port_name}"
+                            ),
+                            port_name,
+                            arg_objects: pb.mock_arg_objects,
+                        });
+                    }
+                }
+            }
+        }
+
+        collect_mocked_port_takes_findings(
+            rel_path,
+            fixture_arg_checks,
+            visible_set,
+            &linked_prompts,
+            &entry_prompts,
+            &reported_shadow_ports,
+            read_file,
+            findings,
+        );
     }
 }
 
@@ -1585,5 +1630,70 @@ mod tests {
             &mut findings,
         );
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn catches_step_override_takes_arg_key_mismatch_and_respects_suppression() {
+        let invoices = "# Invoices\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text, reason?: text }` | `{ closed: bool }` |\n";
+        let doc = json!({
+            "entry_path": "prompts/web/checkout.prompt.md",
+            "simulation": {},
+            "steps": [
+                {
+                    "id": "fault-step",
+                    "op": "checkout",
+                    "simulation_overrides": [
+                        {
+                            "operation": "billing.closeInvoice",
+                            "binding": {
+                                "action": "fixture.lookup",
+                                "cases": [
+                                    { "args": { "invoice_id": "inv-9", "stale_flag": true }, "result": { "closed": false } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+        let vis: HashSet<String> = ["prompts/billing/invoices.prompt.md".to_string()].into();
+        let mut findings = Vec::new();
+        collect_scenario_parity_findings(
+            &doc,
+            "tests/checkout.json",
+            &vis,
+            None,
+            &mut |p| (p == "prompts/billing/invoices.prompt.md").then(|| invoices.to_string()),
+            &mut findings,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].code(), CODE_MOCKED_PORT_OWNER_MISMATCH);
+        assert!(
+            findings[0].detail().contains("stale_flag"),
+            "{:?}",
+            findings[0]
+        );
+
+        let suppressed_doc = json!({
+            "lint_suppress": ["mocked-port-owner-mismatch"],
+            "entry_path": "prompts/web/checkout.prompt.md",
+            "simulation": {
+                "billing.closeInvoice": {
+                    "action": "fixture.lookup",
+                    "cases": [{ "args": { "invoiceId": "inv-1" }, "result": { "closed": true } }]
+                }
+            },
+            "steps": []
+        });
+        let mut sup_findings = Vec::new();
+        collect_scenario_parity_findings(
+            &suppressed_doc,
+            "tests/checkout.json",
+            &vis,
+            None,
+            &mut |p| (p == "prompts/billing/invoices.prompt.md").then(|| invoices.to_string()),
+            &mut sup_findings,
+        );
+        assert!(sup_findings.is_empty(), "{sup_findings:?}");
     }
 }
