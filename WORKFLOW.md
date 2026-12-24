@@ -1,12 +1,13 @@
 ---
 mode: observe
 code_space: auto
+product_plan_max_tokens: 6000
 allow_same_family_in_observe: false
 base: main
 label: pdd:autopilot
 require_label: false
 exclude_labels: []
-max_concurrent: auto     # up to 16, bounded by non-overlapping file lanes and host headroom
+max_concurrent: auto     # auto: continuous rolling flow bounded by host headroom (no artificial batch cap); or explicit 1-16
 max_triage_per_tick: 10
 max_turns: 40
 timeout_minutes: 30
@@ -15,6 +16,8 @@ max_repair_rounds: 2     # owner repairs between reviews: at most 3 review round
 verify_command: ""
 merge_strategy: merge-queue
 trusted_users: []
+stage_approvers: []
+env: {}
 protected_paths:
   - WORKFLOW.md
   - REVIEW.md
@@ -74,11 +77,13 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 ## Mode
 
 - `mode: observe` — Autopilot opens verified, reviewed pull requests. A maintainer merges every one.
-- `code_space: auto` *(explicit operator opt-in overriding Autopilot's default `on_demand` human approval gate)* — a pure code bug goes straight to code. A settled bug or feature changes the owning prompt first, then code, in one PR. A new command, flag, file format, or breaking contract stops after the prompt change for a maintainer.
+- `code_space: auto` lets settled behavior move into Code Space after Prompt Space and any approval required by `AGENTS.md`. A feature with a product, UX, or breaking contract decision opens a proved Stage 1 PR and resumes on the same PR after the repository owner approves the checked revision.
+- Changes to protected paths always require a person for merge or deployment.
+- Add literal non-secret worker environment values under `env:` as needed. Reclaim retired worktrees before checking available disk and starting each worker.
 
 ## How to verify a change here
 
-- Product rules: `AGENTS.md` and `CONTRIBUTING.md`. Change the owning prompt before the code.
+- Product rules: `AGENTS.md`, `CONTRIBUTING.md`, and `product/plan.md` (`## Product Decisions`, within `product_plan_max_tokens`). New features update `product/plan.md` first -> Prompt Space -> Code Space.
 - Find the owning prompt in this order:
   1. `pdd owner <path>`.
   2. A `// Prompt:` header at the top of the file.
@@ -88,11 +93,12 @@ Autopilot reads this file only from `origin/main`. Invoke `/autopilot` (`$autopi
 - Focused checks on the laptop: `cargo test --locked -p <crate>` and `npm run test:tooling`.
 - Full suite: `npm test`. It is offline and needs no account or model call.
 - Docs: `cargo test -p pdd-cli --test docs`.
-- Live surface: run the built `pdd` binary as a subprocess with the command from the issue.
+- Live surface: reproduce BEFORE -> prove AFTER on the real built `pdd` binary.
+- Safety gates: `pdd autopilot check-policy`, `pdd autopilot verify-receipt --receipt <path>`, and `pdd autopilot ship-check --receipt <path>`.
 
 ## Review
 
-The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-swarm` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage rules are `.pdd/autopilot/triage.md`.
+The blind review contract is `REVIEW.md` at the base commit. Its output extends the default shape in the `review-and-retro` playbook. The review swarm runs at most `max_repair_rounds + 1` rounds (3 here). Repository triage rules are `.pdd/autopilot/triage.md` and product decisions live in `product/plan.md` (`## Product Decisions`).
 
 ## Public hygiene
 

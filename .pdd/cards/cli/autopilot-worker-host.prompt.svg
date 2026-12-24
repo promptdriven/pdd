@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="298" viewBox="0 0 920 298" role="img"><title>Inputs, outputs and dependencies of cli/autopilot-worker-host</title><style>.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.sf{stroke:#BFDBFE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.sf{stroke:#1E3A8A}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="297" rx="12" class="f14 s1a"/>
+<rect x="341" y="23" width="238" height="178" rx="10" class="f10" opacity="0.07"/>
+<rect x="340" y="20" width="240" height="178" rx="10" class="f1g s1b"/>
+<path d="M340 89V30A10 10 0 0 1 350 20H570A10 10 0 0 1 580 30V89Z" class="f10"/>
+<rect x="33.84" y="93" width="250.16" height="101" rx="6" class="f1e s1b"/>
+<rect x="636" y="123" width="191.28" height="41" rx="6" class="f1g s1b"/>
+<rect x="180" y="228" width="560" height="50" rx="10" class="f1g s1b"/>
+<rect x="284.01" y="240" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="298.01" cy="253" r="8" class="fd"/>
+<rect x="508" y="240" width="216" height="26" rx="13" class="fe sf"/>
+<circle cx="522" cy="253" r="8" class="fd"/>
+<g fill="none" stroke-width="1.5">
+<path d="M284 143.5H332M580 143.5H628M460 198V220" class="s1d"/>
+</g>
+<path d="M339 143.5l-8 -5v10zM460 227l-5 -8h10zM635 143.5l-8 -5v10z" class="f1d"/>
+<circle cx="284" cy="143.5" r="3" class="f1d"/>
+<circle cx="580" cy="143.5" r="3" class="f1d"/>
+<circle cx="460" cy="198" r="3" class="f1d"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" class="f12"><text x="356" y="75">1 command</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="354" y="148">1</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="33.84" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="636" y="43">OUTPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="196" y="257">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="298.01" y="256.5">P</text><text x="522" y="256.5">P</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="356" y="42">cli/autopilot-worker-</text><text x="356" y="59">host</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="376" y="148">pdd autopilot preflight</text></g>
+<g font-size="11.5" class="f13"><text x="44.84" y="110">--worktree-dir PATH, repeatable</text><text x="44.84" y="125">--reclaim RECORD, optional</text><text x="44.84" y="140">--dry-run, --lease-file PATH,</text><text x="44.84" y="155">--exit-record PATH,</text><text x="44.84" y="170">--deadline-seconds N, --json,</text><text x="44.84" y="185">and -- COMMAND [ARG...]</text><text x="647" y="140">Worker preflight report</text><text x="647" y="155">or child exit status</text></g>
+<g font-size="11.5" class="fh"><text x="312.01" y="257">cli/autopilot-preflight</text><text x="536" y="257">cli/autopilot-gates</text></g>
+</g>
+</svg>

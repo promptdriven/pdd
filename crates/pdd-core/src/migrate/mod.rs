@@ -4,8 +4,10 @@
 //! which dependencies keep running as code (#4136). It reads files only through the function it
 //! is given, makes no AI or network calls, and writes nothing.
 
+mod exports;
 pub mod js;
 pub mod tsconfig;
+mod workspace;
 
 use crate::ownership::{header_entries, is_test_owned_path, HEAD_LIMIT};
 use js::{is_source_path, join_relative, resolution_candidates, scan_module, ExportEntry};
@@ -13,6 +15,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tsconfig::{Alias, TsConfigs};
+use workspace::Workspaces;
 
 pub const MIGRATION_PLAN_SCHEMA: &str = "pdd.migration-plan.v1";
 
@@ -77,6 +80,9 @@ pub struct ContractExport {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub returns: Option<String>,
+    /// The other signatures of an overloaded function, such as `(lines: string[]): number`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overloads: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -203,12 +209,26 @@ fn skipped(path: &str) -> bool {
     path.split('/').any(|seg| SKIPPED_DIRS.contains(&seg)) || is_test_owned_path(path)
 }
 
+/// What importers of one file can take from it.
+struct FileExports {
+    exports: Vec<ExportEntry>,
+    /// The files it re-exports with `export * from`, and whether that is `export type *`. `None`
+    /// is a target the planner cannot follow, so any name may come from it.
+    stars: Vec<(Option<String>, bool)>,
+    /// Exported names that exist only as types.
+    erased: BTreeSet<String>,
+    /// CommonJS: the default import is the whole of `module.exports`.
+    commonjs: bool,
+}
+
+type FileInfo<'a> = BTreeMap<&'a str, &'a FileExports>;
+
 struct ModuleData {
     files: Vec<PinnedFile>,
     exports: Vec<ExportEntry>,
-    /// Exports of each file, and the files each one re-exports with `export * from`. `None` is a
-    /// star re-export the planner cannot follow, so any name may come from it.
-    file_exports: BTreeMap<String, (Vec<ExportEntry>, Vec<Option<String>>)>,
+    file_exports: BTreeMap<String, FileExports>,
+    /// Names imported with an inline `type`, as (file, line, specifier, name). Nothing loads them.
+    type_names: BTreeSet<(String, usize, String, String)>,
     domain_errors: BTreeSet<String>,
     externals: BTreeSet<String>,
     owner_prompt: Option<String>,
@@ -239,6 +259,12 @@ fn diag(
 pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     let file_set: BTreeSet<&str> = req.files.iter().map(String::as_str).collect();
     let ts = TsConfigs::new(&file_set, req.read);
+    let workspaces = Workspaces::new(&file_set, req.read);
+    let resolver = Resolver {
+        file_set: &file_set,
+        ts: &ts,
+        workspaces: &workspaces,
+    };
     // Module of each source file: explicit mapping first, else the file itself.
     let mut module_of: BTreeMap<String, String> = BTreeMap::new();
     let mut module_files: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -329,7 +355,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
         match module {
             Some(m) => {
                 if let Some(op) = operation {
-                    let md = read_module(&m, &module_files[&m], req, &file_set, &module_of, &ts);
+                    let md = read_module(&m, &module_files[&m], req, &resolver, &module_of);
                     let ops: Vec<String> = operation_names(&md.exports).collect();
                     if !ops.iter().any(|o| o == op) {
                         diagnostics.push(PlanDiagnostic {
@@ -374,7 +400,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
             truncated = true;
             break;
         }
-        let mut md = read_module(&id, &module_files[&id], req, &file_set, &module_of, &ts);
+        let mut md = read_module(&id, &module_files[&id], req, &resolver, &module_of);
         if let Some(errors) = mapping_errors.get(&id) {
             md.errors.extend(errors.iter().cloned());
         }
@@ -497,7 +523,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
     // selected, at any depth, so a broken import behind a code dependency blocks its consumers.
     // Prompt modules are skipped: their code does not run.
     let contract_errors: Vec<(String, Vec<PlanDiagnostic>)> = {
-        let file_info: BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)> = data
+        let file_info: FileInfo<'_> = data
             .values()
             .flat_map(|md| md.file_exports.iter().map(|(p, v)| (p.as_str(), v)))
             .collect();
@@ -826,6 +852,7 @@ pub fn plan_prompt_batches(req: &PlanRequest<'_>) -> MigrationPlan {
                         kind: x.kind,
                         signature: x.signature.clone(),
                         returns: x.returns.clone(),
+                        overloads: x.overloads.clone(),
                     })
                     .collect(),
                 contract_digest: contract_digest(md),
@@ -947,19 +974,36 @@ fn operation_names(exports: &[ExportEntry]) -> impl Iterator<Item = String> + '_
 }
 
 /// `missing-contract` errors for the required imports of one module.
-fn missing_contracts(
-    id: &str,
-    md: &ModuleData,
-    file_info: &BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)>,
-) -> Vec<PlanDiagnostic> {
+fn missing_contracts(id: &str, md: &ModuleData, file_info: &FileInfo<'_>) -> Vec<PlanDiagnostic> {
     let mut out = Vec::new();
     for edge in md.edges.iter().filter(|e| e.required) {
         let Some(info) = file_info.get(edge.target.as_str()) else {
             continue;
         };
         for name in &edge.names {
-            if name == "*" || file_exports_name(file_info, &edge.target, name, &mut BTreeSet::new())
-            {
+            if name == "*" {
+                continue;
+            }
+            let found = find_export(file_info, &edge.target, name, &mut BTreeSet::new());
+            let as_type = (
+                edge.path.clone(),
+                edge.line,
+                edge.specifier.clone(),
+                name.clone(),
+            );
+            if found == Found::Type && edge.kind != "require" && !md.type_names.contains(&as_type) {
+                let mut d = diag(
+                    "node-cannot-load",
+                    "error",
+                    id,
+                    format!("{}:{} takes {name} from {} as a value, but it is only a type, so Node cannot load the file. Write `type {name}`.", edge.path, edge.line, edge.target),
+                );
+                d.path = Some(edge.path.clone());
+                d.line = Some(edge.line);
+                d.specifier = Some(edge.specifier.clone());
+                out.push(d);
+            }
+            if found != Found::No {
                 continue;
             }
             let mut d = diag(
@@ -980,7 +1024,7 @@ fn missing_contracts(
             )];
             out.push(d);
         }
-        if info.0.is_empty() && info.1.is_empty() && edge.names.iter().any(|n| n == "*") {
+        if info.exports.is_empty() && info.stars.is_empty() && edge.names.iter().any(|n| n == "*") {
             let mut d = diag(
                 "missing-contract",
                 "error",
@@ -999,27 +1043,43 @@ fn missing_contracts(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    No,
+    /// Only a type, so there is nothing to import when the file runs.
+    Type,
+    Value,
+}
+
 /// Whether `file` exports `name`, itself or through `export * from`. A star re-export the
 /// planner cannot follow may hold any name.
-fn file_exports_name(
-    info: &BTreeMap<&str, &(Vec<ExportEntry>, Vec<Option<String>>)>,
-    file: &str,
-    name: &str,
-    seen: &mut BTreeSet<String>,
-) -> bool {
+fn find_export(info: &FileInfo<'_>, file: &str, name: &str, seen: &mut BTreeSet<String>) -> Found {
     if !seen.insert(file.to_string()) {
-        return false;
+        return Found::No;
     }
-    let Some((exports, stars)) = info.get(file) else {
-        return true;
+    let Some(own) = info.get(file) else {
+        return Found::Value;
     };
-    if exports.iter().any(|x| x.name == name) {
-        return true;
+    if own.erased.contains(name) {
+        return Found::Type;
     }
-    stars.iter().any(|star| match star {
-        None => true,
-        Some(target) => name != "default" && file_exports_name(info, target, name, seen),
-    })
+    if own.exports.iter().any(|x| x.name == name) || (name == "default" && own.commonjs) {
+        return Found::Value;
+    }
+    let mut best = Found::No;
+    for (target, only_types) in &own.stars {
+        let found = match target {
+            None => Found::Value,
+            Some(_) if name == "default" => Found::No,
+            Some(target) => find_export(info, target, name, seen),
+        };
+        match found {
+            Found::No => {}
+            Found::Value if !only_types => return Found::Value,
+            _ => best = Found::Type,
+        }
+    }
+    best
 }
 
 /// The full interface: exports with their signatures and returns, domain errors and effects.
@@ -1034,6 +1094,9 @@ fn contract_digest(md: &ModuleData) -> String {
             x.signature.as_deref().unwrap_or(""),
             x.returns.as_deref().unwrap_or("")
         ));
+        for overload in &x.overloads {
+            src.push_str(&format!("overload\t{overload}\n"));
+        }
     }
     for e in &md.domain_errors {
         src.push_str(&format!("error\t{e}\n"));
@@ -1063,18 +1126,30 @@ fn implementation_digest(files: &[PinnedFile]) -> String {
     sha256_hex(src.as_bytes())
 }
 
+/// Finds the file an import names.
+struct Resolver<'a> {
+    file_set: &'a BTreeSet<&'a str>,
+    ts: &'a TsConfigs<'a>,
+    workspaces: &'a Workspaces<'a>,
+}
+
 fn read_module(
     id: &str,
     paths: &[String],
     req: &PlanRequest<'_>,
-    file_set: &BTreeSet<&str>,
+    resolver: &Resolver<'_>,
     module_of: &BTreeMap<String, String>,
-    ts: &TsConfigs<'_>,
 ) -> ModuleData {
+    let Resolver {
+        file_set,
+        ts,
+        workspaces,
+    } = resolver;
     let mut md = ModuleData {
         files: Vec::new(),
         exports: Vec::new(),
         file_exports: BTreeMap::new(),
+        type_names: BTreeSet::new(),
         domain_errors: BTreeSet::new(),
         externals: BTreeSet::new(),
         owner_prompt: None,
@@ -1111,7 +1186,10 @@ fn read_module(
         }
         let facts = scan_module(&text);
         md.domain_errors.extend(facts.domain_errors);
-        let mut stars: Vec<Option<String>> = Vec::new();
+        let mut stars: Vec<(Option<String>, bool)> = Vec::new();
+        if facts.open_exports {
+            stars.push((None, false));
+        }
         let own_exports: Vec<ExportEntry> = facts
             .exports
             .iter()
@@ -1136,11 +1214,15 @@ fn read_module(
             md.errors.push(d);
         }
         for issue in &facts.unloadable {
+            // In a JSX file, `<div>` is an element. The file is already reported.
+            if jsx && issue.text.ends_with("cast") {
+                continue;
+            }
             let mut d = diag(
                 issue.code,
                 "error",
                 id,
-                format!("{path}:{} uses {}, which Node's type stripping cannot run. Rewrite it as plain TypeScript (for an enum, a const object and a union type).", issue.line, issue.text),
+                format!("{path}:{} uses {}, which Node's type stripping cannot run. Rewrite it as plain TypeScript, such as a const object for an enum or `value as type` for a cast.", issue.line, issue.text),
             );
             d.path = Some(path.clone());
             d.line = Some(issue.line);
@@ -1165,9 +1247,22 @@ fn read_module(
         }
         for import in facts.imports {
             let spec = import.specifier.clone();
-            let mapped = req.import_map.get(&spec).cloned();
-            // Set when a tsconfig.json `paths` pattern matched but named no file.
-            let mut alias_miss: Option<Vec<String>> = None;
+            for name in &import.type_names {
+                let key = (path.clone(), import.line, spec.clone(), name.clone());
+                md.type_names.insert(key);
+            }
+            let mapped = req.import_map.get(&spec).filter(|target| {
+                // `./util` means another file in each folder. An entry for it picks among the files
+                // the name can mean here, or stands in when there is none.
+                let base = spec.starts_with('.').then(|| join_relative(path, &spec));
+                base.flatten().is_none_or(|base| {
+                    let hits = resolution_candidates(&base);
+                    hits.contains(target) || !hits.iter().any(|hit| file_set.contains(hit.as_str()))
+                })
+            });
+            let mapped = mapped.cloned();
+            // What a config says the name is, when no such file exists.
+            let mut alias_miss: Option<String> = None;
             let target_file = if let Some(m) = mapped {
                 if file_set.contains(m.as_str()) {
                     Ok(Some(m))
@@ -1191,12 +1286,29 @@ fn read_module(
                     d.path = config.as_ref().and_then(|c| c.files.first().cloned());
                     md.errors.push(d);
                 }
-                match config.map(|c| c.resolve(&spec)) {
-                    Some(Alias::Paths(bases))
-                        if !bases
-                            .iter()
-                            .all(|b| b.split('/').any(|s| s == "node_modules")) =>
-                    {
+                let alias = if spec.starts_with("node:") {
+                    None
+                } else {
+                    config.map(|c| c.resolve(&spec))
+                };
+                let package = |base: &str| base.split('/').any(|s| s == "node_modules");
+                let bases = match &alias {
+                    Some(Alias::Any(bases)) => bases.clone(),
+                    Some(Alias::BaseUrl(base)) => vec![base.clone()],
+                    _ => Vec::new(),
+                };
+                let local_hit = bases
+                    .iter()
+                    .map(|base| resolve_base(base, file_set))
+                    .find(|found| !matches!(found, Err(hits) if hits.is_empty()));
+                let require = import.kind == js::ImportKind::Require;
+                let in_workspace = if spec.starts_with("node:") {
+                    None
+                } else {
+                    workspaces.resolve(&spec, require)
+                };
+                match alias {
+                    Some(Alias::Paths(bases)) if !bases.iter().all(|base| package(base)) => {
                         let mut found = Err(Vec::new());
                         for base in &bases {
                             match resolve_base(base, file_set) {
@@ -1208,14 +1320,38 @@ fn read_module(
                             }
                         }
                         if matches!(&found, Err(hits) if hits.is_empty()) {
-                            alias_miss = Some(bases);
+                            alias_miss =
+                                Some(format!("tsconfig.json paths map to {}", bases.join(" or ")));
                         }
                         found
                     }
-                    Some(Alias::BaseUrl(base)) if resolve_base(&base, file_set).is_ok() => {
-                        resolve_base(&base, file_set).map(Some)
+                    // A miss means an outside package, but two matches are still ambiguous.
+                    Some(Alias::Any(_) | Alias::BaseUrl(_)) if local_hit.is_some() => {
+                        local_hit.unwrap_or(Err(Vec::new())).map(Some)
                     }
                     _ if spec.starts_with('#') => Err(Vec::new()),
+                    _ if in_workspace.is_some() => {
+                        let target = in_workspace.expect("checked");
+                        let found = match &target.base {
+                            Some(base) => resolve_base(base, file_set),
+                            None => Err(Vec::new()),
+                        };
+                        if matches!(&found, Err(hits) if hits.is_empty()) {
+                            alias_miss = Some(match target.base {
+                                Some(base) => {
+                                    format!(
+                                        "the workspace package in {} maps to {base}",
+                                        target.dir
+                                    )
+                                }
+                                None => format!(
+                                    "the workspace package in {} does not export",
+                                    target.dir
+                                ),
+                            });
+                        }
+                        found.map(Some)
+                    }
                     _ => {
                         if looks_like_alias(&spec) {
                             let mut d = diag(
@@ -1234,9 +1370,9 @@ fn read_module(
                     }
                 }
             };
-            let is_star = import.kind == js::ImportKind::Reexport && import.names == ["*"];
-            if is_star {
-                stars.push(target_file.as_ref().ok().cloned().flatten());
+            if import.star {
+                let target = target_file.as_ref().ok().cloned().flatten();
+                stars.push((target, import.kind == js::ImportKind::Type));
             }
             match target_file {
                 Ok(None) => {}
@@ -1266,8 +1402,14 @@ fn read_module(
                     });
                 }
                 Err(candidates) => {
-                    let (code, message) = if let Some(bases) = &alias_miss {
-                        ("unresolved-import", format!("{path}:{} imports {spec}, which tsconfig.json paths map to {}, but no file matches.", import.line, bases.join(" or ")))
+                    let (code, message) = if let Some(says) = &alias_miss {
+                        (
+                            "unresolved-import",
+                            format!(
+                                "{path}:{} imports {spec}, which {says}, but no file matches.",
+                                import.line
+                            ),
+                        )
                     } else if candidates.len() > 1 {
                         ("ambiguous-import", format!("{path}:{} imports {spec}, which matches {}. Add an explicit mapping.", import.line, candidates.join(" and ")))
                     } else if candidates.len() == 1 {
@@ -1299,7 +1441,14 @@ fn read_module(
                 }
             }
         }
-        md.file_exports.insert(path.clone(), (own_exports, stars));
+        let commonjs = facts.commonjs || path.ends_with(".cjs") || path.ends_with(".cts");
+        let file = FileExports {
+            exports: own_exports,
+            stars,
+            erased: facts.erased,
+            commonjs,
+        };
+        md.file_exports.insert(path.clone(), file);
     }
     md.exports.sort();
     md.edges

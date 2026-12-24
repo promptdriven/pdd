@@ -16,10 +16,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tempfile::tempdir;
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 struct RecordedReq {
     method: String,
@@ -229,10 +231,7 @@ fn explicit_cooling_use_pins_with_allow_cooling_while_auto_rotate_omits_it() {
 
     // 3. `pdd-codex` detects the pinned cooling seat from state and acquires pinned session with allow_cooling: true
     let fake_codex = dir.path().join("fake-codex");
-    fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut perms = fs::metadata(&fake_codex).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_codex, perms).unwrap();
+    test_executable::write_executable(&fake_codex, "#!/bin/sh\nexit 0\n", 0o755);
 
     let mut codex_env = env.clone();
     codex_env.insert(
@@ -548,8 +547,7 @@ fn explicit_and_saved_cooling_pins_reach_cloud_for_every_provider() {
         let state = std::path::Path::new(&env["PDD_STATE_DIR"]);
         fs::create_dir(state).unwrap();
         let fake_agent = home.path().join("fixture-agent");
-        fs::write(&fake_agent, "#!/bin/sh\nexit 99\n").unwrap();
-        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o700)).unwrap();
+        test_executable::write_executable(&fake_agent, "#!/bin/sh\nexit 99\n", 0o700);
 
         for (args, label, marker, expected) in [
             (

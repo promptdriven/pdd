@@ -55,6 +55,8 @@ pub struct ProjectLintConfig {
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
     allowed_external_link_prefixes: BTreeSet<String>,
+    ui_entry_paths: BTreeSet<String>,
+    ui_surface_roots: BTreeSet<String>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
@@ -87,6 +89,14 @@ impl ProjectLintConfig {
 
     pub fn allowed_external_link_prefixes(&self) -> &BTreeSet<String> {
         &self.allowed_external_link_prefixes
+    }
+
+    pub fn ui_entry_paths(&self) -> &BTreeSet<String> {
+        &self.ui_entry_paths
+    }
+
+    pub fn ui_surface_roots(&self) -> &BTreeSet<String> {
+        &self.ui_surface_roots
     }
 
     pub(crate) fn effective_policy(&self, base: Option<&BaseTrustedOverrides>) -> LintPolicy {
@@ -175,9 +185,50 @@ struct ConfigAccumulator {
     denied_rules: HashSet<String>,
     ignore_paths: BTreeMap<String, GlobMatcher>,
     allowed_external_link_prefixes: BTreeSet<String>,
+    ui_entry_paths: BTreeSet<String>,
+    ui_surface_roots: BTreeSet<String>,
     config_errors: Vec<RawFinding>,
     json_errors: Vec<RawFinding>,
     notes: Vec<String>,
+}
+
+fn normalize_ui_config_path(raw: &str, allow_trailing_slash: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let normalized = if allow_trailing_slash {
+        stripped.trim_end_matches('/')
+    } else {
+        stripped
+    };
+    if normalized.is_empty()
+        || normalized.contains('\\')
+        || normalized
+            .chars()
+            .any(|c| (c as u32) <= 0x1f || (0x7f..=0x9f).contains(&(c as u32)))
+        || normalized.starts_with('/')
+    {
+        return None;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    if normalized
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    Some(normalized.to_string())
+}
+
+fn is_prompt_entry_path(normalized: &str) -> bool {
+    normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized)
+        .strip_suffix(".prompt.md")
+        .is_some_and(|stem| !stem.trim().is_empty())
 }
 
 fn normalize_external_link_prefix(raw: &str) -> Option<String> {
@@ -270,6 +321,192 @@ impl ConfigAccumulator {
         if parsed.get("runtime").is_some_and(|v| !v.is_null()) {
             if let Err(err) = parse_runtime_upload_policy_value(parsed) {
                 self.add_config_error("pdd.json", err.message().to_string());
+            }
+        }
+    }
+
+    fn parse_prompt_entry_value(&mut self, val: &Value, field: &str) -> Option<String> {
+        let Some(raw) = val.as_str() else {
+            self.add_config_error(
+                "pdd.json",
+                format!("\"{field}\" in pdd.json must be a repo-relative .prompt.md path."),
+            );
+            return None;
+        };
+        let Some(norm) = normalize_ui_config_path(raw, false).filter(|p| is_prompt_entry_path(p))
+        else {
+            self.add_config_error(
+                "pdd.json",
+                format!(
+                    "\"{field}\" in pdd.json must be a safe repo-relative .prompt.md path without traversal."
+                ),
+            );
+            return None;
+        };
+        Some(norm)
+    }
+
+    fn parse_surface_entry(&mut self, val: &Value, field: &str) {
+        match val {
+            Value::String(raw) => {
+                let trimmed = raw.trim();
+                let had_trailing_slash = trimmed.ends_with('/');
+                let Some(norm) = normalize_ui_config_path(trimmed, true) else {
+                    self.add_config_error(
+                        "pdd.json",
+                        format!(
+                            "\"{field}\" in pdd.json must be a safe repo-relative surface root or .prompt.md entry path."
+                        ),
+                    );
+                    return;
+                };
+                if is_prompt_entry_path(&norm) {
+                    if had_trailing_slash {
+                        self.add_config_error(
+                            "pdd.json",
+                            format!(
+                                "\"{field}\" in pdd.json cannot use a trailing slash on a .prompt.md entry path."
+                            ),
+                        );
+                    } else {
+                        self.ui_entry_paths.insert(norm);
+                    }
+                } else {
+                    self.ui_surface_roots.insert(norm);
+                }
+            }
+            Value::Object(map) => {
+                let mut declared = false;
+                if let Some(name) = map.get("name").filter(|v| !v.is_null()) {
+                    if !name.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        self.add_config_error(
+                            "pdd.json",
+                            format!("\"{field}.name\" in pdd.json must be a non-empty string."),
+                        );
+                    }
+                }
+                if let Some(root_val) = map.get("root").filter(|v| !v.is_null()) {
+                    declared = true;
+                    let valid_root = root_val
+                        .as_str()
+                        .and_then(|s| normalize_ui_config_path(s, true))
+                        .filter(|p| !p.ends_with(".prompt.md"));
+                    if let Some(root_path) = valid_root {
+                        self.ui_surface_roots.insert(root_path);
+                    } else {
+                        self.add_config_error(
+                            "pdd.json",
+                            format!(
+                                "\"{field}.root\" in pdd.json must be a safe repo-relative directory path."
+                            ),
+                        );
+                    }
+                }
+                if let Some(entry_val) = map.get("entry").filter(|v| !v.is_null()) {
+                    declared = true;
+                    if let Some(entry) =
+                        self.parse_prompt_entry_value(entry_val, &format!("{field}.entry"))
+                    {
+                        self.ui_entry_paths.insert(entry);
+                    }
+                }
+                if let Some(entries_val) = map.get("entries").filter(|v| !v.is_null()) {
+                    declared = true;
+                    match entries_val.as_array() {
+                        Some(items) if !items.is_empty() => {
+                            for item in items {
+                                if let Some(entry) = self
+                                    .parse_prompt_entry_value(item, &format!("{field}.entries"))
+                                {
+                                    self.ui_entry_paths.insert(entry);
+                                }
+                            }
+                        }
+                        _ => self.add_config_error(
+                            "pdd.json",
+                            format!(
+                                "\"{field}.entries\" in pdd.json must be a non-empty array of .prompt.md paths."
+                            ),
+                        ),
+                    }
+                }
+                if !declared {
+                    self.add_config_error(
+                        "pdd.json",
+                        format!(
+                            "\"{field}\" in pdd.json must declare at least one of \"root\", \"entry\", or \"entries\"."
+                        ),
+                    );
+                }
+            }
+            _ => self.add_config_error(
+                "pdd.json",
+                format!(
+                    "\"{field}\" in pdd.json must be a surface root path, .prompt.md path, or surface object."
+                ),
+            ),
+        }
+    }
+
+    fn check_ui_surfaces(&mut self, parsed: &Value) {
+        if let Some(entries_val) = parsed.get("entries").filter(|v| !v.is_null()) {
+            match entries_val {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(entry) = self.parse_prompt_entry_value(item, "entries") {
+                            self.ui_entry_paths.insert(entry);
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        if key.trim().is_empty() {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"entries\" in pdd.json must not contain blank surface keys."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        if let Some(entry) =
+                            self.parse_prompt_entry_value(item, &format!("entries.{key}"))
+                        {
+                            self.ui_entry_paths.insert(entry);
+                        }
+                    }
+                }
+                _ => self.add_config_error(
+                    "pdd.json",
+                    "\"entries\" in pdd.json must be an array or object of repo-relative .prompt.md paths."
+                        .to_string(),
+                ),
+            }
+        }
+        if let Some(surfaces_val) = parsed.get("surfaces").filter(|v| !v.is_null()) {
+            match surfaces_val {
+                Value::Array(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        self.parse_surface_entry(item, &format!("surfaces[{idx}]"));
+                    }
+                }
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        if key.trim().is_empty() {
+                            self.add_config_error(
+                                "pdd.json",
+                                "\"surfaces\" in pdd.json must not contain blank surface keys."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        self.parse_surface_entry(item, &format!("surfaces.{key}"));
+                    }
+                }
+                _ => self.add_config_error(
+                    "pdd.json",
+                    "\"surfaces\" in pdd.json must be an array or object of UI surface declarations."
+                        .to_string(),
+                ),
             }
         }
     }
@@ -520,6 +757,8 @@ impl ConfigAccumulator {
             denied_rules: self.denied_rules,
             ignore_paths: self.ignore_paths,
             allowed_external_link_prefixes: self.allowed_external_link_prefixes,
+            ui_entry_paths: self.ui_entry_paths,
+            ui_surface_roots: self.ui_surface_roots,
             config_errors: self.config_errors,
             json_errors: self.json_errors,
             notes: self.notes,
@@ -535,6 +774,7 @@ pub fn load_project_lint_config_from_value(value: &Value) -> ProjectLintConfig {
     };
     acc.check_verify(value);
     acc.check_runtime(value);
+    acc.check_ui_surfaces(value);
     let raw_lint = if let Some(inner) = obj.get("lint") {
         acc.merge_ignore(value, "pdd.json");
         if inner.is_null() {
@@ -589,6 +829,7 @@ pub fn load_project_lint_config(root: &Path) -> ProjectLintConfig {
                             .is_some_and(|v| !v.is_null());
                         acc.check_verify(&parsed);
                         acc.check_runtime(&parsed);
+                        acc.check_ui_surfaces(&parsed);
                         acc.merge_ignore(&parsed, "pdd.json");
                         if let Some(lint_val) = parsed.get("lint").filter(|v| !v.is_null()) {
                             acc.merge_section(lint_val, "pdd.json");
@@ -711,5 +952,86 @@ fn merge_base_trusted_policy(
             .cloned()
             .collect(),
         untrusted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ui_entries_and_surfaces_parse_valid_shapes_and_fail_closed_on_invalid_shapes() {
+        let valid = load_project_lint_config_from_value(&json!({
+            "entries": {
+                "workspace": "./prompts/v2/workspace/canvas.prompt.md"
+            },
+            "surfaces": [
+                "prompts/v2/visitor/",
+                "prompts/v2/kiosk/lobby.prompt.md",
+                {
+                    "name": "admin",
+                    "root": "./prompts/v2/admin/",
+                    "entry": "prompts/v2/admin/index.prompt.md",
+                    "entries": ["prompts/v2/admin/alt.prompt.md"],
+                    "endpoint": "/mcp/admin"
+                }
+            ]
+        }));
+        assert!(
+            valid.config_errors().is_empty(),
+            "{:?}",
+            valid.config_errors()
+        );
+        assert_eq!(
+            valid.ui_entry_paths().iter().cloned().collect::<Vec<_>>(),
+            vec![
+                "prompts/v2/admin/alt.prompt.md",
+                "prompts/v2/admin/index.prompt.md",
+                "prompts/v2/kiosk/lobby.prompt.md",
+                "prompts/v2/workspace/canvas.prompt.md",
+            ]
+        );
+        assert_eq!(
+            valid.ui_surface_roots().iter().cloned().collect::<Vec<_>>(),
+            vec!["prompts/v2/admin", "prompts/v2/visitor"]
+        );
+
+        let nulls = load_project_lint_config_from_value(&json!({
+            "entries": null,
+            "surfaces": null
+        }));
+        assert!(
+            nulls.config_errors().is_empty(),
+            "{:?}",
+            nulls.config_errors()
+        );
+
+        for bad in [
+            json!({"entries": "prompts/a.prompt.md"}),
+            json!({"entries": ["../escape.prompt.md"]}),
+            json!({"entries": ["/abs/path.prompt.md"]}),
+            json!({"entries": ["C:prompts/a.prompt.md"]}),
+            json!({"entries": ["prompts\\a.prompt.md"]}),
+            json!({"entries": [".git/hooks/a.prompt.md"]}),
+            json!({"entries": ["prompts/not-a-prompt.md"]}),
+            json!({"entries": {"  ": "prompts/a.prompt.md"}}),
+            json!({"surfaces": 42}),
+            json!({"surfaces": ["prompts/v2/home.prompt.md/"]}),
+            json!({"surfaces": [{"name": "empty"}]}),
+            json!({"surfaces": [{"root": "prompts/v2/home.prompt.md"}]}),
+            json!({"surfaces": [{"root": "../escape"}]}),
+            json!({"surfaces": [{"entries": []}]}),
+            json!({"surfaces": {" ": "prompts/v2/workspace"}}),
+        ] {
+            let cfg = load_project_lint_config_from_value(&bad);
+            assert!(
+                cfg.config_errors()
+                    .iter()
+                    .any(|f| f.code() == "pdd-config-invalid"),
+                "expected pdd-config-invalid for {bad}, got {:?}",
+                cfg.config_errors()
+            );
+        }
     }
 }

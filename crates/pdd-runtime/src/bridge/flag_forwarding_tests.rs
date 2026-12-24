@@ -337,3 +337,25 @@ fn no_open_is_kept_off_direct_cli_runs_only() {
     // Extra words after a Story are not a direct CLI run, so PDD_NO_BROWSER still applies.
     assert!(no_open(&["my-story", "extra"], TryOptions::default(), true));
 }
+
+#[test]
+fn try_options_forward_budget_above_1000_and_auto_rollover() {
+    let ext = TryOptionsExt {
+        base: TryOptions {
+            serve: Some(0),
+            max_calls: Some(2000),
+            no_open: true,
+            ..TryOptions::default()
+        },
+        serve_options: ServeOptions {
+            explicit_port: true,
+            auto_rollover: true,
+            ..ServeOptions::default()
+        },
+        ..TryOptionsExt::default()
+    };
+    let map = build_try_options_json(&ext, &words(&["."]), &display_env(true));
+    assert_eq!(map.get("--max-calls"), Some(&json!(2000)));
+    assert_eq!(map.get("--auto-rollover"), Some(&json!(true)));
+    assert_eq!(map.get("--serve"), Some(&json!("0")));
+}

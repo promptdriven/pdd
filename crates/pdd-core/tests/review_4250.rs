@@ -1,5 +1,4 @@
 //! Review of #4250 at b7ce30989. Every test here fails on that commit.
-//! The ignored ones are known gaps, to fix later. Run them with `-- --ignored`.
 //! Run: cargo test -p pdd-core --test review_4250
 
 use pdd_core::migrate::{plan_prompt_batches, MigrationPlan, PlanLimits, PlanRequest};
@@ -63,7 +62,6 @@ fn review_1_selecting_the_broken_file_too_does_not_make_its_caller_ready() {
 
 /// Valid TypeScript that `node` refuses to load, because it only strips types.
 #[test]
-#[ignore = "open: warn about TypeScript that Node cannot load, such as an imported interface"]
 fn review_2_code_that_node_cannot_load_is_not_ready() {
     const TYPES: (&str, &str) = (
         "src/types.ts",
@@ -87,7 +85,6 @@ fn review_2_code_that_node_cannot_load_is_not_ready() {
 }
 
 #[test]
-#[ignore = "open: scope an import_map entry for a relative name to one folder"]
 fn review_3_an_import_map_entry_for_a_relative_name_applies_to_one_folder() {
     let files: Files = &[
         ("src/util.ts", "export function fee() { return 'shop fee'; }\n"),
@@ -110,7 +107,6 @@ fn review_3_an_import_map_entry_for_a_relative_name_applies_to_one_folder() {
 }
 
 #[test]
-#[ignore = "open: follow a changed signature through every way to export"]
 fn review_4_a_new_required_parameter_reaches_the_caller_for_every_way_to_export() {
     type Form = (&'static str, &'static str, fn(&str) -> String);
     let forms: &[Form] = &[
@@ -165,7 +161,6 @@ fn review_4_a_new_required_parameter_reaches_the_caller_for_every_way_to_export(
 }
 
 #[test]
-#[ignore = "open: report local imports dropped in other project layouts"]
 fn review_5_a_local_import_is_followed_or_reported() {
     const QUOTE: (&str, &str) = (
         "src/lib/pricing.ts",
@@ -199,7 +194,6 @@ fn review_5_a_local_import_is_followed_or_reported() {
 
 /// Valid code that `node` loads.
 #[test]
-#[ignore = "open: accept the remaining valid import and export forms"]
 fn review_6_valid_code_is_not_blocked() {
     const CHECKOUT: (&str, &str) = ("src/checkout.ts", "import { reserve } from './inventory';\nexport function checkout() { return reserve(); }\n");
     const INVENTORY: (&str, &str) = (

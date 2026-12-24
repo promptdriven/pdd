@@ -59,10 +59,11 @@ fn cooling_pin_survives_sign_in_and_a_confirmed_renewal_clears_the_mark() {
     }
     let recovered = fx.invoke(&["accounts"], &[]);
     assert!(
-        recovered
-            .lines()
-            .map(before_checked)
-            .any(|line| { line.starts_with("* cooling-seat") && line.ends_with("cooling") }),
+        recovered.lines().map(before_checked).any(|line| {
+            line.starts_with("  cooling-seat")
+                && line.contains("cooling")
+                && line.contains("◆ pinned")
+        }),
         "{recovered}"
     );
     let after_recovery = saved();

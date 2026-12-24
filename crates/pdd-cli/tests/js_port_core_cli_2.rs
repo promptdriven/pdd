@@ -8,6 +8,8 @@
 
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
@@ -1187,16 +1189,11 @@ fn prove_cli_human_output_shows_inline_tiers_and_shadow_bin_guidance() {
         ("pyproject.toml", "[project]\nname = \"demo\"\n"),
         ("tests/test_ok.py", "def test_ok():\n    assert 1 == 1\n"),
     ]);
-    prove_put(
-        &py,
-        ".venv/bin/pytest",
-        &format!("#!/bin/sh\necho RAN > {}/ran.txt\nexit 0\n", py.display()),
+    test_executable::write_executable(
+        &py.join(".venv/bin/pytest"),
+        format!("#!/bin/sh\necho RAN > {}/ran.txt\nexit 0\n", py.display()),
+        0o755,
     );
-    fs::set_permissions(
-        py.join(".venv/bin/pytest"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
     let (code, out, _) = prove_pdd(&py, &["prove", "--json"], &[]);
     assert_eq!(code, 1, "{out}");
     let receipt: Value = serde_json::from_str(&out).unwrap();
@@ -1232,12 +1229,11 @@ fn prove_cli_failed_git_status_reports_unknown_scope() {
     .trim()
     .to_string();
     let fake = tempfile::tempdir().unwrap();
-    prove_put(
-        fake.path(),
-        "git",
-        &format!("#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$3\" = -c ]; then is_status=$5; else is_status=$1; fi\nif [ \"$is_status\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
+    test_executable::write_executable(
+        &fake.path().join("git"),
+        format!("#!/bin/sh\nif [ \"$1\" = -c ] && [ \"$3\" = -c ]; then is_status=$5; else is_status=$1; fi\nif [ \"$is_status\" = status ]; then echo 'fatal: index corrupt' >&2; exit 128; fi\nexec {real_git} \"$@\"\n"),
+        0o755,
     );
-    fs::set_permissions(fake.path().join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!(
         "{}:{}",
         fake.path().display(),

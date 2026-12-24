@@ -375,10 +375,7 @@ impl CodexSandbox {
         )
         .unwrap();
         let stub_codex = root.join("bin/codex");
-        fs::create_dir_all(stub_codex.parent().unwrap()).unwrap();
-        fs::write(&stub_codex, "#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&stub_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&stub_codex, "#!/bin/sh\nexit 0\n", 0o755);
 
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), home.display().to_string());
@@ -404,10 +401,7 @@ impl CodexSandbox {
 
     fn bin(&self, name: &str, script: &str) -> PathBuf {
         let p = self.root.join("bin").join(name);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, script).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&p, script, 0o755);
         p
     }
 
@@ -738,6 +732,8 @@ exit 0
     );
     sb.env
         .insert("PDD_CODEX_BIN".into(), fake_codex.display().to_string());
+    sb.env
+        .insert("PDD_CODEX_WARM_LEASE_GRACE_SECONDS".into(), "0".into());
 
     let (code, msg) = sb.cli("accounts.use", &["fixture-a"], &[("--provider", "codex")]);
     assert_eq!(code, 0, "{msg}");

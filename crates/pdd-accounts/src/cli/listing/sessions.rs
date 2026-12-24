@@ -1,0 +1,755 @@
+// Prompt: prompts/cli/accounts-cli.prompt.md
+
+//! Strictly read-only local live-session discovery across `codex`, `claude`, and `agy`,
+//! selection-state classification (`active` / `pinned` / `default` / `none`),
+//! and the offline `pdd accounts whoami` (alias `current`) command.
+
+use super::super::format::sanitize_status_text;
+use super::super::AccountsCliResult;
+use crate::cloud::state::read_cloud_accounts_state;
+use crate::core::types::parse_iso_to_epoch_ms;
+use crate::wrappers::claude::{
+    live_claude_holders, resolve_claude_runtime_root, shared_claude_runtime_dir,
+    SHARED_CLAUDE_RUNTIME_VERSION,
+};
+use crate::wrappers::session::{
+    default_is_pid_alive, is_safe_readable_dir, read_safe_json_regular_file,
+    resolve_codex_runtime_root, shared_codex_runtime_dir_path,
+};
+use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
+use pdd_infra::redact::{redact_json_value, redact_secrets};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+const VALID_PROVIDERS: [&str; 3] = ["codex", "claude", "agy"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveLocalSession {
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub label: String,
+    pub owner_login: Option<String>,
+    pub is_owner: Option<bool>,
+    pub lease_id: Option<String>,
+    pub mode: String,
+    pub pid: Option<u32>,
+    pub herdr_pane: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl LiveLocalSession {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "provider": self.provider,
+            "account_id": self.account_id,
+            "label": self.label,
+            "owner_login": self.owner_login,
+            "is_owner": self.is_owner,
+            "lease_id": self.lease_id,
+            "mode": self.mode,
+            "pid": self.pid,
+            "herdr_pane": self.herdr_pane,
+            "expires_at": self.expires_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSeatUsage {
+    pub count: usize,
+    pub pids: Vec<u32>,
+    pub any_pinned: bool,
+}
+
+fn provider_rank(provider: &str) -> usize {
+    VALID_PROVIDERS
+        .iter()
+        .position(|p| *p == provider)
+        .unwrap_or(VALID_PROVIDERS.len())
+}
+
+fn clean_opt_str(value: Option<&str>) -> Option<String> {
+    value
+        .map(|s| redact_secrets(&sanitize_status_text(Some(s)), &[]))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn lease_is_unexpired(meta: &Map<String, Value>, now_ms: i64) -> bool {
+    if meta.get("invalidated").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    meta.get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_to_epoch_ms)
+        .is_none_or(|ms| ms > now_ms)
+}
+
+fn make_session(
+    provider: &str,
+    meta: &Map<String, Value>,
+    mode: &str,
+    pid: Option<u32>,
+    herdr_pane: Option<String>,
+) -> LiveLocalSession {
+    let account_id = clean_opt_str(meta.get("account_id").and_then(Value::as_str));
+    let label = clean_opt_str(meta.get("label").and_then(Value::as_str))
+        .or_else(|| account_id.clone())
+        .unwrap_or_else(|| "-".to_string());
+    let owner_login = clean_opt_str(meta.get("owner_login").and_then(Value::as_str));
+    let is_owner = meta.get("is_owner").and_then(Value::as_bool);
+    let lease_id = clean_opt_str(meta.get("lease_id").and_then(Value::as_str));
+    let expires_at = clean_opt_str(meta.get("expires_at").and_then(Value::as_str));
+    let pane = herdr_pane.or_else(|| {
+        clean_opt_str(
+            meta.get("herdr_pane_id")
+                .or_else(|| meta.get("herdr_pane"))
+                .and_then(Value::as_str),
+        )
+    });
+    LiveLocalSession {
+        provider: provider.to_string(),
+        account_id,
+        label,
+        owner_login,
+        is_owner,
+        lease_id,
+        mode: mode.to_string(),
+        pid,
+        herdr_pane: pane,
+        expires_at,
+    }
+}
+
+fn read_live_pids_with_records(
+    pids_dir: &Path,
+    uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> Vec<(u32, Option<Map<String, Value>>)> {
+    if !is_safe_readable_dir(pids_dir, uid) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(pids_dir) else {
+        return Vec::new();
+    };
+    let mut pids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".lock") {
+            continue;
+        }
+        if let Ok(pid) = name_str.parse::<u32>() {
+            if pid > 0 && pid.to_string() == name_str && is_pid_alive(pid) {
+                pids.insert(pid);
+            }
+        }
+    }
+    pids.into_iter()
+        .map(|pid| {
+            let record = read_safe_json_regular_file(&pids_dir.join(pid.to_string()), uid);
+            (pid, record)
+        })
+        .collect()
+}
+
+fn read_settings_file_live_pids(
+    sessions_dir: &Path,
+    uid: Option<u32>,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> Vec<u32> {
+    if !is_safe_readable_dir(sessions_dir, uid) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut pids = BTreeSet::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if let Some(pid) = name
+            .strip_prefix("settings-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|&pid| pid > 0 && is_pid_alive(pid))
+        {
+            pids.insert(pid);
+        }
+    }
+    pids.into_iter().collect()
+}
+
+/// Which provider runtime tree to scan, and how.
+#[derive(Clone, Copy)]
+struct RuntimeScan<'a> {
+    provider: &'a str,
+    root: &'a Path,
+    shared_dir: &'a Path,
+    pin_prefix: &'a str,
+    settings_pid_fallback: bool,
+}
+
+fn scan_runtime_root(
+    scan: RuntimeScan<'_>,
+    uid: Option<u32>,
+    now_ms: i64,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+    out: &mut Vec<LiveLocalSession>,
+) {
+    let RuntimeScan {
+        provider,
+        root,
+        shared_dir,
+        pin_prefix,
+        settings_pid_fallback,
+    } = scan;
+    if !is_safe_readable_dir(root, uid) {
+        return;
+    }
+
+    if is_safe_readable_dir(shared_dir, uid) {
+        if let Some(meta) = read_safe_json_regular_file(&shared_dir.join("lease.json"), uid) {
+            if lease_is_unexpired(&meta, now_ms) {
+                let lease_id = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                for (pid, record) in
+                    read_live_pids_with_records(&shared_dir.join("pids"), uid, is_pid_alive)
+                {
+                    let matches_lease = match lease_id {
+                        Some(lid) => record
+                            .as_ref()
+                            .and_then(|r| r.get("lease_id").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|holder_lid| holder_lid == lid),
+                        None => true,
+                    };
+                    if matches_lease {
+                        let pane = record.as_ref().and_then(|r| {
+                            clean_opt_str(
+                                r.get("herdr_pane_id")
+                                    .or_else(|| r.get("herdr_pane"))
+                                    .and_then(Value::as_str),
+                            )
+                        });
+                        out.push(make_session(provider, &meta, "shared", Some(pid), pane));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(root) {
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(pin_prefix) {
+                continue;
+            }
+            let pin_dir = root.join(&name);
+            if !is_safe_readable_dir(&pin_dir, uid) {
+                continue;
+            }
+            let Some(meta) = read_safe_json_regular_file(&pin_dir.join("lease.json"), uid) else {
+                continue;
+            };
+            if !lease_is_unexpired(&meta, now_ms) {
+                continue;
+            }
+            let pid_records = read_live_pids_with_records(&pin_dir.join("pids"), uid, is_pid_alive);
+            if !pid_records.is_empty() {
+                for (pid, record) in pid_records {
+                    let pane = record.as_ref().and_then(|r| {
+                        clean_opt_str(
+                            r.get("herdr_pane_id")
+                                .or_else(|| r.get("herdr_pane"))
+                                .and_then(Value::as_str),
+                        )
+                    });
+                    out.push(make_session(provider, &meta, "pinned", Some(pid), pane));
+                }
+                continue;
+            }
+            if let Some(pid_u64) = meta.get("pid").and_then(Value::as_u64) {
+                if pid_u64 > 0 && pid_u64 <= u64::from(u32::MAX) && is_pid_alive(pid_u64 as u32) {
+                    out.push(make_session(
+                        provider,
+                        &meta,
+                        "pinned",
+                        Some(pid_u64 as u32),
+                        None,
+                    ));
+                    continue;
+                }
+            }
+            if settings_pid_fallback {
+                for pid in
+                    read_settings_file_live_pids(&pin_dir.join("sessions"), uid, is_pid_alive)
+                {
+                    out.push(make_session(provider, &meta, "pinned", Some(pid), None));
+                }
+            }
+        }
+    }
+}
+
+/// Strictly read-only scan of all live local `codex`, `claude`, and `agy` sessions on this machine.
+pub fn collect_live_local_sessions(
+    env: &BTreeMap<String, String>,
+    now_ms: i64,
+) -> Vec<LiveLocalSession> {
+    collect_live_local_sessions_with_checker(env, now_ms, &default_is_pid_alive)
+}
+
+pub fn collect_live_local_sessions_with_checker(
+    env: &BTreeMap<String, String>,
+    now_ms: i64,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> Vec<LiveLocalSession> {
+    let uid = Some(current_uid());
+    let mut sessions = Vec::new();
+
+    // 1. Codex (shared + pinned)
+    let codex_root = resolve_absolute(&resolve_codex_runtime_root(env, None));
+    let codex_shared = shared_codex_runtime_dir_path(env, None, None);
+    scan_runtime_root(
+        RuntimeScan {
+            provider: "codex",
+            root: &codex_root,
+            shared_dir: &codex_shared,
+            pin_prefix: "pdd-codex-pin-",
+            settings_pid_fallback: false,
+        },
+        uid,
+        now_ms,
+        is_pid_alive,
+        &mut sessions,
+    );
+
+    // 2. Claude (legacy root + pinned + v2 flock-backed holders)
+    let claude_root = resolve_claude_runtime_root(env);
+    let claude_legacy = shared_claude_runtime_dir(env, None);
+    scan_runtime_root(
+        RuntimeScan {
+            provider: "claude",
+            root: &claude_root,
+            shared_dir: &claude_legacy,
+            pin_prefix: "pdd-claude-pin-",
+            settings_pid_fallback: true,
+        },
+        uid,
+        now_ms,
+        is_pid_alive,
+        &mut sessions,
+    );
+    let claude_v2 = claude_legacy.join(SHARED_CLAUDE_RUNTIME_VERSION);
+    if [&claude_root, &claude_legacy, &claude_v2]
+        .into_iter()
+        .all(|dir| is_safe_readable_dir(dir, uid))
+    {
+        if let Some(meta) = read_safe_json_regular_file(&claude_v2.join("lease.json"), uid) {
+            if lease_is_unexpired(&meta, now_ms) {
+                if let Some(lease_id) = meta
+                    .get("lease_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let holders = live_claude_holders(&claude_v2.join("pids"), false);
+                    for (pid, holder) in holders {
+                        if holder.get("lease_id").and_then(Value::as_str) == Some(lease_id) {
+                            let pane = clean_opt_str(
+                                holder
+                                    .get("herdr_pane_id")
+                                    .or_else(|| holder.get("herdr_pane"))
+                                    .and_then(Value::as_str),
+                            );
+                            sessions.push(make_session("claude", &meta, "shared", Some(pid), pane));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Antigravity (agy-runtime/lease-*)
+    let agy_root = resolve_absolute(&resolve_pdd_state_base(env).join("agy-runtime"));
+    if is_safe_readable_dir(&agy_root, uid) {
+        if let Ok(entries) = fs::read_dir(&agy_root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("lease-") {
+                    continue;
+                }
+                let dir = agy_root.join(&name);
+                if !is_safe_readable_dir(&dir, uid) {
+                    continue;
+                }
+                let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), uid) else {
+                    continue;
+                };
+                if !lease_is_unexpired(&meta, now_ms) {
+                    continue;
+                }
+                let mode = if meta.get("auto_rotate").and_then(Value::as_bool) == Some(false) {
+                    "pinned"
+                } else {
+                    "shared"
+                };
+                for (pid, record) in
+                    read_live_pids_with_records(&dir.join("pids"), uid, is_pid_alive)
+                {
+                    let pane = record.as_ref().and_then(|r| {
+                        clean_opt_str(
+                            r.get("herdr_pane_id")
+                                .or_else(|| r.get("herdr_pane"))
+                                .and_then(Value::as_str),
+                        )
+                    });
+                    sessions.push(make_session("agy", &meta, mode, Some(pid), pane));
+                }
+            }
+        }
+    }
+
+    sessions.sort_by(|a, b| {
+        provider_rank(&a.provider)
+            .cmp(&provider_rank(&b.provider))
+            .then_with(|| a.provider.cmp(&b.provider))
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    sessions
+}
+
+/// Aggregates live sessions by `provider -> account_id -> LiveSeatUsage`.
+pub fn summarize_live_seats(
+    sessions: &[LiveLocalSession],
+) -> BTreeMap<String, BTreeMap<String, LiveSeatUsage>> {
+    let mut map: BTreeMap<String, BTreeMap<String, LiveSeatUsage>> = BTreeMap::new();
+    for session in sessions {
+        let Some(ref account_id) = session.account_id else {
+            continue;
+        };
+        let entry = map
+            .entry(session.provider.clone())
+            .or_default()
+            .entry(account_id.clone())
+            .or_default();
+        entry.count += 1;
+        if let Some(pid) = session.pid {
+            if !entry.pids.contains(&pid) {
+                entry.pids.push(pid);
+            }
+        }
+        if session.mode == "pinned" {
+            entry.any_pinned = true;
+        }
+    }
+    for seats in map.values_mut() {
+        for usage in seats.values_mut() {
+            usage.pids.sort_unstable();
+        }
+    }
+    map
+}
+
+/// Classifies one seat's local selection state (`active` / `pinned` / `default` / `none`).
+pub fn selection_state_for_seat(
+    state: &str,
+    active_entry: Option<&Value>,
+    live_count: usize,
+) -> &'static str {
+    if live_count > 0 {
+        return "active";
+    }
+    if let Some(entry) = active_entry {
+        if matches!(state, "paused" | "reauth_required") {
+            return "none";
+        }
+        if entry.get("auto_rotate").and_then(Value::as_bool) == Some(false) {
+            return "pinned";
+        }
+        if state != "cooling" {
+            return "default";
+        }
+    }
+    "none"
+}
+
+/// Formats aligned rows for the `Live Local Sessions` section of `pdd accounts status`.
+pub fn format_live_local_sessions_section(sessions: &[LiveLocalSession]) -> Option<Vec<String>> {
+    if sessions.is_empty() {
+        return None;
+    }
+    struct Row {
+        provider: String,
+        label: String,
+        pid: String,
+        pane: String,
+        mode: String,
+    }
+    let rows: Vec<Row> = sessions
+        .iter()
+        .map(|s| Row {
+            provider: s.provider.clone(),
+            label: s.label.clone(),
+            pid: s
+                .pid
+                .map(|p| format!("pid {p}"))
+                .unwrap_or_else(|| "pid -".to_string()),
+            pane: s
+                .herdr_pane
+                .as_deref()
+                .map(|p| format!("pane {p}"))
+                .unwrap_or_default(),
+            mode: format!("[{}]", s.mode),
+        })
+        .collect();
+    let prov_w = rows
+        .iter()
+        .map(|r| r.provider.chars().count())
+        .max()
+        .unwrap_or(0);
+    let label_w = rows
+        .iter()
+        .map(|r| r.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let pid_w = rows
+        .iter()
+        .map(|r| r.pid.chars().count())
+        .max()
+        .unwrap_or(0);
+    let pane_w = rows
+        .iter()
+        .map(|r| r.pane.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let mut lines = vec!["Live Local Sessions".to_string()];
+    for row in rows {
+        let mut parts = vec![
+            format!("{:<w$}", row.provider, w = prov_w),
+            format!("{:<w$}", row.label, w = label_w),
+            format!("{:<w$}", row.pid, w = pid_w),
+        ];
+        if pane_w > 0 {
+            parts.push(format!("{:<w$}", row.pane, w = pane_w));
+        }
+        parts.push(row.mode);
+        lines.push(format!("  {}", parts.join("  ")).trim_end().to_string());
+    }
+    Some(lines)
+}
+
+/// Offline `pdd accounts whoami` (alias `pdd accounts current`) implementation.
+/// Never makes any network calls to PDD Cloud.
+pub fn run_whoami_command(
+    provider_filter: Option<&str>,
+    json_output: bool,
+    env: &BTreeMap<String, String>,
+    now_ms: i64,
+) -> AccountsCliResult {
+    let normalized_filter = match provider_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if !VALID_PROVIDERS.contains(&lower.as_str()) {
+                let safe = redact_secrets(&sanitize_status_text(Some(raw)), &[]);
+                return AccountsCliResult::new(
+                    2,
+                    format!(
+                        "Unsupported provider \"{safe}\". Expected one of: codex, claude, agy."
+                    ),
+                );
+            }
+            Some(lower)
+        }
+        None => None,
+    };
+
+    let all_sessions = collect_live_local_sessions(env, now_ms);
+    let live_sessions: Vec<LiveLocalSession> = all_sessions
+        .into_iter()
+        .filter(|s| normalized_filter.as_deref().is_none_or(|p| s.provider == p))
+        .collect();
+
+    let saved = read_cloud_accounts_state(env);
+    let mut defaults_json = Map::new();
+    let mut default_rows: Vec<(String, String, &'static str)> = Vec::new();
+    for prov in VALID_PROVIDERS {
+        if normalized_filter.as_deref().is_some_and(|f| f != prov) {
+            continue;
+        }
+        let Some(entry) = saved.active_for(prov) else {
+            continue;
+        };
+        let state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("ready");
+        let entry_val = Value::Object(entry.clone());
+        let sel = selection_state_for_seat(state, Some(&entry_val), 0);
+        if sel == "none" {
+            continue;
+        }
+        let label = clean_opt_str(
+            entry
+                .get("label")
+                .or_else(|| entry.get("account_id"))
+                .and_then(Value::as_str),
+        )
+        .unwrap_or_else(|| "-".to_string());
+        let account_id = clean_opt_str(entry.get("account_id").and_then(Value::as_str));
+        let owner_login = clean_opt_str(entry.get("owner_login").and_then(Value::as_str));
+        defaults_json.insert(
+            prov.to_string(),
+            json!({
+                "account_id": account_id,
+                "label": label,
+                "owner_login": owner_login,
+                "selection_state": sel,
+            }),
+        );
+        default_rows.push((prov.to_string(), label, sel));
+    }
+
+    let env_seat = clean_opt_str(env.get("PDD_ACTIVE_SEAT").map(String::as_str));
+    let env_owner = clean_opt_str(env.get("PDD_ACTIVE_ACCOUNT_OWNER").map(String::as_str));
+    let env_pane = clean_opt_str(env.get("HERDR_PANE_ID").map(String::as_str));
+    let env_wrapper = clean_opt_str(env.get("HERDR_PDD_WRAPPER").map(String::as_str));
+
+    let pane_matched_session = env_pane
+        .as_deref()
+        .and_then(|pane| {
+            live_sessions
+                .iter()
+                .find(|s| s.herdr_pane.as_deref() == Some(pane))
+        })
+        .cloned();
+
+    let current_pane: Option<Value> = if let Some(ref s) = pane_matched_session {
+        Some(json!({
+            "provider": s.provider,
+            "seat": env_seat.as_deref().unwrap_or(&s.label),
+            "account_id": s.account_id,
+            "owner_login": env_owner.as_deref().or(s.owner_login.as_deref()),
+            "pid": s.pid,
+            "herdr_pane": env_pane.as_deref().or(s.herdr_pane.as_deref()),
+            "mode": s.mode,
+        }))
+    } else if let Some(ref seat) = env_seat {
+        let inferred_provider = env_wrapper
+            .as_deref()
+            .filter(|w| VALID_PROVIDERS.contains(w))
+            .map(str::to_string)
+            .or_else(|| {
+                live_sessions
+                    .iter()
+                    .find(|s| s.label == *seat)
+                    .map(|s| s.provider.clone())
+            })
+            .or_else(|| normalized_filter.clone());
+        let matches_filter = normalized_filter
+            .as_deref()
+            .is_none_or(|f| inferred_provider.as_deref().is_none_or(|p| p == f));
+        matches_filter.then(|| {
+            json!({
+                "provider": inferred_provider,
+                "seat": seat,
+                "account_id": live_sessions.iter().find(|s| s.label == *seat).and_then(|s| s.account_id.clone()),
+                "owner_login": env_owner,
+                "pid": live_sessions.iter().find(|s| s.label == *seat).and_then(|s| s.pid),
+                "herdr_pane": env_pane,
+                "mode": live_sessions.iter().find(|s| s.label == *seat).map(|s| s.mode.as_str()),
+            })
+        })
+    } else {
+        None
+    };
+
+    if json_output {
+        let payload = json!({
+            "provider_filter": normalized_filter,
+            "current_pane": current_pane,
+            "live_sessions": live_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
+            "defaults": defaults_json,
+        });
+        let text = serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
+            .unwrap_or_else(|_| "{}".to_string());
+        return AccountsCliResult::new(0, text);
+    }
+
+    if current_pane.is_none() && live_sessions.is_empty() && default_rows.is_empty() {
+        return AccountsCliResult::new(0, "No active PDD Cloud seats on this machine.");
+    }
+
+    let mut lines = Vec::new();
+    if let Some(ref pane) = current_pane {
+        let seat = pane.get("seat").and_then(Value::as_str).unwrap_or("-");
+        let mut details = Vec::new();
+        if let Some(prov) = pane.get("provider").and_then(Value::as_str) {
+            details.push(prov.to_string());
+        }
+        if let Some(owner) = pane.get("owner_login").and_then(Value::as_str) {
+            details.push(format!("owner {owner}"));
+        }
+        if let Some(pid) = pane.get("pid").and_then(Value::as_u64) {
+            details.push(format!("pid {pid}"));
+        }
+        if let Some(hp) = pane.get("herdr_pane").and_then(Value::as_str) {
+            details.push(format!("pane {hp}"));
+        }
+        if details.is_empty() {
+            lines.push(format!("Current pane: {seat}"));
+        } else {
+            lines.push(format!("Current pane: {seat} ({})", details.join(", ")));
+        }
+    }
+
+    let live_providers: BTreeSet<&str> =
+        live_sessions.iter().map(|s| s.provider.as_str()).collect();
+    if !live_sessions.is_empty() {
+        let prov_w = live_sessions
+            .iter()
+            .map(|s| s.provider.chars().count())
+            .max()
+            .unwrap_or(0);
+        let label_w = live_sessions
+            .iter()
+            .map(|s| s.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        for s in &live_sessions {
+            let mut meta = vec![s.mode.clone()];
+            if let Some(pid) = s.pid {
+                meta.push(format!("pid {pid}"));
+            }
+            if let Some(ref pane) = s.herdr_pane {
+                meta.push(format!("pane {pane}"));
+            }
+            lines.push(format!(
+                "{:<pw$}  {:<lw$}  ● active ({})",
+                s.provider,
+                s.label,
+                meta.join(", "),
+                pw = prov_w,
+                lw = label_w
+            ));
+        }
+    }
+
+    for (prov, label, sel) in default_rows {
+        if !live_providers.contains(prov.as_str()) {
+            lines.push(format!("{prov:<6}  {label}  ◆ {sel} (no live session)"));
+        }
+    }
+
+    AccountsCliResult::new(0, redact_secrets(&lines.join("\n"), &[]))
+}

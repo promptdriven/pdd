@@ -5,8 +5,8 @@
 //! literals and regular expressions are never read as code), then matches the import forms that
 //! name a module with one string literal. Forms it cannot follow are reported, never dropped.
 
-use regex::Regex;
-use std::sync::OnceLock;
+use super::exports::read_exports;
+use std::collections::BTreeSet;
 
 /// File extensions the planner reads as JavaScript or TypeScript source.
 pub const SOURCE_EXTENSIONS: &[&str] =
@@ -55,6 +55,10 @@ pub struct ImportRef {
     pub line: usize,
     /// Names taken from the module: `default`, a named export, or `*` for the whole module.
     pub names: Vec<String>,
+    /// The `names` marked `type`, as in `import { type Line }`. They are gone at run time.
+    pub type_names: Vec<String>,
+    /// `export * from 'x'`: every name of the module is exported here too.
+    pub star: bool,
 }
 
 /// One exported name and, for functions, its parameter list.
@@ -66,6 +70,9 @@ pub struct ExportEntry {
     pub signature: Option<String>,
     /// A TypeScript return type annotation, when the function has one.
     pub returns: Option<String>,
+    /// The other signatures of an overloaded function, in the order written, such as
+    /// `(lines: string[]): number`.
+    pub overloads: Vec<String>,
 }
 
 /// A form the scanner cannot follow, such as `require(name)`.
@@ -85,6 +92,12 @@ pub struct ModuleFacts {
     pub domain_errors: Vec<String>,
     /// TypeScript that Node's type stripping cannot run, such as an `enum`. Each `text` says why.
     pub unloadable: Vec<ScanIssue>,
+    /// Exported names that exist only as types, so Node cannot import them as values.
+    pub erased: BTreeSet<String>,
+    /// The file is CommonJS, so its default import is the whole of `module.exports`.
+    pub commonjs: bool,
+    /// `module.exports` spreads another object, so it may hold names that are not in `exports`.
+    pub open_exports: bool,
 }
 
 pub fn is_source_path(path: &str) -> bool {
@@ -97,7 +110,7 @@ pub fn is_source_path(path: &str) -> bool {
 /// One token of the source text. Strings keep their raw contents; everything else that is not
 /// a name or a punctuation mark is `Other` (numbers, regular expressions).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Tok {
+pub(super) enum Tok {
     Ident(String),
     Punct(u8),
     Str { value: String, templated: bool },
@@ -105,9 +118,9 @@ enum Tok {
 }
 
 #[derive(Debug, Clone)]
-struct Token {
-    tok: Tok,
-    start: usize,
+pub(super) struct Token {
+    pub(super) tok: Tok,
+    pub(super) start: usize,
 }
 
 /// Words after which a `/` starts a regular expression instead of a division.
@@ -154,7 +167,8 @@ fn lex(text: &str) -> (String, Vec<Token>) {
             }
         }
     };
-    let mut i = 0;
+    // A byte order mark is not part of the first word.
+    let mut i = if text.starts_with('\u{feff}') { 3 } else { 0 };
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
@@ -300,48 +314,9 @@ fn line_at(text: &str, offset: usize) -> usize {
         + 1
 }
 
-fn collapse(text: &str) -> String {
+pub(super) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-
-macro_rules! re {
-    ($name:ident, $pat:expr) => {
-        fn $name() -> &'static Regex {
-            static RE: OnceLock<Regex> = OnceLock::new();
-            RE.get_or_init(|| Regex::new($pat).expect("valid regex"))
-        }
-    };
-}
-
-re!(
-    export_function_re,
-    r#"(?m)(?:^|[^.\w$])export\s+(default\s+)?(?:async\s+)?function\s*\*?\s*([\w$]*)\s*"#
-);
-re!(
-    export_class_re,
-    r#"(?:^|[^.\w$])export\s+(default\s+)?(?:abstract\s+)?class\s+([\w$]+)"#
-);
-re!(
-    export_value_re,
-    r#"(?:^|[^.\w$])export\s+(?:declare\s+)?(?:const|let|var)\s+([\w$]+)\s*"#
-);
-re!(
-    export_type_re,
-    r#"(?:^|[^.\w$])export\s+(?:declare\s+)?(?:interface|type|enum|const\s+enum)\s+([\w$]+)"#
-);
-re!(export_default_re, r#"(?:^|[^.\w$])export\s+default\s+"#);
-re!(
-    export_list_re,
-    r#"(?:^|[^.\w$])export\s+(type\s+)?\{([^}]*)\}(\s*from)?"#
-);
-re!(
-    cjs_exports_name_re,
-    r#"(?:^|[^.\w$])(?:module\.)?exports\.([\w$]+)\s*="#
-);
-re!(
-    cjs_exports_object_re,
-    r#"(?:^|[^.\w$])module\.exports\s*=\s*(\{[^}]*\}|[^;\n]*)"#
-);
 
 /// Names bound by an import clause such as `a, { b as c, type d }` or `* as ns`.
 fn clause_names(clause: &str) -> Vec<String> {
@@ -384,49 +359,35 @@ fn clause_names(clause: &str) -> Vec<String> {
     names
 }
 
-/// Exported names in an export list such as `a, b as c`: the outside names.
-fn export_list_names(list: &str) -> Vec<String> {
-    list.split(',')
-        .filter_map(|item| {
-            let item = item.trim().trim_start_matches("type ").trim();
-            if item.is_empty() {
-                return None;
-            }
-            let mut words = item.split_whitespace();
-            let first = words.next()?;
-            match (words.next(), words.next()) {
-                (Some("as"), Some(alias)) => Some(alias.to_string()),
-                _ => Some(first.to_string()),
-            }
-        })
-        .collect()
-}
-
-fn add_export(out: &mut Vec<ExportEntry>, name: &str, kind: &'static str, signature: Option<&str>) {
-    add_export_returning(out, name, kind, signature, None);
-}
-
-fn add_export_returning(
-    out: &mut Vec<ExportEntry>,
-    name: &str,
-    kind: &'static str,
-    signature: Option<&str>,
-    returns: Option<&str>,
-) {
-    if name.is_empty() || out.iter().any(|e| e.name == name) {
-        return;
+/// The names of an import clause marked `type`, such as `Line` in `{ type Line, TAX }`, and the
+/// local names they bind.
+fn clause_type_names(clause: &str) -> (Vec<String>, Vec<String>) {
+    let inner = clause.split_once('{').map_or("", |(_, rest)| rest);
+    let inner = inner.split('}').next().unwrap_or("");
+    let mut names = Vec::new();
+    let mut locals = Vec::new();
+    for item in inner.split(',') {
+        let words: Vec<&str> = item.split_whitespace().collect();
+        if words.len() > 1 && words[0] == "type" && words[1] != "as" {
+            names.push(words[1].to_string());
+            locals.push(words[words.len() - 1].to_string());
+        }
     }
-    out.push(ExportEntry {
-        name: name.to_string(),
-        kind,
-        signature: signature.map(collapse),
-        returns: returns.map(collapse).filter(|r| !r.is_empty()),
-    });
+    (names, locals)
+}
+
+/// Every local name an import clause binds: `a` and `c` in `a, { b as c }`.
+fn clause_locals(clause: &str) -> Vec<String> {
+    clause
+        .split(['{', '}', ','])
+        .filter_map(|item| item.split_whitespace().last())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Names a `require` call binds: `const { a, b: c } = require(…)` takes `a` and `b`; anything
 /// else takes the whole module (`*`).
-fn require_names(tokens: &[Token], text: &str, at: usize) -> Vec<String> {
+fn require_names(tokens: &[Token], code: &str, at: usize) -> Vec<String> {
     let whole = vec!["*".to_string()];
     if at < 3 || tokens[at - 1].tok != Tok::Punct(b'=') {
         return whole;
@@ -453,7 +414,7 @@ fn require_names(tokens: &[Token], text: &str, at: usize) -> Vec<String> {
     }
     match open {
         Some(o) if o > 0 && decl(o - 1) => {
-            clause_names(&text[tokens[o].start..=tokens[close].start])
+            clause_names(&code[tokens[o].start..=tokens[close].start])
                 .into_iter()
                 .map(|n| n.split(':').next().unwrap_or("").trim().to_string())
                 .collect()
@@ -462,11 +423,11 @@ fn require_names(tokens: &[Token], text: &str, at: usize) -> Vec<String> {
     }
 }
 
-fn is_punct(t: Option<&Token>, c: u8) -> bool {
+pub(super) fn is_punct(t: Option<&Token>, c: u8) -> bool {
     matches!(t, Some(Token { tok: Tok::Punct(p), .. }) if *p == c)
 }
 
-fn is_word(t: Option<&Token>, w: &str) -> bool {
+pub(super) fn is_word(t: Option<&Token>, w: &str) -> bool {
     matches!(t, Some(Token { tok: Tok::Ident(x), .. }) if x == w)
 }
 
@@ -485,10 +446,11 @@ fn literal(t: Option<&Token>) -> Option<&str> {
 }
 
 /// The index of the token that closes the bracket opened at `open`.
-fn closing(tokens: &[Token], open: usize) -> Option<usize> {
+pub(super) fn closing(tokens: &[Token], open: usize) -> Option<usize> {
     let (o, c) = match tokens[open].tok {
         Tok::Punct(b'{') => (b'{', b'}'),
         Tok::Punct(b'(') => (b'(', b')'),
+        Tok::Punct(b'[') => (b'[', b']'),
         _ => return None,
     };
     let mut depth = 0usize;
@@ -514,7 +476,7 @@ fn line_text(code: &str, offset: usize) -> String {
 /// an `enum`, a `namespace` that holds values, or a constructor parameter property such as
 /// `constructor(private db: Db)`. Each needs code generated by a compiler. `declare` forms are
 /// types only, so they are fine.
-fn unloadable_at(tokens: &[Token], i: usize) -> Option<&'static str> {
+pub(super) fn unloadable_at(tokens: &[Token], i: usize) -> Option<&'static str> {
     let tok = |k: usize| tokens.get(k);
     let declared = |k: usize| {
         let mut k = k;
@@ -625,7 +587,7 @@ fn is_arrow_head(b: &[u8], i: usize) -> bool {
 
 /// The index of the bracket that closes the one at `open`: `(`, `[`, `{` or `<`. Strings are
 /// skipped, and the `>` of an arrow does not close an angle bracket.
-fn match_bracket(b: &[u8], open: usize) -> Option<usize> {
+pub(super) fn match_bracket(b: &[u8], open: usize) -> Option<usize> {
     let mut stack: Vec<u8> = Vec::new();
     let mut i = open;
     while i < b.len() {
@@ -665,7 +627,7 @@ fn match_bracket(b: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn skip_space(b: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_space(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && b[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -677,6 +639,26 @@ fn word_at(b: &[u8], i: usize, word: &str) -> bool {
     b.len() >= i + w.len()
         && &b[i..i + w.len()] == w
         && b.get(i + w.len()).is_none_or(|c| !is_ident_byte(*c))
+}
+
+/// Whether a new statement starts at `i`, so a type on the line before it has ended.
+fn starts_declaration(b: &[u8], i: usize) -> bool {
+    [
+        "export",
+        "function",
+        "async",
+        "declare",
+        "const",
+        "let",
+        "var",
+        "class",
+        "import",
+        "interface",
+        "type",
+        "constructor",
+    ]
+    .iter()
+    .any(|word| word_at(b, i, word))
 }
 
 /// A parameter list without its parentheses, spaces collapsed and a trailing comma removed.
@@ -707,6 +689,8 @@ fn read_type(b: &[u8], start: usize, body: bool) -> Option<(String, usize)> {
             }
             b'{' if body && !expecting => break,
             b';' if body => break,
+            // An overload without a semicolon ends where the next declaration starts.
+            b'\n' if body && !expecting && starts_declaration(b, skip_space(b, i)) => break,
             b'=' if !body && b.get(i + 1) == Some(&b'>') && !expecting => break,
             b'(' | b'[' | b'{' | b'<' => {
                 i = match_bracket(b, i)? + 1;
@@ -722,8 +706,8 @@ fn read_type(b: &[u8], start: usize, body: bool) -> Option<(String, usize)> {
 }
 
 /// After a function's name: optional type parameters, the parameter list, and an optional
-/// return type before the body.
-fn function_tail(b: &[u8], at: usize) -> Option<(String, Option<String>)> {
+/// return type before the body. Also returns the index of what follows: `{` when it has a body.
+pub(super) fn function_tail(b: &[u8], at: usize) -> Option<(String, Option<String>, usize)> {
     let mut i = skip_space(b, at);
     if b.get(i) == Some(&b'<') {
         i = skip_space(b, match_bracket(b, i)? + 1);
@@ -734,17 +718,18 @@ fn function_tail(b: &[u8], at: usize) -> Option<(String, Option<String>)> {
     let close = match_bracket(b, i)?;
     let params = params_text(b, i, close);
     let j = skip_space(b, close + 1);
-    let returns = if b.get(j) == Some(&b':') {
-        read_type(b, j + 1, true).map(|(t, _)| t)
-    } else {
-        None
-    };
-    Some((params, returns))
+    if b.get(j) != Some(&b':') {
+        return Some((params, None, j));
+    }
+    Some(match read_type(b, j + 1, true) {
+        Some((returns, end)) => (params, Some(returns), end),
+        None => (params, None, b.len()),
+    })
 }
 
 /// The index just after a variable's type annotation (`: T`), or `at` when there is none. A
 /// type may hold arrows, so it ends at a `=` at depth zero that is not part of `=>`.
-fn annotation_end(b: &[u8], at: usize) -> Option<usize> {
+pub(super) fn annotation_end(b: &[u8], at: usize) -> Option<usize> {
     let mut i = skip_space(b, at);
     if b.get(i) != Some(&b':') {
         return Some(i);
@@ -772,7 +757,7 @@ fn annotation_end(b: &[u8], at: usize) -> Option<usize> {
 
 /// The parameters and return type of a function value after `=`: `async (a: T): R => …`,
 /// `x => …`, or `function name(a) {…}`. `None` when the value is not a function.
-fn function_value(b: &[u8], at: usize) -> Option<(String, Option<String>)> {
+pub(super) fn function_value(b: &[u8], at: usize) -> Option<(String, Option<String>)> {
     let mut i = skip_space(b, at);
     if word_at(b, i, "async") {
         i = skip_space(b, i + 5);
@@ -785,7 +770,7 @@ fn function_value(b: &[u8], at: usize) -> Option<(String, Option<String>)> {
         while i < b.len() && is_ident_byte(b[i]) {
             i += 1;
         }
-        return function_tail(b, i);
+        return function_tail(b, i).map(|(params, returns, _)| (params, returns));
     }
     if b.get(i) == Some(&b'<') {
         i = skip_space(b, match_bracket(b, i)? + 1);
@@ -818,6 +803,7 @@ pub fn scan_module(text: &str) -> ModuleFacts {
     let mut facts = ModuleFacts::default();
     let tok = |k: usize| tokens.get(k);
     let mut errors: Vec<String> = Vec::new();
+    let mut type_imports: BTreeSet<String> = BTreeSet::new();
 
     for (i, t) in tokens.iter().enumerate() {
         let Tok::Ident(word) = &t.tok else {
@@ -838,6 +824,8 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                         kind: ImportKind::Dynamic,
                         line: line_at(&code, tokens[i + 2].start),
                         names: vec!["*".to_string()],
+                        type_names: Vec::new(),
+                        star: false,
                     });
                 } else {
                     facts.issues.push(ScanIssue {
@@ -855,6 +843,8 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                         kind: ImportKind::Import,
                         line: line_at(&code, tokens[i + 1].start),
                         names: Vec::new(),
+                        type_names: Vec::new(),
+                        star: false,
                     });
                     continue;
                 }
@@ -885,7 +875,12 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                     k += 1;
                 }
                 if let Some((from, spec)) = found {
-                    let clause = &text[tokens[clause_start].start..tokens[from].start];
+                    let clause = &code[tokens[clause_start].start..tokens[from].start];
+                    let (type_names, type_locals) = clause_type_names(clause);
+                    if is_type {
+                        type_imports.extend(clause_locals(clause));
+                    }
+                    type_imports.extend(type_locals);
                     facts.imports.push(ImportRef {
                         specifier: spec.to_string(),
                         kind: if is_type {
@@ -895,24 +890,26 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                         },
                         line: line_at(&code, tokens[from + 1].start),
                         names: clause_names(clause),
+                        type_names,
+                        star: false,
                     });
                 }
             }
             "export" => {
                 let is_type = is_word(tok(i + 1), "type");
                 let at = if is_type { i + 2 } else { i + 1 };
+                let mut star = false;
+                let mut type_names = Vec::new();
                 let (names, after) = if is_punct(tok(at), b'*') {
-                    let after = if is_word(tok(at + 1), "as") {
-                        at + 3
-                    } else {
-                        at + 1
-                    };
-                    (vec!["*".to_string()], after)
+                    star = !is_word(tok(at + 1), "as");
+                    (vec!["*".to_string()], if star { at + 1 } else { at + 3 })
                 } else if is_punct(tok(at), b'{') {
                     match closing(&tokens, at) {
                         Some(end) => {
                             let inner_end = tokens[end].start + 1;
-                            (clause_names(&text[tokens[at].start..inner_end]), end + 1)
+                            let clause = &code[tokens[at].start..inner_end];
+                            type_names = clause_type_names(clause).0;
+                            (clause_names(clause), end + 1)
                         }
                         None => continue,
                     }
@@ -932,6 +929,8 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                         },
                         line: line_at(&code, tokens[after + 1].start),
                         names,
+                        type_names,
+                        star,
                     });
                 }
             }
@@ -949,7 +948,9 @@ pub fn scan_module(text: &str) -> ModuleFacts {
                     specifier: spec.to_string(),
                     kind: ImportKind::Require,
                     line: line_at(&code, tokens[i + 2].start),
-                    names: require_names(&tokens, text, i),
+                    names: require_names(&tokens, &code, i),
+                    type_names: Vec::new(),
+                    star: false,
                 });
             }
             "enum" | "namespace" | "module" | "constructor" => {
@@ -989,108 +990,31 @@ pub fn scan_module(text: &str) -> ModuleFacts {
         }
     }
 
-    let exports = &mut facts.exports;
-    let bytes = code.as_bytes();
-    for caps in export_function_re().captures_iter(&code) {
-        let is_default = caps.get(1).is_some();
-        let name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        let name = if is_default { "default" } else { name };
-        let end = caps.get(0).expect("match").end();
-        let (params, returns) = match function_tail(bytes, end) {
-            Some((p, r)) => (Some(p), r),
-            None => (None, None),
-        };
-        add_export_returning(
-            exports,
-            name,
-            "function",
-            params.as_deref(),
-            returns.as_deref(),
-        );
+    let read = read_exports(&code, &tokens, &type_imports);
+    facts.exports = read.exports;
+    facts.erased = read.erased;
+    facts.commonjs = read.commonjs;
+    facts.open_exports = read.open;
+    for (k, why) in read.unloadable {
+        facts.unloadable.push(ScanIssue {
+            code: "node-cannot-load",
+            line: line_at(&code, tokens[k].start),
+            text: why.to_string(),
+        });
     }
-    for caps in export_class_re().captures_iter(&code) {
-        let name = if caps.get(1).is_some() {
-            "default"
-        } else {
-            caps.get(2).expect("name").as_str()
-        };
-        add_export(exports, name, "class", None);
-    }
-    for caps in export_value_re().captures_iter(&code) {
-        let name = caps.get(1).expect("name").as_str();
-        let end = caps.get(0).expect("match").end();
-        let (kind, params, returns) = match annotation_end(bytes, end)
-            .and_then(|at| (bytes.get(at) == Some(&b'=')).then_some(at + 1))
-            .and_then(|at| function_value(bytes, at))
-        {
-            Some((p, r)) => ("function", Some(p), r),
-            None => ("value", None, None),
-        };
-        add_export_returning(exports, name, kind, params.as_deref(), returns.as_deref());
-    }
-    for caps in export_type_re().captures_iter(&code) {
-        add_export(exports, caps.get(1).expect("name").as_str(), "type", None);
-    }
-    if export_default_re().is_match(&code) {
-        add_export(exports, "default", "value", None);
-    }
-    for caps in export_list_re().captures_iter(&code) {
-        let kind = if caps.get(1).is_some() {
-            "type"
-        } else if caps.get(3).is_some() {
-            "reexport"
-        } else {
-            "value"
-        };
-        for name in export_list_names(caps.get(2).expect("list").as_str()) {
-            add_export(exports, &name, kind, None);
+    for import in facts.imports.iter().filter(|i| i.star) {
+        let name = format!("*{}", import.specifier);
+        if !facts.exports.iter().any(|e| e.name == name) {
+            facts.exports.push(ExportEntry {
+                name,
+                kind: "reexport",
+                signature: None,
+                returns: None,
+                overloads: Vec::new(),
+            });
         }
     }
-    for import in &facts.imports {
-        if import.kind == ImportKind::Reexport && import.names == ["*"] {
-            add_export(exports, &format!("*{}", import.specifier), "reexport", None);
-        }
-    }
-    for caps in cjs_exports_name_re().captures_iter(&code) {
-        let name = caps.get(1).expect("name").as_str();
-        let end = caps.get(0).expect("match").end();
-        if bytes.get(end) == Some(&b'=') {
-            continue;
-        }
-        let params = function_value(bytes, end).map(|(p, _)| p);
-        let kind = if params.is_some() {
-            "function"
-        } else {
-            "value"
-        };
-        add_export(exports, name, kind, params.as_deref());
-    }
-    for caps in cjs_exports_object_re().captures_iter(&code) {
-        let value = caps.get(1).expect("value").as_str().trim();
-        if let Some(inner) = value.strip_prefix('{') {
-            let inner = inner.trim_end_matches('}');
-            for item in inner.split(',') {
-                let key = item.split(':').next().unwrap_or("").trim();
-                let key = key
-                    .split('(')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_start_matches("async ")
-                    .trim();
-                if !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                {
-                    add_export(exports, key, "value", None);
-                }
-            }
-        } else if !value.is_empty() {
-            add_export(exports, "default", "value", None);
-        }
-    }
-    exports.sort();
+    facts.exports.sort();
     errors.sort();
     errors.dedup();
     facts.domain_errors = errors;
@@ -1242,7 +1166,7 @@ mod tests {
                 ("a", "value", None),
                 ("bee", "value", None),
                 ("checkout", "function", Some("cart, { coupon }")),
-                ("default", "value", None),
+                ("default", "function", Some("cart, { coupon }")),
                 ("total", "function", Some("items")),
             ]
         );

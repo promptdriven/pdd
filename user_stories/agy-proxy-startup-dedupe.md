@@ -1,0 +1,18 @@
+# Deduplicate AGY startup metadata RPCs safely
+
+As a developer running `pdd agy`, I want the local proxy to coalesce and briefly cache identical read-only startup metadata calls per lease without caching AI streams, mutations, errors, or cross-lease data, so that startup gateway chatter drops without risking stale or leaked responses.
+
+## Acceptance criteria
+
+1. **coalesce-and-cache-read-only-startup-rpcs** Concurrent identical `GET aicode.googleapis.com/v1alpha:fetchConfig` calls 3 ms apart under lease "ls-1" coalesce via singleflight ("fetch_leader" then "join_singleflight"), store the HTTP 200 response with sanitized headers (`content-type` and `content-encoding` preserved, hop-by-hop, `content-length`, and sensitive headers stripped) for 60 seconds so a follow-up hits cache and expires at 60 seconds; `GET aicode.googleapis.com/v1alpha:fetchLicenses`, `GET www.googleapis.com/oauth2/v2/userinfo` (60s), and identical gateway POSTs for `fetchUserInfo`, `fetchAvailableModels`, `fetchAdminControls` (30s) and `loadCodeAssist` (15s) are eligible with exact 6-field keys.
+2. **never-cache-streaming-mutations-or-passthrough** `streamGenerateContent`, `generateContent`, `countTokens`, `claimBankedQuotaReset`, `setUserSettings`, and `onboardUser` are always bypassed ("rpc_not_allowlisted", with mutation RPCs signaling `purge_cache` true), direct passthrough ("not_gateway_route"), unsafe method-override or range headers ("unsafe_request_headers"), `alt=sse` queries ("streaming_query"), missing POST body size ("missing_body_size"), and POST bodies over 65536 bytes ("request_body_too_large") are bypassed.
+3. **never-cache-non-200-responses** Non-200 replies such as HTTP 403 on `GET aicode.googleapis.com/v1alpha:fetchLicenses` and HTTP 503 on `POST daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo` are never stored ("non_200_status"), clear their in-flight slot, and leave valid cached entries intact.
+4. **purge-immediately-on-invalidation-rotation-or-shutdown** HTTP 401, HTTP 429, `X-PDD-Lease-Invalid: 1` (even on HTTP 200), `low_credit_detected` true, lease/seat rotation ("lease_rotated"), mutation RPCs ("mutation_rpc"), or proxy shutdown ("proxy_shutdown") immediately clears all cached entries and in-flight slots (`entry_count` 0, `total_bytes` 0), advances `generation`, and rejects late stale-generation responses ("stale_generation") without disturbing the new cache.
+5. **isolate-cache-per-lease-and-request-variant** A cached entry for lease "ls-1" is never served to lease "ls-2", and requests differing only in `accept_encoding` ("identity" vs "gzip"), only in `query`, or only in `req_body_sha256` miss instead of replaying a mismatched response.
+6. **enforce-memory-and-entry-bounds** The cache stays within 2097152 bytes (2 MiB) and 32 entries by evicting the least-recently-used entries, refuses responses larger than 2097152 bytes ("response_too_large") without evicting existing entries, and refuses scan-unsafe replies ("scan_unsafe").
+
+## Rules to check
+
+- Streaming, inference, quota, settings, onboarding, unsafe-header, and direct passthrough calls never enter the dedupe cache or singleflight table. Forbidden: returning `eligible` true for any unlisted, unsafe-header, or mutation RPC.
+- Non-200 and scan-unsafe responses never enter the dedupe cache, and lease invalidation, rotation, mutation RPCs, or shutdown wipe all entries immediately. Forbidden: storing a non-200 response or letting a stale-generation flight write to or purge the new cache.
+- Cached responses never leak across leases or mismatched request variants. Forbidden: returning `cache_hit` for another `lease_id`, `accept_encoding`, `query`, or `req_body_sha256`.
