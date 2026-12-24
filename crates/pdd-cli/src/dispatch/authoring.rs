@@ -2,6 +2,10 @@
 
 //! Dispatch handlers for core authoring, lint, prove, test, and direct prompt execution commands.
 
+use super::affected_test::{
+    collect_changed_files, collect_changed_files_from_base, explicit_affected_anchor,
+    plan_code_affected_scope, refuse_missing_index, select_tests_affected_by_paths,
+};
 use super::ai_lint::dispatch_adaptive_ai_lint;
 use crate::catalog::{NAME_LINT, NAME_TEST};
 use crate::dispatch::RunCliOptions;
@@ -12,24 +16,15 @@ use crate::live_local::cli_bridge::{
 };
 use crate::live_local::prompt_bridge::{PromptSpaceBridgeConfig, PromptSpaceLiveKind};
 use crate::parser::{OptionValue, ParsedPlan};
-use pdd_core::discovery::{
-    discover_project, discover_project_with_runtime_policy, is_non_code_pdd_or_doc_path,
-    is_shared_config_manifest, is_story_path, is_test_folder_json, plan_affected_ci_scope,
-    prompt_markdown_targets, read_prompt, AffectedCiMode, AffectedCiScopePlan, DiscoveredProject,
-    MatchedTest,
-};
-use pdd_core::ownership::{find_owners, run_owner};
+use pdd_core::discovery::{discover_project, discover_project_with_runtime_policy, AffectedCiMode};
+use pdd_core::ownership::run_owner;
 use pdd_core::runtime_scope::{
     ensure_no_allowlisted_symlinks, load_runtime_include, load_runtime_upload_policy,
-    parse_runtime_upload_policy_json, validate_runtime_include_paths, RuntimeScopeError,
+    validate_runtime_include_paths, RuntimeScopeError,
 };
 use pdd_core::status::{run_status_with_options, StatusRequest};
 use pdd_draw::{draw_paths_in, CardStatus, DrawOptions, Theme};
-use pdd_infra::git::{
-    git_exec, git_root, merge_base, resolve_default_base_ref, sparse_scope_note, split_null_tokens,
-};
-use pdd_infra::path::{join_posix, posix_dirname};
-use pdd_infra::redact::cause_text;
+use pdd_infra::git::{git_root, merge_base, resolve_default_base_ref, sparse_scope_note};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_lint::runner::{run_local_lint_with_opts, LocalLintOptions, LocalLintRequest};
 use pdd_lint::ui::screen_compare::{format_screen_comparison, run_screen_compare_with_options};
@@ -44,7 +39,7 @@ use pdd_runtime::{
     STEP_TARGET_REQUIRED,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
@@ -922,8 +917,67 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
     }
 
-    if has_flag(&plan.options, "--affected") && has_flag(&plan.options, "--files") {
+    let run_hosted = |anchor| {
+        let mut check_opts = build_test_check_options(plan);
+        check_opts.affected_base_sha = anchor;
+        if live_local.enabled {
+            let timeout_ms = check_opts.timeout_secs.map(|s| s.saturating_mul(1000));
+            let json_flag = check_opts.json;
+            let run_prompt_check = |manifest_path: &Path,
+                                    scoped_operands: &[String],
+                                    bridge_env: &BTreeMap<String, String>|
+             -> i32 {
+                let mut ll = live_local.clone();
+                ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
+                let ext = CheckOptionsExt {
+                    base: check_opts.clone(),
+                    retry_unresolved: None,
+                    live_local: ll,
+                    skip_auto_reconcile: false,
+                    suppress_stdout: json_flag,
+                };
+                run_check_ext(opts.cwd, scoped_operands, &ext, bridge_env)
+            };
+            return run_live_local_cli_invocation_with_prompt_bridge(
+                plan,
+                opts.cwd,
+                opts.env,
+                &live_local,
+                timeout_ms,
+                Some(PromptSpaceBridgeConfig {
+                    kind: PromptSpaceLiveKind::Check,
+                    operands: &plan.operands,
+                    run_fn: &run_prompt_check,
+                }),
+            );
+        }
+
+        let json_flag = check_opts.json;
+        let is_diagnostic = has_flag(&plan.options, "--read")
+            || has_flag(&plan.options, "--files")
+            || check_opts.explain_bindings
+            || check_opts.reconcile.is_some()
+            || check_opts.reconcile_stale
+            || check_opts.lint_only;
+        let ext = CheckOptionsExt {
+            base: check_opts,
+            retry_unresolved: None,
+            live_local,
+            skip_auto_reconcile: false,
+            suppress_stdout: false,
+        };
+        let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
+        if exit_code == 0 && !json_flag && !is_diagnostic {
+            maybe_emit_stage1_live_hint(opts.cwd, opts.env);
+        }
+        exit_code
+    };
+    if has_flag(&plan.options, "--affected") {
+        let preview = has_flag(&plan.options, "--files");
         let Some(root) = git_root(opts.cwd) else {
+            if !preview && explicit_base.is_none() {
+                return run_hosted(None);
+            }
             write_stderr_safe("No Git project root is available.\n");
             return 2;
         };
@@ -1004,9 +1058,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 return emit_scope_err(&e);
             }
         }
-        if let Some(ref warning) = include_res.warning {
-            write_stderr_safe(&format!("Warning: {warning}\n"));
-        }
         let selected_paths = select_tests_affected_by_paths(
             &real_root,
             &found,
@@ -1015,6 +1066,21 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             include_res.include.as_deref(),
             base_anchor.as_deref(),
         );
+        // Refused compact documents have no compiled overlay for the hosted planner.
+        // Check only the affected paths, leaving unrelated invalid scenarios alone.
+        if let Some(code) =
+            refuse_missing_index(found.tests(), has_flag(&plan.options, "--json"), |path| {
+                selected_paths.iter().any(|selected| selected == path)
+            })
+        {
+            return code;
+        }
+        if !preview {
+            return run_hosted(explicit_base.and(base_anchor));
+        }
+        if let Some(ref warning) = include_res.warning {
+            write_stderr_safe(&format!("Warning: {warning}\n"));
+        }
         let mut affected_stories: Vec<String> = Vec::new();
         let mut seen_stories: BTreeSet<String> = BTreeSet::new();
         let mut target_lines: Vec<String> = Vec::new();
@@ -1057,398 +1123,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    let mut check_opts = build_test_check_options(plan);
-    if let Some(base_ref) = explicit_base {
-        match explicit_affected_anchor(opts.cwd, base_ref) {
-            Ok(anchor) => check_opts.affected_base_sha = Some(anchor),
-            Err(message) => {
-                write_stderr_safe(&format!("{message}\n"));
-                return 2;
-            }
-        }
-    }
-    if live_local.enabled {
-        let timeout_ms = check_opts.timeout_secs.map(|s| s.saturating_mul(1000));
-        let json_flag = check_opts.json;
-        let run_prompt_check = |manifest_path: &Path,
-                                scoped_operands: &[String],
-                                bridge_env: &BTreeMap<String, String>|
-         -> i32 {
-            let mut ll = live_local.clone();
-            ll.command_manifest = Some(manifest_path.to_string_lossy().into_owned());
-            let ext = CheckOptionsExt {
-                base: check_opts.clone(),
-                retry_unresolved: None,
-                live_local: ll,
-                skip_auto_reconcile: false,
-                suppress_stdout: json_flag,
-            };
-            run_check_ext(opts.cwd, scoped_operands, &ext, bridge_env)
-        };
-        return run_live_local_cli_invocation_with_prompt_bridge(
-            plan,
-            opts.cwd,
-            opts.env,
-            &live_local,
-            timeout_ms,
-            Some(PromptSpaceBridgeConfig {
-                kind: PromptSpaceLiveKind::Check,
-                operands: &plan.operands,
-                run_fn: &run_prompt_check,
-            }),
-        );
-    }
-
-    let json_flag = check_opts.json;
-    let is_diagnostic = has_flag(&plan.options, "--read")
-        || has_flag(&plan.options, "--files")
-        || check_opts.explain_bindings
-        || check_opts.reconcile.is_some()
-        || check_opts.reconcile_stale
-        || check_opts.lint_only;
-    let ext = CheckOptionsExt {
-        base: check_opts,
-        retry_unresolved: None,
-        live_local,
-        skip_auto_reconcile: false,
-        suppress_stdout: false,
-    };
-    let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
-    if exit_code == 0 && !json_flag && !is_diagnostic {
-        maybe_emit_stage1_live_hint(opts.cwd, opts.env);
-    }
-    exit_code
+    run_hosted(None)
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).
 fn dispatch_test_request(req_id: &str, json: bool, opts: &RunCliOptions<'_>) -> i32 {
     run_request_mode(req_id, json, opts.cwd, opts.env)
-}
-
-fn explicit_affected_anchor(cwd: &Path, base_ref: &str) -> Result<String, String> {
-    let root = git_root(cwd).ok_or("No Git project root is available.")?;
-    let verify_target = format!("{base_ref}^{{commit}}");
-    let verified = git_exec(
-        &root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "--end-of-options",
-            &verify_target,
-        ],
-    );
-    if !verified.ok() {
-        return Err(format!(
-            "Could not resolve base ref \"{}\" locally.",
-            cause_text(base_ref, &[])
-        ));
-    }
-    merge_base(&root, "HEAD", verified.stdout_utf8().trim()).ok_or_else(|| {
-        format!(
-            "No merge base with \"{}\" is available locally.",
-            cause_text(base_ref, &[])
-        )
-    })
-}
-
-fn collect_changed_files_from_base(root: &Path, base_ref: &str) -> Result<Vec<String>, String> {
-    let verify_target = format!("{base_ref}^{{commit}}");
-    let verified = git_exec(root, &["rev-parse", "--verify", "--quiet", &verify_target]);
-    if !verified.ok() {
-        return Err(format!(
-            "Could not resolve base ref \"{}\" locally.",
-            cause_text(base_ref, &[])
-        ));
-    }
-    let anchor = merge_base(root, "HEAD", base_ref).unwrap_or_else(|| base_ref.to_string());
-    collect_changed_files(root, &anchor)
-}
-
-fn collect_changed_files(root: &Path, anchor: &str) -> Result<Vec<String>, String> {
-    let mut changed = BTreeSet::new();
-    let base_diff = git_exec(
-        root,
-        &[
-            "diff",
-            "--no-color",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            anchor,
-            "--",
-        ],
-    );
-    if !base_diff.ok() {
-        return Err(format!(
-            "Could not diff against base ref \"{}\".",
-            cause_text(anchor, &[])
-        ));
-    }
-    for p in split_null_tokens(&base_diff.stdout_utf8()) {
-        if !p.is_empty() {
-            changed.insert(p);
-        }
-    }
-    for args in [
-        &[
-            "diff",
-            "--no-color",
-            "--no-renames",
-            "--cached",
-            "--name-only",
-            "-z",
-        ][..],
-        &["diff", "--no-color", "--no-renames", "--name-only", "-z"][..],
-        &["ls-files", "--others", "--exclude-standard", "-z"][..],
-    ] {
-        let out = git_exec(root, args);
-        if out.ok() {
-            for p in split_null_tokens(&out.stdout_utf8()) {
-                if !p.is_empty() {
-                    changed.insert(p);
-                }
-            }
-        }
-    }
-    Ok(changed.into_iter().collect())
-}
-
-fn is_ephemeral_pdd_local_artifact(path: &str) -> bool {
-    let p = path
-        .trim()
-        .strip_prefix("./")
-        .unwrap_or_else(|| path.trim());
-    p == ".pdd/.gitignore"
-        || p.starts_with(".pdd/code-test/")
-        || p.starts_with(".pdd/cache/")
-        || p.starts_with(".pdd/records/")
-}
-
-fn plan_code_affected_scope(
-    root: &Path,
-    found: &DiscoveredProject,
-    changed: &[String],
-) -> AffectedCiScopePlan {
-    let filtered_changed: Vec<String> = changed
-        .iter()
-        .filter(|p| !is_ephemeral_pdd_local_artifact(p))
-        .cloned()
-        .collect();
-    let code_candidates: Vec<String> = filtered_changed
-        .iter()
-        .filter(|p| !is_non_code_pdd_or_doc_path(p) && !is_shared_config_manifest(p))
-        .cloned()
-        .collect();
-    let mut code_owners: BTreeMap<String, String> = BTreeMap::new();
-    if !code_candidates.is_empty() {
-        let owners = find_owners(root, &code_candidates, None);
-        for row in owners.files() {
-            if let Some(owner) = row.owner().filter(|o| o.ends_with(".prompt.md")) {
-                code_owners.insert(row.path().to_string(), owner.to_string());
-            }
-        }
-    }
-
-    let mut prompt_deps: HashMap<String, Vec<String>> = HashMap::new();
-    for path in found.visible() {
-        if !path.ends_with(".prompt.md") {
-            continue;
-        }
-        if let Ok(pr) = read_prompt(root, found.visible_set(), path, found.workspace()) {
-            let mut deps = prompt_markdown_targets(pr.text(), path, found.visible_set());
-            if let Some(calls) = pr
-                .interface_obj()
-                .and_then(|o| o.get("calls"))
-                .and_then(Value::as_array)
-            {
-                let dir = posix_dirname(path);
-                for c in calls {
-                    if let Some(t) = c.get("target").and_then(Value::as_str) {
-                        let dep = if t.starts_with("prompts/") {
-                            t.to_string()
-                        } else {
-                            join_posix(dir, t)
-                        };
-                        if dep.ends_with(".prompt.md") {
-                            deps.push(dep);
-                        }
-                    }
-                }
-            }
-            prompt_deps.insert(path.clone(), deps);
-        }
-    }
-
-    let mut stories_by_prompt: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for test in found.tests() {
-        let mut seeds: BTreeSet<String> = BTreeSet::new();
-        if let Some(doc) = test.doc() {
-            if let Some(ep) = doc.get("entry_path").and_then(Value::as_str) {
-                seeds.insert(ep.to_string());
-            }
-            if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
-                for ep in eps.iter().filter_map(Value::as_str) {
-                    seeds.insert(ep.to_string());
-                }
-            }
-            if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
-                for s in steps {
-                    if let Some(ep) = s.get("entry_path").and_then(Value::as_str) {
-                        seeds.insert(ep.to_string());
-                    }
-                }
-            }
-        }
-        let mut reachable: BTreeSet<String> = seeds.clone();
-        let mut queue: VecDeque<String> = seeds.into_iter().collect();
-        while let Some(cur) = queue.pop_front() {
-            if let Some(deps) = prompt_deps.get(&cur) {
-                for dep in deps {
-                    if reachable.insert(dep.clone()) {
-                        queue.push_back(dep.clone());
-                    }
-                }
-            }
-        }
-        for prompt_path in reachable {
-            stories_by_prompt
-                .entry(prompt_path)
-                .or_default()
-                .push(test.path().to_string());
-        }
-    }
-
-    plan_affected_ci_scope(&filtered_changed, &code_owners, &stories_by_prompt)
-}
-
-fn select_tests_affected_by_paths(
-    root: &Path,
-    found: &DiscoveredProject,
-    candidates: &[MatchedTest],
-    changed: &[String],
-    resolved_include: Option<&[String]>,
-    base_anchor: Option<&str>,
-) -> Vec<String> {
-    if changed.is_empty() {
-        return Vec::new();
-    }
-    let pdd_json_runtime_changed = changed.iter().any(|p| p == "pdd.json")
-        && (load_runtime_upload_policy(root)
-            .is_ok_and(|p| p.is_configured() || p.include().is_some())
-            || base_anchor.is_some_and(|anchor| {
-                pdd_infra::git::git_show(root, &format!("{anchor}:pdd.json"))
-                    .ok()
-                    .and_then(|raw| parse_runtime_upload_policy_json(&raw).ok())
-                    .is_some_and(|p| p.is_configured() || p.include().is_some())
-            }));
-    let included_file_changed = resolved_include.is_some_and(|inc| {
-        let inc_set: HashSet<&str> = inc.iter().map(String::as_str).collect();
-        changed.iter().any(|p| inc_set.contains(p.as_str()))
-    });
-    if pdd_json_runtime_changed
-        || included_file_changed
-        || changed.iter().any(|p| {
-            matches!(
-                p.as_str(),
-                "app-map.json" | "app/app-map.json" | "pdd-workspace.json" | "pdd-source.json"
-            )
-        })
-    {
-        return candidates.iter().map(|t| t.path().to_string()).collect();
-    }
-
-    let changed_set: HashSet<&str> = changed.iter().map(String::as_str).collect();
-    let mut touched_prompts: HashSet<String> = changed
-        .iter()
-        .filter(|p| p.ends_with(".prompt.md"))
-        .cloned()
-        .collect();
-    let code_changes: Vec<String> = changed
-        .iter()
-        .filter(|p| !p.ends_with(".prompt.md") && !is_story_path(p) && !is_test_folder_json(p))
-        .cloned()
-        .collect();
-    if !code_changes.is_empty() {
-        let owners = find_owners(root, &code_changes, None);
-        for row in owners.files() {
-            if let Some(owner) = row.owner() {
-                touched_prompts.insert(owner.to_string());
-            }
-            for o in row.owners() {
-                touched_prompts.insert(o.clone());
-            }
-        }
-    }
-
-    let mut reverse_prompt_deps: HashMap<String, Vec<String>> = HashMap::new();
-    for path in found.visible() {
-        if !path.ends_with(".prompt.md") {
-            continue;
-        }
-        if let Ok(pr) = read_prompt(root, found.visible_set(), path, found.workspace()) {
-            for dep in prompt_markdown_targets(pr.text(), path, found.visible_set()) {
-                reverse_prompt_deps
-                    .entry(dep)
-                    .or_default()
-                    .push(path.clone());
-            }
-            if let Some(calls) = pr
-                .interface_obj()
-                .and_then(|o| o.get("calls"))
-                .and_then(Value::as_array)
-            {
-                let dir = posix_dirname(path);
-                for c in calls {
-                    if let Some(t) = c.get("target").and_then(Value::as_str) {
-                        let dep = if t.starts_with("prompts/") {
-                            t.to_string()
-                        } else {
-                            join_posix(dir, t)
-                        };
-                        if dep.ends_with(".prompt.md") {
-                            reverse_prompt_deps
-                                .entry(dep)
-                                .or_default()
-                                .push(path.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut queue: VecDeque<String> = touched_prompts.iter().cloned().collect();
-    while let Some(cur) = queue.pop_front() {
-        if let Some(parents) = reverse_prompt_deps.get(&cur) {
-            for p in parents {
-                if touched_prompts.insert(p.clone()) {
-                    queue.push_back(p.clone());
-                }
-            }
-        }
-    }
-
-    candidates
-        .iter()
-        .filter(|test| {
-            let direct_hit = changed_set.contains(test.path())
-                || test.story_path().is_some_and(|sp| changed_set.contains(sp));
-            let prompt_hit = test.doc().is_some_and(|doc| {
-                doc.get("steps")
-                    .and_then(Value::as_array)
-                    .is_some_and(|steps| {
-                        steps.iter().any(|s| {
-                            s.get("entry_path")
-                                .and_then(Value::as_str)
-                                .is_some_and(|ep| touched_prompts.contains(ep))
-                        })
-                    })
-            });
-            direct_hit || prompt_hit
-        })
-        .map(|t| t.path().to_string())
-        .collect()
 }
 
 const CALL_ONLY_TRY_FLAGS: &[&str] = &["--input", "--input-file", "--stdin", "--prompt", "--json"];

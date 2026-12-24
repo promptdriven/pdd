@@ -1314,17 +1314,21 @@ pub(crate) fn normalize_simulation_binding_exact(
         let indexed = obj.contains_key("world_pointer");
         let missing_tmpl = !obj.contains_key("result_template");
         let missing_rptr = !obj.contains_key("result_value_pointer");
-        let needs_call_index = indexed
-            && obj
+        if indexed {
+            if let Some(idx) = obj
                 .get("cases")
                 .and_then(ExactJson::as_array)
-                .is_some_and(|cases| {
-                    cases.iter().any(|c| {
-                        c.as_object()
-                            .is_some_and(|co| !co.contains_key("call_index"))
+                .and_then(|cases| {
+                    cases.iter().position(|case| {
+                        case.as_object()
+                            .is_some_and(|row| !row.contains_key("call_index"))
                     })
-                });
-        if !missing_tmpl && !missing_rptr && !needs_call_index {
+                })
+            {
+                return Err(super::missing_call_index(section, idx, step));
+            }
+        }
+        if !missing_tmpl && !missing_rptr {
             return Ok((raw.clone(), false));
         }
         let mut out = obj.clone();
@@ -1333,25 +1337,6 @@ pub(crate) fn normalize_simulation_binding_exact(
         }
         if missing_rptr {
             out.insert("result_value_pointer".into(), ExactJson::Str(String::new()));
-        }
-        if needs_call_index {
-            if let Some(cases) = obj.get("cases").and_then(ExactJson::as_array) {
-                let next_cases: Vec<ExactJson> = cases
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        if let Some(co) = c.as_object() {
-                            if !co.contains_key("call_index") {
-                                let mut nc = co.clone();
-                                nc.insert("call_index".into(), ExactJson::Int((i + 1) as i64));
-                                return ExactJson::Object(nc);
-                            }
-                        }
-                        c.clone()
-                    })
-                    .collect();
-                out.insert("cases".into(), ExactJson::Array(next_cases));
-            }
         }
         return Ok((ExactJson::Object(out), true));
     }
