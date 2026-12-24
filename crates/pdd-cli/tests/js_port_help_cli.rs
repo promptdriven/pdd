@@ -1142,11 +1142,14 @@ fn cli_ux_polish_parser_errors_inline_values_and_focused_help() {
         ),
         (
             &["accounts", "leave", "--help"],
-            &["Usage: pdd accounts leave LABEL"],
+            &["Usage: pdd accounts leave LABEL", "direct or org/team"],
         ),
         (
             &["accounts", "remove", "--help"],
-            &["Usage: pdd accounts remove LABEL"],
+            &[
+                "Usage: pdd accounts remove LABEL",
+                "pdd accounts leave LABEL",
+            ],
         ),
         (
             &["accounts", "log", "--help"],

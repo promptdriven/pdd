@@ -9,6 +9,8 @@
 <circle cx="479.6" cy="207.5" r="6" class="fd"/>
 <rect x="343" y="220.5" width="114.2" height="18" rx="9" class="fe sf"/>
 <circle cx="353" cy="229.5" r="6" class="fd"/>
+<rect x="463.2" y="220.5" width="88.6" height="18" rx="9" class="fe sf"/>
+<circle cx="473.2" cy="229.5" r="6" class="fd"/>
 <line x1="307" y1="364" x2="613" y2="364" class="s1a"/>
 <line x1="307" y1="455" x2="613" y2="455" class="s1a"/>
 <rect x="343" y="520.5" width="107.8" height="18" rx="9" class="fe sf"/>
@@ -176,7 +178,7 @@
 <circle cx="560.02" cy="1030" r="3" class="f6"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
 <g font-size="11.5" text-anchor="end" class="f12"><text x="597" y="43">6 operations</text></g>
-<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="353" y="210.5">P</text><text x="479.6" y="210.5">P</text><text x="353" y="232.5">P</text><text x="353" y="532.5">P</text><text x="466.8" y="532.5">P</text><text x="353" y="554.5">P</text><text x="479.6" y="554.5">P</text><text x="353" y="576.5">P</text></g>
+<g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="353" y="210.5">P</text><text x="479.6" y="210.5">P</text><text x="353" y="232.5">P</text><text x="473.2" y="232.5">P</text><text x="353" y="532.5">P</text><text x="466.8" y="532.5">P</text><text x="353" y="554.5">P</text><text x="479.6" y="554.5">P</text><text x="353" y="576.5">P</text></g>
 <g font-size="11" font-weight="700" class="f15"><text x="321" y="190.5">1</text><text x="321" y="414">2</text><text x="321" y="512.5">3</text><text x="321" y="680">4</text><text x="321" y="833.5">5</text><text x="321" y="978">6</text></g>
 <g font-size="10" class="f1c"><text x="343" y="695.5">Turns a DoctorReport into clean plain terminal text</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="101" y="43">INPUTS</text></g>
@@ -192,7 +194,7 @@
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="323" y="43">cli/doctor</text></g>
-<g font-size="10" class="fh"><text x="364" y="211">skills-install</text><text x="490.6" y="211">agent-mcp-setup</text><text x="364" y="233">project-setup</text><text x="364" y="533">install-kind</text><text x="477.8" y="533">path-diagnostic</text><text x="364" y="555">skills-install</text><text x="490.6" y="555">agent-mcp-setup</text><text x="364" y="577">project-setup</text></g>
+<g font-size="10" class="fh"><text x="364" y="211">skills-install</text><text x="490.6" y="211">agent-mcp-setup</text><text x="364" y="233">project-setup</text><text x="484.2" y="233">telemetry</text><text x="364" y="533">install-kind</text><text x="477.8" y="533">path-diagnostic</text><text x="364" y="555">skills-install</text><text x="490.6" y="555">agent-mcp-setup</text><text x="364" y="577">project-setup</text></g>
 <g font-size="12" font-weight="700" class="f19"><text x="343" y="190.5">run_setup</text><text x="343" y="414">check_setup_access</text><text x="343" y="512.5">collect_doctor_report</text><text x="343" y="680">format_doctor_report</text><text x="343" y="833.5">run_doctor</text><text x="343" y="978">run_uninstall</text></g>
 <g font-size="10.5" font-weight="700" class="f19"><text x="112" y="105">cwd</text><text x="112" y="127">env</text><text x="112" y="149">yes</text><text x="112" y="171">update</text><text x="112" y="193">interactive</text><text x="112" y="215">agents</text><text x="112" y="237">prompt_space</text><text x="112" y="424">env</text><text x="112" y="504">cwd</text><text x="112" y="526">env</text><text x="112" y="680">report</text><text x="112" y="790">cwd</text><text x="112" y="812">env</text><text x="112" y="834">json</text><text x="112" y="966">env</text><text x="112" y="988">dry_run</text><text x="112" y="1010">yes</text><text x="662" y="213.5">exit_code</text><text x="662" y="235.5">stdout</text><text x="662" y="413">status</text><text x="662" y="435">stdout</text><text x="662" y="700.5">text</text><text x="662" y="821.5">exit_code</text><text x="662" y="843.5">report</text><text x="662" y="865.5">output</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="f5"><text x="239.5" y="148.7">bool</text><text x="239.5" y="170.7">bool</text><text x="239.5" y="192.7">bool</text><text x="239.5" y="236.7">bool</text><text x="239.5" y="833.7">bool</text><text x="239.5" y="987.7">bool</text><text x="239.5" y="1009.7">bool</text></g>

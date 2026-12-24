@@ -1047,10 +1047,14 @@ pub fn lint_repo_project_with_svg(
             Some(config) => resolve_project_entry(Some(&config.to_string()), None),
             None => resolve_project_entry_in_dir(&real_root),
         };
-        let entry_paths: Vec<_> = project_entry.entry.into_iter().collect();
+        let mut entry_set: BTreeSet<String> = project_entry.entry.into_iter().collect();
+        entry_set.extend(lint_config.ui_entry_paths().iter().cloned());
+        let entry_paths: Vec<String> = entry_set.into_iter().collect();
+        let surface_roots: Vec<String> = lint_config.ui_surface_roots().iter().cloned().collect();
         let connectivity = ui_screen_connectivity::check_ui_screen_connectivity(
             &ui_prompt_texts,
             &entry_paths,
+            &surface_roots,
             &ui_report_prompts,
         );
         raw_findings.extend(connectivity.findings);
