@@ -52,6 +52,7 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
   const pinned = [...pins.values()].sort((a, b) => byString(a.path, b.path));
   const resourceDigests = used.map(name => hybrid.resources.find(meta => meta.resource === name)?.digest ?? null);
   const routes = {};
+  const watch = watchedCalls(plan, batch);
   for (const id of batch.modules) {
     const module = plan.modules.find(m => m.id === id);
     for (const exported of module?.exports?.filter(item => item.kind === 'function') ?? []) {
@@ -61,7 +62,7 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
       routes[key] = {
         route: 'code', original: true, module: id, operation: exported.name, file: module.files[0].path,
         params: paramNames(exported.signature), domain_errors: [...domain].sort(byString),
-        contract_digest: module.contract_digest, pins: pinned, adapters, resources: used,
+        contract_digest: module.contract_digest, pins: pinned, adapters, resources: used, watch,
         evidence_key: sha256(stringifyJson({ pins: pinned.map(pin => [pin.path, pin.sha256]), build: (plan.build_inputs ?? []).map(input => [input.path, input.sha256]), resources: resourceDigests, undefined_result: undefined_result ?? null })),
         ...(undefined_result ? { undefined_result } : {}),
         ...(blocked.size ? { blocked: [...blocked].sort(byString) } : {}),
@@ -71,27 +72,54 @@ export function resolveCapture({ root, plan, batch: batchId, resources = {}, res
   return { ...hybrid, routes: { ...hybrid.routes, ...routes }, original: Object.keys(routes).sort(byString) };
 }
 
+// The calls to record: each import of the batch's files that loads code outside the batch, and the functions it takes.
+function watchedCalls(plan, batch) {
+  const imports = {};
+  const modules = {};
+  for (const edge of plan.edges ?? []) {
+    if (!edge.required || !batch.modules.includes(edge.from) || batch.modules.includes(edge.to)) continue;
+    const exported = plan.modules.find(m => m.id === edge.to)?.exports ?? [];
+    (imports[edge.path] ??= {})[edge.specifier] = edge.to;
+    const { functions } = modules[edge.to] ??= { functions: {}, hasDefault: exported.some(item => item.name === 'default') };
+    for (const item of exported) {
+      if (item.kind === 'function' && (edge.names.includes(item.name) || edge.names.includes('*'))) functions[item.name] = paramNames(item.signature);
+    }
+  }
+  return { imports, modules };
+}
+
+// The calls of one step as every run saw them. A value that differs, such as a time, is left out, and so are values that
+// come from a real database. Undefined when the runs made other calls or a call could be missed.
+function callsOf(runs, open) {
+  const [first] = runs;
+  const names = list => list?.map(({ module, operation }) => ({ module, operation }));
+  if (!first || !runs.every(list => isDeepStrictEqual(names(list), names(first)))) return undefined;
+  return first.map((call, i) => (open && runs.every(list => isDeepStrictEqual(list[i], call)) ? call : names([call])[0]));
+}
+
 // One run of a case: a fresh scenario, its steps in order, what each step returned and touched,
 // and the tables of each resource before the first step and after the last. All steps share one process.
 async function runCase(executor, spec, names, used, clockShiftMs) {
   const scenario = await executor.openScenario({ keepProcess: true, clockShiftMs });
   const steps = [];
+  const calls = [];
   let start;
   let end;
   try {
     start = await scenario.snapshot(used);
     for (const step of spec.steps) {
       const before = scenario.receipts.length;
-      const { outcome } = await scenario.call({ path: spec.module, operation: step.operation, input: step.input, call_id: step.step_id });
+      const { outcome, calls: made } = await scenario.call({ path: spec.module, operation: step.operation, input: step.input, call_id: step.step_id });
       const receipts = scenario.receipts.slice(before).map(({ call_id: _id, binding_id, ...rest }) => ({ resource: names.get(binding_id) ?? binding_id, ...rest }));
       steps.push({ step_id: step.step_id, outcome, receipts });
+      calls.push(made);
       if (outcome.status !== 'returned' && outcome.status !== 'domain-error') break;
     }
     end = await scenario.snapshot(used);
   } finally {
     scenario.close();
   }
-  return { steps, start, end };
+  return { seen: { steps, start, end }, calls };
 }
 
 const wholeOutcome = outcome => outcome.status === 'returned'
@@ -195,7 +223,12 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     const route = capture.routes[`${spec.module}#${spec.steps[0].operation}`];
     const used = route.resources;
     const observed = [];
-    for (let run = 0; run < runs; run += 1) observed.push(await runCase(executor, spec, names, used, run * CLOCK_SHIFT_MS));
+    const called = [];
+    for (let run = 0; run < runs; run += 1) {
+      const { seen: result, calls } = await runCase(executor, spec, names, used, run * CLOCK_SHIFT_MS);
+      observed.push(result);
+      called.push(calls);
+    }
 
     const failed = observed.flatMap(seen => seen.steps).find(step => step.outcome.status !== 'returned' && step.outcome.status !== 'domain-error');
     if (failed) {
@@ -205,7 +238,7 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     }
     if (!observed.every(seen => isDeepStrictEqual(seen, observed[0]))) {
       // The runs differ in their clock. When a run at the first run's time agrees with it, the clock is the reason.
-      const clock = isDeepStrictEqual(await runCase(executor, spec, names, used, 0), observed[0]);
+      const clock = isDeepStrictEqual((await runCase(executor, spec, names, used, 0)).seen, observed[0]);
       const reason = clock ? 'gives a different result on another date or at another time' : 'gave different results from the same clean state';
       diagnostics.push(diag('unstable-case', `Case ${spec.case_id} ${reason}. Make it deterministic or review a comparison rule before freezing it.`,
         { case: spec.case_id, ...(clock ? { cause: 'clock' } : {}) }));
@@ -228,6 +261,8 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
     for (const input of capture.build_inputs) sources.set(input.path, input.sha256);
     const metas = used.map(name => capture.resources.find(meta => meta.resource === name));
     const modes = new Map(metas.map(meta => [meta.resource, meta.mode]));
+    const open = metas.every(meta => meta.mode === 'simulation');
+    const calls = spec.steps.map((_step, index) => callsOf(called.map(run => run[index]), open));
     frozen.push({
       case_id: spec.case_id, module: spec.module, origin: spec.origin, ref: spec.ref, summary: spec.summary, held_out: spec.held_out,
       initial_world: spec.initial_world ?? {},
@@ -235,7 +270,8 @@ export async function captureCases({ root, plan, batch: batchId, cases: specs, r
       ...(used.length ? { final_resources: metas.map(meta => ({ resource: meta.resource, mode: meta.mode, ...stateOf(meta, end[meta.resource]) })) } : {}),
       runs,
       steps: spec.steps.map((step, index) => ({ step_id: step.step_id, operation: step.operation, input: step.input, outcome: wholeOutcome(steps[index].outcome),
-        ...(used.length ? { effects: effectsOf(steps[index].receipts, used), trace: traceOf(steps[index].receipts, modes) } : {}) })),
+        ...(used.length ? { effects: effectsOf(steps[index].receipts, used), trace: traceOf(steps[index].receipts, modes) } : {}),
+        ...(calls[index] ? { calls: calls[index] } : {}) })),
     });
   }
   if (diagnostics.length) return { ...out, diagnostics };

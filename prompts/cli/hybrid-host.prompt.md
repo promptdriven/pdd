@@ -115,6 +115,8 @@ Case capture needs more, and only on this machine. With `trace: true`, each rece
 
 `openScenario({ keepProcess: true })` runs all calls of the scenario in one process, so what the code keeps in memory lasts from step to step. Without it, each call has its own process. `clockShiftMs` moves the clock ahead for the code and its databases. A kept process ends with the scenario, or with the first call that gives no result and no domain error.
 
+A capture route also has `watch`: the imports of the batch's files that load code outside the batch. The process loads each such module through a wrapper that records calls to its functions, and `call()` returns them as `calls`, or `null` when one could be missed. A function still runs once, with the same arguments and answer, and a synchronous function stays synchronous. Routes from `resolveHybrid` have no `watch`, so they record nothing.
+
 ## Who routes the calls
 
 **This module never chooses a route.** The Runtime Client dispatcher behind `pdd.door.v2` chooses each call's route and owns the validation decision. Prompts run on the hosted Prompt Runtime, and local code runs on the developer's machine through this executor and its resource adapters. A local artifact cannot stand in for a fresh hosted run, so this module has no production dispatcher. The tests drive the executor with a small local dispatcher kept with the tests.

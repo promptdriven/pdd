@@ -468,23 +468,61 @@ const effect = (resource, op, args) => {
   const id = ++seq;
   const reply = new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); });
   process.send({ effect: { id, resource, op, args } });
-  // Reading a field of the promise itself, such as row.stock, means the code expects a synchronous driver.
+  return awaited(reply);
+};
+// Reading a field of the promise itself, such as row.stock, means the code expects a synchronous driver.
+function awaited(reply) {
   return new Proxy(reply, { get(target, key) {
     if (typeof key === 'string' && !(key in target)) readEarly = true;
     const value = target[key];
     return typeof value === 'function' ? value.bind(target) : value;
   } });
-};
+}
 const jsonValue = (value, depth = 0) => depth <= 64 && (value === null || typeof value === 'string' ||
   typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
   (Array.isArray(value) ? value.every(item => jsonValue(item, depth + 1))
     : value !== null && typeof value === 'object' && [null, Object.prototype].includes(Object.getPrototypeOf(value)) &&
       Object.values(value).every(item => jsonValue(item, depth + 1))));
+// The code of a domain error, or null.
+const domainCode = (error, domain) => typeof error?.code === 'string' && domain.includes(error.code) ? error.code
+  : typeof error?.message === 'string' && domain.includes(error.message) ? error.message : null;
+// Case capture only: calls from the batch to code outside it, in order. Null when one could be missed.
+const CALL_BYTES = 64 * 1024;
+let calls = null;
+let missed = false;
+let domainErrors = [];
+const recorded = (module, operation, names, adapter, fn) => typeof fn !== 'function' ? fn : new Proxy(fn, { apply(target, self, args) {
+  const entry = { module, operation };
+  calls?.push(entry);
+  const given = names && args.length <= names.length && args.every(value => value === undefined || jsonValue(value))
+    ? JSON.stringify(Object.fromEntries(args.flatMap((value, i) => value === undefined ? [] : [[names[i], value]]))) : null;
+  // Copied at once, because the code may change these values later. A call that returns nothing answers null.
+  const settle = outcome => {
+    if (given !== null && (!('result' in outcome) || jsonValue(outcome.result))) Object.assign(entry, { input: JSON.parse(given), outcome: JSON.parse(JSON.stringify(outcome)) });
+  };
+  const answered = value => { settle({ status: 'returned', result: value === undefined ? null : value }); return value; };
+  const threw = error => {
+    const code = domainCode(error, domainErrors);
+    if (code) settle({ status: 'domain-error', error: { code } });
+    throw error;
+  };
+  let result;
+  try { result = Reflect.apply(target, self, args); } catch (error) { return threw(error); }
+  if (!(result instanceof Promise)) return answered(result);
+  const reply = result.then(answered, threw);
+  return adapter ? awaited(reply) : reply;
+} });
+const seenCalls = () => {
+  if (missed || !calls) return null;
+  const small = list => JSON.stringify(list).length <= CALL_BYTES;
+  const names = calls.map(({ module, operation }) => ({ module, operation }));
+  return small(calls) ? calls : small(names) ? names : null;
+};
 const done = given => {
   // Code can catch a refused call, or go on without waiting for a reply. What it returns then is not its real answer.
   const outcome = refused ? { status: 'refused', error: { code: 'isolation-refused', reason: 'The code tried to reach the network, files or processes.' } }
     : pending.size || readEarly ? { status: 'unknown', error: { code: 'effect-not-awaited', reason: 'The code did not wait for a resource call.' } } : given;
-  process.send({ done: outcome }, () => { if (!keep) process.exit(0); });
+  process.send({ done: outcome, ...(calls ? { calls: seenCalls() } : {}) }, () => { if (!keep) process.exit(0); });
 };
 process.on('message', async message => {
   if (message.reply) {
@@ -495,20 +533,42 @@ process.on('message', async message => {
     else entry.reject(Object.assign(new Error(message.reply.message), { code: message.reply.code }));
     return;
   }
-  const { url, name, args, adapters, pins, links, root, domain, undefinedResult, clockShiftMs } = message.start;
+  const { url, name, args, adapters, pins, links, root, domain, undefinedResult, clockShiftMs, watch } = message.start;
   keep = message.start.keep === true;
   if (!started && clockShiftMs) moveClock(clockShiftMs);
   if (!started) Object.defineProperty(globalThis, '__pddEffect', { value: effect });
+  if (!started) Object.defineProperty(globalThis, '__pddRecorded', { value: recorded });
+  calls = watch ? [] : null;
+  domainErrors = domain;
+  const wrapped = new Map();
   // A process that is kept for a whole scenario loads its files once, so its memory lasts from step to step.
   if (!started) registerHooks({
     resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith('pdd-call:')) return { url: specifier, shortCircuit: true };
       // The plan already resolved this import, including names without an extension and mapped aliases.
       const linked = links[context.parentURL]?.[specifier];
       const found = linked ? { url: linked, shortCircuit: true } : next(specifier, context);
-      if (Object.hasOwn(adapters, found.url)) return { url: 'pdd-adapter:' + encodeURIComponent(found.url), shortCircuit: true };
-      return found;
+      const adapter = Object.hasOwn(adapters, found.url);
+      const target = adapter ? { url: 'pdd-adapter:' + encodeURIComponent(found.url), shortCircuit: true } : found;
+      const id = watch?.imports[context.parentURL]?.[specifier];
+      if (id === undefined) return target;
+      // A CommonJS caller gets the module itself, so its calls are not seen.
+      if (context.conditions?.includes('require')) { missed = true; return target; }
+      const url = 'pdd-call:' + encodeURIComponent(target.url);
+      wrapped.set(url, { url: target.url, id, adapter });
+      return { url, shortCircuit: true };
     },
     load(target, context, next) {
+      if (wrapped.has(target)) {
+        // The same module, with each function the batch calls recorded. Its own names win over those of the star export.
+        const { url, id, adapter } = wrapped.get(target);
+        const { functions, hasDefault } = watch.modules[id];
+        const wrap = name => 'globalThis.__pddRecorded(' + [id, name, functions[name], adapter].map(item => JSON.stringify(item)).join(', ') + ', real[' + JSON.stringify(name) + '])';
+        const source = ['import * as real from ' + JSON.stringify(url) + ';', 'export * from ' + JSON.stringify(url) + ';',
+          ...Object.keys(functions).map((name, i) => 'const call' + i + ' = ' + wrap(name) + '; export { call' + i + ' as ' + name + ' };'),
+          Object.hasOwn(functions, 'default') ? '' : hasDefault ? 'export { default } from ' + JSON.stringify(url) + ';' : 'const none = real.default; export { none as default };'].join('\n');
+        return { format: 'module', source, shortCircuit: true };
+      }
       if (target.startsWith('pdd-adapter:')) {
         const adapter = adapters[decodeURIComponent(target.slice('pdd-adapter:'.length))];
         const source = adapter.names.map(item => 'export const ' + item + ' = (...args) => globalThis.__pddEffect(' +
@@ -547,8 +607,7 @@ process.on('message', async message => {
     if (!jsonValue(result)) return done({ status: 'unknown', error: { code: 'result-invalid', reason: 'The result is not a JSON value.' } });
     return done({ status: 'returned', result });
   } catch (error) {
-    const code = typeof error?.code === 'string' && domain.includes(error.code) ? error.code
-      : typeof error?.message === 'string' && domain.includes(error.message) ? error.message : null;
+    const code = domainCode(error, domain);
     if (code) return done({ status: 'domain-error', error: { code } });
     if (error?.code === 'ERR_PDD_OFFLINE' || error?.code === 'ERR_ACCESS_DENIED') {
       return done({ status: 'refused', error: { code: 'isolation-refused', reason: 'The code tried to reach the network, files or processes.' } });
@@ -634,14 +693,18 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
           adapters[pathToFileURL(join(rootDir, file)).href] = { resource, names: adapterExports(rootDir, file) };
         }
         const pins = Object.fromEntries(route.pins.map(pin => [pathToFileURL(join(rootDir, pin.path)).href, pin.sha256]));
+        // Case capture only: the imports whose calls are recorded, by file and by the module they load.
+        const watch = route.watch && { modules: route.watch.modules,
+          imports: Object.fromEntries(Object.entries(route.watch.imports).map(([file, names]) => [pathToFileURL(join(rootDir, file)).href, names])) };
+        let calls = null;
         const run = await runChild({
           start: {
             url: pathToFileURL(join(rootDir, route.file)).href, name: operation, args,
             adapters, pins, links, root: rootUrl, domain: route.domain_errors, undefinedResult: route.undefined_result,
-            keep: keepProcess, clockShiftMs,
+            keep: keepProcess, clockShiftMs, ...(watch ? { watch } : {}),
           },
-        }, { route, open, receipts, call_id, signal, worker });
-        return finish(run);
+        }, { route, open, receipts, call_id, signal, worker, onCalls: list => { calls = list; } });
+        return { ...finish(run), ...(watch ? { calls } : {}) };
       },
       // Local capture only (#4268): the tables of each named resource as they are now.
       async snapshot(names) {
@@ -663,7 +726,7 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
     return scenario;
   }
 
-  function runChild(message, { route, open, receipts, call_id, signal, worker }) {
+  function runChild(message, { route, open, receipts, call_id, signal, worker, onCalls }) {
     return new Promise(resolvePromise => {
       let settled = false;
       let wrote = false;
@@ -708,7 +771,10 @@ export function createCodeExecutor({ root, hybrid, resources = {}, limits: given
       function onMessage(reply) {
         size += Buffer.byteLength(stringifyJson(reply));
         if (size > limits.outputBytes) return finish(uncertain('output-limit'));
-        if (plainObject(reply?.done)) return finish(reply.done);
+        if (plainObject(reply?.done)) {
+          onCalls(Array.isArray(reply.calls) ? reply.calls : null);
+          return finish(reply.done);
+        }
         if (!plainObject(reply?.effect)) return finish(fault('unknown', 'executor-reply-malformed', 'The code process wrote a malformed message.'));
         const { id, resource, op, args } = reply.effect;
         const answer = (value, error) => { if (!settled) child.send({ reply: error ? { id, ok: false, code: 'ERR_PDD_EFFECT', message: error } : { id, ok: true, value } }); };

@@ -79,6 +79,13 @@ For example: a `quote` that returns today's date with the total gives two differ
 - `effects`: the successful reads and writes on each resource of the case, with `0` written out.
 - `trace`: each successful resource call in order, as `resource`, `access`, `args` (the statement's parameters, such as `[2, "tea"]`) and `result` (the rows or `{ "changes": n }`). For a resource that is not a simulation, `result` is `{ "sha256": ... }` instead of rows.
 
+**Each step also keeps `calls`: every call that the batch's code made to code outside the batch, in order.** The migration batch needs them to answer the calls a prompt makes. Each has `module`, `operation`, `input` keyed by parameter name, and the whole `outcome`. A call that returns nothing answers `null`. For example, buying two teas records `reserve` with `{ "sku": "tea", "qty": 2 }`, then `quote` with the lines and `14`. With one tea left, it records only `reserve`, with `OUT_OF_STOCK`.
+
+Recording never makes a case unstable, and never guesses:
+
+- A call keeps only `module` and `operation` when a value is not JSON, when it differs between runs, such as a time, when the call throws another error or never ends, or when the case uses a resource that is not a simulation.
+- A step has no `calls` when one could be missed: a file loaded with `require`, a different list of calls on each run, or a list of names over 64 KB.
+
 It also reads each resource's tables before the first step and after the last, with the scenario's `snapshot`. Two runs are compared on all of this.
 
 For example: a `quote` that adds `Date.now()` gives different totals on its two runs. It gives `unstable-case`, and nothing is frozen.
@@ -101,7 +108,7 @@ It says no when:
 
 ## The frozen record
 
-The record is a [CaseInventory](../../contracts/lint-and-prove.md#caseinventory) for the batch's plan, batch ID and batch key. Its `sources` are every pinned file and build input the cases ran. Each case keeps its spec fields, `runs`, and each step's whole outcome, `effects` and `trace`.
+The record is a [CaseInventory](../../contracts/lint-and-prove.md#caseinventory) for the batch's plan, batch ID and batch key. Its `sources` are every pinned file and build input the cases ran. Each case keeps its spec fields, `runs`, and each step's whole outcome, `effects`, `trace` and `calls`.
 
 Each case also keeps its starting state in `resources` and its resulting state in `final_resources`, one entry per resource, in the same shape:
 

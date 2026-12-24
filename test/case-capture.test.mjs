@@ -4,9 +4,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { captureCases, resolveCapture } from '../runtime-jit/case-capture.mjs';
@@ -391,4 +393,90 @@ test('column types are recorded, so the recorded rows give the same answer again
   assert.deepEqual(recorded.tables.prices, { columns: ['cents', 'name'], types: ['INTEGER', 'TEXT'], rows: [[799, null]] });
   const again = await sqlShop(t, sql, { tables: recorded.tables });
   assert.deepEqual([first, again].map(out => out.inventory.cases[0].steps[0].outcome.result.total), [7, 7]);
+});
+
+// --- Calls from the batch to code outside it ------------------------------------------------
+
+const RECORD = 'expected-checkout.json';
+const captured = (root, record, cases = SPECS, more = {}) => captureCases({ root, plan: record, batch: CHECKOUT, cases, resourceSets: SETS, ...more });
+const callsIn = (out, id) => out.inventory.cases.find(c => c.case_id === id).steps.map(s => s.calls);
+const quoteCall = (lines, total) => ({ module: 'src/pricing.js', operation: 'quote', input: { lines }, outcome: { status: 'returned', result: total } });
+const reserveCall = (sku, qty, code) => ({ module: 'src/inventory.js', operation: 'reserve', input: { sku, qty },
+  outcome: code ? { status: 'domain-error', error: { code } } : { status: 'returned', result: null } });
+
+test('each step records the calls that checkout makes, in order, with their input and answer', { skip }, async t => {
+  const out = await captured(repo(t), plan(RECORD));
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  assert.deepEqual(callsIn(out, 'buy-two-of-three'), [[reserveCall('tea', 2), quoteCall([tea(2, 7)], 14)]]);
+  assert.deepEqual(callsIn(out, 'buy-two-of-one'), [[reserveCall('tea', 2, 'OUT_OF_STOCK')]], 'an order that fails is never priced');
+  assert.deepEqual(callsIn(out, 'two-single-lines')[0].map(c => c.operation), ['reserve', 'reserve', 'quote']);
+});
+
+const PDD_BIN = [process.env.PDD_TEST_NATIVE_DIR && join(process.env.PDD_TEST_NATIVE_DIR, 'pdd'), resolve('target/debug/pdd')].find(path => path && existsSync(path));
+test('captured calls answer the ports a generated prompt lists, and pdd lint passes', { skip: skip || (PDD_BIN ? false : 'no pdd binary') }, async t => {
+  const root = repo(t);
+  const record = plan(RECORD);
+  const { inventory } = await captured(root, record);
+  const prompt = '# Checkout\n\nReserves the stock, then prices the cart.\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `checkout` | `{ cart: Cart }` | `{ total: int }` | `OUT_OF_STOCK` | `inventory.reserve`, `pricing.quote` |\n\n## External ports\n\n- `inventory.reserve`\n- `pricing.quote`\n';
+  const out = await generatePromptBatch({ root, plan: record, batch: CHECKOUT, cases: inventory,
+    provider: async ({ request }) => ({ modules: request.modules.map(m => ({ module: m.module, prompt, story: { title: 'Check out', role: 'As a shopper, I want to pay, so that I get my tea.' } })) }) });
+  assert.deepEqual([out.status, out.diagnostics], ['staged', []]);
+  const staged = mkdtempSync(join(tmpdir(), 'pdd-capture-lint-'));
+  t.after(() => rmSync(staged, { recursive: true, force: true }));
+  cpSync(join(root, out.stage_dir), staged, { recursive: true });
+  const lint = spawnSync(PDD_BIN, ['lint'], { cwd: staged, encoding: 'utf8' });
+  assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+});
+
+// The same shop with other ways to import and call. What checkout returns must not change by being recorded.
+const importing = (text, names) => (root, record) => {
+  const copy = edit(root, record, 'src/checkout.js', text);
+  for (const edge of copy.edges) if (edge.from === 'src/checkout.js') edge.names = names[edge.to] ?? edge.names;
+  for (const ref of copy.batches.find(b => b.id === CHECKOUT).contract_refs) ref.names = names[ref.module] ?? ref.names;
+  return copy;
+};
+for (const [name, change] of [
+  ['a namespace import', importing("import * as pricing from './pricing.js';\nimport { reserve } from './inventory.js';\nexport async function checkout(cart) {\n  for (const line of cart.lines) await reserve(line.sku, line.qty);\n  return { total: pricing.quote(cart.lines) };\n}\n", { 'src/pricing.js': ['*'] })],
+  ['a renamed import and an input changed after the call', importing("import { quote as price } from './pricing.js';\nimport { reserve } from './inventory.js';\nexport async function checkout(cart) {\n  for (const line of cart.lines) await reserve(line.sku, line.qty);\n  const total = price(cart.lines);\n  cart.lines.length = 0;\n  return { total };\n}\n", {})],
+]) {
+  test(`calls are recorded through ${name}`, { skip }, async t => {
+    const root = repo(t);
+    const out = await captured(root, change(root, plan(RECORD)));
+    assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+    assert.deepEqual(out.inventory.cases[0].steps[0].outcome, { status: 'returned', result: { total: 14 } });
+    assert.deepEqual(callsIn(out, 'buy-two-of-three'), [[reserveCall('tea', 2), quoteCall([tea(2, 7)], 14)]]);
+  });
+}
+
+test('a value that is not JSON, or holds the time, leaves only the name of the call', { skip }, async t => {
+  for (const line of ['quote(cart.lines, new Date())', 'quote(cart.lines, Date.now())', 'quote(cart.lines, () => 1)']) {
+    const root = repo(t);
+    const text = readFileSync(join(root, 'src/checkout.js'), 'utf8').replace('quote(cart.lines)', line);
+    let record = edit(root, plan(RECORD), 'src/checkout.js', text);
+    record = edit(root, record, 'src/pricing.js', 'export function quote(lines, now) {\n  return lines.reduce((sum, line) => sum + line.price * line.qty, 0);\n}\n');
+    record.modules.find(m => m.id === 'src/pricing.js').exports[0].signature = 'lines, now';
+    const out = await captured(root, record);
+    assert.equal(out.ok, true, `${line}: ${JSON.stringify(out.diagnostics)}`);
+    assert.deepEqual(callsIn(out, 'buy-two-of-three'), [[reserveCall('tea', 2), { module: 'src/pricing.js', operation: 'quote' }]], line);
+  }
+});
+
+test('a step that is loaded by require records no calls, instead of claiming there were none', { skip }, async t => {
+  const root = repo(t);
+  const text = "import { createRequire } from 'node:module';\nimport { reserve } from './inventory.js';\nconst { quote } = createRequire(import.meta.url)('./pricing.js');\nexport async function checkout(cart) {\n  for (const line of cart.lines) await reserve(line.sku, line.qty);\n  return { total: quote(cart.lines) };\n}\n";
+  const out = await captured(root, edit(root, plan(RECORD), 'src/checkout.js', text));
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  assert.deepEqual(callsIn(out, 'buy-two-of-three'), [undefined]);
+});
+
+test('calls of a case that uses a real database keep no values', { skip }, async t => {
+  const root = repo(t);
+  const db = new DatabaseSync(join(root, 'shop.db'));
+  db.exec("create table items (sku text, stock integer); insert into items values ('tea', 3)");
+  db.close();
+  const sets = { ...SETS, 'three-teas': { 'inventory-db': { kind: 'sqlite', adapter: 'src/db.js', grants: ['read', 'write'], database: 'shop.db' } } };
+  const out = await captured(root, plan(RECORD), SPECS, { resourceSets: sets });
+  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
+  assert.deepEqual(callsIn(out, 'buy-two-of-three'), [[{ module: 'src/inventory.js', operation: 'reserve' }, { module: 'src/pricing.js', operation: 'quote' }]]);
+  assert.equal(callsIn(out, 'buy-two-of-one')[0][0].outcome.status, 'domain-error', 'a simulated case keeps them');
 });
