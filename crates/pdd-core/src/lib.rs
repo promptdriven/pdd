@@ -1,3 +1,4 @@
+pub use graph::migrate;
 pub use pdd_infra::cli_version;
 
 pub mod discovery;

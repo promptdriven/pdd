@@ -46,6 +46,10 @@ erDiagram
     ArchGraphSnapshot {
         string schema_version "pdd.arch-graph.v1"
     }
+    MigrationPlan {
+        string schema_version "pdd.migration-plan.v1"
+        string plan_id PK "sha256 of the plan"
+    }
     SlicePlan {
         string schema_version "pdd.slices.v1"
         bool present "Runs table found"
@@ -188,6 +192,23 @@ Returned by `pdd lint --graph [--no-git]` as deterministic JSON (`pdd.arch-graph
 | edges | array | yes | Sorted edges (`depends_prompt`, `uses_contract`, `uses_drawing`, `owns_code`, `tests_scenario`, `verifies_story`, `world_writer`). |
 | boundaries | array | yes | Parsed `product/plan.md ## Boundaries` rows (`from`, `to`, `what_crosses`, `contract`, `line`). A row with multiple distinct destinations includes `contracts` in cell order. `contract` is the first destination. |
 | world_writers | array | yes | Single-writer `{ key, writer, source, line }` rows from `contracts/world.md`. |
+
+### MigrationPlan
+Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`): which JavaScript or TypeScript modules move into prompt space, in which batches, and which dependencies keep running as code. Derived from file text only; never saved by the planner.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.migration-plan.v1`. |
+| plan_id | text | yes | `plan:` plus the sha256 of the plan without this field. The same files and inputs give the same ID in any file order. |
+| language | text | yes | `javascript` (covers `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`). |
+| limits | object | yes | `max_batch_files`, `max_batch_bytes`, `max_modules_read`. |
+| selections | array | yes | Sorted, de-duplicated selections as given: module ID, file path, or `module#operation`. |
+| modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`, `overloads?`: the other signatures of an overloaded function), `contract_digest` (exports, domain errors and effects), `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
+| edges | array | yes | Import edges of all code that runs: the selected modules and the code modules they reach through required imports, stopping at prompts. `from`, `to`, `kind` (`import`, `type`, `reexport`, `require`, `dynamic`), `required`, `path`, `line`, `specifier`, `names`, and `target`, the file the specifier resolved to (after extensions, `index` files and `tsconfig.json` path aliases). Sorted by `from`, `to`, `kind`, `line`, `specifier`. |
+| batches | array | yes | Dependency order. Each has `id`, `modules`, `cycle`, `prerequisites`, `contract_refs` (`module`, `route` `code` or `prompt`, `names`, digests), `files`, `bytes`, `key`, `blocked`. `key` changes only when the batch's own files, the contracts it calls, or the contracts of the prerequisite modules it calls change. |
+| blocked | array | yes | Sorted selected module IDs that cannot be migrated yet. |
+| build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` (or `jsconfig.json`) of each file that runs, and the config files it extends or refers to, with `sha256`. |
+| diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
 ### SlicePlan
 Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.
