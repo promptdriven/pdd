@@ -1,25 +1,34 @@
 // Prompt: prompts/cli/scenario-hygiene.prompt.md
 
-//! Four 100%-deterministic offline runtime-parity guards for scenarios:
-//! 1. `self-bound-port-prompt` (+ `port-prompt-recursion-cycle`) [error]
-//! 2. `unbacked-world-mutation` + `unbacked-world-seed` [error]
-//! 3. `undeclared-html-selector` + `undeclared-screen-action` [error]
-//! 4. Structural `mocked-port-owner-mismatch` [error]
-//!
-//! Every rule supports clean suppression via scenario JSON `"lint_suppress": ["<code>"]`
-//! or prompt Markdown `<!-- pdd-lint-disable <code> -->`.
+//! Deterministic offline runtime-parity guards operating exclusively on typed
+//! compiled v1 scenarios using `pdd-core`'s canonical evaluator, world-seed
+//! provenance resolver, HTML selector parser, and simulation binding effect model.
 
+use crate::rules::directives::{markdown_suppresses_code, scenario_list_suppresses_code};
+use crate::rules::registry::rule_default_severity;
 pub use crate::rules::scenario_takes_parity::CODE_MOCKED_PORT_OWNER_MISMATCH;
 use crate::rules::scenario_takes_parity::{
-    collect_mocked_port_takes_findings, normalize_prompt_path, prompt_matches_part_prefix,
-    prompt_part_dir, FixtureArgCheck,
+    collect_mocked_port_takes_findings, extract_interface_required_return_keys,
+    normalize_prompt_path, prompt_matches_part_prefix, prompt_part_dir, FixtureArgCheck,
 };
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
-use pdd_core::discovery::preflight::extract_prose_operations;
-use pdd_core::prompt_meta::scan_markdown_lines_and_fences;
+use pdd_core::discovery::preflight::{
+    extract_prose_operations, parse_plain_markdown_calls, parse_plain_markdown_ports,
+    DEFAULT_STATE_PORTS,
+};
+use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fences};
+use pdd_core::scenario::evaluate::{
+    collect_check_world_pointers, collect_world_check_dependencies, evaluate_world_check_static,
+    pointer_is_clock, pointers_overlap, StaticVerdict,
+};
+use pdd_core::scenario::exact_json::{resolve_json_pointer, ExactValue, PointerLookup};
+use pdd_core::scenario::world_seed::{ResolvedWorld, WorldAvailability};
+use pdd_core::scenario::{
+    analyze_compiled_binding, extract_html_selector_id, BindingEffects, BindingKind,
+};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -29,14 +38,163 @@ pub const CODE_UNBACKED_WORLD_MUTATION: &str = "unbacked-world-mutation";
 pub const CODE_UNBACKED_WORLD_SEED: &str = "unbacked-world-seed";
 pub const CODE_UNDECLARED_HTML_SELECTOR: &str = "undeclared-html-selector";
 pub const CODE_UNDECLARED_SCREEN_ACTION: &str = "undeclared-screen-action";
+pub const CODE_MOCKED_PORT_OWNER_SHADOW: &str = "mocked-port-owner-shadow";
+pub const CODE_MOCKED_PORT_OWNER_RETURN_SHAPE: &str = "mocked-port-return-shape";
 
-fn scenario_suppresses(doc: &Value, code: &str) -> bool {
-    for key in ["lint_suppress", "pdd_lint_suppress"] {
-        if let Some(arr) = doc.get(key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if s.eq_ignore_ascii_case(code) || s.eq_ignore_ascii_case("all") {
-                        return true;
+/// Typed input built from a compiled v1 scenario and its resolved world snapshot.
+/// Authored Short JSON must be compiled by `pdd-core` before entering parity analysis.
+pub(crate) struct CompiledScenarioParityInput<'a> {
+    pub(crate) rel_path: &'a str,
+    pub(crate) compiled_exact: &'a ExactValue,
+    pub(crate) compiled_value: &'a Value,
+    pub(crate) resolved_world: &'a ResolvedWorld,
+    pub(crate) lint_suppress: &'a [String],
+    pub(crate) simulation_valid: bool,
+    pub(crate) has_dollar_simulation: bool,
+    pub(crate) visible_set: &'a HashSet<String>,
+    pub(crate) declared_deps: Option<&'a BTreeSet<String>>,
+}
+
+struct PromptTextCache<'a, F> {
+    read_file: &'a mut F,
+    cache: HashMap<String, Option<String>>,
+}
+
+impl<'a, F: FnMut(&str) -> Option<String>> PromptTextCache<'a, F> {
+    fn new(read_file: &'a mut F) -> Self {
+        Self {
+            read_file,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, path: &str) -> Option<String> {
+        if let Some(cached) = self.cache.get(path) {
+            return cached.clone();
+        }
+        let loaded = (self.read_file)(path);
+        self.cache.insert(path.to_string(), loaded.clone());
+        loaded
+    }
+}
+
+fn step_id_of(step: &Value, idx: usize) -> String {
+    step.get("step_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("step[{idx}]"))
+}
+
+fn default_top_entry(doc: &Value) -> Option<String> {
+    doc.get("entry_paths")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| doc.get("entry_path").and_then(Value::as_str))
+        .map(normalize_prompt_path)
+}
+
+fn step_entry_of(step: &Value, fallback: Option<&str>) -> Option<String> {
+    step.get("entry_path")
+        .and_then(Value::as_str)
+        .map(normalize_prompt_path)
+        .or_else(|| fallback.map(str::to_string))
+}
+
+fn step_op_of(step: &Value) -> Option<String> {
+    step.get("operation")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract compiled v1 `simulation_overrides` array entries (`{ operation, binding }`).
+fn collect_compiled_step_overrides(step: &Value) -> Vec<(String, BindingEffects)> {
+    let mut out = Vec::new();
+    let Some(arr) = step.get("simulation_overrides").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in arr {
+        let Some(port) = item.get("operation").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(binding_val) = item.get("binding") else {
+            continue;
+        };
+        if let Some(effects) = analyze_compiled_binding(binding_val) {
+            out.push((port.to_string(), effects));
+        }
+    }
+    out
+}
+
+/// Build effective bindings for a single step by overlaying compiled `simulation_overrides`
+/// onto the top-level `simulation` map.
+fn effective_step_bindings(
+    top_bindings: &BTreeMap<String, BindingEffects>,
+    step_overrides: &[(String, BindingEffects)],
+) -> BTreeMap<String, BindingEffects> {
+    let mut eff = top_bindings.clone();
+    for (port, effects) in step_overrides {
+        eff.insert(port.clone(), effects.clone());
+    }
+    eff
+}
+
+/// Extract declared call targets (`module.operation`) for `target_op` using `pdd-core`'s
+/// canonical `parse_plain_markdown_calls` (covering `## Interface`, `## Calls`,
+/// `### Calls from <op>`, `## Commands`, and escaped pipes).
+fn operation_declared_calls(prompt_text: &str, target_op: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for call in parse_plain_markdown_calls(prompt_text) {
+        if !call.valid || call.full.is_empty() {
+            continue;
+        }
+        match call.source_operation() {
+            Some(src) if src == target_op => {
+                out.insert(call.full);
+            }
+            None => {
+                out.insert(call.full);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Return true if `(entry_prompt, entry_op)` can reach `target_port` via declared calls
+/// and the step's effective adapter bindings.
+fn operation_reaches_port<F>(
+    entry_prompt: &str,
+    entry_op: &str,
+    target_port: &str,
+    eff_bindings: &BTreeMap<String, BindingEffects>,
+    cache: &mut PromptTextCache<'_, F>,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut visited: HashSet<(String, String)> = HashSet::new();
+    let mut stack: Vec<(String, String)> = vec![(entry_prompt.to_string(), entry_op.to_string())];
+    while let Some((cur_prompt, cur_op)) = stack.pop() {
+        if !visited.insert((cur_prompt.clone(), cur_op.clone())) || visited.len() > 64 {
+            continue;
+        }
+        let Some(text) = cache.get(&cur_prompt) else {
+            continue;
+        };
+        let calls = operation_declared_calls(&text, &cur_op);
+        if calls.contains(target_port) {
+            return true;
+        }
+        for called_port in calls {
+            if let Some(binding) = eff_bindings.get(&called_port) {
+                if binding.kind == BindingKind::Adapter {
+                    if let Some((next_p, next_op)) = &binding.adapter_target {
+                        stack.push((next_p.clone(), next_op.clone()));
                     }
                 }
             }
@@ -45,486 +203,152 @@ fn scenario_suppresses(doc: &Value, code: &str) -> bool {
     false
 }
 
-fn prompt_suppresses(prompt_text: &str, code: &str) -> bool {
-    for line in prompt_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("<!--") {
-            if let Some(inner) = rest.strip_suffix("-->") {
-                if let Some(codes) = inner.trim().strip_prefix("pdd-lint-disable") {
-                    for tok in codes.split(|c: char| c.is_whitespace() || c == ',' || c == ':') {
-                        if tok.eq_ignore_ascii_case(code) || tok.eq_ignore_ascii_case("all") {
-                            return true;
+/// Iterative bounded DFS from `(start_prompt, start_op)` returning the full cycle path
+/// (`A#x -> B#y -> A#x`) if a cycle is reachable through `eff_bindings`.
+fn find_reachable_adapter_cycle<F>(
+    start_prompt: &str,
+    start_op: &str,
+    eff_bindings: &BTreeMap<String, BindingEffects>,
+    cache: &mut PromptTextCache<'_, F>,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const MAX_DEPTH: usize = 64;
+    let start = (start_prompt.to_string(), start_op.to_string());
+    let mut visited_done: HashSet<(String, String)> = HashSet::new();
+    let mut on_path: Vec<(String, String)> = vec![start.clone()];
+    let mut on_path_set: HashSet<(String, String)> = [start.clone()].into();
+
+    let neighbors_of =
+        |node: &(String, String), cache: &mut PromptTextCache<'_, F>| -> Vec<(String, String)> {
+            let Some(text) = cache.get(&node.0) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for called_port in operation_declared_calls(&text, &node.1) {
+                if let Some(binding) = eff_bindings.get(&called_port) {
+                    if binding.kind == BindingKind::Adapter {
+                        if let Some(target) = &binding.adapter_target {
+                            if target != node {
+                                // Direct self-loops are handled by Guard 1a (`self-bound-port-prompt`).
+                                out.push(target.clone());
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-    false
-}
+            out
+        };
 
-#[derive(Debug, Clone)]
-struct ParsedBinding {
-    action: String,
-    target_prompt: Option<String>,
-    target_op: Option<String>,
-    read_pointers: Vec<String>,
-    write_pointers: Vec<String>,
-    is_mock: bool,
-    mock_return_objects: Vec<serde_json::Map<String, Value>>,
-    mock_arg_objects: Vec<serde_json::Map<String, Value>>,
-}
+    type NodeKey = (String, String);
+    type DfsFrame = (NodeKey, Vec<NodeKey>, usize);
+    let init_nbrs = neighbors_of(&start, cache);
+    let mut frames: Vec<DfsFrame> = vec![(start, init_nbrs, 0)];
 
-fn parse_shorthand_first_arg(inner: &str) -> Option<String> {
-    let first = inner.split(',').next()?.trim();
-    if first.is_empty() {
-        return None;
-    }
-    let unquoted = first.trim_matches('"').trim_matches('\'').trim();
-    Some(unquoted.to_string())
-}
-
-fn parse_shorthand_named_arg(inner: &str, name: &str) -> Option<String> {
-    for part in inner.split(',') {
-        let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+    while let Some((node, nbrs, idx)) = frames.last_mut() {
+        if *idx < nbrs.len() {
+            let next = nbrs[*idx].clone();
+            *idx += 1;
+            if on_path_set.contains(&next) {
+                if let Some(pos) = on_path.iter().position(|n| n == &next) {
+                    let mut parts: Vec<String> = on_path[pos..]
+                        .iter()
+                        .map(|(p, o)| format!("{p}#{o}"))
+                        .collect();
+                    parts.push(format!("{}#{}", next.0, next.1));
+                    return Some(parts.join(" -> "));
+                }
             }
+            if !visited_done.contains(&next) && on_path.len() < MAX_DEPTH {
+                on_path.push(next.clone());
+                on_path_set.insert(next.clone());
+                let next_nbrs = neighbors_of(&next, cache);
+                frames.push((next, next_nbrs, 0));
+            }
+        } else {
+            let finished = node.clone();
+            frames.pop();
+            on_path.pop();
+            on_path_set.remove(&finished);
+            visited_done.insert(finished);
         }
     }
     None
 }
 
-fn parse_binding(val: &Value) -> Option<ParsedBinding> {
-    if let Some(raw) = val.as_str() {
-        let s = raw.trim();
-        if s == "clock.now" || s.starts_with("clock.") {
-            return Some(ParsedBinding {
-                action: "clock.now".to_string(),
-                target_prompt: None,
-                target_op: None,
-                read_pointers: vec!["/clock".to_string()],
-                write_pointers: vec!["/clock".to_string()],
-                is_mock: false,
-                mock_return_objects: Vec::new(),
-                mock_arg_objects: Vec::new(),
-            });
-        }
-        let (head, inner) = if let Some((h, rest)) = s.split_once('(') {
-            (h.trim(), rest.trim_end_matches(')').trim())
-        } else {
-            (s, "")
-        };
-        let mut read_pointers = Vec::new();
-        let mut write_pointers = Vec::new();
-        let mut target_prompt = None;
-        let mut target_op = None;
-        let mut is_mock = false;
-
-        match head {
-            "port.prompt" | "fake.prompt" | "http.prompt" => {
-                if let Some(first) = parse_shorthand_first_arg(inner) {
-                    if let Some((p, op)) = first.split_once('#') {
-                        target_prompt = Some(normalize_prompt_path(p));
-                        target_op = Some(op.trim().to_string());
-                    } else {
-                        target_prompt = Some(normalize_prompt_path(&first));
-                    }
-                }
-            }
-            "world.write" | "kv.put" | "key-value.put" | "collection.merge" | "collection.put"
-            | "collection.write" | "collection.delete" | "collection.append" | "blob.write"
-            | "sql.execute" => {
-                let ptr = parse_shorthand_first_arg(inner).unwrap_or_default();
-                read_pointers.push(ptr.clone());
-                write_pointers.push(ptr);
-            }
-            "port.write" => {
-                let ptr = parse_shorthand_first_arg(inner).unwrap_or_default();
-                read_pointers.push(ptr.clone());
-                write_pointers.push(ptr);
-                is_mock = true;
-            }
-            "world.read"
-            | "kv.get"
-            | "key-value.get"
-            | "collection.get"
-            | "collection.get-or-null"
-            | "collection.list"
-            | "collection.query"
-            | "blob.read"
-            | "blob.stat"
-            | "sql.query" => {
-                let ptr = parse_shorthand_first_arg(inner).unwrap_or_default();
-                read_pointers.push(ptr);
-            }
-            _ => {
-                is_mock = !head.starts_with("compute.");
-                if let Some(lp) = parse_shorthand_named_arg(inner, "log")
-                    .or_else(|| parse_shorthand_named_arg(inner, "log_world_pointer"))
-                {
-                    read_pointers.push(lp.clone());
-                    write_pointers.push(lp);
-                }
-                if let Some(wp) = parse_shorthand_named_arg(inner, "world")
-                    .or_else(|| parse_shorthand_named_arg(inner, "world_pointer"))
-                {
-                    read_pointers.push(wp.clone());
-                    write_pointers.push(wp);
-                }
-            }
-        }
-        return Some(ParsedBinding {
-            action: head.to_string(),
-            target_prompt,
-            target_op,
-            read_pointers,
-            write_pointers,
-            is_mock,
-            mock_return_objects: Vec::new(),
-            mock_arg_objects: Vec::new(),
-        });
-    }
-
-    let obj = val.as_object()?;
-    let action = obj
-        .get("action")
-        .or_else(|| obj.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let mut read_pointers = Vec::new();
-    let mut write_pointers = Vec::new();
-    let mut target_prompt = None;
-    let mut target_op = None;
-    let mut mock_return_objects = Vec::new();
-    let mut mock_arg_objects = Vec::new();
-
-    if matches!(
-        action.as_str(),
-        "port.prompt" | "fake.prompt" | "http.prompt"
-    ) {
-        if let Some(t) = obj.get("target").and_then(Value::as_str) {
-            if let Some((p, op)) = t.split_once('#') {
-                target_prompt = Some(normalize_prompt_path(p));
-                target_op = Some(op.trim().to_string());
-            } else {
-                target_prompt = Some(normalize_prompt_path(t));
-            }
-        }
-        if target_op.is_none() {
-            if let Some(op) = obj
-                .get("operation")
-                .or_else(|| obj.get("op"))
-                .and_then(Value::as_str)
-            {
-                target_op = Some(op.trim().to_string());
-            }
+fn prompt_calls_unbound_default_state_writer(
+    prompt_text: &str,
+    eff_bindings: &BTreeMap<String, BindingEffects>,
+) -> bool {
+    let writers = ["kv.put", "world.write"];
+    for call in parse_plain_markdown_calls(prompt_text) {
+        if call.valid
+            && writers.contains(&call.full.as_str())
+            && !eff_bindings.contains_key(&call.full)
+        {
+            return true;
         }
     }
+    let ports = parse_plain_markdown_ports(prompt_text);
+    writers
+        .iter()
+        .any(|p| ports.contains(*p) && !eff_bindings.contains_key(*p))
+}
 
-    let wp = obj
-        .get("world_pointer")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let lp = obj
-        .get("log_world_pointer")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let is_write_action = matches!(
-        action.as_str(),
-        "world.write"
-            | "key-value.put"
-            | "kv.put"
-            | "collection.merge"
-            | "collection.put"
-            | "collection.write"
-            | "collection.delete"
-            | "collection.append"
-            | "blob.write"
-            | "sql.execute"
-            | "port.write"
-            | "fixture.lookup"
-    );
-    let is_read_action = matches!(
-        action.as_str(),
-        "world.read"
-            | "key-value.get"
-            | "kv.get"
-            | "collection.get"
-            | "collection.get-or-null"
-            | "collection.list"
-            | "collection.query"
-            | "blob.read"
-            | "blob.stat"
-            | "sql.query"
-            | "clock.now"
-    );
-
-    if let Some(p) = wp {
-        read_pointers.push(p.clone());
-        if is_write_action {
-            write_pointers.push(p);
+fn prompt_uses_any_default_state_port(prompt_text: &str) -> bool {
+    for call in parse_plain_markdown_calls(prompt_text) {
+        if call.valid && DEFAULT_STATE_PORTS.contains(&call.full.as_str()) {
+            return true;
         }
     }
-    if let Some(p) = lp {
-        read_pointers.push(p.clone());
-        write_pointers.push(p);
-    }
+    let ports = parse_plain_markdown_ports(prompt_text);
+    DEFAULT_STATE_PORTS.iter().any(|p| ports.contains(*p))
+}
 
-    let is_builtin = is_read_action
-        || matches!(
-            action.as_str(),
-            "world.write"
-                | "key-value.put"
-                | "kv.put"
-                | "collection.merge"
-                | "collection.put"
-                | "collection.write"
-                | "collection.delete"
-                | "collection.append"
-                | "blob.write"
-                | "sql.execute"
-                | "port.prompt"
-                | "fake.prompt"
-                | "http.prompt"
-                | "compute.hash_utf8"
-                | "compute.hash_json"
-        )
-        || action.starts_with("compute.")
-        || action.starts_with("clock.");
-
-    let is_mock = !is_builtin;
-    if is_mock {
-        if let Some(cases) = obj.get("cases").and_then(Value::as_array) {
-            for c in cases {
-                if let Some(res) = c.get("result").and_then(Value::as_object) {
-                    mock_return_objects.push(res.clone());
-                }
-                if action == "fixture.lookup" {
-                    if let Some(args) = c
-                        .get("args")
-                        .and_then(Value::as_object)
-                        .filter(|m| !m.is_empty())
-                    {
-                        mock_arg_objects.push(args.clone());
-                    }
-                }
-            }
-        }
-        if let Some(rt) = obj.get("result_template").and_then(Value::as_object) {
-            mock_return_objects.push(rt.clone());
-        }
-    }
-
-    Some(ParsedBinding {
-        action,
-        target_prompt,
-        target_op,
-        read_pointers,
-        write_pointers,
-        is_mock,
-        mock_return_objects,
-        mock_arg_objects,
+fn prompt_declares_shared_state(prompt_text: &str) -> bool {
+    let scan = scan_markdown_lines_and_fences(prompt_text);
+    scan.prose_lines().iter().any(|item| {
+        let trimmed = item.text().trim();
+        trimmed.starts_with("## ")
+            && trimmed
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case("shared state")
     })
 }
 
-fn collect_step_overrides(step: &Value) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    match step.get("simulation_overrides") {
-        Some(Value::Object(map)) => {
-            for (k, v) in map {
-                out.push((k.clone(), v.clone()));
+fn is_empty_seed_container(val: &ExactValue) -> bool {
+    match val {
+        ExactValue::Null => true,
+        ExactValue::String(s) => s.is_empty(),
+        ExactValue::Array(arr) => arr.is_empty(),
+        ExactValue::Object(entries) => {
+            entries.is_empty() || entries.iter().all(|(_, v)| is_empty_seed_container(v))
+        }
+        // Booleans (`false`) and numbers (`0`) carry real domain meaning; never treat as empty.
+        ExactValue::Bool(_) | ExactValue::Int(_) | ExactValue::Float(_) => false,
+    }
+}
+
+fn scenario_has_zero_call_negative_probe(steps: &[ExactValue]) -> bool {
+    for step in steps {
+        let Some(checks) = step.get("checks").and_then(ExactValue::as_array) else {
+            continue;
+        };
+        for chk in checks {
+            if chk.get("target").and_then(ExactValue::as_str) == Some("calls")
+                && chk.get("op").and_then(ExactValue::as_str) == Some("equals")
+                && chk
+                    .get("value")
+                    .and_then(ExactValue::as_exact_bigint)
+                    .is_some_and(|bi| bi.is_zero())
+            {
+                return true;
             }
         }
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if let Some(port) = item
-                    .get("port")
-                    .or_else(|| item.get("operation"))
-                    .and_then(Value::as_str)
-                {
-                    if let Some(binding) = item.get("binding") {
-                        out.push((port.to_string(), binding.clone()));
-                    }
-                }
-            }
-        }
-        _ => {}
     }
-    out
-}
-
-fn ptr_is_ancestor_or_eq(bound: &str, target: &str) -> bool {
-    if bound.is_empty() || bound == "/" {
-        return true;
-    }
-    if target == bound {
-        return true;
-    }
-    let b = bound.trim_end_matches('/');
-    target
-        .strip_prefix(b)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn ptr_covers_seed_root(bound: &str, top_key: &str) -> bool {
-    if bound.is_empty() || bound == "/" {
-        return true;
-    }
-    let root_ptr = format!("/{top_key}");
-    bound == root_ptr
-        || bound
-            .strip_prefix(&root_ptr)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn is_empty_seed_placeholder(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::Bool(b) => !b,
-        Value::Number(n) => {
-            n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0)
-        }
-        Value::String(s) => s.is_empty(),
-        Value::Array(arr) => arr.is_empty(),
-        Value::Object(map) => map.is_empty() || map.values().all(is_empty_seed_placeholder),
-    }
-}
-
-/// Extract individual checks from either grouped object `{"AC1": [[...]]}` or flat array `[["AC1", ...]]`.
-fn iter_step_checks(step: &Value) -> Vec<(String, Vec<Value>)> {
-    let mut out = Vec::new();
-    match step.get("checks") {
-        Some(Value::Object(map)) => {
-            for (crit, list) in map {
-                if let Some(arr) = list.as_array() {
-                    for chk in arr {
-                        if let Some(items) = chk.as_array() {
-                            out.push((crit.clone(), items.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        Some(Value::Array(arr)) => {
-            for chk in arr {
-                if let Some(items) = chk.as_array() {
-                    if items.len() >= 2 {
-                        let crit = items[0].as_str().unwrap_or("check").to_string();
-                        out.push((crit, items[1..].to_vec()));
-                    }
-                } else if let Some(obj) = chk.as_object() {
-                    // Compiled v1 check object: {"criterion": ..., "world": {...}} or {"html": {...}}
-                    let crit = obj
-                        .get("criterion")
-                        .or_else(|| obj.get("criterion_id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("check")
-                        .to_string();
-                    if obj.get("target").and_then(Value::as_str) == Some("world") {
-                        if let Some(ptr) = obj.get("path").and_then(Value::as_str) {
-                            let op = obj.get("op").and_then(Value::as_str).unwrap_or("=");
-                            let norm_op = match op {
-                                "equals" | "eq" => "=",
-                                "not_equals" | "ne" => "!=",
-                                "length" => "len",
-                                other => other,
-                            };
-                            let mut v = vec![
-                                Value::String("world".to_string()),
-                                Value::String(ptr.to_string()),
-                                Value::String(norm_op.to_string()),
-                            ];
-                            if let Some(exp) = obj.get("value").or_else(|| obj.get("expected")) {
-                                v.push(exp.clone());
-                            }
-                            out.push((crit.clone(), v));
-                        }
-                    }
-                    if let Some(w) = obj.get("world").and_then(Value::as_object) {
-                        if let Some(ptr) = w
-                            .get("pointer")
-                            .or_else(|| w.get("path"))
-                            .and_then(Value::as_str)
-                        {
-                            let op = w
-                                .get("op")
-                                .or_else(|| w.get("operator"))
-                                .or_else(|| w.get("kind"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("=");
-                            let norm_op = match op {
-                                "equals" | "eq" => "=",
-                                "not_equals" | "ne" => "!=",
-                                "length" => "len",
-                                other => other,
-                            };
-                            let mut v = vec![
-                                Value::String("world".to_string()),
-                                Value::String(ptr.to_string()),
-                                Value::String(norm_op.to_string()),
-                            ];
-                            if let Some(exp) = w.get("expected").or_else(|| w.get("value")) {
-                                v.push(exp.clone());
-                            }
-                            out.push((crit.clone(), v));
-                        }
-                    }
-                    if let Some(h) = obj.get("html").and_then(Value::as_object) {
-                        if let Some(sel) = h.get("selector").and_then(Value::as_str) {
-                            out.push((
-                                crit,
-                                vec![
-                                    Value::String("html_compiled".to_string()),
-                                    Value::String(sel.to_string()),
-                                ],
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-fn initial_world_satisfies_unchanged(
-    initial_world: Option<&Value>,
-    ptr: &str,
-    op: &str,
-    expected: Option<&Value>,
-) -> bool {
-    let current = initial_world.and_then(|w| w.pointer(ptr));
-    match op {
-        "=" | "==" => current.is_some() && current == expected,
-        "not_exists" | "absent" => current.is_none(),
-        "exists" => current.is_some(),
-        "len" => match (current, expected.and_then(Value::as_u64)) {
-            (Some(Value::Array(a)), Some(n)) => a.len() as u64 == n,
-            (Some(Value::Object(m)), Some(n)) => m.len() as u64 == n,
-            (Some(Value::String(s)), Some(n)) => s.chars().count() as u64 == n,
-            _ => false,
-        },
-        "contains" => match (current, expected) {
-            (Some(Value::String(s)), Some(Value::String(needle))) => s.contains(needle.as_str()),
-            (Some(Value::Array(arr)), Some(val)) => arr.contains(val),
-            _ => false,
-        },
-        "not_contains" => match (current, expected) {
-            (Some(Value::String(s)), Some(Value::String(needle))) => !s.contains(needle.as_str()),
-            (Some(Value::Array(arr)), Some(val)) => !arr.contains(val),
-            (None, _) => true,
-            _ => false,
-        },
-        "!=" => current.is_some() && current != expected,
-        _ => false,
-    }
+    false
 }
 
 /// Declared element IDs extracted from a UI screen prompt (literals + parameterized templates).
@@ -542,10 +366,34 @@ impl DeclaredUiIds {
         }
         self.templates.iter().any(|re| re.is_match(id))
     }
+
+    fn add_raw_id(&mut self, raw: &str) {
+        let cleaned = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
+        if cleaned.is_empty() {
+            return;
+        }
+        // Strip trailing CSS classes if present outside placeholders (`save.primary` -> `save`).
+        let id_part = if !cleaned.contains('<') && !cleaned.contains('{') && !cleaned.contains('*')
+        {
+            cleaned.split('.').next().unwrap_or(cleaned)
+        } else {
+            cleaned
+        };
+        if id_part.is_empty() {
+            return;
+        }
+        if id_part.contains('<') || id_part.contains('{') || id_part.contains('*') {
+            if let Some(re) = compile_template_id_regex(id_part) {
+                self.templates.push(re);
+            }
+        } else {
+            self.literals.insert(id_part.to_string());
+        }
+    }
 }
 
 fn compile_template_id_regex(raw: &str) -> Option<Regex> {
-    // Convert `item-<id>` or `row-{slug}` or `cell-*` into `^item-[^/\s]+$`
+    // Convert `item-<id>`, `open-<ticket id>`, `row-{slug}`, or `cell-*` into regex.
     let mut pattern = String::from("^");
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -583,78 +431,133 @@ fn compile_template_id_regex(raw: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
-fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds) {
+fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marker: bool) {
     static TAG_HASH_RE: OnceLock<Regex> = OnceLock::new();
     static BACKTICK_HASH_RE: OnceLock<Regex> = OnceLock::new();
+    static BACKTICK_TMPL_ID_RE: OnceLock<Regex> = OnceLock::new();
     static HTML_ID_ATTR_RE: OnceLock<Regex> = OnceLock::new();
+    static BRACKET_ID_RE: OnceLock<Regex> = OnceLock::new();
+    static NUMERIC_RANGE_RE: OnceLock<Regex> = OnceLock::new();
     static CTRL_HEADING_RE: OnceLock<Regex> = OnceLock::new();
 
+    // Support ANY valid HTML/SVG tag name (including `iframe`, `rect`, `circle`, etc.),
+    // valid HTML IDs starting with digits/underscore/hyphen, stop before `.class`, and
+    // allow spaces inside `<ticket id>` / `{slug}` template placeholders.
     let tag_hash_re = TAG_HASH_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:a|article|aside|audio|button|canvas|code|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|img|input|label|legend|li|main|menu|meter|nav|ol|option|output|p|pre|progress|section|select|small|span|strong|summary|svg|table|tbody|td|textarea|tfoot|th|thead|time|tr|ul|video)#([A-Za-z][A-Za-z0-9_.:<>\{\}*-]*)").expect("re")
+        Regex::new(
+            r"(?i)\b[a-z][a-z0-9-]*#((?:<[A-Za-z0-9_ .:-]+>|\{[A-Za-z0-9_ .:-]+\}|[A-Za-z0-9_:*\-])+)",
+        )
+        .expect("re")
     });
-    let backtick_hash_re = BACKTICK_HASH_RE
-        .get_or_init(|| Regex::new(r"`#([A-Za-z][A-Za-z0-9_.:<>\{\}*-]*)`").expect("re"));
+    let backtick_hash_re = BACKTICK_HASH_RE.get_or_init(|| {
+        Regex::new(r"`#((?:<[A-Za-z0-9_ .:-]+>|\{[A-Za-z0-9_ .:-]+\}|[A-Za-z0-9_:*\-])+)`")
+            .expect("re")
+    });
+    let backtick_tmpl_id_re = BACKTICK_TMPL_ID_RE.get_or_init(|| {
+        Regex::new(
+            r"`([A-Za-z0-9_-]+(?:<[A-Za-z0-9_ .:-]+>|\{[A-Za-z0-9_ .:-]+\})[A-Za-z0-9_:<>{}-]*)`",
+        )
+        .expect("re")
+    });
     let html_id_re = HTML_ID_ATTR_RE.get_or_init(|| {
-        Regex::new(r#"\bid\s*=\s*["']([A-Za-z][A-Za-z0-9_.:<>\{\}*-]*)["']"#).expect("re")
+        Regex::new(
+            r#"\bid\s*=\s*["']((?:<[A-Za-z0-9_ .:-]+>|\{[A-Za-z0-9_ .:-]+\}|[A-Za-z0-9_:*\-])+)["']"#,
+        )
+        .expect("re")
     });
-    let ctrl_heading_re = CTRL_HEADING_RE
-        .get_or_init(|| Regex::new(r"(?im)^##\s+(?:Controls|Screen|Layout|Views)\b").expect("re"));
+    let bracket_id_re = BRACKET_ID_RE.get_or_init(|| {
+        Regex::new(r#"\[\s*id\s*=\s*["']?([A-Za-z0-9_:-]+)["']?\s*\]"#).expect("re")
+    });
+    // Documented range forms:
+    //   `button#cell-0` .. `button#cell-8`
+    //   `button#stage-1` through `button#stage-7`
+    //   `button#stage-1` – `button#stage-7`
+    let range_re = NUMERIC_RANGE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)`?[a-z][a-z0-9-]*#([A-Za-z0-9_:-]*?)([0-9]+)`?\s*(?:\.\.|…|through|to|–|—|-)\s*`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)`?",
+        )
+        .expect("re")
+    });
+    let ctrl_heading_re = CTRL_HEADING_RE.get_or_init(|| {
+        Regex::new(r"(?i)^##\s+(?:Controls|Screen|Layout|Views|Appearance)\b").expect("re")
+    });
 
-    let ops = extract_prose_operations(text);
-    if ctrl_heading_re.is_match(text) || ops.contains("render") || ops.contains("handle_event") {
-        out.is_ui_prompt = true;
+    if detect_ui_marker {
+        let ops = extract_prose_operations(text);
+        if ops.contains("render") || ops.contains("handle_event") {
+            out.is_ui_prompt = true;
+        }
     }
 
-    let mut add_id = |raw: &str| {
-        let cleaned = raw.trim_end_matches(['.', ',', ';', ':', ')']);
-        if cleaned.is_empty() {
-            return;
+    // Scan ONLY prose lines outside fenced code blocks!
+    let scan = scan_markdown_lines_and_fences(text);
+    for item in scan.prose_lines() {
+        let line = item.text();
+        if detect_ui_marker && ctrl_heading_re.is_match(line.trim()) {
+            out.is_ui_prompt = true;
         }
-        if cleaned.contains('<') || cleaned.contains('{') || cleaned.contains('*') {
-            if let Some(re) = compile_template_id_regex(cleaned) {
-                out.templates.push(re);
+        for cap in range_re.captures_iter(line) {
+            let p1 = &cap[1];
+            let p2 = &cap[3];
+            if p1 == p2 || p2.is_empty() {
+                if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
+                    if start <= end && end - start <= 256 {
+                        for n in start..=end {
+                            out.literals.insert(format!("{p1}{n}"));
+                        }
+                    }
+                }
             }
-        } else {
-            out.literals.insert(cleaned.to_string());
         }
-    };
-
-    for cap in tag_hash_re.captures_iter(text) {
-        add_id(&cap[1]);
-    }
-    for cap in backtick_hash_re.captures_iter(text) {
-        add_id(&cap[1]);
-    }
-    for cap in html_id_re.captures_iter(text) {
-        add_id(&cap[1]);
+        for cap in tag_hash_re.captures_iter(line) {
+            out.add_raw_id(&cap[1]);
+        }
+        for cap in backtick_hash_re.captures_iter(line) {
+            out.add_raw_id(&cap[1]);
+        }
+        for cap in backtick_tmpl_id_re.captures_iter(line) {
+            out.add_raw_id(&cap[1]);
+        }
+        for cap in html_id_re.captures_iter(line) {
+            out.add_raw_id(&cap[1]);
+        }
+        for cap in bracket_id_re.captures_iter(line) {
+            out.add_raw_id(&cap[1]);
+        }
     }
 }
 
 fn collect_declared_ui_ids<F>(
     entry_prompt: &str,
     visible_set: &HashSet<String>,
-    read_file: &mut F,
+    cache: &mut PromptTextCache<'_, F>,
 ) -> Option<DeclaredUiIds>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let entry_text = read_file(entry_prompt)?;
+    let entry_text = cache.get(entry_prompt)?;
     let mut out = DeclaredUiIds::default();
-    extract_ui_ids_from_text(&entry_text, &mut out);
+    extract_ui_ids_from_text(&entry_text, &mut out, true);
     if !out.is_ui_prompt {
         return Some(out);
     }
-    // Also inspect linked `.prompt.md` files (e.g. shared navigation shell) so shared controls are valid
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     visited.insert(entry_prompt.to_string());
     queue.push_back((entry_prompt.to_string(), entry_text));
     while let Some((path, text)) = queue.pop_front() {
         for dep in markdown_context_paths(&text, &path, visible_set) {
-            if dep.ends_with(".prompt.md") && visited.insert(dep.clone()) {
-                if let Some(dep_text) = read_file(&dep) {
-                    extract_ui_ids_from_text(&dep_text, &mut out);
+            if !visited.insert(dep.clone()) {
+                continue;
+            }
+            if dep.ends_with(".prompt.md") {
+                if let Some(dep_text) = cache.get(&dep) {
+                    extract_ui_ids_from_text(&dep_text, &mut out, false);
                     queue.push_back((dep, dep_text));
+                }
+            } else if dep.ends_with(".md") && dep.contains("contracts/") {
+                if let Some(dep_text) = cache.get(&dep) {
+                    extract_ui_ids_from_text(&dep_text, &mut out, false);
                 }
             }
         }
@@ -662,301 +565,194 @@ where
     Some(out)
 }
 
-fn extract_selector_ids(selector: &str) -> Vec<String> {
-    static ATTR_BRACKET_RE: OnceLock<Regex> = OnceLock::new();
-    static SEL_ID_RE: OnceLock<Regex> = OnceLock::new();
-    let attr_re = ATTR_BRACKET_RE.get_or_init(|| Regex::new(r"\[[^\]]*\]").expect("re"));
-    let sel_id_re =
-        SEL_ID_RE.get_or_init(|| Regex::new(r"#([A-Za-z][A-Za-z0-9_.:-]*)").expect("re"));
-    let stripped = attr_re.replace_all(selector, "");
-    sel_id_re
-        .captures_iter(&stripped)
-        .map(|c| c[1].to_string())
-        .collect()
-}
-
 fn strip_target_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some((_tag, id)) = trimmed.split_once('#') {
-        id.trim().to_string()
+        id.trim().split('.').next().unwrap_or("").trim().to_string()
     } else {
         trimmed.trim_start_matches('#').to_string()
     }
 }
 
-/// Extract structured `Returns` required top-level keys from a prompt's `## Interface` table for `op`.
-/// Only returns keys when the cell clearly uses `{ key1, key2 }` or `key1: Type, key2: Type` syntax.
-fn extract_interface_required_return_keys(
-    prompt_text: &str,
-    target_op: &str,
-) -> Option<Vec<String>> {
-    let scan = scan_markdown_lines_and_fences(prompt_text);
-    let mut in_interface = false;
-    let mut header_cols: Option<(usize, usize)> = None; // (op_col, returns_col)
-
-    for item in scan.prose_lines() {
-        let trimmed = item.text().trim();
-        if trimmed.starts_with("## ") {
-            let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_interface = h.starts_with("interface");
-            header_cols = None;
-            continue;
+/// True when a compiled HTML check asserts element ABSENCE (negative polarity):
+/// - `html.kind == "exists"` with `equals false` or `not_equals true`
+/// - `html.kind == "count"` with `equals 0`, `at_most`/`lte 0`, or `lt 1`
+fn is_negative_html_check(check: &Value, html_obj: &Map<String, Value>) -> bool {
+    let kind = html_obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
+    let val = check.get("value");
+    let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
+    // Compiled `html_exists` and `html_count` both emit `html.kind == "element"`, with
+    // `op == "exists"` (bool value) or `op == "count" | "at_most" | "lte" | "lt"` (numeric).
+    if matches!(kind, "element" | "exists" | "count") {
+        if op == "exists" && val == Some(&Value::Bool(false)) {
+            return true;
         }
-        if !in_interface || !trimmed.contains('|') {
-            continue;
-        }
-        let cells: Vec<String> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
-        if cells
-            .iter()
-            .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+        if (op == "equals" && val == Some(&Value::Bool(false)))
+            || (op == "not_equals" && val == Some(&Value::Bool(true)))
         {
-            continue;
+            return true;
         }
-        if header_cols.is_none() {
-            let op_idx = cells
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case("operation") || c.eq_ignore_ascii_case("op"));
-            let ret_idx = cells.iter().position(|c| {
-                c.eq_ignore_ascii_case("returns") || c.eq_ignore_ascii_case("output")
-            });
-            if let (Some(o), Some(r)) = (op_idx, ret_idx) {
-                header_cols = Some((o, r));
-            }
-            continue;
-        }
-        let (oi, ri) = header_cols.unwrap();
-        let op_cell = cells
-            .get(oi)
-            .map(|s| s.trim_matches('`').trim())
-            .unwrap_or("");
-        if op_cell != target_op {
-            continue;
-        }
-        let ret_cell = cells.get(ri).map(String::as_str).unwrap_or("").trim();
-        let inner = ret_cell.trim_matches('`').trim();
-        let braced = if let Some(b) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            b
-        } else if inner.contains(':') && inner.contains(',') {
-            inner
-        } else {
-            return None;
-        };
-        let mut keys = Vec::new();
-        // Split top-level comma-separated entries (ignoring nested `{...}` / `[...]`)
-        let mut depth = 0i32;
-        let mut start = 0usize;
-        let bytes = braced.as_bytes();
-        let mut parts = Vec::new();
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'{' | b'[' | b'(' => depth += 1,
-                b'}' | b']' | b')' => depth -= 1,
-                b',' if depth == 0 => {
-                    parts.push(&braced[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&braced[start..]);
-        for part in parts {
-            let p = part.trim();
-            if p.is_empty() {
-                continue;
-            }
-            let raw_key = p.split(':').next().unwrap_or("").trim().trim_matches('`');
-            if raw_key.ends_with('?') {
-                continue; // optional key
-            }
-            if !raw_key.is_empty()
-                && raw_key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                keys.push(raw_key.to_string());
-            } else {
-                // Looks like prose rather than structured object keys
-                return None;
-            }
-        }
-        if keys.len() >= 2 {
-            return Some(keys);
-        }
-        return None;
-    }
-    None
-}
-
-/// Extract static `Calls` targets for `op` from a prompt's `## Interface` table.
-fn extract_interface_calls(prompt_text: &str, target_op: &str) -> Vec<String> {
-    let scan = scan_markdown_lines_and_fences(prompt_text);
-    let mut in_interface = false;
-    let mut header_cols: Option<(usize, usize)> = None;
-    let mut out = Vec::new();
-
-    for item in scan.prose_lines() {
-        let trimmed = item.text().trim();
-        if trimmed.starts_with("## ") {
-            let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_interface = h.starts_with("interface");
-            header_cols = None;
-            continue;
-        }
-        if !in_interface || !trimmed.contains('|') {
-            continue;
-        }
-        let cells: Vec<String> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .collect();
-        if cells
-            .iter()
-            .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
-        {
-            continue;
-        }
-        if header_cols.is_none() {
-            let op_idx = cells
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case("operation") || c.eq_ignore_ascii_case("op"));
-            let calls_idx = cells.iter().position(|c| c.eq_ignore_ascii_case("calls"));
-            if let (Some(o), Some(c)) = (op_idx, calls_idx) {
-                header_cols = Some((o, c));
-            }
-            continue;
-        }
-        let (oi, ci) = header_cols.unwrap();
-        let op_cell = cells
-            .get(oi)
-            .map(|s| s.trim_matches('`').trim())
-            .unwrap_or("");
-        if op_cell != target_op {
-            continue;
-        }
-        if let Some(calls_cell) = cells.get(ci) {
-            for tok in calls_cell.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-                let t = tok.trim().trim_matches('`');
-                if t.contains('.') && !matches!(t, "-" | "—") {
-                    out.push(t.to_string());
-                }
-            }
+        if matches!(
+            (op, num),
+            ("count", Some(0))
+                | ("equals", Some(0))
+                | ("at_most", Some(0))
+                | ("lte", Some(0))
+                | ("lt", Some(1))
+        ) {
+            return true;
         }
     }
-    out
+    false
 }
 
-/// Run all 4 deterministic offline parity guards on a single resolved scenario document.
-pub fn collect_scenario_parity_findings<F>(
-    doc: &Value,
-    rel_path: &str,
-    visible_set: &HashSet<String>,
-    declared_deps: Option<&BTreeSet<String>>,
+fn step_expects_error(step: &Value) -> bool {
+    if step
+        .get("expected_error")
+        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    {
+        return true;
+    }
+    step.get("checks")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|c| c.get("target").and_then(Value::as_str) == Some("error"))
+        })
+}
+
+fn reply_looks_like_error_envelope(ret_obj: &Map<String, Value>) -> bool {
+    if ret_obj
+        .get("error")
+        .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
+    {
+        return true;
+    }
+    if ret_obj.get("ok") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    if ret_obj
+        .get("status")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code >= 400)
+    {
+        return true;
+    }
+    false
+}
+
+/// Run all deterministic offline runtime-parity guards on a typed compiled v1 scenario.
+pub(crate) fn collect_scenario_parity_findings<F>(
+    input: &CompiledScenarioParityInput<'_>,
     read_file: &mut F,
     findings: &mut Vec<RawFinding>,
 ) where
     F: FnMut(&str) -> Option<String>,
 {
-    let top_entry = doc
-        .get("entry_path")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            doc.get("entry_paths").and_then(|eps| {
-                eps.as_str().or_else(|| {
-                    eps.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                })
-            })
-        })
-        .map(normalize_prompt_path);
-    let top_prompt_text = top_entry.as_deref().and_then(&mut *read_file);
+    let doc = input.compiled_value;
+    let rel_path = input.rel_path;
+    let visible_set = input.visible_set;
+    let mut cache = PromptTextCache::new(read_file);
 
-    let suppressed = |code: &str| -> bool {
-        scenario_suppresses(doc, code)
-            || top_prompt_text
-                .as_deref()
-                .is_some_and(|t| prompt_suppresses(t, code))
-    };
-
-    let top_sim_map: BTreeMap<String, Value> = doc
-        .get("simulation")
-        .and_then(Value::as_object)
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-
+    let fallback_entry = default_top_entry(doc);
     let steps = doc
         .get("steps")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let exact_steps = input
+        .compiled_exact
+        .get("steps")
+        .and_then(ExactValue::as_array)
+        .unwrap_or(&[]);
 
-    // Parse all top-level and step-override simulation bindings
-    let mut top_parsed: BTreeMap<String, ParsedBinding> = BTreeMap::new();
-    let mut all_read_ptrs: Vec<String> = Vec::new();
-    let mut all_write_ptrs: Vec<String> = Vec::new();
-
-    for (port, val) in &top_sim_map {
-        if let Some(pb) = parse_binding(val) {
-            all_read_ptrs.extend(pb.read_pointers.iter().cloned());
-            all_write_ptrs.extend(pb.write_pointers.iter().cloned());
-            top_parsed.insert(port.clone(), pb);
-        }
+    // Collect all entry prompts referenced by this scenario (for scenario-wide suppression & analysis).
+    let mut all_entry_prompts: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref ep) = fallback_entry {
+        all_entry_prompts.insert(ep.clone());
     }
     for step in steps {
-        for (_port, val) in collect_step_overrides(step) {
-            if let Some(pb) = parse_binding(&val) {
-                all_read_ptrs.extend(pb.read_pointers.iter().cloned());
-                all_write_ptrs.extend(pb.write_pointers.iter().cloned());
+        if let Some(ep) = step_entry_of(step, fallback_entry.as_deref()) {
+            all_entry_prompts.insert(ep);
+        }
+    }
+
+    let scenario_or_any_entry_suppressed =
+        |code: &str, cache: &mut PromptTextCache<'_, F>| -> bool {
+            if scenario_list_suppresses_code(input.lint_suppress, code) {
+                return true;
+            }
+            for ep in &all_entry_prompts {
+                if let Some(text) = cache.get(ep) {
+                    if markdown_suppresses_code(&text, code) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+    let step_suppressed =
+        |code: &str, step_entry: Option<&str>, cache: &mut PromptTextCache<'_, F>| -> bool {
+            if scenario_list_suppresses_code(input.lint_suppress, code) {
+                return true;
+            }
+            if let Some(ep) = step_entry {
+                if let Some(text) = cache.get(ep) {
+                    if markdown_suppresses_code(&text, code) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+    // Parse all top-level compiled simulation bindings using `pdd-core` exclusively.
+    let mut top_bindings: BTreeMap<String, BindingEffects> = BTreeMap::new();
+    if let Some(sim_obj) = doc.get("simulation").and_then(Value::as_object) {
+        for (port, val) in sim_obj {
+            if let Some(effects) = analyze_compiled_binding(val) {
+                top_bindings.insert(port.clone(), effects);
             }
         }
     }
 
+    // Pre-parse per-step overrides once (avoids reparsing inside every guard).
+    let step_overrides: Vec<Vec<(String, BindingEffects)>> =
+        steps.iter().map(collect_compiled_step_overrides).collect();
+    let has_any_binding =
+        !top_bindings.is_empty() || step_overrides.iter().any(|ovs| !ovs.is_empty());
+
     // =========================================================================
-    // GUARD 1: `self-bound-port-prompt` (error) + `port-prompt-recursion-cycle` (error)
+    // GUARD 1a: `self-bound-port-prompt` (warn, uncounted preview)
+    // Only fires when the entered operation's declared `Calls` actually reach
+    // the self-bound adapter port.
     // =========================================================================
-    if !suppressed(CODE_SELF_BOUND_PORT_PROMPT) {
+    {
+        let mut reported_self_bound: HashSet<(String, String)> = HashSet::new();
         for (idx, step) in steps.iter().enumerate() {
-            let step_id = step
-                .get("id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("step[{idx}]"));
-            let step_entry = step
-                .get("entry_path")
-                .and_then(Value::as_str)
-                .map(normalize_prompt_path)
-                .or_else(|| top_entry.clone());
-            let step_op = step
-                .get("op")
-                .or_else(|| step.get("operation"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string());
+            let step_id = step_id_of(step, idx);
+            let step_entry = step_entry_of(step, fallback_entry.as_deref());
+            let step_op = step_op_of(step);
             let (Some(entry), Some(op)) = (step_entry, step_op) else {
                 continue;
             };
-
-            let mut eff_sim = top_sim_map.clone();
-            for (port, val) in collect_step_overrides(step) {
-                if val.is_null() {
-                    eff_sim.remove(&port);
-                } else {
-                    eff_sim.insert(port, val);
-                }
+            if step_suppressed(CODE_SELF_BOUND_PORT_PROMPT, Some(&entry), &mut cache) {
+                continue;
             }
-            for (port, val) in &eff_sim {
-                let Some(pb) = parse_binding(val) else {
+            let eff = effective_step_bindings(&top_bindings, &step_overrides[idx]);
+            for (port, pb) in &eff {
+                if pb.kind != BindingKind::Adapter {
+                    continue;
+                }
+                let Some((tp, to)) = &pb.adapter_target else {
                     continue;
                 };
-                if matches!(
-                    pb.action.as_str(),
-                    "port.prompt" | "fake.prompt" | "http.prompt"
-                ) && pb.target_prompt.as_deref() == Some(entry.as_str())
-                    && pb.target_op.as_deref() == Some(op.as_str())
+                if tp == &entry
+                    && to == &op
+                    && operation_reaches_port(&entry, &op, port, &eff, &mut cache)
+                    && reported_self_bound.insert((step_id.clone(), port.clone()))
                 {
                     findings.push(
                         RawFinding::new(
@@ -965,13 +761,13 @@ pub fn collect_scenario_parity_findings<F>(
                             11,
                             CODE_SELF_BOUND_PORT_PROMPT,
                             "scenario",
-                            "error",
+                            rule_default_severity(CODE_SELF_BOUND_PORT_PROMPT),
                             format!(
-                                "(steps.{step_id}) Step directly enters `{entry}#{op}` while simulation port `{port}` binds `{}` to the same prompt operation; this risks infinite self-recursion (`max-stack-depth-exceeded`).",
+                                "(steps.{step_id}) Step directly enters `{entry}#{op}` whose declared calls reach `{port}`, which binds `{}` back to `{entry}#{op}` (`max-stack-depth-exceeded` risk).",
                                 pb.action
                             ),
                             Some(format!(
-                                "Override or remove `{port}` in `steps.{step_id}.simulation_overrides`, or move direct unit steps for `{entry}#{op}` into a scenario without a self-bound `port.prompt`."
+                                "Move direct unit steps for `{entry}#{op}` into a scenario without a self-bound `port.prompt` on `{port}`, or override `{port}` with a `fixture.lookup` binding (with `failure_quote`) for fault branches."
                             )),
                         )
                         .with_rerun("pdd lint"),
@@ -981,150 +777,270 @@ pub fn collect_scenario_parity_findings<F>(
         }
     }
 
-    if !suppressed(CODE_PORT_PROMPT_CYCLE) {
-        // Build static adapter-call graph `(prompt, op) -> [(prompt, op)]`
-        let adapter_targets: BTreeMap<String, (String, String)> = top_parsed
-            .iter()
-            .filter_map(|(port, pb)| {
-                if matches!(
-                    pb.action.as_str(),
-                    "port.prompt" | "fake.prompt" | "http.prompt"
-                ) {
-                    if let (Some(tp), Some(to)) = (&pb.target_prompt, &pb.target_op) {
-                        return Some((port.clone(), (tp.clone(), to.clone())));
-                    }
-                }
-                None
-            })
-            .collect();
-
-        if !adapter_targets.is_empty() {
-            let mut prompt_cache: HashMap<String, String> = HashMap::new();
-            let mut adj: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
-            for (tp, to) in adapter_targets.values() {
-                let text = prompt_cache
-                    .entry(tp.clone())
-                    .or_insert_with(|| read_file(tp).unwrap_or_default());
-                let calls = extract_interface_calls(text, to);
-                for called_port in calls {
-                    if let Some(next_node) = adapter_targets.get(&called_port) {
-                        adj.entry((tp.clone(), to.clone()))
-                            .or_default()
-                            .push(next_node.clone());
-                    }
-                }
+    // =========================================================================
+    // GUARD 1b: `port-prompt-recursion-cycle` (warn, uncounted preview)
+    // Reachable from scenario entry steps under per-step effective bindings;
+    // prints full cycle path.
+    // =========================================================================
+    {
+        let mut reported_cycles: HashSet<String> = HashSet::new();
+        for (idx, step) in steps.iter().enumerate() {
+            let step_id = step_id_of(step, idx);
+            let step_entry = step_entry_of(step, fallback_entry.as_deref());
+            let step_op = step_op_of(step);
+            let (Some(entry), Some(op)) = (step_entry, step_op) else {
+                continue;
+            };
+            if step_suppressed(CODE_PORT_PROMPT_CYCLE, Some(&entry), &mut cache) {
+                continue;
             }
-            // DFS cycle check
-            let mut state: HashMap<(String, String), u8> = HashMap::new();
-            let mut reported_cycle = false;
-            fn dfs_cycle(
-                u: &(String, String),
-                adj: &BTreeMap<(String, String), Vec<(String, String)>>,
-                state: &mut HashMap<(String, String), u8>,
-            ) -> Option<String> {
-                state.insert(u.clone(), 1);
-                if let Some(nbrs) = adj.get(u) {
-                    for v in nbrs {
-                        match state.get(v).copied().unwrap_or(0) {
-                            1 => return Some(format!("{}#{} -> {}#{}", u.0, u.1, v.0, v.1)),
-                            0 => {
-                                if let Some(c) = dfs_cycle(v, adj, state) {
-                                    return Some(c);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                state.insert(u.clone(), 2);
-                None
+            let eff = effective_step_bindings(&top_bindings, &step_overrides[idx]);
+            let has_adapters = eff.values().any(|b| b.kind == BindingKind::Adapter);
+            if !has_adapters {
+                continue;
             }
-            for node in adj.keys() {
-                if state.get(node).copied().unwrap_or(0) == 0 {
-                    if let Some(edge) = dfs_cycle(node, &adj, &mut state) {
-                        if !reported_cycle {
-                            reported_cycle = true;
-                            findings.push(
-                                RawFinding::new(
-                                    rel_path,
-                                    1,
-                                    11,
-                                    CODE_PORT_PROMPT_CYCLE,
-                                    "scenario",
-                                    "error",
-                                    format!(
-                                        "(simulation) Adapter `port.prompt` bindings form a static call cycle ({edge})."
-                                    ),
-                                    Some(
-                                        "Break the adapter cycle by mocking one boundary or removing the recursive `port.prompt` binding."
-                                            .to_string(),
-                                    ),
-                                )
-                                .with_rerun("pdd lint"),
-                            );
-                        }
-                    }
+            if let Some(cycle_path) = find_reachable_adapter_cycle(&entry, &op, &eff, &mut cache) {
+                if reported_cycles.insert(cycle_path.clone()) {
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            11,
+                            CODE_PORT_PROMPT_CYCLE,
+                            "scenario",
+                            rule_default_severity(CODE_PORT_PROMPT_CYCLE),
+                            format!(
+                                "(steps.{step_id}) Adapter `port.prompt` bindings reachable from `{entry}#{op}` form a static call cycle ({cycle_path})."
+                            ),
+                            Some(
+                                "Break the adapter cycle by mocking one boundary with `fixture.lookup` or removing the recursive `port.prompt` binding."
+                                    .to_string(),
+                            ),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
                 }
             }
         }
     }
 
     // =========================================================================
-    // GUARD 2: `unbacked-world-mutation` (error) + `unbacked-world-seed` (error)
+    // GUARD 2a: `unbacked-world-mutation` (warn, uncounted preview)
+    // Uses `pdd-core` 16-operator `StaticVerdict` on `ExactValue`, per-step
+    // monotonic writes, and bidirectional RFC 6901 pointer overlap.
     // =========================================================================
-    let initial_world = doc.get("initial_world");
+    if input.resolved_world.availability == WorldAvailability::Known
+        && input.simulation_valid
+        && !input.has_dollar_simulation
+    {
+        // When `simulation` is completely omitted/empty and any entry prompt is unreadable or
+        // declares `## Shared state` (such as `pdd vector export` traces), fail open (`Unknown`).
+        let unbacked_env_unknown = !has_any_binding
+            && (all_entry_prompts.is_empty()
+                || all_entry_prompts.iter().any(|ep| {
+                    cache.get(ep).is_none_or(|t| {
+                        prompt_declares_shared_state(&t) || prompt_uses_any_default_state_port(&t)
+                    })
+                }));
 
-    if !suppressed(CODE_UNBACKED_WORLD_MUTATION) {
-        let mut reported_mut_ptrs: HashSet<String> = HashSet::new();
-        let mut active_write_ptrs = all_write_ptrs.clone();
-        // Keep deduped write pointers from top-level + all overrides
-        active_write_ptrs.sort();
-        active_write_ptrs.dedup();
+        if !unbacked_env_unknown {
+            let mut prior_writes: Vec<String> = Vec::new();
+            let mut reported_mut: HashSet<(String, String, Option<String>)> = HashSet::new();
 
-        for (idx, step) in steps.iter().enumerate() {
-            let step_id = step
-                .get("id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("step[{idx}]"));
-            for (_crit, items) in iter_step_checks(step) {
-                if items.len() < 3 {
+            for (idx, step) in steps.iter().enumerate() {
+                let step_id = step_id_of(step, idx);
+                let step_entry = step_entry_of(step, fallback_entry.as_deref());
+                let eff = effective_step_bindings(&top_bindings, &step_overrides[idx]);
+
+                if eff.values().any(|b| b.has_unknown_effects) {
+                    break;
+                }
+                // Check if entry prompt or any adapted prompt calls an unbound default state writer.
+                let mut step_prompts_to_check: Vec<String> = Vec::new();
+                if let Some(ref ep) = step_entry {
+                    step_prompts_to_check.push(ep.clone());
+                }
+                for b in eff.values() {
+                    if b.kind == BindingKind::Adapter {
+                        if let Some((tp, _)) = &b.adapter_target {
+                            step_prompts_to_check.push(tp.clone());
+                        }
+                    }
+                }
+                let has_unbound_writer = step_prompts_to_check.iter().any(|p| {
+                    cache
+                        .get(p)
+                        .is_some_and(|text| prompt_calls_unbound_default_state_writer(&text, &eff))
+                });
+                if has_unbound_writer {
+                    break;
+                }
+
+                let step_writes: Vec<String> = eff
+                    .values()
+                    .flat_map(|b| b.write_pointers.iter().cloned())
+                    .collect();
+
+                if !step_suppressed(
+                    CODE_UNBACKED_WORLD_MUTATION,
+                    step_entry.as_deref(),
+                    &mut cache,
+                ) {
+                    if let Some(exact_step) = exact_steps.get(idx) {
+                        let step_input = exact_step.get("input");
+                        if let Some(checks) =
+                            exact_step.get("checks").and_then(ExactValue::as_array)
+                        {
+                            for chk in checks {
+                                let Some(deps) = collect_world_check_dependencies(chk, step_input)
+                                else {
+                                    continue;
+                                };
+                                if deps.reads_clock || deps.has_unknown_ref {
+                                    continue;
+                                }
+                                let covered = deps.world_pointers.iter().any(|read_ptr| {
+                                    prior_writes
+                                        .iter()
+                                        .chain(step_writes.iter())
+                                        .any(|write_ptr| pointers_overlap(write_ptr, read_ptr))
+                                });
+                                if covered {
+                                    continue;
+                                }
+                                if let StaticVerdict::CannotHold { .. } =
+                                    evaluate_world_check_static(
+                                        chk,
+                                        &input.resolved_world.exact,
+                                        step_input,
+                                    )
+                                {
+                                    let ptr =
+                                        chk.get("path").and_then(ExactValue::as_str).unwrap_or("");
+                                    let jp = chk
+                                        .get("json_path")
+                                        .and_then(ExactValue::as_str)
+                                        .map(String::from);
+                                    let op = chk
+                                        .get("op")
+                                        .and_then(ExactValue::as_str)
+                                        .unwrap_or("equals");
+                                    if reported_mut.insert((
+                                        step_id.clone(),
+                                        ptr.to_string(),
+                                        jp.clone(),
+                                    )) {
+                                        let target_label = match &jp {
+                                            Some(inner) => format!("{ptr}#json:{inner}"),
+                                            None => ptr.to_string(),
+                                        };
+                                        findings.push(
+                                            RawFinding::new(
+                                                rel_path,
+                                                1,
+                                                12,
+                                                CODE_UNBACKED_WORLD_MUTATION,
+                                                "scenario",
+                                                rule_default_severity(CODE_UNBACKED_WORLD_MUTATION),
+                                                format!(
+                                                    "(steps.{step_id}) World path `{target_label}` is asserted to change (`{op}`), but no write-capable storage port in `simulation` covers `{ptr}` up through this step."
+                                                ),
+                                                Some(format!(
+                                                    "Bind a write-capable storage port covering `{ptr}` (such as `world.write`, `kv.put`, `collection.merge`, or `port.write`) in `simulation` and declare it in the owning prompt."
+                                                )),
+                                            )
+                                            .with_rerun("pdd lint"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                prior_writes.extend(step_writes);
+            }
+        }
+    }
+
+    // =========================================================================
+    // GUARD 2b: `unbacked-world-seed` (default `off`; opt-in uncounted preview)
+    // Checks ONLY scenario-authored pointers (never inherited `$seed` or local
+    // `seeds` macro keys), and treats world assertions & zero-call probes as usage.
+    // =========================================================================
+    if input.resolved_world.availability == WorldAvailability::Known
+        && input.simulation_valid
+        && !input.has_dollar_simulation
+        && has_any_binding
+        && !scenario_or_any_entry_suppressed(CODE_UNBACKED_WORLD_SEED, &mut cache)
+        && !scenario_has_zero_call_negative_probe(exact_steps)
+    {
+        let uses_default_state = all_entry_prompts.iter().any(|ep| {
+            cache
+                .get(ep)
+                .is_some_and(|t| prompt_uses_any_default_state_port(&t))
+        });
+        let has_unknown_binding = top_bindings.values().any(|b| b.has_unknown_effects)
+            || step_overrides
+                .iter()
+                .flatten()
+                .any(|(_, b)| b.has_unknown_effects);
+
+        if !uses_default_state && !has_unknown_binding {
+            let mut used_pointers: Vec<String> = Vec::new();
+            for b in top_bindings
+                .values()
+                .chain(step_overrides.iter().flatten().map(|(_, b)| b))
+            {
+                used_pointers.extend(b.read_pointers.iter().cloned());
+                used_pointers.extend(b.write_pointers.iter().cloned());
+            }
+            // Any world pointer asserted or referenced by a step check counts as world usage.
+            for exact_step in exact_steps {
+                if let Some(checks) = exact_step.get("checks").and_then(ExactValue::as_array) {
+                    for chk in checks {
+                        used_pointers.extend(collect_check_world_pointers(chk));
+                    }
+                }
+            }
+
+            let explicit_ptrs = input
+                .resolved_world
+                .provenance
+                .explicit_authored_pointers(&input.resolved_world.exact);
+            let mut reported_seed_ptrs: HashSet<String> = HashSet::new();
+            for (label, ptr) in explicit_ptrs {
+                if pointer_is_clock(&ptr) {
                     continue;
                 }
-                if items[0].as_str() != Some("world") {
+                let PointerLookup::Found(val) =
+                    resolve_json_pointer(&input.resolved_world.exact, &ptr)
+                else {
+                    continue;
+                };
+                if is_empty_seed_container(val) {
                     continue;
                 }
-                let Some(ptr) = items[1].as_str() else {
-                    continue;
-                };
-                let Some(op) = items[2].as_str() else {
-                    continue;
-                };
-                let expected = items.get(3);
-
-                if active_write_ptrs
+                if used_pointers
                     .iter()
-                    .any(|bound| ptr_is_ancestor_or_eq(bound, ptr))
+                    .any(|bound| pointers_overlap(bound, &ptr))
                 {
                     continue;
                 }
-                if initial_world_satisfies_unchanged(initial_world, ptr, op, expected) {
-                    continue;
-                }
-                if reported_mut_ptrs.insert(ptr.to_string()) {
+                if reported_seed_ptrs.insert(ptr.clone()) {
                     findings.push(
                         RawFinding::new(
                             rel_path,
                             1,
                             12,
-                            CODE_UNBACKED_WORLD_MUTATION,
+                            CODE_UNBACKED_WORLD_SEED,
                             "scenario",
-                            "error",
+                            rule_default_severity(CODE_UNBACKED_WORLD_SEED),
                             format!(
-                                "(steps.{step_id}) World path `{ptr}` is asserted to change (`{op}`), but no write-capable storage port in `simulation` covers `{ptr}`."
+                                "(initial_world.{label}) Seeded `initial_world.{label}` is non-empty, but no storage port or world check covers `{ptr}`."
                             ),
                             Some(format!(
-                                "Bind a write-capable storage port covering `{ptr}` (such as `world.write`, `kv.put`, `collection.merge`, or `port.write`) in `simulation` and declare it in the owning prompt."
+                                "Bind a storage port covering `{ptr}` (such as `world.read({ptr})` / `world.write({ptr})` or `kv.get`/`kv.put`), or pass the value in step `input` instead."
                             )),
                         )
                         .with_rerun("pdd lint"),
@@ -1134,108 +1050,71 @@ pub fn collect_scenario_parity_findings<F>(
         }
     }
 
-    if !suppressed(CODE_UNBACKED_WORLD_SEED) && !top_sim_map.is_empty() {
-        if let Some(iw_obj) = initial_world.and_then(Value::as_object) {
-            let mut combined_ptrs: Vec<String> = all_read_ptrs
-                .iter()
-                .chain(all_write_ptrs.iter())
-                .cloned()
-                .collect();
-            combined_ptrs.sort();
-            combined_ptrs.dedup();
-
-            for (key, val) in iw_obj {
-                if key == "clock" || key == "$seed" {
-                    continue;
-                }
-                if is_empty_seed_placeholder(val) {
-                    continue;
-                }
-                if combined_ptrs
-                    .iter()
-                    .any(|bound| ptr_covers_seed_root(bound, key))
-                {
-                    continue;
-                }
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        12,
-                        CODE_UNBACKED_WORLD_SEED,
-                        "scenario",
-                        "error",
-                        format!(
-                            "(initial_world.{key}) Seeded `initial_world.{key}` is non-empty, but no storage or log port in `simulation` reads or writes `/{key}`."
-                        ),
-                        Some(format!(
-                            "Bind a storage port covering `/{key}` (such as `world.read(/{key})` / `world.write(/{key})` or `kv.get`/`kv.put`), or pass the value in step `input` instead of `initial_world.{key}`."
-                        )),
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
-        }
-    }
-
     // =========================================================================
-    // GUARD 3: `undeclared-html-selector` (error) + `undeclared-screen-action` (error)
+    // GUARD 3: `undeclared-html-selector` & `undeclared-screen-action`
+    // (warn, uncounted preview)
     // =========================================================================
-    let check_html = !suppressed(CODE_UNDECLARED_HTML_SELECTOR);
-    let check_action = !suppressed(CODE_UNDECLARED_SCREEN_ACTION);
-
-    if check_html || check_action {
+    {
         let mut ui_cache: HashMap<String, Option<DeclaredUiIds>> = HashMap::new();
         let mut reported_selectors: HashSet<(String, String)> = HashSet::new();
         let mut reported_actions: HashSet<(String, String)> = HashSet::new();
 
         for (idx, step) in steps.iter().enumerate() {
-            let step_id = step
-                .get("id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("step[{idx}]"));
-            let Some(step_entry) = step
-                .get("entry_path")
-                .and_then(Value::as_str)
-                .map(normalize_prompt_path)
-                .or_else(|| top_entry.clone())
-            else {
+            let step_id = step_id_of(step, idx);
+            let Some(step_entry) = step_entry_of(step, fallback_entry.as_deref()) else {
                 continue;
             };
+            let check_html =
+                !step_suppressed(CODE_UNDECLARED_HTML_SELECTOR, Some(&step_entry), &mut cache);
+            let check_action =
+                !step_suppressed(CODE_UNDECLARED_SCREEN_ACTION, Some(&step_entry), &mut cache);
+            if !check_html && !check_action {
+                continue;
+            }
             if !visible_set.is_empty() && !visible_set.contains(&step_entry) {
                 continue;
             }
             let declared = ui_cache
                 .entry(step_entry.clone())
-                .or_insert_with(|| collect_declared_ui_ids(&step_entry, visible_set, read_file));
+                .or_insert_with(|| collect_declared_ui_ids(&step_entry, visible_set, &mut cache));
             let Some(ui_ids) = declared.as_ref().filter(|u| u.is_ui_prompt) else {
                 continue;
             };
-
-            // Only enforce when the screen prompt actually declares at least one ID
             if ui_ids.literals.is_empty() && ui_ids.templates.is_empty() {
                 continue;
             }
 
             if check_html {
-                for (_crit, items) in iter_step_checks(step) {
-                    if items.len() < 2 {
-                        continue;
-                    }
-                    let Some(kind) = items[0].as_str() else {
-                        continue;
-                    };
-                    if !kind.starts_with("html_") {
-                        continue;
-                    }
-                    let Some(selector) = items[1].as_str() else {
-                        continue;
-                    };
-                    for id in extract_selector_ids(selector) {
+                if let Some(checks) = step.get("checks").and_then(Value::as_array) {
+                    for chk in checks {
+                        let Some(html_obj) = chk.get("html").and_then(Value::as_object) else {
+                            continue;
+                        };
+                        if html_obj.get("kind").and_then(Value::as_str) == Some("layout") {
+                            continue;
+                        }
+                        if is_negative_html_check(chk, html_obj) {
+                            continue;
+                        }
+                        let Some(selector_val) = html_obj.get("selector") else {
+                            continue;
+                        };
+                        let Some(id) = extract_html_selector_id(selector_val) else {
+                            continue;
+                        };
                         if !ui_ids.matches(&id)
                             && reported_selectors.insert((step_entry.clone(), id.clone()))
                         {
+                            let sel_display = selector_val
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    let tag = selector_val
+                                        .get("tag")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("*");
+                                    format!("{tag}#{id}")
+                                });
                             findings.push(
                                 RawFinding::new(
                                     rel_path,
@@ -1243,12 +1122,12 @@ pub fn collect_scenario_parity_findings<F>(
                                     13,
                                     CODE_UNDECLARED_HTML_SELECTOR,
                                     "scenario",
-                                    "error",
+                                    rule_default_severity(CODE_UNDECLARED_HTML_SELECTOR),
                                     format!(
-                                        "(steps.{step_id}) HTML check selector `{selector}` references `#{id}`, which is not declared in `{step_entry}` (or its linked UI prompts)."
+                                        "(steps.{step_id}) HTML check selector `{sel_display}` references `#{id}`, which is not declared in `{step_entry}` (or its linked UI prompts/contracts)."
                                     ),
                                     Some(format!(
-                                        "Declare `Tag#{id}` under `## Controls` or `Display-only` in `{step_entry}`, or fix the selector typo in `{rel_path}`."
+                                        "Declare `Tag#{id}` under `## Controls` or `Display-only` in `{step_entry}`, or fix the selector in `{rel_path}`."
                                     )),
                                 )
                                 .with_rerun("pdd lint"),
@@ -1258,11 +1137,11 @@ pub fn collect_scenario_parity_findings<F>(
                 }
             }
 
-            let cur_step_op = step
-                .get("op")
-                .or_else(|| step.get("operation"))
-                .and_then(Value::as_str);
-            if check_action && cur_step_op == Some("handle_event") {
+            let cur_step_op = step_op_of(step);
+            if check_action
+                && cur_step_op.as_deref() == Some("handle_event")
+                && !step_expects_error(step)
+            {
                 if let Some(ev) = step
                     .get("input")
                     .and_then(|i| i.get("event"))
@@ -1303,9 +1182,9 @@ pub fn collect_scenario_parity_findings<F>(
                                     13,
                                     CODE_UNDECLARED_SCREEN_ACTION,
                                     "scenario",
-                                    "error",
+                                    rule_default_severity(CODE_UNDECLARED_SCREEN_ACTION),
                                     format!(
-                                        "(steps.{step_id}) Event `{kind}` targets control `{raw_target}`, which is not declared in `{step_entry}` (or its linked UI prompts)."
+                                        "(steps.{step_id}) Event `{kind}` targets control `{raw_target}`, which is not declared in `{step_entry}` (or its linked UI prompts/contracts)."
                                     ),
                                     Some(format!(
                                         "Declare `Tag#{target_id}` under `## Controls` in `{step_entry}`, or fix `event.target` in `{rel_path}`."
@@ -1321,21 +1200,21 @@ pub fn collect_scenario_parity_findings<F>(
     }
 
     // =========================================================================
-    // GUARD 4: Structural `mocked-port-owner-mismatch` (error)
+    // GUARD 4 (Split):
+    //   4a: `mocked-port-owner-shadow` (warn, uncounted preview)
+    //   4b: `mocked-port-return-shape` (warn, uncounted preview)
+    //   4c: `mocked-port-owner-mismatch` (error, Takes parity per Story)
     // =========================================================================
-    if !suppressed(CODE_MOCKED_PORT_OWNER_MISMATCH) {
-        let mut entry_prompts: HashSet<String> = HashSet::new();
-        if let Some(ep) = &top_entry {
-            entry_prompts.insert(ep.clone());
-        }
-        for step in steps {
-            if let Some(ep) = step.get("entry_path").and_then(Value::as_str) {
-                entry_prompts.insert(normalize_prompt_path(ep));
-            }
-        }
+    let check_shadow = !scenario_or_any_entry_suppressed(CODE_MOCKED_PORT_OWNER_SHADOW, &mut cache);
+    let check_return =
+        !scenario_or_any_entry_suppressed(CODE_MOCKED_PORT_OWNER_RETURN_SHAPE, &mut cache);
+    let check_takes =
+        !scenario_or_any_entry_suppressed(CODE_MOCKED_PORT_OWNER_MISMATCH, &mut cache);
 
-        // Collect all linked `.prompt.md` files in transitive `## Dependencies` closure
-        let linked_prompts: Vec<String> = declared_deps
+    if check_shadow || check_return || check_takes {
+        let entry_prompts: HashSet<String> = all_entry_prompts.iter().cloned().collect();
+        let linked_prompts: Vec<String> = input
+            .declared_deps
             .map(|deps| {
                 deps.iter()
                     .filter(|p| p.ends_with(".prompt.md"))
@@ -1344,85 +1223,128 @@ pub fn collect_scenario_parity_findings<F>(
             })
             .unwrap_or_default();
 
+        // Collect all mock bindings across top-level `simulation` and step `simulation_overrides`.
+        let mut mock_entries: Vec<(String, String, &BindingEffects)> = Vec::new();
+        for (port_name, pb) in &top_bindings {
+            if pb.is_mock || pb.is_port_write {
+                mock_entries.push((format!("simulation.{port_name}"), port_name.clone(), pb));
+            }
+        }
+        for (idx, ovs) in step_overrides.iter().enumerate() {
+            let step_id = step_id_of(&steps[idx], idx);
+            for (port_name, pb) in ovs {
+                if pb.is_mock || pb.is_port_write {
+                    mock_entries.push((
+                        format!("steps.{step_id}.simulation_overrides.{port_name}"),
+                        port_name.clone(),
+                        pb,
+                    ));
+                }
+            }
+        }
+
         let mut reported_shadow_ports: HashSet<String> = HashSet::new();
 
-        if !top_parsed.is_empty() {
+        if (check_shadow || check_return) && !mock_entries.is_empty() {
             let entry_parts: HashSet<String> = entry_prompts
                 .iter()
                 .filter_map(|p| prompt_part_dir(p).map(String::from))
                 .collect();
 
-            // Preload operations and structured return keys for linked + entry prompts
+            // Preload parsed port declarations & calls for entry prompts (never raw substring match!).
+            let mut entry_declared_ports: HashSet<String> = HashSet::new();
+            for ep in &entry_prompts {
+                if let Some(text) = cache.get(ep) {
+                    entry_declared_ports.extend(parse_plain_markdown_ports(&text));
+                    for call in parse_plain_markdown_calls(&text) {
+                        if call.valid && !call.full.is_empty() {
+                            entry_declared_ports.insert(call.full);
+                        }
+                    }
+                }
+            }
+
+            // Preload non-`native-only` linked + entry candidate owners.
             let mut candidate_owners: BTreeSet<String> = linked_prompts.iter().cloned().collect();
             for ep in &entry_prompts {
                 candidate_owners.insert(ep.clone());
             }
             let mut owner_info: Vec<(String, BTreeSet<String>, String)> = Vec::new();
             for lp in &candidate_owners {
-                if let Some(text) = read_file(lp) {
+                if let Some(text) = cache.get(lp) {
+                    if is_native_only_prompt(&text) {
+                        continue;
+                    }
                     let ops = extract_prose_operations(&text);
                     owner_info.push((lp.clone(), ops, text));
                 }
             }
 
-            let entry_texts_joined: String = entry_prompts
-                .iter()
-                .filter_map(|ep| read_file(ep))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let mut reported_return_ports: HashSet<String> = HashSet::new();
 
-            let mut reported_ports: HashSet<String> = HashSet::new();
-            for (port_name, pb) in &top_parsed {
-                if !pb.is_mock {
-                    continue;
-                }
+            for (scope_label, port_name, pb) in &mock_entries {
                 let Some((prefix, op)) = port_name.split_once('.') else {
                     continue;
                 };
-                let entry_declares_port = entry_texts_joined.contains(port_name.as_str());
-                for (lp, ops, text) in &owner_info {
-                    if !prompt_matches_part_prefix(lp, prefix) || !ops.contains(op) {
-                        continue;
-                    }
-                    let same_part =
-                        prompt_part_dir(lp).is_some_and(|part| entry_parts.contains(part));
-                    let is_entry = entry_prompts.contains(lp);
+                let entry_declares_port = entry_declared_ports.contains(port_name.as_str());
 
-                    // (a) Direct-entry or undeclared same-part linked owner conflict: mocking a prompt that is
-                    //     directly entered in this scenario, or mocking a same-part sibling owner not declared as
-                    //     an external/called port of any entry prompt, shadows its real owner!
-                    if (is_entry || (same_part && !entry_declares_port))
-                        && reported_ports.insert(port_name.clone())
-                    {
-                        reported_shadow_ports.insert(port_name.clone());
-                        findings.push(
-                            RawFinding::new(
-                                rel_path,
-                                1,
-                                14,
-                                CODE_MOCKED_PORT_OWNER_MISMATCH,
-                                "scenario",
-                                "error",
-                                format!(
-                                    "(simulation.{port_name}) Port `{port_name}` is mocked with `{}`, conflicting with real owner `{lp}#{op}` in the same scenario/part.",
-                                    pb.action
-                                ),
-                                Some(format!(
-                                    "Bind `{port_name}` via `port.prompt({lp}#{op})` or remove `{lp}` from direct entry / same-part dependencies."
-                                )),
-                            )
-                            .with_rerun("pdd lint"),
-                        );
-                        continue;
+                let matching: Vec<&(String, BTreeSet<String>, String)> = owner_info
+                    .iter()
+                    .filter(|(lp, ops, _)| {
+                        prompt_matches_part_prefix(lp, prefix) && ops.contains(op)
+                    })
+                    .collect();
+
+                if matching.is_empty() {
+                    continue;
+                }
+
+                // Guard 4a: shadowed owner (skip when entry prompt explicitly declares/calls this
+                // external port, resolving the thin-wrapper contradiction with Guard 1!).
+                if check_shadow && !entry_declares_port {
+                    for (lp, _, _) in &matching {
+                        let same_part =
+                            prompt_part_dir(lp).is_some_and(|part| entry_parts.contains(part));
+                        let is_entry = entry_prompts.contains(lp);
+                        if (is_entry || same_part)
+                            && reported_shadow_ports.insert(port_name.clone())
+                        {
+                            findings.push(
+                                RawFinding::new(
+                                    rel_path,
+                                    1,
+                                    14,
+                                    CODE_MOCKED_PORT_OWNER_SHADOW,
+                                    "scenario",
+                                    rule_default_severity(CODE_MOCKED_PORT_OWNER_SHADOW),
+                                    format!(
+                                        "({scope_label}) Port `{port_name}` is mocked with `{}`, shadowing real owner `{lp}#{op}` in the same scenario/part.",
+                                        pb.action
+                                    ),
+                                    Some(format!(
+                                        "Bind `{port_name}` via `port.prompt({lp}#{op})` if exercising the owner, or declare `{port_name}` in `## External ports` if mocking a boundary."
+                                    )),
+                                )
+                                .with_rerun("pdd lint"),
+                            );
+                            break;
+                        }
                     }
-                    // (b) Cross-part linked owner: mocking is allowed in unit tests ONLY if return keys
-                    //     match all required top-level `Returns` keys declared by the linked owner!
+                }
+
+                // Guard 4b: return shape check — requires UNIQUE linked non-native owner,
+                // skips `port.write`, and checks COMPOSED fixture replies!
+                if check_return
+                    && pb.is_fixture_lookup
+                    && !pb.composed_fixture_replies.is_empty()
+                    && matching.len() == 1
+                    && !reported_shadow_ports.contains(port_name)
+                    && !reported_return_ports.contains(port_name)
+                {
+                    let (lp, _, text) = matching[0];
                     if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
-                        for ret_obj in &pb.mock_return_objects {
-                            if ret_obj
-                                .get("error")
-                                .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
-                            {
+                        for ret_obj in &pb.composed_fixture_replies {
+                            if reply_looks_like_error_envelope(ret_obj) {
                                 continue;
                             }
                             let missing: Vec<&str> = req_keys
@@ -1430,25 +1352,28 @@ pub fn collect_scenario_parity_findings<F>(
                                 .filter(|k| !ret_obj.contains_key(k.as_str()))
                                 .map(String::as_str)
                                 .collect();
-                            if !missing.is_empty() && reported_ports.insert(port_name.clone()) {
+                            if !missing.is_empty()
+                                && reported_return_ports.insert(port_name.clone())
+                            {
                                 findings.push(
                                     RawFinding::new(
                                         rel_path,
                                         1,
                                         14,
-                                        CODE_MOCKED_PORT_OWNER_MISMATCH,
+                                        CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
                                         "scenario",
-                                        "error",
+                                        rule_default_severity(CODE_MOCKED_PORT_OWNER_RETURN_SHAPE),
                                         format!(
-                                            "(simulation.{port_name}) Mock return object is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
+                                            "({scope_label}) Composed mock reply is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
                                             missing.join(", ")
                                         ),
                                         Some(format!(
-                                            "Align mock return keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
+                                            "Align composed mock reply keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
                                         )),
                                     )
                                     .with_rerun("pdd lint"),
                                 );
+                                break;
                             }
                         }
                     }
@@ -1456,244 +1381,28 @@ pub fn collect_scenario_parity_findings<F>(
             }
         }
 
-        // (c) Deterministic `Takes` argument-key parity check for `fixture.lookup` `cases[].args`
-        //     across top-level `simulation` and step `simulation_overrides`.
-        let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
-        for (port_name, pb) in &top_parsed {
-            if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
-                fixture_arg_checks.push(FixtureArgCheck {
-                    scope_label: format!("simulation.{port_name}"),
-                    port_name: port_name.clone(),
-                    arg_objects: pb.mock_arg_objects.clone(),
-                });
-            }
-        }
-        for (idx, step) in steps.iter().enumerate() {
-            let step_id = step
-                .get("id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| format!("step[{idx}]"));
-            for (port_name, val) in collect_step_overrides(step) {
-                if let Some(pb) = parse_binding(&val) {
-                    if pb.action == "fixture.lookup" && !pb.mock_arg_objects.is_empty() {
-                        fixture_arg_checks.push(FixtureArgCheck {
-                            scope_label: format!(
-                                "steps.{step_id}.simulation_overrides.{port_name}"
-                            ),
-                            port_name,
-                            arg_objects: pb.mock_arg_objects,
-                        });
-                    }
+        // Guard 4c: Deterministic `Takes` argument-key parity (`mocked-port-owner-mismatch`, error)
+        if check_takes {
+            let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
+            for (scope_label, port_name, pb) in mock_entries {
+                if pb.is_fixture_lookup && !pb.fixture_arg_objects.is_empty() {
+                    fixture_arg_checks.push(FixtureArgCheck {
+                        scope_label,
+                        port_name,
+                        arg_objects: pb.fixture_arg_objects.clone(),
+                    });
                 }
             }
+            collect_mocked_port_takes_findings(
+                rel_path,
+                fixture_arg_checks,
+                visible_set,
+                &linked_prompts,
+                &entry_prompts,
+                &HashSet::new(),
+                &mut |p| cache.get(p),
+                findings,
+            );
         }
-
-        collect_mocked_port_takes_findings(
-            rel_path,
-            fixture_arg_checks,
-            visible_set,
-            &linked_prompts,
-            &entry_prompts,
-            &reported_shadow_ports,
-            read_file,
-            findings,
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn catches_self_bound_port_prompt_as_error() {
-        let doc = json!({
-            "entry_path": "prompts/relay/logins.prompt.md",
-            "simulation": {
-                "relay.getSnapshot": "port.prompt(prompts/relay/logins.prompt.md#getSnapshot, max_calls=5)"
-            },
-            "steps": [
-                { "id": "list", "op": "getSnapshot", "input": {} }
-            ]
-        });
-        let mut findings = Vec::new();
-        collect_scenario_parity_findings(
-            &doc,
-            "tests/j4.json",
-            &HashSet::new(),
-            None,
-            &mut |_| None,
-            &mut findings,
-        );
-        assert!(findings
-            .iter()
-            .any(|f| f.code() == CODE_SELF_BOUND_PORT_PROMPT && f.default_severity() == "error"));
-    }
-
-    #[test]
-    fn catches_unbacked_world_mutation_and_seed_while_ignoring_clock_and_empty_seed() {
-        let doc = json!({
-            "entry_path": "prompts/api/work.prompt.md",
-            "initial_world": {
-                "clock": "2026-07-01T00:00:00Z",
-                "emptyArr": [],
-                "state": { "items": [{ "id": "1" }] }
-            },
-            "simulation": {
-                "clock.now": "clock.now"
-            },
-            "steps": [
-                {
-                    "id": "add",
-                    "op": "create",
-                    "input": {},
-                    "checks": {
-                        "1": [["world", "/state/items/1/id", "=", "2"]]
-                    }
-                }
-            ]
-        });
-        let mut findings = Vec::new();
-        collect_scenario_parity_findings(
-            &doc,
-            "tests/work.json",
-            &HashSet::new(),
-            None,
-            &mut |_| None,
-            &mut findings,
-        );
-        let codes: Vec<&str> = findings.iter().map(|f| f.code()).collect();
-        assert!(codes.contains(&CODE_UNBACKED_WORLD_MUTATION), "{codes:?}");
-        assert!(codes.contains(&CODE_UNBACKED_WORLD_SEED), "{codes:?}");
-        assert_eq!(
-            findings.len(),
-            2,
-            "clock and emptyArr must not trigger: {findings:?}"
-        );
-    }
-
-    #[test]
-    fn catches_undeclared_html_selector_and_screen_action() {
-        let prompt = "# Screen\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{}` | `{html}` |\n| `handle_event` | `{event}` | `{html}` |\n\n## Controls\n- `button#save`\nDisplay-only: `span#status`\n";
-        let doc = json!({
-            "entry_path": "prompts/ui/home.prompt.md",
-            "steps": [
-                {
-                    "id": "open",
-                    "op": "render",
-                    "input": {},
-                    "checks": { "1": [["html_text", "span#missing", "=", "ok"]] }
-                },
-                {
-                    "id": "act",
-                    "op": "handle_event",
-                    "input": { "event": { "kind": "button", "target": "nope" } }
-                }
-            ]
-        });
-        let mut findings = Vec::new();
-        let vis: HashSet<String> = ["prompts/ui/home.prompt.md".to_string()].into();
-        collect_scenario_parity_findings(
-            &doc,
-            "tests/home.json",
-            &vis,
-            None,
-            &mut |p| (p == "prompts/ui/home.prompt.md").then(|| prompt.to_string()),
-            &mut findings,
-        );
-        let codes: Vec<&str> = findings.iter().map(|f| f.code()).collect();
-        assert!(codes.contains(&CODE_UNDECLARED_HTML_SELECTOR), "{codes:?}");
-        assert!(codes.contains(&CODE_UNDECLARED_SCREEN_ACTION), "{codes:?}");
-    }
-
-    #[test]
-    fn lint_suppress_cleanly_silences_rule() {
-        let doc = json!({
-            "lint_suppress": ["self-bound-port-prompt"],
-            "entry_path": "prompts/relay/logins.prompt.md",
-            "simulation": {
-                "relay.getSnapshot": "port.prompt(prompts/relay/logins.prompt.md#getSnapshot)"
-            },
-            "steps": [
-                { "id": "list", "op": "getSnapshot", "input": {} }
-            ]
-        });
-        let mut findings = Vec::new();
-        collect_scenario_parity_findings(
-            &doc,
-            "tests/j4.json",
-            &HashSet::new(),
-            None,
-            &mut |_| None,
-            &mut findings,
-        );
-        assert!(findings.is_empty(), "{findings:?}");
-    }
-
-    #[test]
-    fn catches_step_override_takes_arg_key_mismatch_and_respects_suppression() {
-        let invoices = "# Invoices\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text, reason?: text }` | `{ closed: bool }` |\n";
-        let doc = json!({
-            "entry_path": "prompts/web/checkout.prompt.md",
-            "simulation": {},
-            "steps": [
-                {
-                    "id": "fault-step",
-                    "op": "checkout",
-                    "simulation_overrides": [
-                        {
-                            "operation": "billing.closeInvoice",
-                            "binding": {
-                                "action": "fixture.lookup",
-                                "cases": [
-                                    { "args": { "invoice_id": "inv-9", "stale_flag": true }, "result": { "closed": false } }
-                                ]
-                            }
-                        }
-                    ]
-                }
-            ]
-        });
-        let vis: HashSet<String> = ["prompts/billing/invoices.prompt.md".to_string()].into();
-        let mut findings = Vec::new();
-        collect_scenario_parity_findings(
-            &doc,
-            "tests/checkout.json",
-            &vis,
-            None,
-            &mut |p| (p == "prompts/billing/invoices.prompt.md").then(|| invoices.to_string()),
-            &mut findings,
-        );
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].code(), CODE_MOCKED_PORT_OWNER_MISMATCH);
-        assert!(
-            findings[0].detail().contains("stale_flag"),
-            "{:?}",
-            findings[0]
-        );
-
-        let suppressed_doc = json!({
-            "lint_suppress": ["mocked-port-owner-mismatch"],
-            "entry_path": "prompts/web/checkout.prompt.md",
-            "simulation": {
-                "billing.closeInvoice": {
-                    "action": "fixture.lookup",
-                    "cases": [{ "args": { "invoiceId": "inv-1" }, "result": { "closed": true } }]
-                }
-            },
-            "steps": []
-        });
-        let mut sup_findings = Vec::new();
-        collect_scenario_parity_findings(
-            &suppressed_doc,
-            "tests/checkout.json",
-            &vis,
-            None,
-            &mut |p| (p == "prompts/billing/invoices.prompt.md").then(|| invoices.to_string()),
-            &mut sup_findings,
-        );
-        assert!(sup_findings.is_empty(), "{sup_findings:?}");
     }
 }

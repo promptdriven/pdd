@@ -76,4 +76,6 @@ String payloads parsed via `json_path` use strict JSON parsing that rejects dupl
 
 When a check (or an `integer_relation` `ref_target`) inspects `world` with `world_available: false`, or `calls` with `calls_available: false`, it returns `status: "not run"` with a clear `reason` instead of fabricating pass or fail.
 
+The canonical `CheckOp` enum and pure `evaluate_code_check` live in `pdd-core` (re-exported by `pdd-runtime`) and also power offline `StaticVerdict` (`Holds | CannotHold | Unknown`) analysis so offline lint and local execution share one exact 16-operator implementation.
+
 For example: a `count` check runs on `"café"` (4 Unicode code points) expecting `4` and passes, while a check on `calls` when `calls_available` is `false` returns `status: "not run"` with a reason explaining that port calls were not captured.

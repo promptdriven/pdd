@@ -21,7 +21,7 @@ pub(crate) const BUILTIN_STDLIB_PORTS: &[&str] = &[
     "id.random",
 ];
 
-pub(crate) const DEFAULT_STATE_PORTS: &[&str] = &["kv.get", "kv.put", "world.read", "world.write"];
+pub const DEFAULT_STATE_PORTS: &[&str] = &["kv.get", "kv.put", "world.read", "world.write"];
 
 #[derive(Debug, Clone)]
 pub struct PlainMarkdownCall {
@@ -35,6 +35,12 @@ pub struct PlainMarkdownCall {
     pub(crate) source_operation: Option<String>,
     pub(crate) explicit_peer: bool,
     pub(crate) operation_section: bool,
+}
+
+impl PlainMarkdownCall {
+    pub fn source_operation(&self) -> Option<&str> {
+        self.source_operation.as_deref()
+    }
 }
 
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
@@ -545,7 +551,7 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
     entries
 }
 
-pub(crate) fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
+pub fn parse_plain_markdown_ports(text: &str) -> HashSet<String> {
     static HEADING_RE: OnceLock<Regex> = OnceLock::new();
     static DETAILS_CLOSE_RE: OnceLock<Regex> = OnceLock::new();
     static PORTS_TITLE_RE: OnceLock<Regex> = OnceLock::new();

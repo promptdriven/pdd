@@ -1,0 +1,417 @@
+// Prompt: prompts/cli/scenario-compile.prompt.md
+
+//! Canonical `initial_world` external `$seed` resolution with exact `ExactValue` preservation,
+//! path-level provenance tracking (external `$seed`, local `seeds` macros, outermost `set`
+//! overrides, root replacement), and explicit availability reporting.
+
+use super::evaluate::{encode_root_key_pointer, exact_contains_step_ref};
+use super::exact_json::{is_valid_json_pointer, parse_exact_json, ExactValue};
+use pdd_infra::path::is_canonical_repo_path;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldAvailability {
+    Known,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorldProvenance {
+    /// True when `initial_world` came from an external `$seed` file wrapper.
+    pub inherited_external: bool,
+    /// True when `initial_world` came from a local `seeds` macro (`$use` / `$from` / `$seed` / `$ref`).
+    pub inherited_local_macro: bool,
+    /// True when the scenario's outermost wrapper replaced root `""` via `set: {"": {...}}`.
+    pub explicit_root_replaced: bool,
+    /// Top-level keys written inline in the scenario's own `initial_world`.
+    pub explicit_inline_top_keys: BTreeSet<String>,
+    /// RFC 6901 pointers explicitly assigned by the scenario's outermost `set` or `patch`.
+    pub explicit_override_pointers: Vec<String>,
+    /// External `$seed` files visited while resolving `initial_world` (repo-relative paths).
+    pub seed_files: Vec<String>,
+}
+
+impl WorldProvenance {
+    /// Return `(label, rfc6901_pointer)` entries explicitly authored by THIS scenario
+    /// (never inherited keys from shared external `$seed` files or local `seeds` macros).
+    pub fn explicit_authored_pointers(&self, resolved: &ExactValue) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if self.explicit_root_replaced || (!self.inherited_external && !self.inherited_local_macro)
+        {
+            if let Some(entries) = resolved.as_object() {
+                for (key, _) in entries {
+                    out.push((key.clone(), encode_root_key_pointer(key)));
+                }
+            }
+            return out;
+        }
+        for ptr in &self.explicit_override_pointers {
+            if ptr.is_empty() {
+                continue;
+            }
+            let label = ptr.trim_start_matches('/').to_string();
+            out.push((label, ptr.clone()));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedWorld {
+    pub exact: ExactValue,
+    pub value: Value,
+    pub provenance: WorldProvenance,
+    pub availability: WorldAvailability,
+}
+
+impl ResolvedWorld {
+    pub fn unavailable(fallback: ExactValue) -> Self {
+        let value = fallback.to_serde();
+        Self {
+            exact: fallback,
+            value,
+            provenance: WorldProvenance::default(),
+            availability: WorldAvailability::Unavailable,
+        }
+    }
+}
+
+fn authored_world_uses_local_macro(
+    authored_world: &ExactValue,
+    local_seed_names: &HashSet<String>,
+) -> bool {
+    let Some(entries) = authored_world.as_object() else {
+        return false;
+    };
+    let has = |k: &str| entries.iter().any(|(ek, _)| ek == k);
+    if has("$use") || has("$from") {
+        return true;
+    }
+    if authored_world
+        .get("$seed")
+        .and_then(ExactValue::as_str)
+        .is_some_and(|s| local_seed_names.contains(s))
+    {
+        return true;
+    }
+    if authored_world
+        .get("$ref")
+        .and_then(ExactValue::as_str)
+        .is_some_and(|s| {
+            local_seed_names.contains(s) || s.starts_with("$seed.") || s.starts_with("step:")
+        })
+    {
+        return true;
+    }
+    false
+}
+
+/// Set an RFC 6901 pointer inside an `ExactValue` with the exact same external-seed
+/// container rules as `prompt-runtime`:
+/// - `""` replaces root only with a JSON object.
+/// - Non-root pointers require existing parent containers (objects or arrays).
+/// - Object parents insert or overwrite the decoded key; array parents replace an existing
+///   canonical index in bounds.
+pub fn set_exact_seed_pointer(
+    world: &mut ExactValue,
+    pointer: &str,
+    replacement: ExactValue,
+) -> Option<()> {
+    if !is_valid_json_pointer(pointer) {
+        return None;
+    }
+    if pointer.is_empty() {
+        if !replacement.is_object() {
+            return None;
+        }
+        *world = replacement;
+        return Some(());
+    }
+    let tokens: Vec<String> = pointer[1..]
+        .split('/')
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let (last, parents) = tokens.split_last()?;
+    let mut cur = world;
+    for tok in parents {
+        cur = match cur {
+            ExactValue::Object(entries) => {
+                let pos = entries.iter().rposition(|(k, _)| k == tok)?;
+                &mut entries[pos].1
+            }
+            ExactValue::Array(arr) => {
+                let idx = parse_canonical_array_index(tok)?;
+                arr.get_mut(idx)?
+            }
+            _ => return None,
+        };
+    }
+    match cur {
+        ExactValue::Object(entries) => {
+            if let Some(pos) = entries.iter().rposition(|(k, _)| k == last) {
+                entries[pos].1 = replacement;
+            } else {
+                entries.push((last.clone(), replacement));
+            }
+            Some(())
+        }
+        ExactValue::Array(arr) => {
+            let idx = parse_canonical_array_index(last)?;
+            let slot = arr.get_mut(idx)?;
+            *slot = replacement;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn parse_canonical_array_index(token: &str) -> Option<usize> {
+    if token.is_empty() || (token.len() > 1 && token.starts_with('0')) {
+        return None;
+    }
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<usize>().ok()
+}
+
+/// Resolve `initial_world` (including chained external `$seed` wrappers and `set` overrides)
+/// in exact arbitrary-precision JSON, returning `(ExactValue, Value, WorldProvenance, WorldAvailability)`.
+pub fn resolve_initial_world_exact(
+    compiled_world: &ExactValue,
+    authored_world: Option<&ExactValue>,
+    authored_local_seed_names: &HashSet<String>,
+    mut read_seed: impl FnMut(&str) -> Option<String>,
+) -> Result<ResolvedWorld, (&'static str, String)> {
+    let mut provenance = WorldProvenance::default();
+    let mut world = compiled_world.clone();
+
+    if let Some(aw) = authored_world {
+        if authored_world_uses_local_macro(aw, authored_local_seed_names) {
+            provenance.inherited_local_macro = true;
+            if let Some(set_entries) = aw.get("set").and_then(ExactValue::as_object) {
+                for (ptr, _) in set_entries {
+                    if ptr.is_empty() {
+                        provenance.explicit_root_replaced = true;
+                    } else if is_valid_json_pointer(ptr) {
+                        provenance.explicit_override_pointers.push(ptr.clone());
+                    }
+                }
+            }
+            if let Some(patch_entries) = aw.get("patch").and_then(ExactValue::as_object) {
+                for (key, _) in patch_entries {
+                    provenance
+                        .explicit_override_pointers
+                        .push(encode_root_key_pointer(key));
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut overrides: Vec<Vec<(String, ExactValue)>> = Vec::new();
+    let mut chain_depth = 0usize;
+
+    while let Some(raw) = world.get("$seed") {
+        provenance.inherited_external = true;
+        // Hosted seed wrappers accept a file reference and pointer replacements.
+        if world.as_object().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(key, _)| key != "$seed" && key != "set")
+        }) {
+            return Err((
+                "invalid-document",
+                "An external seed wrapper accepts only $seed and set.".into(),
+            ));
+        }
+        let Some(raw) = raw.as_str() else {
+            return Err((
+                "seed-file-missing",
+                "$seed must name a repository JSON file.".into(),
+            ));
+        };
+        if !is_canonical_repo_path(raw)
+            || !raw.ends_with(".json")
+            || raw.starts_with('~')
+            || raw.contains('#')
+            || raw
+                .split('/')
+                .next()
+                .is_some_and(|segment| segment.contains(':'))
+        {
+            return Err((
+                "seed-file-missing",
+                format!(
+                    "Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."
+                ),
+            ));
+        }
+        let path = raw.to_owned();
+        let Some(text) = read_seed(&path) else {
+            return Err((
+                "seed-file-missing",
+                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
+            ));
+        };
+        if !visited.insert(path.clone()) {
+            return Err((
+                "invalid-document",
+                format!("Seed \"{path}\" contains a reference cycle."),
+            ));
+        }
+        provenance.seed_files.push(path.clone());
+        if let Some(set) = world.get("set") {
+            let Some(set_entries) = set.as_object() else {
+                return Err((
+                    "invalid-document",
+                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
+                ));
+            };
+            if chain_depth == 0 {
+                // Only the scenario's outermost wrapper `set` overrides are scenario-authored.
+                for (ptr, _) in set_entries {
+                    if ptr.is_empty() {
+                        provenance.explicit_root_replaced = true;
+                    } else {
+                        provenance.explicit_override_pointers.push(ptr.clone());
+                    }
+                }
+            }
+            overrides.push(set_entries.to_vec());
+        }
+        world = parse_exact_json(&text).map_err(|err| {
+            (
+                "invalid-document",
+                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
+            )
+        })?;
+        if !world.is_object() {
+            return Err((
+                "invalid-document",
+                format!("Seed file \"{path}\" must contain a JSON object."),
+            ));
+        }
+        chain_depth += 1;
+    }
+
+    for set in overrides.into_iter().rev() {
+        for (pointer, value) in set {
+            if set_exact_seed_pointer(&mut world, &pointer, value).is_none() {
+                return Err((
+                    "invalid-pointer",
+                    format!("Invalid seed override pointer \"{pointer}\"."),
+                ));
+            }
+        }
+    }
+
+    if !provenance.inherited_external && !provenance.inherited_local_macro {
+        if let Some(entries) = world.as_object() {
+            for (k, _) in entries {
+                provenance.explicit_inline_top_keys.insert(k.clone());
+            }
+        }
+    }
+
+    let availability = if exact_contains_step_ref(&world) {
+        WorldAvailability::Unavailable
+    } else {
+        WorldAvailability::Known
+    };
+    let value = world.to_serde();
+
+    Ok(ResolvedWorld {
+        exact: world,
+        value,
+        provenance,
+        availability,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_chained_seed_keeps_only_outermost_set_as_explicit() {
+        let compiled = parse_exact_json(
+            r#"{"$seed": "contracts/child.json", "set": {"/accounts/0/status": "disabled"}}"#,
+        )
+        .unwrap();
+        let res = resolve_initial_world_exact(&compiled, Some(&compiled), &HashSet::new(), |p| {
+            match p {
+                "contracts/child.json" => Some(
+                    r#"{"$seed": "contracts/base.json", "set": {"/sessions/0/id": "override"}}"#
+                        .to_string(),
+                ),
+                "contracts/base.json" => Some(
+                    r#"{"accounts": [{"status": "active"}], "sessions": [{"id": "s1"}], "devices": [{"id": "d1"}]}"#
+                        .to_string(),
+                ),
+                _ => None,
+            }
+        })
+        .unwrap();
+        assert_eq!(res.availability, WorldAvailability::Known);
+        assert!(res.provenance.inherited_external);
+        assert_eq!(
+            res.provenance.explicit_override_pointers,
+            vec!["/accounts/0/status".to_string()]
+        );
+        assert_eq!(
+            res.provenance.explicit_authored_pointers(&res.exact),
+            vec![(
+                "accounts/0/status".to_string(),
+                "/accounts/0/status".to_string()
+            )]
+        );
+        assert_eq!(res.value["accounts"][0]["status"], "disabled");
+        assert_eq!(res.value["sessions"][0]["id"], "override");
+    }
+
+    #[test]
+    fn root_replacement_marks_all_keys_explicit_and_local_macro_hides_inherited() {
+        let compiled =
+            parse_exact_json(r#"{"$seed": "contracts/base.json", "set": {"": {"own": [1]}}}"#)
+                .unwrap();
+        let res = resolve_initial_world_exact(&compiled, Some(&compiled), &HashSet::new(), |p| {
+            (p == "contracts/base.json").then(|| r#"{"shared": [1]}"#.to_string())
+        })
+        .unwrap();
+        assert!(res.provenance.explicit_root_replaced);
+        assert_eq!(
+            res.provenance.explicit_authored_pointers(&res.exact),
+            vec![("own".to_string(), "/own".to_string())]
+        );
+
+        let expanded = parse_exact_json(r#"{"shared": [1], "extra": [2]}"#).unwrap();
+        let authored = parse_exact_json(r#"{"$use": "base"}"#).unwrap();
+        let local_seeds: HashSet<String> = ["base".to_string()].into();
+        let local = resolve_initial_world_exact(&expanded, Some(&authored), &local_seeds, |_| None)
+            .unwrap();
+        assert!(local.provenance.inherited_local_macro);
+        assert!(local
+            .provenance
+            .explicit_authored_pointers(&local.exact)
+            .is_empty());
+    }
+
+    #[test]
+    fn preserves_arbitrary_precision_ints_and_whole_floats_in_seed() {
+        let compiled = parse_exact_json(r#"{"$seed": "contracts/nums.json"}"#).unwrap();
+        let res = resolve_initial_world_exact(&compiled, Some(&compiled), &HashSet::new(), |p| {
+            (p == "contracts/nums.json")
+                .then(|| r#"{"big": 18446744073709551616, "whole": 5.0}"#.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            res.exact
+                .get("big")
+                .and_then(ExactValue::as_exact_bigint)
+                .map(|b| b.to_decimal_string()),
+            Some("18446744073709551616".to_string())
+        );
+    }
+}

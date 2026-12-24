@@ -7,9 +7,9 @@
 //! declared structured `Takes` top-level keys.
 
 use crate::rules::RawFinding;
-use pdd_core::discovery::markdown_refs::parse_prompt_frontmatter;
 use pdd_core::discovery::preflight::extract_prose_operations;
-use pdd_core::prompt_meta::scan_markdown_lines_and_fences;
+use pdd_core::markdown::{is_separator_row, table_cells};
+use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fences};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -27,13 +27,16 @@ pub(crate) fn prompt_part_dir(prompt_path: &str) -> Option<&str> {
 
 pub(crate) fn prompt_matches_part_prefix(prompt_path: &str, prefix: &str) -> bool {
     let lower_prefix = prefix.to_ascii_lowercase();
-    let lower_path = prompt_path.to_ascii_lowercase();
-    if lower_path.contains(&format!("/{lower_prefix}/"))
-        || lower_path.starts_with(&format!("{lower_prefix}/"))
-    {
-        return true;
+    let norm = normalize_prompt_path(prompt_path).to_ascii_lowercase();
+    // Strip the repo-standard leading `prompts/` root so a port named `prompts.render`
+    // never spuriously matches every prompt in the repository.
+    let under_prompts = norm.strip_prefix("prompts/").unwrap_or(&norm);
+    if let Some((dir_part, _)) = under_prompts.rsplit_once('/') {
+        if dir_part.split('/').any(|seg| seg == lower_prefix) {
+            return true;
+        }
     }
-    let stem = lower_path
+    let stem = under_prompts
         .rsplit('/')
         .next()
         .unwrap_or("")
@@ -48,39 +51,19 @@ pub(crate) struct FixtureArgCheck {
     pub(crate) arg_objects: Vec<serde_json::Map<String, Value>>,
 }
 
-fn split_markdown_table_cells(line: &str) -> Vec<String> {
-    let mut s = line.trim();
-    if let Some(rest) = s.strip_prefix('|') {
-        s = rest;
-    }
-    if s.ends_with('|') && !s.ends_with("\\|") {
-        s = &s[..s.len() - 1];
-    }
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') {
-            chars.next();
-            cur.push('|');
-        } else if ch == '|' {
-            cells.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    cells.push(cur.trim().to_string());
-    cells
-}
-
-/// Parse a structured `Takes` cell into its declared top-level keys (required and optional `?`).
+/// Parse a structured `Takes` or `Returns` cell into its declared top-level keys.
+/// When `include_optional` is `true`, both required and optional `?` keys are included (`Takes`).
+/// When `include_optional` is `false`, optional `?` keys are omitted (`Returns` required keys).
 /// Accepts only a single balanced `{ key1, key2?: Type }` object or an unbraced lowercase
 /// `key1: Type, key2: Type` list where every entry has an explicit `: Type`.
 /// Returns `None` for labeled prose (`Options: fast, safe`, `Body: email, password`),
 /// union object shapes (`{ a: text } | { b: text }`), contract links, empty `{}`, or
 /// open `...` / `…` objects (with or without a preceding comma).
-fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
+pub(crate) fn parse_structured_object_keys(
+    cell: &str,
+    include_optional: bool,
+) -> Option<Vec<String>> {
+    let takes_cell = cell;
     let inner = takes_cell.trim().trim_matches('`').trim();
     let (body, is_braced, min_keys) =
         if let Some(b) = inner.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
@@ -143,7 +126,14 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
             continue;
         }
         let raw_key = if is_braced {
-            p.split(':').next().unwrap_or("").trim().trim_matches('`')
+            if let Some((lhs, rhs)) = p.split_once(':') {
+                if rhs.trim().is_empty() {
+                    return None;
+                }
+                lhs.trim().trim_matches('`')
+            } else {
+                p.trim().trim_matches('`')
+            }
         } else {
             let (lhs, rhs) = p.split_once(':')?;
             if rhs.trim().is_empty() {
@@ -151,6 +141,7 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
             }
             lhs.trim().trim_matches('`')
         };
+        let is_optional = raw_key.ends_with('?');
         let key = raw_key.strip_suffix('?').unwrap_or(raw_key);
         let mut chars = key.chars();
         let valid_start = chars.next().is_some_and(|c| {
@@ -162,7 +153,9 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
         });
         let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
         if valid_start && valid_rest {
-            keys.push(key.to_string());
+            if include_optional || !is_optional {
+                keys.push(key.to_string());
+            }
         } else {
             return None;
         }
@@ -172,6 +165,77 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
     } else {
         None
     }
+}
+
+fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
+    parse_structured_object_keys(takes_cell, true)
+}
+
+/// Extract required top-level `Returns` keys from a prompt's `## Interface`, `## Commands`,
+/// or `## Routes` table for `target_op`, reusing `pdd-core::markdown::table_cells` and the
+/// hardened structured object cell parser (handles escaped `\|`, single-key `{ id: text }`,
+/// multi-table resets, and safely rejects prose, unions, and open `...` objects).
+pub(crate) fn extract_interface_required_return_keys(
+    prompt_text: &str,
+    target_op: &str,
+) -> Option<Vec<String>> {
+    let scan = scan_markdown_lines_and_fences(prompt_text);
+    let mut in_table_section = false;
+    let mut in_table = false;
+    let mut header_cols: Option<(usize, usize)> = None;
+
+    for item in scan.prose_lines() {
+        let trimmed = item.text().trim();
+        if trimmed.starts_with("## ") {
+            let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            in_table_section =
+                h.starts_with("interface") || h.starts_with("commands") || h.starts_with("routes");
+            in_table = false;
+            header_cols = None;
+            continue;
+        }
+        if !in_table_section {
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
+            in_table = false;
+            header_cols = None;
+            continue;
+        }
+        let cells = table_cells(trimmed);
+        if is_separator_row(&cells) {
+            continue;
+        }
+        if !in_table {
+            in_table = true;
+            let op_idx = cells.iter().position(|c| {
+                c.eq_ignore_ascii_case("operation")
+                    || c.eq_ignore_ascii_case("op")
+                    || c.eq_ignore_ascii_case("command")
+                    || c.eq_ignore_ascii_case("route")
+            });
+            let ret_idx = cells.iter().position(|c| {
+                c.eq_ignore_ascii_case("returns") || c.eq_ignore_ascii_case("output")
+            });
+            if let (Some(o), Some(r)) = (op_idx, ret_idx) {
+                header_cols = Some((o, r));
+            }
+            continue;
+        }
+        let Some((oi, ri)) = header_cols else {
+            continue;
+        };
+        let op_cell = cells
+            .get(oi)
+            .map(|s| s.trim_matches('`').trim())
+            .unwrap_or("");
+        if op_cell != target_op {
+            continue;
+        }
+        let ret_cell = cells.get(ri).map(String::as_str).unwrap_or("");
+        return parse_structured_object_keys(ret_cell, false);
+    }
+    None
 }
 
 /// Extract all declared top-level `Takes` keys (required and optional `?`) from a prompt's
@@ -202,11 +266,8 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
             header_cols = None;
             continue;
         }
-        let cells = split_markdown_table_cells(trimmed);
-        if cells
-            .iter()
-            .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
-        {
+        let cells = table_cells(trimmed);
+        if is_separator_row(&cells) {
             continue;
         }
         if !in_table {
@@ -251,11 +312,6 @@ fn is_excluded_owner_path(path: &str) -> bool {
         || norm.contains("/.pdd/")
         || norm.contains("/fixtures/")
         || norm.contains("/testdata/")
-}
-
-fn is_native_only_prompt(text: &str) -> bool {
-    let fm = parse_prompt_frontmatter(text);
-    fm.error.is_none() && fm.kind.as_deref() == Some("native-only")
 }
 
 fn is_builtin_port_prefix(prefix: &str) -> bool {

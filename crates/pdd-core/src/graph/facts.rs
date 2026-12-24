@@ -68,6 +68,52 @@ pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {
     refs
 }
 
+/// Extract repository-relative `$seed` file paths referenced in `initial_world` or step inputs.
+pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
+    fn visit(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(raw) = map.get("$seed").and_then(Value::as_str) {
+                    let clean = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+                    if !clean.is_empty()
+                        && is_canonical_repo_path(clean)
+                        && seen.insert(clean.to_string())
+                    {
+                        out.push(clean.to_string());
+                    }
+                }
+                for (k, v) in map {
+                    if k != "$seed" {
+                        visit(v, seen, out);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    visit(item, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(obj) = doc.as_object() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(iw) = obj.get("initial_world") {
+        visit(iw, &mut seen, &mut out);
+    }
+    if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
+        for s in steps {
+            if let Some(inp) = s.get("input") {
+                visit(inp, &mut seen, &mut out);
+            }
+        }
+    }
+    out
+}
+
 pub fn is_lintable_story_path(path: &str) -> bool {
     if !is_canonical_repo_path(path) {
         return false;

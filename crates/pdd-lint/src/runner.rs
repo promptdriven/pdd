@@ -747,7 +747,10 @@ fn run_lint(
 
     let counted_warnings = findings
         .iter()
-        .filter(|f| f.severity() == "warn" && f.code() != "legacy-criteria")
+        .filter(|f| {
+            f.severity() == "warn"
+                && crate::rules::registry::rule_counts_toward_warning_limit(f.code())
+        })
         .count();
     let exit_code = lint_exit_status(problems.len(), counted_warnings, max_warnings);
     if let Some(limit) = max_warnings.filter(|&limit| counted_warnings > limit) {
@@ -929,10 +932,15 @@ fn runtime_findings(
         }
         for refusal in checked.refusals() {
             let code = refusal.code();
-            if raw.iter().any(|finding| finding.code() == code) {
+            let message = refusal.message();
+            if raw.iter().any(|finding| {
+                finding.code() == code
+                    && (finding.detail() == message
+                        || finding.detail().contains(message)
+                        || message.contains(finding.detail()))
+            }) {
                 continue;
             }
-            let message = refusal.message();
             let Some(severity) = runtime_severity(project, code) else {
                 continue;
             };
@@ -1252,11 +1260,23 @@ fn finding_severity<'a>(
     code: &str,
     default: &'a str,
 ) -> Option<&'a str> {
-    let severity = project
-        .effective_severities()
-        .get(code)
-        .map_or(default, String::as_str);
-    (severity != "off" && !project.effective_disabled().contains(code)).then_some(severity)
+    if project.effective_disabled().contains(code) {
+        return None;
+    }
+    if let Some(explicit) = project.effective_severities().get(code) {
+        return (explicit != "off").then_some(explicit.as_str());
+    }
+    if let Some(umbrella) = crate::rules::registry::legacy_umbrella_code(code) {
+        if project.effective_disabled().contains(umbrella)
+            || project
+                .effective_severities()
+                .get(umbrella)
+                .is_some_and(|s| s == "off")
+        {
+            return None;
+        }
+    }
+    (default != "off").then_some(default)
 }
 
 /// Result of running the unified offline lint gate (structural rules + Story coverage +

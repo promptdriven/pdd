@@ -498,25 +498,7 @@ pub(crate) fn normalize_op(
             measure: measure.map(String::from),
         });
     }
-    let canonical = matches!(
-        s,
-        "equals"
-            | "not_equals"
-            | "contains"
-            | "not_contains"
-            | "count"
-            | "exists"
-            | "one_of"
-            | "all_in"
-            | "equals_ignore_case"
-            | "at_least"
-            | "at_most"
-            | "lt"
-            | "lte"
-            | "gt"
-            | "gte"
-            | "integer_relation"
-    );
+    let canonical = super::evaluate::CheckOp::from_canonical(s).is_some();
     if canonical {
         let measure = if s == "at_least" || s == "at_most" {
             Some("value".to_string())

@@ -312,7 +312,21 @@ In a sparse checkout, `pdd lint`, `pdd draw`, and `pdd status` report the select
 - Linked and standalone `.ui.svg` drawings get XML and safety checks. Missing or invalid `viewBox` values produce warnings.
 - Multi-part plans get boundary and prompt inventory checks. `--diff` also checks conflict markers in changed files, focused tests, and whether the Git base is available.
 
-Use `--fail-on-warning` to fail on any offline warning or `--max-warnings <N>` to fail above the specified count. Warnings keep their severity. Both flags also apply to the offline checks before `pdd lint --ai`.
+Use `--fail-on-warning` to fail on any counted offline warning or `--max-warnings <N>` to fail above the specified count (uncounted advisory reminders such as `legacy-criteria` and `preview`-stage parity guards do not fail warning limits unless explicitly promoted in `pdd.json`). Warnings keep their severity. Both flags also apply to the offline checks before `pdd lint --ai`.
+
+#### Scenario runtime-parity rules
+
+Offline lint registers scenario parity rules with explicit proof classes and rollout stages. Heuristic rules never default to `error`, and `preview` rules never fail `pdd lint` or `--fail-on-warning`:
+
+- `unbacked-world-seed` (default `off`, `preview`): optional check for explicitly authored inline/override `initial_world` keys not covered by any binding or world assertion (keys inherited from `$seed` files or local `seeds` macros are always excluded).
+- `unbacked-world-mutation` (default `warn`, uncounted `preview`): evaluates all 16 canonical check operators via `pdd-core`'s `StaticVerdict` (`Holds | CannotHold | Unknown`) with per-step monotonic writes and bidirectional RFC 6901 overlap; fails open (`Unknown`) on unresolved worlds, non-world references, `/clock`, `$simulation`, or default state ports (`kv.*`/`world.*`).
+- `self-bound-port-prompt` (default `warn`, uncounted `preview`): warns only when a directly entered operation's declared `Calls` reach a self-bound `port.prompt`/`fake.prompt`/`http.prompt` adapter.
+- `port-prompt-recursion-cycle` (default `warn`, uncounted `preview`): warns on reachable per-step adapter call cycles and reports the full cycle path.
+- `undeclared-html-selector` & `undeclared-screen-action` (default `warn`, uncounted `preview`): checks positive HTML selector IDs (compiled objects and `html_count` strings) and non-error `handle_event` targets against declared UI controls (including `Tag#prefix-0 .. Tag#prefix-8` ranges and `<template>` IDs).
+- `mocked-port-owner-shadow` & `mocked-port-return-shape` (default `warn`, uncounted `preview`): advisory checks for shadowed owners and composed fixture return shapes (`result_template` + `result_value_pointer`).
+- `mocked-port-owner-mismatch` (default `error`): rejects undeclared top-level `fixture.lookup` `cases[].args` keys against a uniquely owned checkable prompt's structured `Takes` schema.
+
+Suppress any parity rule per scenario via `"lint_suppress": ["<code>"]` (validated locally and stripped before hosted upload), per prompt via `<!-- pdd-lint-disable <code> -->` outside fenced code blocks, or repo-wide via `pdd.json` `"lint": { "rules": { "<code>": "off" | "warn" | "error" } }`. Suppressing `mocked-port-owner-mismatch` also suppresses `mocked-port-owner-shadow` and `mocked-port-return-shape`.
 
 Advisory semantic review uses six checklists (`contract`, `interfaces`, `trace`, `abuse`, `design`, `architecture`) and verifies quoted evidence against disk. Use `pdd lint --ai [TARGET...] [--diff [BASE]]` with an installed provider such as `agy`. The review cache lives outside the repository (`PDD_CACHE_DIR/lint`, `XDG_CACHE_HOME/pdd/lint`, `PDD_STATE_DIR/cache/lint`, or `~/.cache/pdd/lint`). AI findings are advisory.
 

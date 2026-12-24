@@ -107,8 +107,8 @@ pub(super) const MAX_TEMPLATE_JSON_BYTES: usize = 1024 * 1024;
 pub(super) type FileReader<'a> = dyn FnMut(&str) -> Option<String> + 'a;
 pub(super) type OpExtractor<'a> = dyn Fn(&str) -> BTreeSet<String> + 'a;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingKind {
     MappingRequired,
     Adapter,
     Service,
@@ -125,7 +125,7 @@ pub(super) enum BindingKind {
 }
 
 impl BindingKind {
-    pub(super) fn from_action(action: &str) -> Self {
+    pub fn from_action(action: &str) -> Self {
         match action {
             "prompt.mapping-required" => Self::MappingRequired,
             "fake.prompt" | "http.prompt" | "port.prompt" => Self::Adapter,
@@ -345,10 +345,231 @@ pub(super) fn lookup_world_value<'a>(world: &'a Value, ptr: &str) -> Option<&'a 
     if let Some(val) = world.pointer(ptr) {
         return Some(val);
     }
-    if let Some(set_obj) = world.get("set").and_then(Value::as_object) {
-        if let Some(val) = set_obj.get(ptr) {
-            return Some(val);
+    if world_has_unresolved_seed(world) {
+        if let Some(set_obj) = world.get("set").and_then(Value::as_object) {
+            if let Some(val) = set_obj.get(ptr) {
+                return Some(val);
+            }
         }
     }
     None
+}
+
+/// Canonical effect summary extracted from a compiled v1 simulation binding object.
+#[derive(Debug, Clone)]
+pub struct BindingEffects {
+    pub action: String,
+    pub kind: BindingKind,
+    pub read_pointers: Vec<String>,
+    pub write_pointers: Vec<String>,
+    pub adapter_target: Option<(String, String)>,
+    pub is_mock: bool,
+    pub is_fixture_lookup: bool,
+    pub is_port_write: bool,
+    pub has_unknown_effects: bool,
+    pub composed_fixture_replies: Vec<Map<String, Value>>,
+    pub fixture_arg_objects: Vec<Map<String, Value>>,
+}
+
+fn set_value_at_pointer(root: &mut Value, ptr: &str, replacement: Value) -> Option<()> {
+    if !is_valid_rfc6901_pointer(ptr) {
+        return None;
+    }
+    if ptr.is_empty() {
+        *root = replacement;
+        return Some(());
+    }
+    let tokens = pointer_tokens(ptr);
+    let (last, parents) = tokens.split_last()?;
+    let mut cur = root;
+    for tok in parents {
+        cur = match cur {
+            Value::Object(map) => map.get_mut(tok)?,
+            Value::Array(arr) => {
+                let idx = tok.parse::<usize>().ok()?;
+                arr.get_mut(idx)?
+            }
+            _ => return None,
+        };
+    }
+    match cur {
+        Value::Object(map) => {
+            map.insert(last.clone(), replacement);
+            Some(())
+        }
+        Value::Array(arr) => {
+            let idx = last.parse::<usize>().ok()?;
+            let slot = arr.get_mut(idx)?;
+            *slot = replacement;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// Compose the effective runtime reply of a `fixture.lookup` case by inserting `case_result`
+/// into `result_template` at `result_value_pointer`.
+pub fn compose_fixture_reply(
+    result_template: Option<&Value>,
+    result_value_pointer: Option<&str>,
+    case_result: &Value,
+) -> Option<Value> {
+    let rvp = result_value_pointer.unwrap_or("");
+    if rvp.is_empty() || result_template.is_none_or(Value::is_null) {
+        return Some(case_result.clone());
+    }
+    let mut composed = result_template?.clone();
+    set_value_at_pointer(&mut composed, rvp, case_result.clone())?;
+    Some(composed)
+}
+
+/// Analyze a compiled v1 simulation binding object using `pdd-core`'s canonical `BindingKind`.
+pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
+    let obj = val.as_object()?;
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    let kind = BindingKind::from_action(&action);
+
+    let mut read_pointers = Vec::new();
+    let mut write_pointers = Vec::new();
+    let mut adapter_target = None;
+    let mut composed_fixture_replies = Vec::new();
+    let mut fixture_arg_objects = Vec::new();
+
+    let wp = obj
+        .get("world_pointer")
+        .and_then(Value::as_str)
+        .filter(|p| is_valid_rfc6901_pointer(p))
+        .map(str::to_string);
+    let lp = obj
+        .get("log_world_pointer")
+        .and_then(Value::as_str)
+        .filter(|p| is_valid_rfc6901_pointer(p))
+        .map(str::to_string);
+
+    let mut is_mock = false;
+    let mut is_fixture_lookup = false;
+    let mut is_port_write = false;
+    let mut has_unknown_effects = false;
+
+    match kind {
+        BindingKind::Clock => {
+            read_pointers.push("/clock".to_string());
+        }
+        BindingKind::Compute => {}
+        BindingKind::MappingRequired | BindingKind::Service | BindingKind::Unknown => {
+            has_unknown_effects = true;
+        }
+        BindingKind::Adapter => {
+            if let Some(target_raw) = obj.get("target").and_then(Value::as_str) {
+                let norm_target = target_raw
+                    .trim()
+                    .strip_prefix("./")
+                    .unwrap_or(target_raw.trim());
+                if let Some((p, op)) = norm_target.split_once('#') {
+                    adapter_target = Some((
+                        p.trim().strip_prefix("./").unwrap_or(p.trim()).to_string(),
+                        op.trim().to_string(),
+                    ));
+                } else if let Some(op) = obj.get("operation").and_then(Value::as_str) {
+                    adapter_target = Some((norm_target.to_string(), op.trim().to_string()));
+                }
+            }
+        }
+        BindingKind::World => {
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                if action == "world.write" {
+                    write_pointers.push(p);
+                }
+            }
+        }
+        BindingKind::KeyValue => {
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                if action == "key-value.put" {
+                    write_pointers.push(p);
+                }
+            }
+        }
+        BindingKind::Collection => {
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                if action == "collection.merge" {
+                    write_pointers.push(p);
+                }
+            }
+        }
+        BindingKind::Blob => {
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                if action == "blob.write" {
+                    write_pointers.push(p);
+                }
+            }
+        }
+        BindingKind::Sql => {
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                write_pointers.push(p);
+            }
+        }
+        BindingKind::Port => {
+            is_port_write = true;
+            if let Some(p) = wp {
+                read_pointers.push(p.clone());
+                write_pointers.push(p);
+            }
+        }
+        BindingKind::Fixture => {
+            is_mock = true;
+            is_fixture_lookup = true;
+            if let Some(p) = wp {
+                // Indexed fixture counter is read and incremented.
+                read_pointers.push(p.clone());
+                write_pointers.push(p);
+                if let Some(log_p) = lp {
+                    read_pointers.push(log_p.clone());
+                    write_pointers.push(log_p);
+                }
+            }
+            let r_tmpl = obj.get("result_template");
+            let r_ptr = obj.get("result_value_pointer").and_then(Value::as_str);
+            if let Some(cases) = obj.get("cases").and_then(Value::as_array) {
+                for case in cases {
+                    if let Some(res) = case.get("result") {
+                        if let Some(Value::Object(composed)) =
+                            compose_fixture_reply(r_tmpl, r_ptr, res)
+                        {
+                            composed_fixture_replies.push(composed);
+                        }
+                    }
+                    if let Some(args) = case
+                        .get("args")
+                        .and_then(Value::as_object)
+                        .filter(|m| !m.is_empty())
+                    {
+                        fixture_arg_objects.push(args.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Some(BindingEffects {
+        action,
+        kind,
+        read_pointers,
+        write_pointers,
+        adapter_target,
+        is_mock,
+        is_fixture_lookup,
+        is_port_write,
+        has_unknown_effects,
+        composed_fixture_replies,
+        fixture_arg_objects,
+    })
 }

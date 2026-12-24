@@ -754,6 +754,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         story: Option<String>,
         explicit_story: Option<String>,
         prompt_refs: Vec<String>,
+        seed_refs: Vec<String>,
     }
 
     let mut scenario_index: Vec<ScenarioRec> = Vec::new();
@@ -775,12 +776,40 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             .map(|path| (*path).to_owned())
             .or_else(|| explicit_story.clone());
         let prompt_refs = doc.as_ref().map(scenario_prompt_refs).unwrap_or_default();
+        // Collect direct and chained external `$seed` file references so editing a shared seed
+        // JSON file selects dependent scenarios during `pdd lint --diff`.
+        let mut seed_refs: Vec<String> = Vec::new();
+        let mut seen_seeds: HashSet<String> = HashSet::new();
+        let mut seed_queue: Vec<String> = doc
+            .as_ref()
+            .map(pdd_core::graph::facts::scenario_seed_refs)
+            .unwrap_or_default();
+        while let Some(seed_path) = seed_queue.pop() {
+            if !seen_seeds.insert(seed_path.clone()) || seen_seeds.len() > 32 {
+                continue;
+            }
+            seed_refs.push(seed_path.clone());
+            if let Some(seed_raw) = caches.get_full(&real_root, &seed_path) {
+                if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_raw) {
+                    if let Some(next_seed) = seed_val.get("$seed").and_then(Value::as_str) {
+                        let clean = next_seed
+                            .trim()
+                            .strip_prefix("./")
+                            .unwrap_or(next_seed.trim());
+                        if !clean.is_empty() && is_canonical_repo_path(clean) {
+                            seed_queue.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
         let idx = scenario_index.len();
         scenario_index.push(ScenarioRec {
             path: sc.clone(),
             story,
             explicit_story,
             prompt_refs,
+            seed_refs,
         });
         scenario_by_path.insert(sc.clone(), idx);
     }
@@ -1002,6 +1031,26 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 test_files.insert(seed.clone());
             }
             continue;
+        }
+        if seed.ends_with(".json") {
+            let mut matched_seed = false;
+            for rec in &scenario_index {
+                if rec.seed_refs.iter().any(|s| s == seed) {
+                    matched_seed = true;
+                    if scoped_set.contains(&rec.path) {
+                        scenarios.insert(rec.path.clone());
+                    }
+                    if let Some(ref st) = rec.story {
+                        add_story(st, &mut stories);
+                    }
+                    for r in &rec.prompt_refs {
+                        add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
+                    }
+                }
+            }
+            if matched_seed {
+                continue;
+            }
         }
         if is_eligible_production_code_file(seed) {
             add_code(seed, &mut code_files);

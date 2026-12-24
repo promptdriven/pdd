@@ -3,15 +3,17 @@
 pub use crate::rules::negative_probes::{
     check_negative_probe_retention, DROPPED_NEGATIVE_PROBES_CODE,
 };
-use crate::rules::scenario_parity::collect_scenario_parity_findings;
+use crate::rules::scenario_parity::{
+    collect_scenario_parity_findings, CompiledScenarioParityInput,
+};
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
 use pdd_core::discovery::story_plan::PlannedFile;
-use pdd_core::scenario::simulation::{
-    is_valid_rfc6901_pointer, validate_scenario_simulation_with_context,
-};
+use pdd_core::scenario::exact_json::ExactValue;
+use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
+use pdd_core::scenario::world_seed::{resolve_initial_world_exact, ResolvedWorld};
 use pdd_core::scenario::{
     validate_html_selector, validate_scenario_integer_relations, V1_SCENARIO_SCHEMA,
 };
@@ -109,9 +111,12 @@ where
     declared
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_simulation_findings<F>(
     doc: &Value,
-    authored_doc: Option<&Value>,
+    compiled_exact: &ExactValue,
+    authored_exact: Option<&ExactValue>,
+    lint_suppress: &[String],
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -119,52 +124,68 @@ fn push_simulation_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    let authored_local_seed_names: HashSet<String> = authored_exact
+        .and_then(|a| a.get("seeds"))
+        .and_then(ExactValue::as_object)
+        .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    let empty_obj = ExactValue::Object(Vec::new());
+    let compiled_world = compiled_exact.get("initial_world").unwrap_or(&empty_obj);
+    let authored_world = authored_exact.and_then(|a| a.get("initial_world"));
+
     let resolved_doc;
-    let doc = if let Some(world) = doc
-        .get("initial_world")
-        .filter(|world| world.get("$seed").is_some())
-    {
-        match resolve_initial_world(world.clone(), |raw| {
+    let (doc_for_sim, resolved_world) = match resolve_initial_world_exact(
+        compiled_world,
+        authored_world,
+        &authored_local_seed_names,
+        |raw| {
             if is_secret_path(raw)
                 || (!visible_set.is_empty() && !is_fixture_dir(raw) && !visible_set.contains(raw))
             {
                 return None;
             }
             read_file(raw)
-        }) {
-            Ok(world) => {
-                let mut resolved = doc.clone();
-                resolved["initial_world"] = world;
-                resolved_doc = resolved;
-                &resolved_doc
-            }
-            Err((code, detail)) => {
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        code,
-                        "scenario",
-                        "error",
-                        format!("(initial_world.$seed) {detail}"),
-                        Some("Provide a readable seed object and valid set overrides.".into()),
-                    )
-                    .with_rerun("pdd lint"),
-                );
-                doc
+        },
+    ) {
+        Ok(resolved) => {
+            if compiled_world.get("$seed").is_some() {
+                let mut cloned = doc.clone();
+                cloned["initial_world"] = resolved.value.clone();
+                resolved_doc = cloned;
+                (&resolved_doc, resolved)
+            } else {
+                (doc, resolved)
             }
         }
-    } else {
-        doc
+        Err((code, detail)) => {
+            findings.push(
+                RawFinding::new(
+                    rel_path,
+                    1,
+                    10,
+                    code,
+                    "scenario",
+                    "error",
+                    format!("(initial_world.$seed) {detail}"),
+                    Some("Provide a readable seed object and valid set overrides.".into()),
+                )
+                .with_rerun("pdd lint"),
+            );
+            (doc, ResolvedWorld::unavailable(compiled_world.clone()))
+        }
     };
+
     let declared_deps = if visible_set.is_empty() {
         None
     } else {
-        Some(collect_declared_dependencies(doc, visible_set, read_file))
+        Some(collect_declared_dependencies(
+            doc_for_sim,
+            visible_set,
+            read_file,
+        ))
     };
-    for r in validate_scenario_simulation_with_context(
-        doc,
+    let sim_refusals = validate_scenario_simulation_with_context(
+        doc_for_sim,
         |p| {
             if visible_set.is_empty() || visible_set.contains(p) {
                 read_file(p)
@@ -174,7 +195,9 @@ fn push_simulation_findings<F>(
         },
         extract_prose_operations,
         declared_deps.as_ref(),
-    ) {
+    );
+    let simulation_valid = sim_refusals.is_empty();
+    for r in sim_refusals {
         let loc = if r.section().is_empty() {
             String::new()
         } else {
@@ -195,34 +218,19 @@ fn push_simulation_findings<F>(
             .with_rerun("pdd lint"),
         );
     }
-    let parity_doc;
-    let doc_for_parity = if let Some(auth) = authored_doc {
-        let mut merged = doc.clone();
-        if let (Some(mo), Some(ao)) = (merged.as_object_mut(), auth.as_object()) {
-            for k in ["lint_suppress", "pdd_lint_suppress"] {
-                if let Some(v) = ao.get(k) {
-                    mo.insert(k.to_string(), v.clone());
-                }
-            }
-            if !mo.contains_key("entry_path") {
-                if let Some(ep) = ao.get("entry_path") {
-                    mo.insert("entry_path".to_string(), ep.clone());
-                }
-            }
-        }
-        parity_doc = merged;
-        &parity_doc
-    } else {
-        doc
-    };
-    collect_scenario_parity_findings(
-        doc_for_parity,
+
+    let parity_input = CompiledScenarioParityInput {
         rel_path,
+        compiled_exact,
+        compiled_value: doc_for_sim,
+        resolved_world: &resolved_world,
+        lint_suppress,
+        simulation_valid,
+        has_dollar_simulation: doc_for_sim.get("$simulation").is_some(),
         visible_set,
-        declared_deps.as_ref(),
-        read_file,
-        findings,
-    );
+        declared_deps: declared_deps.as_ref(),
+    };
+    collect_scenario_parity_findings(&parity_input, read_file, findings);
 }
 
 fn read_seed_repo_file<F>(
@@ -367,112 +375,6 @@ fn push_file_seed_findings<F>(
     }
 }
 
-fn resolve_initial_world(
-    mut world: Value,
-    mut read_seed: impl FnMut(&str) -> Option<String>,
-) -> Result<Value, (&'static str, String)> {
-    let mut visited = HashSet::new();
-    let mut overrides = Vec::new();
-    while let Some(raw) = world.get("$seed") {
-        // Hosted seed wrappers accept a file reference and pointer replacements.
-        if world
-            .as_object()
-            .is_some_and(|fields| fields.keys().any(|key| key != "$seed" && key != "set"))
-        {
-            return Err((
-                "invalid-document",
-                "An external seed wrapper accepts only $seed and set.".into(),
-            ));
-        }
-        let Some(raw) = raw.as_str() else {
-            return Err((
-                "seed-file-missing",
-                "$seed must name a repository JSON file.".into(),
-            ));
-        };
-        if !is_canonical_repo_path(raw)
-            || !raw.ends_with(".json")
-            || raw.starts_with('~')
-            || raw.contains('#')
-            || raw
-                .split('/')
-                .next()
-                .is_some_and(|segment| segment.contains(':'))
-        {
-            return Err((
-                "seed-file-missing",
-                format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
-            ));
-        }
-        let path = raw.to_owned();
-        let Some(text) = read_seed(&path) else {
-            return Err((
-                "seed-file-missing",
-                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
-            ));
-        };
-        if !visited.insert(path.clone()) {
-            return Err((
-                "invalid-document",
-                format!("Seed \"{path}\" contains a reference cycle."),
-            ));
-        }
-        if let Some(set) = world.get("set") {
-            let Some(set) = set.as_object() else {
-                return Err((
-                    "invalid-document",
-                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
-                ));
-            };
-            overrides.push(set.clone());
-        }
-        world = serde_json::from_str(&text).map_err(|err| {
-            (
-                "invalid-document",
-                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
-            )
-        })?;
-        if !world.is_object() {
-            return Err((
-                "invalid-document",
-                format!("Seed file \"{path}\" must contain a JSON object."),
-            ));
-        }
-    }
-    for set in overrides.into_iter().rev() {
-        for (pointer, value) in set {
-            if set_seed_pointer(&mut world, &pointer, value).is_none() {
-                return Err((
-                    "invalid-pointer",
-                    format!("Invalid seed override pointer \"{pointer}\"."),
-                ));
-            }
-        }
-    }
-    Ok(world)
-}
-
-fn set_seed_pointer(world: &mut Value, pointer: &str, replacement: Value) -> Option<()> {
-    if !is_valid_rfc6901_pointer(pointer) {
-        return None;
-    }
-    if pointer.is_empty() {
-        if !replacement.is_object() {
-            return None;
-        }
-        *world = replacement;
-        return Some(());
-    }
-    let (parent, token) = pointer.rsplit_once('/')?;
-    let target = world.pointer_mut(parent)?;
-    if let Some(object) = target.as_object_mut() {
-        object.insert(token.replace("~1", "/").replace("~0", "~"), replacement);
-    } else {
-        *target.pointer_mut(&pointer[parent.len()..])? = replacement;
-    }
-    Some(())
-}
-
 fn push_compiled_html_selector_findings(
     doc: &Value,
     rel_path: &str,
@@ -486,7 +388,13 @@ fn push_compiled_html_selector_findings(
             continue;
         };
         for (index, check) in checks.iter().enumerate() {
-            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
+            let Some(html) = check.get("html") else {
+                continue;
+            };
+            if html.get("kind").and_then(Value::as_str) == Some("layout") {
+                continue;
+            }
+            let Some(selector) = html.get("selector") else {
                 continue;
             };
             if let Err(detail) = validate_html_selector(selector) {
@@ -578,11 +486,14 @@ pub(crate) fn collect_planned_scenario_findings(
             ).with_rerun("pdd lint"));
         }
     }
-    if let Some(doc) = file
-        .compiled
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-    {
+    let authored_exact = file.exact_authored_document();
+    let lint_suppress = file.lint_suppress();
+    if let (Some(doc), Some(compiled_exact)) = (
+        file.compiled
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        file.exact_document(),
+    ) {
         if let Some(refusal) = validate_scenario_integer_relations(&doc) {
             findings.push(
                 RawFinding::with_fix(
@@ -601,7 +512,9 @@ pub(crate) fn collect_planned_scenario_findings(
         push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_simulation_findings(
             &doc,
-            authored_doc.as_ref(),
+            &compiled_exact,
+            authored_exact.as_ref(),
+            &lint_suppress,
             path,
             visible,
             &mut read_file,

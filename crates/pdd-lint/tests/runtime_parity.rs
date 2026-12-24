@@ -72,7 +72,7 @@ fn v1_scenario(check: Value) -> Value {
         "initial_world": {},
         "criteria": [{"id": id, "text": STORY_TEXT}],
         "steps": [{
-            "id": "render",
+            "step_id": "render",
             "entry_path": PROMPT_PATH,
             "operation": "render",
             "input": {},
@@ -1205,5 +1205,396 @@ fn offline_lint_checks_authored_story_line_counts_from_root_and_subdir() {
     assert!(
         msg_both.contains("16 steps (advisory limit: 15) and 1004 lines (advisory limit: 1000)"),
         "{msg_both}"
+    );
+}
+
+#[test]
+fn issue_4358_shared_seed_and_unchanged_count_pass_cleanly_in_short_and_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let prompt = "# Policy\n\nOwns policy evaluation.\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `list_policies` | `{}` | `{ policies: object[] }` | `policy_store.read` |\n";
+    let story = "# Policy list\n\n## Acceptance criteria\n\n1. **empty-policies** Approval policies stay empty.\n";
+    let seed = json!({
+        "approval_policies": [],
+        "sessions": [{"id": "s1"}],
+        "devices": [{"id": "d1"}]
+    });
+
+    write(root, "prompts/policy.prompt.md", prompt);
+    write(root, "user_stories/policy.md", story);
+    write(root, "contracts/seed-world.json", &seed.to_string());
+
+    // Short JSON form (exact #4358 reproduction)
+    let short = json!({
+        "entry_path": "prompts/policy.prompt.md",
+        "initial_world": {"$seed": "contracts/seed-world.json"},
+        "simulation": {
+            "policy_store.read": {
+                "action": "world.read",
+                "world_pointer": "/approval_policies",
+                "result_template": {"policies": []},
+                "result_value_pointer": "/policies"
+            }
+        },
+        "steps": [{
+            "id": "check-empty",
+            "op": "list_policies",
+            "input": {},
+            "checks": {
+                "empty-policies": [["world", "/approval_policies", "count", 0]]
+            }
+        }]
+    });
+    write(root, "tests/policy.json", &short.to_string());
+
+    let (status, doc) = lint(root);
+    assert_eq!(status, 0, "short JSON #4358 repro must exit 0: {doc:#}");
+    assert!(
+        doc["findings"].as_array().unwrap().is_empty(),
+        "short JSON #4358 repro must emit 0 findings: {doc:#}"
+    );
+
+    // Even when `unbacked-world-seed` is explicitly enabled via pdd.json, inherited `$seed`
+    // keys (`sessions`, `devices`) must NEVER fire!
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"rules":{"unbacked-world-seed":"warn"}}}"#,
+    );
+    let (status_optin, doc_optin) = lint(root);
+    assert_eq!(status_optin, 0, "{doc_optin:#}");
+    assert!(
+        doc_optin["findings"].as_array().unwrap().is_empty(),
+        "inherited $seed keys must not fire even when unbacked-world-seed is opted in: {doc_optin:#}"
+    );
+
+    // Canonical v1 form with `step_id`
+    write(
+        root,
+        "user_stories/policy.md",
+        "# Policy list\n\n## Acceptance criteria\n\n1. Approval policies stay empty.\n",
+    );
+    let cid = criterion_content_id("Approval policies stay empty.", "user_stories/policy.md");
+    let v1 = json!({
+        "schema_version": "prompt-runtime.program-scenario.v1",
+        "story_path": "user_stories/policy.md",
+        "initial_world": {"$seed": "contracts/seed-world.json"},
+        "criteria": [{"id": cid, "text": "Approval policies stay empty."}],
+        "simulation": {
+            "policy_store.read": {
+                "action": "world.read",
+                "world_pointer": "/approval_policies",
+                "key_argument_pointer": null,
+                "value_argument_pointer": null,
+                "item_key_pointer": null,
+                "item_value_pointer": null,
+                "result_template": {"policies": []},
+                "result_value_pointer": "/policies"
+            }
+        },
+        "steps": [{
+            "step_id": "check-empty-v1",
+            "entry_path": "prompts/policy.prompt.md",
+            "operation": "list_policies",
+            "input": {},
+            "checks": [{
+                "criterion_id": cid,
+                "target": "world",
+                "path": "/approval_policies",
+                "op": "count",
+                "value": 0
+            }]
+        }]
+    });
+    write(root, "tests/policy.json", &v1.to_string());
+    let (status_v1, doc_v1) = lint(root);
+    assert_eq!(
+        status_v1, 0,
+        "canonical v1 #4358 repro must exit 0: {doc_v1:#}"
+    );
+    let v1_non_legacy: Vec<&Value> = doc_v1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] != "legacy-criteria")
+        .collect();
+    assert!(
+        v1_non_legacy.is_empty(),
+        "canonical v1 #4358 repro must emit 0 non-legacy findings: {v1_non_legacy:#?}"
+    );
+}
+
+#[test]
+fn missing_seed_emits_only_structural_error_without_cascading_parity_noise() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"rules":{"unbacked-world-seed":"warn"}}}"#,
+    );
+    write(root, PROMPT_PATH, PROMPT);
+    write(
+        root,
+        STORY_PATH,
+        "# Board\n\n## Acceptance criteria\n\n1. **ready** Ready.\n",
+    );
+    write(
+        root,
+        TEST_PATH,
+        &json!({
+            "entry_path": PROMPT_PATH,
+            "initial_world": {
+                "$seed": "contracts/missing-seed.json",
+                "set": {"/accounts/0/status": "disabled"}
+            },
+            "simulation": {"clock.now": "clock.now"},
+            "steps": [{
+                "id": "s1",
+                "op": "render",
+                "input": {},
+                "checks": {
+                    "ready": [["world", "/accounts/0/status", "=", "disabled"]]
+                }
+            }]
+        })
+        .to_string(),
+    );
+
+    let (status, doc) = lint(root);
+    assert_eq!(status, 1, "{doc:#}");
+    let codes: Vec<&str> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"seed-file-missing"), "{codes:?}");
+    assert!(
+        !codes.contains(&"unbacked-world-seed"),
+        "missing $seed must NOT cascade fake unbacked-world-seed on `set`: {codes:?}"
+    );
+    assert!(
+        !codes.contains(&"unbacked-world-mutation"),
+        "missing $seed must NOT cascade fake unbacked-world-mutation: {codes:?}"
+    );
+}
+
+#[test]
+fn world_mutation_handles_exists_false_pointer_overlap_monotonic_steps_and_real_step_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prompt = "# Orders\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `place` | `{}` | `{ ok: bool }` | `store.save` |\n";
+    write(root, "prompts/orders.prompt.md", prompt);
+    write(
+        root,
+        "user_stories/orders.md",
+        "# Orders\n\n## Acceptance criteria\n\n1. **check-world** Checks world transitions.\n",
+    );
+
+    // 1. `exists: false` on missing path + descendant write `/account/balance` covering `/account` and `""` -> 0 findings!
+    write(
+        root,
+        "tests/orders.json",
+        &json!({
+            "entry_path": "prompts/orders.prompt.md",
+            "initial_world": {"account": {"balance": 10}, "orders": {}},
+            "simulation": {
+                "store.save": "world.write(/account/balance, value=/value)"
+            },
+            "steps": [{
+                "id": "update-balance",
+                "op": "place",
+                "input": {},
+                "checks": {
+                    "check-world": [
+                        ["world", "/orders/ord-9", "exists", false],
+                        ["world", "/account", "=", {"balance": 20}],
+                        ["world", "", "=", {"account": {"balance": 20}, "orders": {}}]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    );
+    let (s1, d1) = lint(root);
+    assert_eq!(s1, 0, "{d1:#}");
+    assert!(d1["findings"].as_array().unwrap().is_empty(), "{d1:#}");
+
+    // 2. Future step override does NOT cover step 1's mutation check, AND diagnostic reports real `step_id`!
+    write(
+        root,
+        "tests/orders.json",
+        &json!({
+            "entry_path": "prompts/orders.prompt.md",
+            "initial_world": {"events": [], "null_key": null},
+            "simulation": {
+                "store.save": "world.read(/events)"
+            },
+            "steps": [
+                {
+                    "id": "step-early-check",
+                    "op": "place",
+                    "input": {},
+                    "checks": {
+                        "check-world": [
+                            ["world", "/events", "count", 1],
+                            ["world", "/null_key", "exists", false]
+                        ]
+                    }
+                },
+                {
+                    "id": "step-late-writer",
+                    "op": "place",
+                    "input": {},
+                    "simulation_overrides": [{
+                        "operation": "store.save",
+                        "criterion_id": "check-world",
+                        "failure_quote": "late",
+                        "reason": "late write",
+                        "binding": {
+                            "action": "port.write",
+                            "world_pointer": "/events",
+                            "result_template": {"ok": true}
+                        }
+                    }],
+                    "checks": {
+                        "check-world": [["world", "/events", "count", 1]]
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (s2, d2) = lint(root);
+    assert_eq!(s2, 0, "preview warning must not fail lint: {d2:#}");
+    let muts: Vec<&Value> = d2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "unbacked-world-mutation")
+        .collect();
+    assert_eq!(
+        muts.len(),
+        2,
+        "both /events and present null_key must warn on step-early-check: {d2:#}"
+    );
+    for m in &muts {
+        assert_eq!(m["severity"], "warn");
+        let msg = m["message"].as_str().unwrap();
+        assert!(
+            msg.contains("steps.step-early-check"),
+            "must report real step_id: {msg}"
+        );
+    }
+}
+
+#[test]
+fn guard1_reachability_guard3_html_ranges_and_guard4_composed_replies_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Thin wrapper prompt `prompts/mail.prompt.md#send` calling external `mail.send`:
+    // Neither Guard 4a (`mocked-port-owner-shadow`) nor Guard 1a (`self-bound-port-prompt`) may fire!
+    write(
+        root,
+        "prompts/mail.prompt.md",
+        "# Mail\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ to: text }` | `{ sent: bool }` | `mail.send` |\n\n## External ports\n\n- `mail.send`\n",
+    );
+    write(
+        root,
+        "user_stories/mail.md",
+        "# Mail\n\n## Acceptance criteria\n\n1. **send-ok** Sends mail.\n",
+    );
+    write(
+        root,
+        "tests/mail.json",
+        &json!({
+            "entry_path": "prompts/mail.prompt.md",
+            "simulation": {
+                "mail.send": {
+                    "action": "fixture.lookup",
+                    "result_template": {"sent": false},
+                    "result_value_pointer": "/sent",
+                    "cases": [{"args": {"to": "a@b.com"}, "result": true}]
+                }
+            },
+            "steps": [{
+                "id": "send-mail",
+                "op": "send",
+                "input": {"to": "a@b.com"},
+                "checks": {"send-ok": [["result", "/sent", "=", true]]}
+            }]
+        })
+        .to_string(),
+    );
+    let (sm, dm) = lint(root);
+    assert_eq!(sm, 0, "{dm:#}");
+    assert!(
+        dm["findings"].as_array().unwrap().is_empty(),
+        "thin wrapper + composed result_value_pointer must have 0 findings: {dm:#}"
+    );
+
+    // Screen prompt with numeric range `button#cell-0` .. `button#cell-8`, `iframe#preview`,
+    // and CSS class selector `button#save.primary` + negative absence check `html_count = 0`:
+    write(
+        root,
+        "prompts/board.prompt.md",
+        "# Board\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{}` | `{ html: text }` |\n| `handle_event` | `{ event: object }` | `{ html: text }` |\n\n## Controls\n\n| Control | Element |\n|---|---|\n| Cells | `button#cell-0` .. `button#cell-8` |\n| Save | `button#save` |\n| Frame | `iframe#preview` |\n",
+    );
+    write(
+        root,
+        "user_stories/board.md",
+        "# Board\n\n## Acceptance criteria\n\n1. **play** Plays cell 4.\n",
+    );
+    write(
+        root,
+        "tests/board.json",
+        &json!({
+            "entry_path": "prompts/board.prompt.md",
+            "steps": [
+                {
+                    "id": "open",
+                    "op": "render",
+                    "input": {},
+                    "checks": {
+                        "play": [
+                            ["html_exists", "iframe#preview", true],
+                            ["html_count", "button#save.primary", "=", 1],
+                            ["html_exists", "button#admin-only", false],
+                            ["html_count", "button#removed", "=", 0]
+                        ]
+                    }
+                },
+                {
+                    "id": "click-4",
+                    "op": "handle_event",
+                    "input": {"event": {"kind": "button", "target": "cell-4"}},
+                    "checks": {
+                        "play": [["html_exists", "button#cell-4", true]]
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (sb, db) = lint(root);
+    assert_eq!(sb, 0, "{db:#}");
+    let ui_findings: Vec<&Value> = db["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            matches!(
+                f["code"].as_str(),
+                Some("undeclared-html-selector" | "undeclared-screen-action")
+            )
+        })
+        .collect();
+    assert!(
+        ui_findings.is_empty(),
+        "range/iframe/class/negative-html must produce 0 UI findings: {ui_findings:#?}"
     );
 }
