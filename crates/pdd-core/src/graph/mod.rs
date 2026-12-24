@@ -5,6 +5,7 @@
 //! reads them. The checked-in fixtures in `test/fixtures/arch-graph/` pin the exact JSON.
 
 pub mod facts;
+pub mod migrate;
 pub mod product;
 mod run;
 
