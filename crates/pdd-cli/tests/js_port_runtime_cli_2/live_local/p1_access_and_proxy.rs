@@ -662,13 +662,7 @@ fn passkey_signed_skip_mode_queues_unapproved_and_approvals_workflow_works_end_t
         &repo,
         &home,
         &state,
-        &[
-            "test",
-            "my-app",
-            "--live-local",
-            "--dangerously-skip-permissions",
-            "--json",
-        ],
+        &["test", "my-app", "--dangerously-skip-permissions", "--json"],
         &[("PDD_LIVE_LOCAL_REPO_OWNER", "untrusted-org")],
     );
     assert_eq!(c_q1, 3, "{o_q1}{e_q1}");
@@ -681,13 +675,7 @@ fn passkey_signed_skip_mode_queues_unapproved_and_approvals_workflow_works_end_t
         &repo,
         &home,
         &state,
-        &[
-            "test",
-            "my-app",
-            "--live-local",
-            "--dangerously-skip-permissions",
-            "--json",
-        ],
+        &["test", "my-app", "--dangerously-skip-permissions", "--json"],
         &[("PDD_LIVE_LOCAL_REPO_OWNER", "promptdriven")],
     );
     assert_eq!(c_q2, 3, "{o_q2}{e_q2}");
@@ -770,13 +758,7 @@ fn offline_proof_hashes_detect_staleness_and_mutation_check_flags_weak_stories()
     save_repo_approval(&canonical_repo_identity(&repo), &env_map).unwrap();
 
     // 1. Live proof succeeds and records offline ProofHashManifest in receipt.
-    let (c1, o1, e1) = run_pdd(
-        &repo,
-        &home,
-        &state,
-        &["test", "billing", "--live-local", "--json"],
-        &[],
-    );
+    let (c1, o1, e1) = run_pdd(&repo, &home, &state, &["test", "billing", "--json"], &[]);
     assert_eq!(c1, 0, "{o1}{e1}");
 
     let decl = load_repo_live_local_declarations(&repo);

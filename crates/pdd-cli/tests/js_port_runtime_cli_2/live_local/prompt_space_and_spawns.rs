@@ -1304,7 +1304,7 @@ Live-local check of git, Postgres, and Redis in pure Prompt Space.
         .collect();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
-    cmd.args(["test", "user_stories/workspace-health.md", "--live-local"])
+    cmd.args(["test", "user_stories/workspace-health.md"])
         .current_dir(&repo)
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state_dir)
@@ -1333,7 +1333,7 @@ Live-local check of git, Postgres, and Redis in pure Prompt Space.
 
     assert_eq!(
         rc, 0,
-        "pure Prompt-Space `pdd test --live-local` must exit 0 (Proved)!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "pure Prompt-Space `pdd test` must exit 0 (Proved)!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         stdout.contains("Proved") && !stdout.contains("Not proved"),

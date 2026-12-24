@@ -1204,7 +1204,24 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             config_errors.push(err.message().to_string());
         }
     } else if active_live_decl.has_live_clauses() {
-        if commands_blocked {
+        if opts.mock {
+            let blocked: BTreeSet<String> =
+                active_live_decl.proof_clauses().keys().cloned().collect();
+            let mut reasons = std::collections::BTreeMap::new();
+            for (cid, clause) in active_live_decl.proof_clauses() {
+                if clause.level() == pdd_core::live_local::ProofLevel::LiveLocal {
+                    reasons.insert(cid.clone(), "Skipped local proof (--mock).".to_string());
+                }
+            }
+            let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);
+            live_local_report = Some(rep.with_reasons(reasons));
+            live_local_exit = Some(code);
+            not_proved_reasons.push(
+                "[mock-mode] Local proof skipped (--mock); run pdd prove without --mock for full proof."
+                    .to_string(),
+            );
+            completed_phases.push(json!({ "phase": "live_local", "status": "skipped-mock" }));
+        } else if commands_blocked {
             let blocked: BTreeSet<String> =
                 active_live_decl.proof_clauses().keys().cloned().collect();
             let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);

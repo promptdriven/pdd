@@ -521,7 +521,7 @@ mod prompt_space_attribution_tests {
             ev_multi
         );
 
-        // 3. Single-part pure Prompt Space (`parts: ["app"]`): `pdd test my-app --live-local`
+        // 3. Single-part pure Prompt Space (`parts: ["app"]`): default local proof `pdd test my-app`
         //    proves `sync:app` cleanly!
         let single_part_decl = parse_live_local_declarations(
             r#"{
@@ -579,7 +579,7 @@ mod prompt_space_attribution_tests {
             vec![("story-a", "app", false), ("story-b", "app", true)]
         );
 
-        // 5. P1-2: Explicitly selecting an unrelated app Story (`pdd test my-app --live-local`)
+        // 5. P1-2: Explicitly selecting an unrelated app Story (`pdd test my-app`)
         //    when multiple clauses share the same need (`checkout` and `notify`) MUST NOT credit
         //    either unrelated clause!
         let dual_clause_decl = parse_live_local_declarations(

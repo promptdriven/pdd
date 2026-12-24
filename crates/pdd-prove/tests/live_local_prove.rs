@@ -173,4 +173,29 @@ fn prove_runs_live_local_hook_and_merges_coverage_and_exit_codes() {
         rec_p["live_local"]["coverage"]["sync"]["parts"]["worker"],
         "Not proved"
     );
+
+    // 3. `mock: true` skips live_local_hook completely and reports honest Not proved (exit 3).
+    let opts_mock = ProveOptions {
+        trust_base: true,
+        focused: true,
+        mock: true,
+        live_local_hook: Some(LiveLocalProveHook::new(|_, _, _| {
+            panic!("live_local_hook must not run when ProveOptions::mock is true")
+        })),
+        ..Default::default()
+    };
+    let out_mock = run_prove_with_options(&req, &opts_mock);
+    assert_eq!(out_mock.exit_code, 3);
+    assert_eq!(out_mock.outcome, "Not proved");
+    let rec_m = out_mock.receipt.unwrap();
+    assert_eq!(rec_m["live_local"]["outcome"], "Not proved");
+    assert_eq!(
+        rec_m["live_local"]["reasons"]["sync"],
+        "Skipped local proof (--mock)."
+    );
+    assert!(rec_m["notProvedReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.as_str().unwrap_or("").contains("[mock-mode]")));
 }

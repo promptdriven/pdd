@@ -1031,7 +1031,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             for cid in &eligible_live_clauses {
                 blocked_clauses.insert(cid.clone());
                 clause_reasons.entry(cid.clone()).or_insert_with(|| {
-                    "repository is not approved for live-local; run pdd test --live-local in a terminal."
+                    "repository is not approved for local proof; run pdd test in a terminal."
                         .to_string()
                 });
             }

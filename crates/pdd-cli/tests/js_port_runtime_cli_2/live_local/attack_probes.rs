@@ -489,7 +489,7 @@ fn real_cli_fails_closed_when_sandbox_unavailable_or_self_test_fails() {
         ("PDD_TEST_SANDBOX_SELF_TEST_FAIL", "self-test-failed"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
-            .args(["test", "my-app", "--live-local", "--json"])
+            .args(["test", "my-app", "--json"])
             .current_dir(&repo)
             .env("HOME", &home)
             .env("PDD_STATE_DIR", &state)

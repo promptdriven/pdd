@@ -45,10 +45,14 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const LINT_FORBIDDEN_TEST_FLAGS: &[&str] = &[
-    "--live-local",
+    "--mock",
     "--command-manifest",
     "--allow-live-writes",
     "--unsafe-no-sandbox",
+    "--dangerously-skip-permissions",
+    "--real",
+    "--sandbox",
+    "--agent-sandbox",
     "--affected",
     "--journeys",
     "--lf",
@@ -257,6 +261,7 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         json: has_flag(&plan.options, "--json"),
         env: opts.env,
     };
+    let mock = has_flag(&plan.options, "--mock");
     let prove_opts = ProveOptions {
         contrast: plan.command_id == "prove.contrast",
         isolated: has_flag(&plan.options, "--isolated"),
@@ -272,7 +277,8 @@ pub(crate) fn dispatch_prove(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32
         expect_match: opt_str(&plan.options, "--expect-match").map(String::from),
         explicit_timeout_minutes,
         timeout_ms_override: None,
-        live_local_hook: Some(build_prove_live_local_hook_for_plan(plan)),
+        mock,
+        live_local_hook: (!mock).then(|| build_prove_live_local_hook_for_plan(plan)),
     };
     run_prove_with_options(&req, &prove_opts).exit_code
 }
@@ -311,6 +317,13 @@ pub(crate) fn validate_scenario_only(
         "--look",
         "--live",
         "--live-local",
+        "--command-manifest",
+        "--allow-live-writes",
+        "--unsafe-no-sandbox",
+        "--dangerously-skip-permissions",
+        "--real",
+        "--sandbox",
+        "--agent-sandbox",
         "--target",
     ];
     let route_conflicts = if lint {
@@ -596,7 +609,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return 2;
         }
         // Only enforce single target after mode-specific guards (--target, --blind-build,
-        // --screen, --request, --live-local) are ruled out so mode-specific errors stay clear.
+        // --screen, --request, local-proof flags) are ruled out so mode-specific errors stay clear.
         let is_other_mode = plan.options.contains_key("--target")
             || plan.options.contains_key("--blind-build")
             || plan.options.contains_key("--screen")
@@ -604,7 +617,13 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan.options.contains_key("--look")
             || plan.options.contains_key("--full-page")
             || plan.options.contains_key("--request")
-            || plan.options.contains_key("--live-local");
+            || plan.options.contains_key("--command-manifest")
+            || plan.options.contains_key("--allow-live-writes")
+            || plan.options.contains_key("--unsafe-no-sandbox")
+            || plan.options.contains_key("--dangerously-skip-permissions")
+            || plan.options.contains_key("--real")
+            || plan.options.contains_key("--sandbox")
+            || plan.options.contains_key("--agent-sandbox");
         if !is_other_mode && plan.operands.len() != 1 {
             write_stderr_safe(STEP_TARGET_REQUIRED);
             return 2;
@@ -1144,9 +1163,14 @@ const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--page",
     "--cli",
     "--shell",
-    "--live-local",
+    "--mock",
     "--command-manifest",
     "--allow-live-writes",
+    "--unsafe-no-sandbox",
+    "--dangerously-skip-permissions",
+    "--real",
+    "--sandbox",
+    "--agent-sandbox",
     "--product",
     "--parts",
     "--journey",

@@ -2,12 +2,30 @@
   "entry_path": "prompts/cli/live-local.prompt.md",
   "initial_world": {
     "approvals": [],
-    "prepare": {"state": "ready"},
-    "run": {"evidence": [{"clause": "check", "part": "app", "status": "passed"}]},
-    "release": {"ok": true}
+    "prepare": {
+      "state": "ready"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "check",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
   },
   "simulation": {
-    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
     "sandbox.prepare": "world.read(/prepare)",
     "sandbox.run": "world.read(/run)",
     "sandbox.release": "world.read(/release)"
@@ -17,22 +35,82 @@
       "id": "manifest-excludes-ready-git",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "argv": [
+          "test",
+          "my-app",
+          "--command-manifest",
+          "/tmp/my-app-commands.json",
+          "--json"
+        ],
         "project": {
-          "needs": {"git": {"kind": "tool", "binary": "git"}},
-          "parts": ["app"],
-          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
         },
-        "host": {"approved": true, "tools": {"git": "ready"}, "manifest": "valid", "manifestNeeds": []}
+        "host": {
+          "approved": true,
+          "tools": {
+            "git": "ready"
+          },
+          "manifest": "valid",
+          "manifestNeeds": []
+        }
       },
       "checks": {
         "manifest-restricts": [
-          ["result", "/exit_code", "=", 3],
-          ["result", "/stderr", "=", "PDD blocked tool git: excluded by --command-manifest.\n"],
-          ["result", "/stdout#json:/live_local/coverage/check/status", "=", "Not proved"],
-          ["calls", "sandbox.prepare", "=", 0],
-          ["calls", "sandbox.run", "=", 0],
-          ["calls", "sandbox.release", "=", 0]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "PDD blocked tool git: excluded by --command-manifest.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/check/status",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            0
+          ]
         ]
       }
     },
@@ -40,22 +118,68 @@
       "id": "read-through-legacy-port",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "argv": [
+          "test",
+          "my-app",
+          "--command-manifest",
+          "/tmp/my-app-commands.json",
+          "--json"
+        ],
         "host": {
           "approved": true,
-          "tools": {"git": "ready"},
+          "tools": {
+            "git": "ready"
+          },
           "manifest": "valid",
-          "manifestCommands": [{"id": "git", "binary": "git", "mode": "read", "clause": "check", "part": "app"}]
+          "manifestCommands": [
+            {
+              "id": "git",
+              "binary": "git",
+              "mode": "read",
+              "clause": "check",
+              "part": "app"
+            }
+          ]
         }
       },
       "checks": {
         "legacy-manifest": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/stdout#json:/live_local/outcome", "=", "Proved"],
-          ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Live-local"],
-          ["calls", "sandbox.prepare", "=", 1],
-          ["calls", "sandbox.run", "=", 1],
-          ["calls", "sandbox.release", "=", 1]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/check/parts/app",
+            "=",
+            "Live-local"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
         ]
       }
     },
@@ -63,24 +187,71 @@
       "id": "confirm-sandboxed-write",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--allow-live-writes", "--json"],
+        "argv": [
+          "test",
+          "my-app",
+          "--command-manifest",
+          "/tmp/my-app-commands.json",
+          "--allow-live-writes",
+          "--json"
+        ],
         "stdin": "yes\n",
         "host": {
           "interactive": true,
           "approved": true,
-          "tools": {"git": "ready"},
+          "tools": {
+            "git": "ready"
+          },
           "manifest": "valid",
-          "manifestCommands": [{"id": "git", "binary": "git", "mode": "write", "clause": "check", "part": "app"}]
+          "manifestCommands": [
+            {
+              "id": "git",
+              "binary": "git",
+              "mode": "write",
+              "clause": "check",
+              "part": "app"
+            }
+          ]
         }
       },
       "checks": {
         "fresh-write-confirmation": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/stderr", "=", "Allow this sandboxed write? [y/N]\n"],
-          ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Live-local"],
-          ["calls", "sandbox.prepare", "=", 1],
-          ["calls", "sandbox.run", "=", 1],
-          ["calls", "sandbox.release", "=", 1]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Allow this sandboxed write? [y/N]\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/check/parts/app",
+            "=",
+            "Live-local"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
         ]
       }
     },
@@ -88,24 +259,71 @@
       "id": "do-not-reuse-write-confirmation",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--allow-live-writes", "--json"],
+        "argv": [
+          "test",
+          "my-app",
+          "--command-manifest",
+          "/tmp/my-app-commands.json",
+          "--allow-live-writes",
+          "--json"
+        ],
         "stdin": "",
         "host": {
           "interactive": true,
           "approved": true,
-          "tools": {"git": "ready"},
+          "tools": {
+            "git": "ready"
+          },
           "manifest": "valid",
-          "manifestCommands": [{"id": "git", "binary": "git", "mode": "write", "clause": "check", "part": "app"}]
+          "manifestCommands": [
+            {
+              "id": "git",
+              "binary": "git",
+              "mode": "write",
+              "clause": "check",
+              "part": "app"
+            }
+          ]
         }
       },
       "checks": {
         "fresh-write-confirmation": [
-          ["result", "/exit_code", "=", 3],
-          ["result", "/stderr", "=", "Allow this sandboxed write? [y/N]\nPDD blocked tool git: sandboxed write requires fresh confirmation.\n"],
-          ["result", "/stdout#json:/live_local/coverage/check/status", "=", "Not proved"],
-          ["calls", "sandbox.prepare", "=", 0],
-          ["calls", "sandbox.run", "=", 0],
-          ["calls", "sandbox.release", "=", 0]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Allow this sandboxed write? [y/N]\nPDD blocked tool git: sandboxed write requires fresh confirmation.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/check/status",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            0
+          ]
         ]
       }
     },
@@ -113,24 +331,70 @@
       "id": "block-write-without-opt-in",
       "op": "main",
       "input": {
-        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "argv": [
+          "test",
+          "my-app",
+          "--command-manifest",
+          "/tmp/my-app-commands.json",
+          "--json"
+        ],
         "stdin": "yes\n",
         "host": {
           "interactive": true,
           "approved": true,
-          "tools": {"git": "ready"},
+          "tools": {
+            "git": "ready"
+          },
           "manifest": "valid",
-          "manifestCommands": [{"id": "git", "binary": "git", "mode": "write", "clause": "check", "part": "app"}]
+          "manifestCommands": [
+            {
+              "id": "git",
+              "binary": "git",
+              "mode": "write",
+              "clause": "check",
+              "part": "app"
+            }
+          ]
         }
       },
       "checks": {
         "fresh-write-confirmation": [
-          ["result", "/exit_code", "=", 3],
-          ["result", "/stderr", "=", "PDD blocked tool git: sandboxed write requires fresh confirmation.\n"],
-          ["result", "/stdout#json:/live_local/coverage/check/status", "=", "Not proved"],
-          ["calls", "sandbox.prepare", "=", 0],
-          ["calls", "sandbox.run", "=", 0],
-          ["calls", "sandbox.release", "=", 0]
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "PDD blocked tool git: sandboxed write requires fresh confirmation.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/check/status",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            0
+          ]
         ]
       }
     }

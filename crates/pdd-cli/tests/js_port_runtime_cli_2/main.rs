@@ -668,44 +668,30 @@ fn live_local_bad_manifest_files_and_incompatible_flags_exit_2_without_network()
     ];
     for content in contents {
         fs::write(&manifest, content).unwrap();
-        let (code, stdout, stderr) = run(&[
-            "test",
-            "calc",
-            "--live-local",
-            "--command-manifest",
-            &manifest_s,
-        ]);
+        let (code, stdout, stderr) = run(&["test", "calc", "--command-manifest", &manifest_s]);
         assert_eq!(code, 2, "{stdout}{stderr}");
         assert!(stderr.contains("live-local-manifest-invalid"), "{stderr}");
     }
 
-    // Flags that cannot run in the foreground with --live-local exit 2 with an empty stdout.
+    // Flags that cannot run in the foreground with local proof exit 2 with an empty stdout.
     fs::write(&manifest, "{}").unwrap();
     let m = manifest_s.as_str();
     let incompatible: &[&[&str]] = &[
-        &["test", "--live-local", "--command-manifest", "   "],
-        &["test", "--live-local", "--command-manifest", m, "--lint"],
-        &[
-            "test",
-            "--live-local",
-            "--command-manifest",
-            m,
-            "--target",
-            "code",
-        ],
-        &["test", "--live-local", "--command-manifest", m, "--read"],
-        &["test", "--live-local", "--command-manifest", m, "--files"],
-        &[
-            "test",
-            "--live-local",
-            "--command-manifest",
-            m,
-            "--affected",
-        ],
+        &["test", "--command-manifest", "   "],
+        &["test", "--command-manifest", m, "--lint"],
+        &["test", "--command-manifest", m, "--target", "code"],
+        &["test", "--command-manifest", m, "--read"],
+        &["test", "--command-manifest", m, "--files"],
+        &["test", "--command-manifest", m, "--affected"],
+        &["test", "--mock", "--command-manifest", m],
+        &["test", "--mock", "--sandbox", "vm"],
+        &["test", "--live-local"],
         &["test", "--allow-live-writes", "--lint"],
-        &[".", "--live-local", "--command-manifest", m, "--serve"],
-        &[".", "--live-local", "--command-manifest", m, "--stop"],
-        &["lint", "--live-local", "--command-manifest", m],
+        &[".", "--command-manifest", m, "--serve"],
+        &[".", "--command-manifest", m, "--stop"],
+        &[".", "--mock", "--sandbox", "os"],
+        &[".", "--live-local"],
+        &["lint", "--command-manifest", m],
     ];
     for argv in incompatible {
         let (code, stdout, stderr) = run(argv);

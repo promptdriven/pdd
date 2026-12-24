@@ -52,7 +52,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--real",
           "android-xr",
           "--json"
@@ -143,7 +142,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--real",
           "usb-sensor",
           "--json"

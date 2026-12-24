@@ -103,42 +103,89 @@ pub fn resolve_manifest_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-/// Validate `--live-local`, optional `--command-manifest`, `--allow-live-writes`,
-/// `--unsafe-no-sandbox`, `--dangerously-skip-permissions`, `--real`, `--sandbox`,
-/// and `--agent-sandbox` before dispatch.
+const EXPLICIT_LOCAL_PROOF_FLAGS: &[&str] = &[
+    "--command-manifest",
+    "--allow-live-writes",
+    "--dangerously-skip-permissions",
+    "--real",
+    "--sandbox",
+    "--agent-sandbox",
+];
+
+fn has_explicit_local_proof_flags(options: &BTreeMap<String, OptionValue>) -> bool {
+    EXPLICIT_LOCAL_PROOF_FLAGS
+        .iter()
+        .any(|f| options.contains_key(*f))
+}
+
+fn decl_requires_local_execution(decl: &LiveLocalDeclarations) -> bool {
+    !decl.is_valid() || decl.has_live_clauses() || !decl.needs().is_empty()
+}
+
+/// Validate `--mock`, default real local execution, optional `--command-manifest`,
+/// `--allow-live-writes`, `--unsafe-no-sandbox`, `--dangerously-skip-permissions`,
+/// `--real`, `--sandbox`, and `--agent-sandbox` before dispatch.
 pub fn validate_live_local_plan(
     plan: &ParsedPlan,
     cwd: &Path,
     is_check: bool,
 ) -> Result<LiveLocalOptions, i32> {
-    let enabled = has_flag(&plan.options, "--live-local");
+    let mock = has_flag(&plan.options, "--mock");
     let manifest = opt_str(&plan.options, "--command-manifest").map(String::from);
     let allow_live_writes = has_flag(&plan.options, "--allow-live-writes");
     let unsafe_no_sandbox = has_flag(&plan.options, "--unsafe-no-sandbox");
-    let has_p1p2_live_flags = has_flag(&plan.options, "--dangerously-skip-permissions")
-        || plan.options.contains_key("--real")
-        || plan.options.contains_key("--sandbox")
-        || has_flag(&plan.options, "--agent-sandbox");
-
-    if !enabled {
-        if plan.options.contains_key("--command-manifest")
-            || plan.options.contains_key("--allow-live-writes")
-            || unsafe_no_sandbox
-            || has_p1p2_live_flags
-        {
-            write_stderr_safe(
-                "--command-manifest, --allow-live-writes, --unsafe-no-sandbox, --dangerously-skip-permissions, --real, --sandbox, and --agent-sandbox require --live-local.\n",
-            );
-            return Err(2);
-        }
-        return Ok(LiveLocalOptions::default());
-    }
+    let has_explicit_local = has_explicit_local_proof_flags(&plan.options);
 
     if unsafe_no_sandbox {
         write_stderr_safe(
             "--unsafe-no-sandbox is forbidden; local proof requires verified sandbox isolation.\n",
         );
         return Err(2);
+    }
+
+    if mock {
+        if has_explicit_local {
+            let help_cmd = if is_check {
+                format!("pdd {NAME_TEST} --help")
+            } else {
+                "pdd . --help".to_string()
+            };
+            write_stderr_safe(&format!(
+                "--mock cannot be combined with local proof options (--sandbox, --real, --command-manifest, --allow-live-writes, --dangerously-skip-permissions, --agent-sandbox). Run {help_cmd}.\n"
+            ));
+            return Err(2);
+        }
+        return Ok(LiveLocalOptions::default());
+    }
+
+    let incompatible = if is_check {
+        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
+    } else {
+        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
+    };
+    let has_incompatible = incompatible.iter().any(|f| plan.options.contains_key(*f))
+        || (is_check
+            && (plan.options.contains_key("--jit")
+                || plan.options.contains_key("--scenario-only")));
+
+    let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let enabled = if has_explicit_local {
+        true
+    } else if has_incompatible
+        || (!is_check
+            && plan
+                .operands
+                .iter()
+                .any(|w| is_standalone_program_target(w)))
+    {
+        false
+    } else {
+        let decl = load_repo_live_local_declarations(&repo_root);
+        decl_requires_local_execution(&decl)
+    };
+
+    if !enabled {
+        return Ok(LiveLocalOptions::default());
     }
 
     if let Some(mode) = opt_str(&plan.options, "--sandbox") {
@@ -154,19 +201,14 @@ pub fn validate_live_local_plan(
             return Err(2);
         }
     }
-    let incompatible = if is_check {
-        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
-    } else {
-        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
-    };
-    if incompatible.iter().any(|f| plan.options.contains_key(*f)) {
+    if has_incompatible {
         if is_check {
             write_stderr_safe(&format!(
-                "This option combination is unavailable with --live-local. Run pdd {NAME_TEST} --help.\n"
+                "This option combination is unavailable with local proof. Run pdd {NAME_TEST} --help.\n"
             ));
         } else {
             write_stderr_safe(
-                "This option combination is unavailable with --live-local. Live Prompt Interpreter sessions must stay in the foreground.\n",
+                "This option combination is unavailable with local proof. Live Prompt Interpreter sessions must stay in the foreground.\n",
             );
         }
         return Err(2);
@@ -176,13 +218,14 @@ pub fn validate_live_local_plan(
             .operands
             .iter()
             .any(|w| is_standalone_program_target(w));
-        let solo_no_stories = plan.operands.is_empty()
+        let solo_no_stories = has_explicit_local
+            && plan.operands.is_empty()
             && git_root(cwd).is_some_and(|r| {
                 discover_project(&r, false).is_ok_and(|proj| proj.tests().is_empty())
             });
         if standalone_arg || solo_no_stories {
             write_stderr_safe(
-                "--live-local applies to Story runs, not standalone .prompt.md targets.\n",
+                "Local proof applies to Story runs, not standalone .prompt.md targets.\n",
             );
             return Err(2);
         }
@@ -201,7 +244,7 @@ pub fn validate_live_local_plan(
     })
 }
 
-/// Validate live-local flags on `pdd prove` BEFORE running ordinary prove phases
+/// Validate local-proof and `--mock` flags on `pdd prove` BEFORE running ordinary prove phases
 /// (even when the repository has no live-local clauses!).
 pub fn validate_prove_live_local_flags(
     plan: &ParsedPlan,
@@ -213,6 +256,20 @@ pub fn validate_prove_live_local_flags(
             "--unsafe-no-sandbox is forbidden; local proof requires verified sandbox isolation.\n",
         );
         return Err(2);
+    }
+    if has_flag(&plan.options, "--mock") {
+        let has_conflicting = has_explicit_local_proof_flags(&plan.options)
+            || has_flag(&plan.options, "--check-mutations")
+            || plan.command_id == "prove.contrast"
+            || plan.options.contains_key("--test")
+            || plan.options.contains_key("--expect");
+        if has_conflicting {
+            write_stderr_safe(
+                "--mock cannot be combined with local proof options (--sandbox, --real, --dangerously-skip-permissions, --agent-sandbox, --check-mutations) or contrast mode. Run pdd prove --help.\n",
+            );
+            return Err(2);
+        }
+        return Ok(());
     }
     if let Some(mode) = opt_str(&plan.options, "--sandbox") {
         if mode != "os" && mode != "vm" {
@@ -292,7 +349,40 @@ pub fn emit_live_local_cli_output(res: &LiveLocalRunResult, json: bool) {
     }
 }
 
-/// Run `pdd test --live-local` or `pdd <STORY|.> --live-local` through the native controller.
+/// Returns true when a parsed plan activates real local sandboxed execution
+/// (via explicit local-proof flags or `pdd.json` `needs` / `Live-local` clauses,
+/// when `--mock` is not set and no incompatible mode flag is present).
+pub fn plan_selects_local_proof(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> bool {
+    if has_flag(&plan.options, "--mock") {
+        return false;
+    }
+    if has_explicit_local_proof_flags(&plan.options) {
+        return true;
+    }
+    let incompatible = if is_check {
+        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
+    } else {
+        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
+    };
+    let has_incompatible = incompatible.iter().any(|f| plan.options.contains_key(*f))
+        || (is_check
+            && (plan.options.contains_key("--jit")
+                || plan.options.contains_key("--scenario-only")));
+    if has_incompatible
+        || (!is_check
+            && plan
+                .operands
+                .iter()
+                .any(|w| is_standalone_program_target(w)))
+    {
+        return false;
+    }
+    let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let decl = load_repo_live_local_declarations(&repo_root);
+    decl_requires_local_execution(&decl)
+}
+
+/// Run `pdd test` or `pdd <STORY|.>` through the native controller.
 pub fn run_live_local_cli_invocation(
     plan: &ParsedPlan,
     cwd: &Path,
@@ -303,7 +393,7 @@ pub fn run_live_local_cli_invocation(
     run_live_local_cli_invocation_with_prompt_bridge(plan, cwd, env, live_local, timeout_ms, None)
 }
 
-/// Run `pdd test --live-local` or `pdd <STORY|.> --live-local` through the native controller,
+/// Run `pdd test` or `pdd <STORY|.>` through the native controller,
 /// optionally bridging Prompt Space Stories to the Hosted Prompt Interpreter inside the sandbox.
 pub fn run_live_local_cli_invocation_with_prompt_bridge(
     plan: &ParsedPlan,
@@ -343,7 +433,7 @@ pub fn run_live_local_cli_invocation_with_prompt_bridge(
     res.exit_code
 }
 
-/// Print `Run pdd test --live-local.` after a passing stage-1 `pdd test` when
+/// Print `Run pdd test for local proof.` after a passing `--mock` `pdd test` when
 /// declared live-local clauses have missing or stale proof receipts (including offline hash drift).
 pub fn maybe_emit_stage1_live_hint(cwd: &Path, env: &BTreeMap<String, String>) {
     if let Some(root) = git_root(cwd) {

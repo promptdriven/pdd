@@ -15,7 +15,7 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--tab",
     "--new",
     "--fresh",
-    "--live-local",
+    "--mock",
     "--command-manifest",
     "--allow-live-writes",
     "--unsafe-no-sandbox",
@@ -45,6 +45,9 @@ const DIRECT_SESSION_CONTROL_OPTIONS: &[&str] = &["--stop", "--save-last", "--pr
 /// Removed direct-run options that were read after a prompt file, each with one value. After the
 /// file they say no instead of reaching the program as arguments.
 const RETIRED_DIRECT_TRAILING_OPTIONS: &[&str] = &["--agent", "--app-map"];
+/// Removed boolean direct-run flags that say no after a prompt file instead of passing through.
+const RETIRED_DIRECT_TRAILING_FLAGS: &[&str] = &["--live-local"];
+pub const REMOVED_LIVE_LOCAL_MESSAGE: &str = "--live-local was removed. Real local execution is now the default when pdd.json declares local needs; pass --mock for simulated-only runs.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandInputError {
@@ -159,6 +162,14 @@ fn fail_unknown_option(route: &RouteSpec, word: &str) -> CommandInputError {
         return CommandInputError::new(
             "--bind-criteria was removed. Run pdd migrate instead.".to_string(),
         );
+    }
+    if opt_name == "--live-local"
+        && (route.prefix == ["test"]
+            || route.prefix == ["prove"]
+            || route.prefix == ["prove", "contrast"]
+            || route.prefix.is_empty())
+    {
+        return CommandInputError::new(REMOVED_LIVE_LOCAL_MESSAGE.to_string());
     }
     let clean = sanitize_token(opt_name);
     if route.prefix.is_empty() {
@@ -832,6 +843,11 @@ fn parse_direct_file(
         if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&opt_name) {
             refused.get_or_insert_with(|| fail_unknown_option(direct, opt_name));
             i += if inline_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if RETIRED_DIRECT_TRAILING_FLAGS.contains(&opt_name) {
+            refused.get_or_insert_with(|| fail_unknown_option(direct, opt_name));
+            i += 1;
             continue;
         }
         if !word.starts_with('-')

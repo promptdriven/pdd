@@ -167,13 +167,7 @@ with socketserver.TCPServer(("127.0.0.1", 18421), H) as srv:
     env_map.insert("PDD_STATE_DIR".to_string(), state.display().to_string());
     save_repo_approval(&canonical_repo_identity(&repo), &env_map).unwrap();
 
-    let (code, stdout, stderr) = run_pdd(
-        &repo,
-        &home,
-        &state,
-        &["test", "relay", "--live-local", "--json"],
-        &[],
-    );
+    let (code, stdout, stderr) = run_pdd(&repo, &home, &state, &["test", "relay", "--json"], &[]);
     assert_eq!(
         code, 0,
         "sandboxed program spawn must be contained AND reachable: {stdout}{stderr}"
@@ -523,13 +517,7 @@ fn p0_4_p0_5_p0_6_p1_5_atomic_concurrent_proxy_caps_content_length_ssrf_and_clau
         count_rolling_24h_usage(UsageKind::TestApi, RepoKey(&repo_id), "stripe", &env_map),
         2
     );
-    let (c_pre, o_pre, e_pre) = run_pdd(
-        &repo,
-        &home,
-        &state,
-        &["test", "billing", "--live-local", "--json"],
-        &[],
-    );
+    let (c_pre, o_pre, e_pre) = run_pdd(&repo, &home, &state, &["test", "billing", "--json"], &[]);
     assert_eq!(c_pre, 3, "{o_pre}{e_pre}");
     assert!(
         e_pre.contains("PDD blocked test-api stripe: 24h cap reached."),
@@ -682,7 +670,7 @@ fn p0_10_p1_4_p1_7_unconditional_unsafe_refusal_per_backend_attestation_owner_ap
         &repo,
         &home,
         &state,
-        &["test", "app", "--live-local", "--unsafe-no-sandbox"],
+        &["test", "app", "--unsafe-no-sandbox"],
         &[],
     );
     assert_eq!(c_un, 2, "{e_un}");
@@ -701,13 +689,7 @@ fn p0_10_p1_4_p1_7_unconditional_unsafe_refusal_per_backend_attestation_owner_ap
         &repo,
         &home,
         &state,
-        &[
-            "test",
-            "app",
-            "--live-local",
-            "--dangerously-skip-permissions",
-            "--json",
-        ],
+        &["test", "app", "--dangerously-skip-permissions", "--json"],
         &[("PDD_LIVE_LOCAL_REPO_OWNER", "acme-corp")],
     );
     assert_eq!(c_q, 3, "{e_q}");
@@ -726,13 +708,7 @@ fn p0_10_p1_4_p1_7_unconditional_unsafe_refusal_per_backend_attestation_owner_ap
         &repo,
         &home,
         &state,
-        &[
-            "test",
-            "app",
-            "--live-local",
-            "--dangerously-skip-permissions",
-            "--json",
-        ],
+        &["test", "app", "--dangerously-skip-permissions", "--json"],
         &[("PDD_LIVE_LOCAL_REPO_OWNER", "acme-corp")],
     );
     assert_eq!(
@@ -1365,7 +1341,7 @@ assert b"NOPROXY_OK" in data, f"unexpected response: {data!r}"
         &repo,
         &home,
         &state,
-        &["test", "billing", "--live-local", "--json"],
+        &["test", "billing", "--json"],
         &[
             ("PDD_TEST_API_UPSTREAM_MAP", &upstream_map),
             ("HTTP_PROXY", "http://127.0.0.1:1"),
