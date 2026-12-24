@@ -1,0 +1,217 @@
+{
+  "entry_path": "prompts/cli/referenced-contract-cap.prompt.md",
+  "simulation": {
+    "fs.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/store.prompt.md"},
+          "result": {
+            "content": "---\nkind: native-only\nreason: Persists profile bindings in SQLite.\n---\n\n# Bridge store\n\n### Profile binding\n\nSee [Lease rules](lease.prompt.md#lease-rules).\n\n| Operation | Durable commit order |\n|---|---|\n| `save_profile` | Writes binding row then epoch |\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/lease.prompt.md"},
+          "result": {
+            "content": "# Lease continuity\n\n### Lease rules\n\nSigned metadata leases expire after thirty seconds and reject stale epoch tokens.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/worker.prompt.md"},
+          "result": {
+            "content": "# Worker\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | Object | Object |\n\nSee [Lease rules](lease.prompt.md#lease-rules).\n"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "prose-table-counted-and-followed",
+      "op": "check_contract_cap",
+      "input": {
+        "root": "/repo",
+        "visible": [
+          "prompts/caller.prompt.md",
+          "prompts/store.prompt.md",
+          "prompts/lease.prompt.md"
+        ],
+        "workspace": {"allow_all": true},
+        "prompt": {
+          "path": "prompts/caller.prompt.md",
+          "text": "# Caller\n\n## Operations\n\n### `run`\n\nSee [Profile binding](store.prompt.md#profile-binding).\n"
+        },
+        "cap_bytes": 250
+      },
+      "checks": {
+        "prose-operation-table-counted-and-followed": [
+          ["result", "/ok", "=", false],
+          ["result", "/total_bytes", ">", 250],
+          ["result", "/loaded", "=", ["prompts/store.prompt.md"]],
+          ["result", "/omitted", "=", ["prompts/lease.prompt.md"]],
+          ["result", "/finding/code", "=", "referenced-contract-cap-exceeded"],
+          ["result", "/finding/path", "=", "prompts/caller.prompt.md"]
+        ]
+      }
+    },
+    {
+      "id": "interface-table-exempt",
+      "op": "check_contract_cap",
+      "input": {
+        "root": "/repo",
+        "visible": [
+          "prompts/caller.prompt.md",
+          "prompts/worker.prompt.md",
+          "prompts/lease.prompt.md"
+        ],
+        "workspace": {"allow_all": true},
+        "prompt": {
+          "path": "prompts/caller.prompt.md",
+          "text": "# Caller\n\n## Operations\n\n### `run`\n\nSee [Worker](worker.prompt.md).\n"
+        },
+        "cap_bytes": 250
+      },
+      "checks": {
+        "interface-operation-table-exempt": [
+          ["result", "/ok", "=", true],
+          ["result", "/total_bytes", "=", 0],
+          ["result", "/loaded", "=", []],
+          ["result", "/omitted", "=", []],
+          ["result", "/finding", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "interface-fenced-table-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Interface\n\n~~~\n| Operation | Summary |\n| --- | --- |\n| render | Renders. |\n~~~\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "interface-followed-by-policy-table-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Interface\n\n## Policy\n\n| Operation | Summary |\n| --- | --- |\n| render | Renders. |\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "interface-missing-separator-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Interface\n\n| Operation | Summary |\n| render | Renders. |\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "interface-field-table-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Interface\n\n| Field | Summary |\n| --- | --- |\n| render | Renders. |\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "public-interface-table-executable",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Worker\n\n## Public Interface\n\n| Operation | Summary |\n| --- | --- |\n| render | Renders. |\n"
+      },
+      "checks": {
+        "valid-interface-and-operations-executable": [
+          ["result", "/inline_policy", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "interface-bullet-executable",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Worker\n\n## Interface\n\n- render()\n"
+      },
+      "checks": {
+        "valid-interface-and-operations-executable": [
+          ["result", "/inline_policy", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "operations-heading-executable",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Worker\n\n## Operations\n\nHandles rendering.\n"
+      },
+      "checks": {
+        "valid-interface-and-operations-executable": [
+          ["result", "/inline_policy", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "fenced-operations-ignored",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n```markdown\n## Operations\n\n| Operation | Summary |\n| --- | --- |\n| render | Renders. |\n```\n"
+      },
+      "checks": {
+        "fenced-executable-heading-ignored": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "policy-prefix-headings-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Operation ordering\n\nAlways apply writes in order.\n\n## Command history\n\nRetain thirty days.\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "prose-and-unclosed-bullets-inline",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Policy\n\n## Interface\n\n- retention (30 days) applies to archived items\n- render(\n"
+      },
+      "checks": {
+        "interface-edge-cases-stay-inline-policy": [
+          ["result", "/inline_policy", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "interface-sub-routes-root-slash-executable",
+      "op": "is_inline_policy_prompt",
+      "input": {
+        "text": "# Web app\n\n## Interface\n\n### Routes\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n"
+      },
+      "checks": {
+        "valid-interface-and-operations-executable": [
+          ["result", "/inline_policy", "=", false]
+        ]
+      }
+    }
+  ]
+}
