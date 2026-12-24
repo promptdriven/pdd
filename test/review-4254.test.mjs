@@ -152,10 +152,14 @@ test('4. a prompt that lists its one call under External ports passes pdd lint',
   const root = shop(t);
   const prompt = '# Checkout\n\nPrices the cart.\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `checkout` | `{ cart: Cart }` | `{ total: int }` | `OUT_OF_STOCK` | `pricing.quote` |\n\n## External ports\n\n- `pricing.quote`\n';
   // What capture (#4268) records for the same cases. An order that fails is never priced.
-  const recorded = CHECKOUT_CASES.map(c => ({ ...c, steps: c.steps.map(s => ({ ...s, calls: s.outcome.status === 'returned'
-    ? [{ module: 'src/pricing.js', operation: 'quote', input: { lines: s.input.cart.lines }, outcome: ok(s.outcome.result.total) }] : [] })) }));
+  const priced = s => s.outcome.status === 'returned';
+  const recorded = CHECKOUT_CASES.map(c => ({ ...c, steps: c.steps.map(s => ({ ...s, calls: [
+    ...s.input.cart.lines.map(({ sku, qty }) => ({ module: 'src/inventory.js', operation: 'reserve', input: { sku, qty }, outcome: priced(s) ? ok(null) : s.outcome })),
+    ...(priced(s) ? [{ module: 'src/pricing.js', operation: 'quote', input: { lines: s.input.cart.lines }, outcome: ok(s.outcome.result.total) }] : []),
+  ] })) }));
   const out = await generate(root, CHECKOUT, recorded, { prompt });
   assert.equal(out.status, 'staged');
+  assert.deepEqual(out.diagnostics.map(d => [d.code, d.port]), [['call-not-listed', 'inventory.reserve']], 'the prompt leaves out one call');
   const staged = mkdtempSync(join(tmpdir(), 'pdd-review-4254-lint-'));
   t.after(() => rmSync(staged, { recursive: true, force: true }));
   cpSync(join(root, out.stage_dir), staged, { recursive: true });
