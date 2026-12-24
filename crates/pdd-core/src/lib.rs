@@ -1,10 +1,10 @@
+pub use graph::migrate;
 pub use pdd_infra::cli_version;
 
 pub mod discovery;
 pub mod graph;
 pub mod live_local;
 pub mod markdown;
-pub mod migrate;
 pub mod ownership;
 pub mod project_entry;
 pub mod prompt_meta;

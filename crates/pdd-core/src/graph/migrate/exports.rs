@@ -1,11 +1,11 @@
 // Prompt: prompts/cli/migration-plan.prompt.md
 
 //! What a JavaScript or TypeScript file exports, and the TypeScript forms Node refuses to load.
-//! It reads the tokens from `js.rs`. An exported name that is declared elsewhere in the file, as in
+//! It reads the tokens from `tokens.rs`. An exported name that is declared elsewhere in the file, as in
 //! `export { quote }` or `module.exports = { quote }`, takes the kind and parameters of its
 //! declaration, so a change to them reaches every caller.
 
-use super::js::{
+use super::tokens::{
     annotation_end, closing, collapse, function_tail, function_value, is_punct, is_word,
     match_bracket, skip_space, unloadable_at, ExportEntry, Tok, Token,
 };
