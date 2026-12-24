@@ -4,6 +4,7 @@ pub mod affected_ci;
 mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
+mod operations;
 pub mod preflight;
 pub mod scenario_cmds;
 pub mod slice_plan;
