@@ -229,6 +229,7 @@ Taken by `generatePromptBatch` (`pdd.case-inventory.v1`) and written by the capt
 | cases[].steps[].outcome | object | yes | Whole outcome only: `{ status: "returned", result }` or `{ status: "domain-error", error: { code } }`. |
 | cases[].steps[].effects | array | when the case has resources | `{ resource, access: "read" \| "write", count }` as observed. An empty count is `0`, never left out. |
 | cases[].steps[].trace | array | no | Each resource call in order: `{ resource, access: "read" \| "write", args, result? }`. `args` is a JSON array, `result` any JSON value. No other keys. |
+| cases[].steps[].calls | array | no | Each call to code outside the batch in order: `{ module, operation, input, outcome }`. `input` is an object keyed by parameter name and `outcome` a whole outcome. Both are left out when a value is not plain JSON or must stay on this machine. `[]` means no call was made; without the field, calls were not recorded. |
 | cases[].final_resources | array | no | The resources after the case, in the same `{ resource, ... }` shape as `resources`: `resource`, `mode`, `state_digest` and, for a `simulation`, `tables`. Equal `state_digest`s mean the case left the resource unchanged. |
 
 ### LocalComparison
@@ -242,7 +243,7 @@ Written by `generatePromptBatch` (`pdd.local-comparison.v1`) beside each staged 
 | case_id | text | yes | The case the test came from. |
 | resources | array | yes | The case's `resources`: the starting state. |
 | final_resources | array | no | The case's `final_resources`. Left out when the case has none. |
-| steps | array | yes | Per step in order: `step_id`, then `effects` and `trace` when the step has them. Discovery also reads an optional `dependencies` object, the outcomes of nested calls keyed `path#operation`. |
+| steps | array | yes | Per step in order: `step_id`, then `effects`, `trace` and `calls` when the step has them. Discovery also reads an optional `dependencies` object, the outcomes of nested calls keyed `path#operation`. |
 
 ### SlicePlan
 Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.

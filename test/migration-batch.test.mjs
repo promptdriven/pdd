@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CASES_SCHEMA, generatePromptBatch, inventoryId, stagedSources, targetPrompt } from '../runtime-jit/migration-batch.mjs';
+import { CASES_SCHEMA, generatePromptBatch, inventoryId, localComparisonPath, stagedSources, targetPrompt } from '../runtime-jit/migration-batch.mjs';
 import { discoverOperations } from '../runtime-jit/operations.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/migration-plan/shop/', import.meta.url));
@@ -419,4 +419,102 @@ test('an approved test whose starting state cannot be resolved stops before any 
   writeFileSync(join(root, 'contracts/missing-world.json'), '{}');
   const resolved = await generatePromptBatch({ root, plan: PRICING, batch: 'batch:src/pricing.js', cases: PRICING_FROZEN, provider: fakeProvider().provider });
   assert.equal(resolved.status, 'staged', JSON.stringify(resolved.diagnostics));
+});
+
+// --- Calls to code outside the batch (#4268) ------------------------------------------------
+
+const quoted = (lines, total) => ({ module: 'src/pricing.js', operation: 'quote', input: { lines }, outcome: returned(total) });
+const reserved = (sku, qty, outcome = returned(null)) => ({ module: 'src/inventory.js', operation: 'reserve', input: { sku, qty }, outcome });
+const withCalls = lists => refreeze(CHECKOUT_FROZEN, body => body.cases.forEach((c, i) => { c.steps[0].calls = lists[i]; }));
+const CALLED = withCalls([
+  [reserved('tea', 2), quoted([tea(2, 7)], 14)],
+  [reserved('tea', 2, failed('OUT_OF_STOCK'))],
+  [reserved('tea', 1), reserved('tea', 1), quoted([tea(1, 7), tea(1, 7)], 14)],
+]);
+const promptWith = (...ports) => `# Checkout\n\nReserves the stock, then prices the cart.\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| \`checkout\` | \`{ cart: Cart }\` | \`{ total: int }\` | \`OUT_OF_STOCK\` | ${ports.map(p => `\`${p}\``).join(', ')} |\n\n## External ports\n\n${ports.map(p => `- \`${p}\`\n`).join('')}`;
+async function stageCalls(t, cases, ports = ['inventory.reserve', 'pricing.quote'], root = repo(t)) {
+  const fake = fakeProvider({ extra: { prompt: promptWith(...ports) } });
+  const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: fake.provider, cases });
+  const read = id => JSON.parse(readFileSync(join(root, out.stage_dir, `tests/runtime/checkout.${id}.json`), 'utf8'));
+  return { root, out, read, request: fake.calls[0] };
+}
+const answers = (...cases) => ({ action: 'fixture.lookup', cases: cases.map(([args, result]) => ({ args, result })), result_template: null, result_value_pointer: '' });
+
+test('a prompt that lists its calls gets tests with the answers the original code got', async t => {
+  const { root, out, read, request } = await stageCalls(t, CALLED);
+  assert.equal(out.status, 'staged');
+  assert.deepEqual(out.diagnostics, []);
+  assert.deepEqual(request.ports.map(p => p.port), ['inventory.reserve', 'pricing.quote'], 'the provider learns the names to list');
+  assert.doesNotMatch(JSON.stringify(request), /OUT_OF_STOCK"\s*,\s*"result|"outcome"/, 'and sees no recorded answer');
+  assert.deepEqual(read('buy-two-of-three').simulation, {
+    'inventory.reserve': answers([{ sku: 'tea', qty: 2 }, null]), 'pricing.quote': answers([{ lines: [tea(2, 7)] }, 14]),
+  });
+  // The order that fails is never priced. The empty list says so: a prompt that prices it is refused.
+  assert.deepEqual(read('buy-two-of-one').simulation, {
+    'inventory.reserve': answers([{ sku: 'tea', qty: 2 }, { error: 'OUT_OF_STOCK' }]), 'pricing.quote': answers(),
+  });
+  assert.deepEqual(read('two-single-lines').simulation['inventory.reserve'], answers([{ sku: 'tea', qty: 1 }, null]), 'the same call twice needs one answer');
+  assert.deepEqual(read('buy-two-of-one').initial_world, {});
+  const local = JSON.parse(readFileSync(join(root, out.stage_dir, localComparisonPath('tests/runtime/checkout.buy-two-of-one.json')), 'utf8'));
+  assert.deepEqual(local.steps[0].calls, CALLED.cases[1].steps[0].calls);
+});
+
+test('an answer that changes from call to call is counted', async t => {
+  const cases = withCalls([
+    [reserved('tea', 2), quoted([tea(2, 7)], 14)], [reserved('tea', 2, failed('OUT_OF_STOCK'))],
+    [reserved('tea', 1), reserved('tea', 1, failed('OUT_OF_STOCK')), quoted([], 0)],
+  ]);
+  const { read } = await stageCalls(t, cases);
+  const { simulation, initial_world } = read('two-single-lines');
+  assert.deepEqual(simulation['inventory.reserve'], { action: 'fixture.lookup', world_pointer: '/pdd_call_counts/inventory.reserve',
+    cases: [{ call_index: 1, args: { sku: 'tea', qty: 1 }, result: null }, { call_index: 2, args: { sku: 'tea', qty: 1 }, result: { error: 'OUT_OF_STOCK' } }],
+    result_template: null, result_value_pointer: '' });
+  assert.deepEqual(initial_world, { pdd_call_counts: { 'inventory.reserve': 0 } });
+});
+
+test('tests with recorded answers pass pdd lint', { skip: PDD_BIN ? false : 'no Rust pdd binary' }, async t => {
+  const changing = withCalls([[reserved('tea', 2), quoted([], 0)], [reserved('tea', 2)], [reserved('tea', 1), reserved('tea', 1, failed('OUT_OF_STOCK'))]]);
+  for (const [cases, ports] of [[CALLED, ['inventory.reserve', 'pricing.quote']], [changing, ['inventory.reserve']]]) {
+    const { root, out } = await stageCalls(t, cases, ports);
+    const staged = mkdtempSync(join(tmpdir(), 'pdd-migrate-lint-'));
+    t.after(() => rmSync(staged, { recursive: true, force: true }));
+    cpSync(join(root, out.stage_dir), staged, { recursive: true });
+    const lint = spawnSync(PDD_BIN, ['lint'], { cwd: staged, encoding: 'utf8' });
+    assert.equal(lint.status, 0, lint.stdout + lint.stderr);
+  }
+});
+
+test('a listed call with no recorded answer, and a call that is not listed, are both named', async t => {
+  const codes = async (cases, ports) => (await stageCalls(t, cases, ports)).out.diagnostics.map(d => [d.code, d.port, d.case ?? d.cases]);
+  assert.deepEqual(await codes(CHECKOUT_FROZEN, ['pricing.quote']), CHECKOUT_CASES.map(c => ['call-not-recorded', 'pricing.quote', c.case_id]));
+  const nameOnly = withCalls([[{ module: 'src/pricing.js', operation: 'quote' }], [], []]);
+  assert.deepEqual(await codes(nameOnly, ['pricing.quote']), [['call-not-recorded', 'pricing.quote', 'buy-two-of-three']]);
+  assert.deepEqual(await codes(CALLED, ['pricing.quote']), [['call-not-listed', 'inventory.reserve', CHECKOUT_CASES.map(c => c.case_id)]]);
+});
+
+test('malformed calls are refused before any provider call', async t => {
+  const root = repo(t);
+  for (const call of [{ module: 'src/pricing.js' }, { ...quoted([], 0), extra: 1 }, { module: 'src/pricing.js', operation: 'quote', input: {} }, { ...quoted([], 0), input: [] }]) {
+    const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider: never, cases: withCalls([[call], [], []]) });
+    assert.deepEqual([out.status, ...out.diagnostics.map(d => d.code)], ['blocked', 'cases-invalid']);
+  }
+});
+
+test('an approved copy of a test with recorded answers is compared only with its own case', async t => {
+  const first = await stageCalls(t, CALLED);
+  const approve = async change => {
+    const root = repo(t);
+    mkdirSync(join(root, 'tests/runtime'), { recursive: true });
+    for (const c of CHECKOUT_CASES) {
+      const copy = first.read(c.case_id);
+      change?.(c.case_id, copy);
+      writeFileSync(join(root, `tests/runtime/approved-${c.case_id}.json`), JSON.stringify(copy));
+    }
+    const { provider } = fakeProvider({ extra: { prompt: promptWith('inventory.reserve', 'pricing.quote') } });
+    const out = await generatePromptBatch({ root, plan: CHECKOUT, batch: 'batch:src/checkout.js', provider, cases: CALLED });
+    return [out.status, ...out.diagnostics.map(d => [d.code, d.case])];
+  };
+  assert.deepEqual(await approve(), ['staged']);
+  const changed = (id, copy) => { if (id === 'buy-two-of-three') copy.steps[0].checks[0].value = { total: 17 }; };
+  assert.deepEqual(await approve(changed), ['blocked', ['expectation-conflict', 'buy-two-of-three']]);
 });
