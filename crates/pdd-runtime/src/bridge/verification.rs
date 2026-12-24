@@ -18,8 +18,7 @@ pub(super) fn is_verification(ext: &CheckOptionsExt) -> bool {
         || opts.retry.is_some()
         || opts.reconcile.is_some()
         || opts.reconcile_stale
-        || !opts.steps.is_empty()
-        || ext.live_local.enabled)
+        || !opts.steps.is_empty())
 }
 
 pub(crate) fn passed_tests(summary: &str) -> BTreeSet<String> {

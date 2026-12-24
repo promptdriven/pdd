@@ -21,8 +21,9 @@ use super::policy::{
 #[cfg(unix)]
 use super::prompt_attribution::{attribute_prompt_space_live_evidence, StoryRunObservation};
 use super::prompt_attribution::{
-    resolve_check_command_for_cell, synthesize_default_clause_for_declared_needs,
-    synthesize_legacy_manifest_declarations, synthesize_prompt_runtime_manifest_declarations,
+    extract_calls_used_from_json, merge_hosted_check_json, resolve_check_command_for_cell,
+    synthesize_default_clause_for_declared_needs, synthesize_legacy_manifest_declarations,
+    synthesize_prompt_runtime_manifest_declarations,
 };
 use super::prompt_bridge::{
     discover_prompt_external_ports, PromptSpaceBridgeConfig, PromptSpaceLiveKind,
@@ -86,6 +87,8 @@ pub struct LiveLocalRunRequest<'a> {
     pub simulated_evidence: Vec<EvidenceItem>,
     pub env: &'a BTreeMap<String, String>,
     pub timeout_ms: Option<u64>,
+    pub max_total_calls: Option<u64>,
+    pub selected_clauses: Option<&'a BTreeSet<String>>,
     pub prompt_space_bridge: Option<PromptSpaceBridgeConfig<'a>>,
 }
 
@@ -99,6 +102,8 @@ pub struct LiveLocalRunResult {
     pub blocked_attempts: Vec<SandboxAttempt>,
     /// True when this invocation ran an interactive Prompt Space Try preview session (not a Check proof).
     pub interactive_try: bool,
+    /// Captured hosted Check JSON envelope (if a hosted Check ran) to extend with `live_local`.
+    pub hosted_json: Option<serde_json::Value>,
 }
 
 /// Compute `priorLive` freshness (`Current` | `Stale` | `Missing`) and offline
@@ -326,6 +331,24 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
         return usage_error_result();
     }
 
+    if let Some(selected) = req.selected_clauses {
+        if !selected.is_empty() && !decl.proof_clauses().is_empty() {
+            let scoped_clauses: BTreeMap<String, pdd_core::live_local::ProofClause> = decl
+                .proof_clauses()
+                .iter()
+                .filter(|(cid, _)| selected.contains(*cid))
+                .map(|(cid, c)| (cid.clone(), c.clone()))
+                .collect();
+            if !scoped_clauses.is_empty() && scoped_clauses.len() < decl.proof_clauses().len() {
+                decl = LiveLocalDeclarations::from_parts(
+                    decl.needs().clone(),
+                    decl.runtime_parts().to_vec(),
+                    scoped_clauses,
+                );
+            }
+        }
+    }
+
     // Validate every --real <id> names a declared `real` or unrecognized need.
     for real_id in req.real_needs {
         match decl.needs().get(real_id) {
@@ -435,6 +458,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             sandbox_backend: None,
             blocked_attempts: Vec::new(),
             interactive_try: false,
+            hosted_json: None,
         };
     }
 
@@ -442,7 +466,8 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
     let (_, prior_stale_hashes) =
         evaluate_prior_live_state_with_hashes(req.repo_root, &decl, req.env);
 
-    let interactive = is_interactive_terminal(req.env) && !req.skip_prompts && !skip_mode;
+    let interactive =
+        is_interactive_terminal(req.env) && !req.skip_prompts && !skip_mode && !req.json;
     let mut blocked_clauses = BTreeSet::new();
     let mut clause_reasons: BTreeMap<String, String> = BTreeMap::new();
     let mut queued_approvals: Vec<ApprovalQueueItem> = Vec::new();
@@ -503,6 +528,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             sandbox_backend: None,
             blocked_attempts: Vec::new(),
             interactive_try: false,
+            hosted_json: None,
         };
     }
 
@@ -1008,6 +1034,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             sandbox_backend: None,
             blocked_attempts: Vec::new(),
             interactive_try: false,
+            hosted_json: None,
         };
     }
 
@@ -1050,6 +1077,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                 sandbox_backend: None,
                 blocked_attempts: Vec::new(),
                 interactive_try: false,
+                hosted_json: None,
             };
         }
         snapshot = probe_host_readiness_readonly(req.repo_root, &decl, req.env, 1_000);
@@ -1078,6 +1106,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                 sandbox_backend: None,
                 blocked_attempts: Vec::new(),
                 interactive_try: false,
+                hosted_json: None,
             };
         }
     };
@@ -1119,6 +1148,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                     sandbox_backend: None,
                     blocked_attempts: Vec::new(),
                     interactive_try: false,
+                    hosted_json: None,
                 };
             }
         };
@@ -1170,6 +1200,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                 sandbox_backend: None,
                 blocked_attempts: Vec::new(),
                 interactive_try: false,
+                hosted_json: None,
             };
         }
         Err((PrepareFailure::Unavailable | PrepareFailure::SelfTestFailed, _detail)) => {
@@ -1193,6 +1224,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                 sandbox_backend: None,
                 blocked_attempts: Vec::new(),
                 interactive_try: false,
+                hosted_json: None,
             };
         }
     };
@@ -1235,6 +1267,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                     sandbox_backend: Some(backend_name),
                     blocked_attempts: Vec::new(),
                     interactive_try: false,
+                    hosted_json: None,
                 };
             }
         };
@@ -1260,6 +1293,18 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
     let mut unmapped_story_failed = false;
     #[allow(unused_mut)]
     let mut unmapped_story_errored = false;
+    #[allow(unused_mut)]
+    let mut hosted_non_fail_exit: Option<i32> = None;
+    #[allow(unused_mut)]
+    let mut hosted_json_outputs: Vec<String> = Vec::new();
+    #[allow(unused_mut)]
+    let mut all_passed_tests: BTreeSet<String> = BTreeSet::new();
+    #[allow(unused_mut)]
+    let mut pending_verification: Option<pdd_core::verification_records::VerificationRun> = None;
+    #[allow(unused_mut)]
+    let mut remaining_max_total_calls = req.max_total_calls;
+    #[allow(unused_mut)]
+    let mut hosted_story_check_ran = false;
 
     // Mixed Simulated + Live-local repos: evaluate Simulated clauses safely inside sandbox if none supplied.
     if sim_evidence.is_empty() {
@@ -1351,56 +1396,94 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                         let mut try_hosted_rc = 0;
                         let mut story_runs: Vec<StoryRunObservation> = Vec::new();
                         if bridge_cfg.kind == PromptSpaceLiveKind::Try {
-                            try_hosted_rc = (bridge_cfg.run_fn)(
-                                bridge.manifest_path(),
+                            let out = (bridge_cfg.run_fn)(
+                                Some(bridge.manifest_path()),
                                 bridge_cfg.operands,
                                 &bridge_env,
+                                remaining_max_total_calls,
                             );
+                            try_hosted_rc = out.exit_code;
                         } else if story_targets.len() > 1 {
+                            hosted_story_check_ran = true;
                             // Run each Story individually against the live sandbox bridge,
                             // snapshotting & resetting telemetry per Story so two Stories
-                            // sharing the same command (e.g. `git.branch`) never bleed credit.
+                            // sharing the same command (e.g. `git.branch`) never bleed credit,
+                            // while sharing a single `--max-total-calls` budget across Stories.
                             for target in &story_targets {
+                                if remaining_max_total_calls == Some(0) {
+                                    unmapped_story_errored = true;
+                                    break;
+                                }
                                 let scoped = [target.test_path.clone()];
-                                let rc = (bridge_cfg.run_fn)(
-                                    bridge.manifest_path(),
+                                let out = (bridge_cfg.run_fn)(
+                                    Some(bridge.manifest_path()),
                                     &scoped,
                                     &bridge_env,
+                                    remaining_max_total_calls,
                                 );
+                                if let Some(ref raw) = out.stdout_json {
+                                    if let Some(ref mut rem) = remaining_max_total_calls {
+                                        *rem =
+                                            rem.saturating_sub(extract_calls_used_from_json(raw));
+                                    }
+                                    hosted_json_outputs.push(raw.clone());
+                                }
+                                all_passed_tests.extend(out.passed_tests);
+                                if pending_verification.is_none() {
+                                    pending_verification = out.verification;
+                                }
                                 let obs = bridge.take_observation();
                                 story_runs.push(StoryRunObservation {
                                     story_key: Some(target.story_key.clone()),
                                     stem: Some(target.stem.clone()),
-                                    rc,
+                                    rc: out.exit_code,
                                     declared_ports: target.ports.clone(),
                                     obs,
                                 });
                             }
                         } else if let Some(target) = story_targets.first() {
-                            let rc = (bridge_cfg.run_fn)(
-                                bridge.manifest_path(),
+                            hosted_story_check_ran = true;
+                            let out = (bridge_cfg.run_fn)(
+                                Some(bridge.manifest_path()),
                                 bridge_cfg.operands,
                                 &bridge_env,
+                                remaining_max_total_calls,
                             );
+                            if let Some(raw) = out.stdout_json {
+                                hosted_json_outputs.push(raw);
+                            }
+                            all_passed_tests.extend(out.passed_tests);
+                            if pending_verification.is_none() {
+                                pending_verification = out.verification;
+                            }
                             let obs = bridge.take_observation();
                             story_runs.push(StoryRunObservation {
                                 story_key: Some(target.story_key.clone()),
                                 stem: Some(target.stem.clone()),
-                                rc,
+                                rc: out.exit_code,
                                 declared_ports: target.ports.clone(),
                                 obs,
                             });
                         } else {
-                            let rc = (bridge_cfg.run_fn)(
-                                bridge.manifest_path(),
+                            hosted_story_check_ran = true;
+                            let out = (bridge_cfg.run_fn)(
+                                Some(bridge.manifest_path()),
                                 bridge_cfg.operands,
                                 &bridge_env,
+                                remaining_max_total_calls,
                             );
+                            if let Some(raw) = out.stdout_json {
+                                hosted_json_outputs.push(raw);
+                            }
+                            all_passed_tests.extend(out.passed_tests);
+                            if pending_verification.is_none() {
+                                pending_verification = out.verification;
+                            }
                             let obs = bridge.take_observation();
                             story_runs.push(StoryRunObservation {
                                 story_key: None,
                                 stem: None,
-                                rc,
+                                rc: out.exit_code,
                                 declared_ports: BTreeSet::new(),
                                 obs,
                             });
@@ -1455,6 +1538,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                                 sandbox_backend: Some(backend_name),
                                 blocked_attempts: all_attempts,
                                 interactive_try: true,
+                                hosted_json: None,
                             };
                         }
 
@@ -1462,8 +1546,11 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                             if story_runs.iter().any(|r| r.rc == 1) {
                                 unmapped_story_failed = true;
                             }
-                            if story_runs.iter().any(|r| r.rc != 0 && r.rc != 1) {
+                            if let Some(err_run) =
+                                story_runs.iter().find(|r| r.rc != 0 && r.rc != 1)
+                            {
                                 unmapped_story_errored = true;
+                                hosted_non_fail_exit.get_or_insert(err_run.rc);
                             }
                             live_evidence.extend(attribute_prompt_space_live_evidence(
                                 &decl,
@@ -1501,8 +1588,40 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
                             sandbox_backend: Some(backend_name),
                             blocked_attempts: Vec::new(),
                             interactive_try: false,
+                            hosted_json: None,
                         };
                     }
+                }
+            }
+        }
+    }
+    // 12b. Mixed Prompt + Code Space repos (with `verify.checks` AND discovered Stories):
+    // `pdd test` MUST always run the hosted Story check and propagate its failure rather than
+    // reporting `Proved` solely from passing `verify.checks`!
+    if !hosted_story_check_ran {
+        if let Some(ref bridge_cfg) = req.prompt_space_bridge {
+            if bridge_cfg.kind == PromptSpaceLiveKind::Check
+                && pdd_core::discovery::discover_project(req.repo_root, false)
+                    .is_ok_and(|proj| !proj.tests().is_empty())
+            {
+                let out = (bridge_cfg.run_fn)(
+                    None,
+                    bridge_cfg.operands,
+                    req.env,
+                    remaining_max_total_calls,
+                );
+                if let Some(raw) = out.stdout_json {
+                    hosted_json_outputs.push(raw);
+                }
+                all_passed_tests.extend(out.passed_tests);
+                if pending_verification.is_none() {
+                    pending_verification = out.verification;
+                }
+                if out.exit_code == 1 {
+                    unmapped_story_failed = true;
+                } else if out.exit_code != 0 {
+                    unmapped_story_errored = true;
+                    hosted_non_fail_exit.get_or_insert(out.exit_code);
                 }
             }
         }
@@ -1677,7 +1796,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             report.coverage().clone(),
             report.hint().map(String::from),
         );
-        exit_code = 3;
+        exit_code = hosted_non_fail_exit.unwrap_or(3);
     }
     if exit_code == 1 && !untrusted_reports.is_empty() {
         let names: Vec<&str> = untrusted_reports
@@ -1723,6 +1842,12 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
             proof_hashes: Some(compute_repo_proof_hashes(req.repo_root)),
         };
         let _ = save_live_proof_receipt(&receipt, req.env);
+        if let Some(verification) = pending_verification.take() {
+            verification.save_passed(
+                pdd_core::verification_records::VerificationScope::Prompt,
+                &all_passed_tests,
+            );
+        }
     }
 
     LiveLocalRunResult {
@@ -1732,6 +1857,7 @@ pub fn execute_live_local(req: &LiveLocalRunRequest<'_>) -> LiveLocalRunResult {
         sandbox_backend: Some(backend_name),
         blocked_attempts: all_attempts,
         interactive_try: false,
+        hosted_json: merge_hosted_check_json(&hosted_json_outputs),
     }
 }
 
@@ -1743,6 +1869,7 @@ fn usage_error_result() -> LiveLocalRunResult {
         sandbox_backend: None,
         blocked_attempts: Vec::new(),
         interactive_try: false,
+        hosted_json: None,
     }
 }
 

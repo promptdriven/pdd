@@ -1,0 +1,1023 @@
+//! End-to-end regression tests for `#4347` default real local execution + `--mock` mode:
+//! - P1-1: `needs` without `Live-local` clauses, Story-scoped gating, `pdd prove --sandbox vm` no-clause exit 3
+//! - P1-2: `pdd test` always runs hosted Story checks (failing Story + passing `verify.checks` -> exit 1)
+//! - P1-3: Full passing default `pdd test` saves `.pdd/records/` `prompt` verification record
+//! - P1-4: `pdd .` and `pdd . --page` resolve root UI prompt identically with or without `--mock`
+//! - P1-5: `--cache-clear` and `--fresh` normalized identically
+//! - P1-6: Table-driven audit of `--single-request` and every read-only/diagnostic/narrowed flag
+//! - P1-7: Default local `pdd test --json` extends hosted Check JSON envelope (one JSON doc, keeps `batch_id`/`rows`)
+//! - P1-8: Selection-aware `--mock` proof reporting in plain text, `--json`, and direct mocked Try
+//! - P1-9: `pdd prove --mock --trust-worktree` exits 2 on syntactically valid JSON with invalid live decl
+//! - P1-10: Real non-TTY open stdin pipe (NO `PDD_LIVE_LOCAL_INTERACTIVE` override) + `CI` + `--json` prompt suppression
+//! - P2-1 & P2-2: Positive `--mock` without `--files`, `--mock` conflict with `--jit`/`--target`/`--blind-build`,
+//!   and `pdd prompts/app.prompt.md --mock` passthrough.
+
+use pdd_cli::parser::{parse_argv, OptionValue};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+
+fn git_ok(root: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "git {args:?} failed in {}",
+        root.display()
+    );
+}
+
+fn init_git(root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    git_ok(root, &["init", "-q", "-b", "main"]);
+    git_ok(root, &["config", "user.name", "Test User"]);
+    git_ok(root, &["config", "user.email", "test@example.com"]);
+}
+
+fn commit_all(root: &Path, msg: &str) {
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", msg]);
+}
+
+/// Write a deterministic fake `@promptdriven/runtime-client` that records invocations and
+/// returns realistic hosted Check / Try JSON and plain-text outputs without any network call.
+fn write_fake_runtime_client(dir: &Path, log_file: &Path) {
+    fs::create_dir_all(dir.join("src/runtime")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"@promptdriven/runtime-client","version":"2.2.0","type":"module","main":"src/index.mjs"}"#,
+    )
+    .unwrap();
+    let log_json = serde_json::to_string(&log_file.to_string_lossy().to_string()).unwrap();
+    let script = format!(
+        r#"import {{ appendFileSync }} from 'node:fs';
+
+const LOG = {log_json};
+
+function record(entry) {{
+  appendFileSync(LOG, JSON.stringify(entry) + '\n');
+}}
+
+export async function runCheck(args, ports = {{}}) {{
+  const words = args?.words || [];
+  const options = args?.options || {{}};
+  const mode = process.env.FAKE_CHECK_MODE || 'pass';
+  const isJson = Boolean(options['--json']);
+  const failStory = process.env.FAKE_FAIL_STORY || '';
+  const shouldFail = mode === 'fail' || (failStory && words.some(w => w.includes(failStory)));
+  const testPath = process.env.FAKE_TEST_PATH || (words.length ? `tests/${{words[0].replace(/^.*\//, '').replace(/\.(md|json)$/, '')}}.json` : 'tests/my-app.json');
+  const exitCode = shouldFail ? 1 : 0;
+  record({{ kind: 'check', words, options, exitCode }});
+
+  const payload = {{
+    batch_id: '20261224-040000-fake',
+    exit_code: exitCode,
+    ok: !shouldFail,
+    summary_line: shouldFail ? '1 failed.' : '1 passed.',
+    calls_used: 2,
+    rows: [{{
+      test: testPath,
+      state: shouldFail ? 'failed' : 'passed',
+      checks: {{ passed: shouldFail ? 0 : 1, total: 1 }},
+      calls_used: 2,
+    }}],
+  }};
+
+  if (typeof ports.exitCodeFor === 'function') {{
+    ports.exitCodeFor(payload.rows, options, {{
+      outcomeOverall: () => ({{ overall: shouldFail ? 'failed' : 'passed' }}),
+    }});
+  }}
+  const out = ports.stdout || process.stdout;
+  if (isJson) {{
+    out.write(JSON.stringify(payload) + '\n');
+  }} else {{
+    out.write(shouldFail ? 'Story failed.\n' : 'Story passed.\n');
+  }}
+  return exitCode;
+}}
+runCheck.supportsSingleRequest = true;
+
+export async function runTry(args, ports = {{}}) {{
+  const words = args?.words || [];
+  const options = args?.options || {{}};
+  record({{ kind: 'try', words, options }});
+  const out = ports.stdout || process.stdout;
+  out.write(`Try opened: ${{words.join(' ') || '.'}}\n`);
+  return 0;
+}}
+
+export async function runRequest() {{ return 0; }}
+export async function runJobs() {{ return 0; }}
+export async function readSavedStoryEvidence() {{ return {{ stories: [], warnings: [] }}; }}
+"#
+    );
+    fs::write(dir.join("src/runtime/index.mjs"), script).unwrap();
+    fs::write(
+        dir.join("src/index.mjs"),
+        "export * from './runtime/index.mjs';\n",
+    )
+    .unwrap();
+}
+
+fn add_story(repo: &Path, slug: &str, prompt_stem: &str, with_port: bool) {
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    let ext_section = if with_port {
+        "\n## External ports\n\n- `git.branch()`\n"
+    } else {
+        ""
+    };
+    fs::write(
+        repo.join(format!("prompts/{prompt_stem}.prompt.md")),
+        format!("# {prompt_stem}\n\n## Entry\n\n- `run({{}})` -> `{{ ok: bool }}`\n{ext_section}"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(format!("user_stories/{slug}.md")),
+        format!("# {slug}\n\n## Acceptance criteria\n\n1. **ok** Returns ok.\n"),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(format!("tests/{slug}.json")),
+        format!(
+            r#"{{"entry_path":"prompts/{prompt_stem}.prompt.md","initial_world":{{}},"simulation":{{}},"steps":[{{"id":"s1","op":"run","input":{{}},"checks":{{"ok":[["result","/ok","=",true]]}}}}]}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn run_pdd(
+    repo: &Path,
+    home: &Path,
+    state: &Path,
+    fake_client: Option<&Path>,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
+    cmd.args(args)
+        .current_dir(repo)
+        .env("HOME", home)
+        .env("PDD_STATE_DIR", state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")
+        .env("PDD_RUNTIME_CLIENT_NO_BG_REFRESH", "1")
+        .env_remove("CI")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("PDD_LIVE_LOCAL_INTERACTIVE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(client) = fake_client {
+        cmd.env("PDD_RUNTIME_CLIENT_PATH", client);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn read_log(log_file: &Path) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(log_file) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+fn approve_repo(repo: &Path, state: &Path) {
+    let mut env = BTreeMap::new();
+    env.insert("PDD_STATE_DIR".to_string(), state.display().to_string());
+    pdd_core::live_local::save_repo_approval(
+        &pdd_core::live_local::canonical_repo_identity(repo),
+        &env,
+    )
+    .unwrap();
+}
+
+#[test]
+fn p1_1_needs_only_story_scoped_gating_and_prove_explicit_no_clauses() {
+    let _slot = super::acquire_docker_test_slot();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    // 1. Repo with `needs` and ZERO `Live-local` clauses: plain `pdd test` and `pdd prove` stay ordinary (exit 0),
+    //    while explicit `pdd prove --sandbox vm` exits 3 (no mapped live clauses).
+    let needs_only = tmp.path().join("needs-only");
+    init_git(&needs_only);
+    fs::write(
+        needs_only.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "verify": {"checks": [{"id": "unit", "when": ["**"], "run": "true"}]}
+}"#,
+    )
+    .unwrap();
+    add_story(&needs_only, "my-app", "app", false);
+    fs::write(needs_only.join("app.txt"), "v1\n").unwrap();
+    commit_all(&needs_only, "init");
+    fs::write(needs_only.join("app.txt"), "v2\n").unwrap();
+
+    let (c_test, o_test, e_test) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app"],
+        &[],
+    );
+    assert_eq!(
+        c_test, 0,
+        "needs-only plain pdd test must stay ordinary: {o_test}{e_test}"
+    );
+    assert!(!e_test.contains("Local proof is not ready"), "{e_test}");
+
+    let (c_prove, o_prove, e_prove) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        None,
+        &["prove", "--focused"],
+        &[],
+    );
+    assert_eq!(
+        c_prove, 0,
+        "needs-only plain pdd prove must stay ordinary: {o_prove}{e_prove}"
+    );
+
+    let (c_prove_vm, o_prove_vm, e_prove_vm) = run_pdd(
+        &needs_only,
+        &home,
+        &state,
+        None,
+        &["prove", "--focused", "--sandbox", "vm"],
+        &[],
+    );
+    assert_eq!(
+        c_prove_vm, 3,
+        "explicit `pdd prove --sandbox vm` with zero live clauses must exit 3: {o_prove_vm}{e_prove_vm}"
+    );
+
+    // 2. Repo with live clauses `checkout` and `notify`:
+    //    - `pdd test my-app` (unrelated Story) runs ordinary hosted check (exit 0) even when unapproved!
+    //    - `pdd test checkout` enters local proof (unapproved -> exit 3)!
+    let scoped = tmp.path().join("scoped");
+    init_git(&scoped);
+    fs::write(
+        scoped.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "checkout": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]},
+    "notify": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  },
+  "verify": {"checks": [{"id": "checkout", "when": ["**"], "run": "true"}]}
+}"#,
+    )
+    .unwrap();
+    add_story(&scoped, "my-app", "app", false);
+    add_story(&scoped, "checkout", "checkout", false);
+    commit_all(&scoped, "init scoped");
+
+    let (c_unrel, o_unrel, e_unrel) = run_pdd(
+        &scoped,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app"],
+        &[],
+    );
+    assert_eq!(
+        c_unrel, 0,
+        "unrelated Story must run ordinary check without entering local proof: {o_unrel}{e_unrel}"
+    );
+    assert!(!e_unrel.contains("Local proof is not ready"), "{e_unrel}");
+
+    let (c_checkout, o_checkout, e_checkout) = run_pdd(
+        &scoped,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "checkout"],
+        &[],
+    );
+    assert_eq!(
+        c_checkout, 3,
+        "matching live clause Story must enter local proof (unapproved -> 3): {o_checkout}{e_checkout}"
+    );
+    assert!(
+        e_checkout.contains("Local proof is not ready. Run pdd doctor, or pass --mock"),
+        "{e_checkout}"
+    );
+}
+
+#[test]
+fn p1_2_p1_3_p1_7_hosted_story_check_records_and_json_envelope_merge() {
+    let _slot = super::acquire_docker_test_slot();
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("mixed");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  },
+  "verify": {"checks": [{"id": "check", "when": ["**"], "run": "true"}]}
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "my-app", "app", false);
+    commit_all(&repo, "init mixed");
+    approve_repo(&repo, &state);
+
+    // 1. P1-2: Failing Story + passing verify.checks MUST exit 1 (NEVER Proved / exit 0) and write NO record!
+    let (c_fail, o_fail, e_fail) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--json"],
+        &[
+            ("FAKE_CHECK_MODE", "fail"),
+            ("FAKE_TEST_PATH", "tests/my-app.json"),
+        ],
+    );
+    assert_eq!(
+        c_fail, 1,
+        "failing Story + passing verify.checks MUST exit 1: stdout={o_fail} stderr={e_fail}"
+    );
+    let jf: Value = serde_json::from_str(o_fail.trim()).expect("single valid JSON doc on failure");
+    assert_eq!(jf["exit_code"], 1);
+    assert_eq!(jf["batch_id"], "20261224-040000-fake");
+    assert_eq!(jf["rows"][0]["state"], "failed");
+    assert_eq!(jf["live_local"]["outcome"], "Failed");
+    assert!(
+        !repo.join(".pdd/records/prompts/app.json").exists(),
+        "failing run must not save prompt verification record"
+    );
+
+    // 2. P1-3 + P1-7: Full passing default `pdd test --json` merges hosted Check JSON + `live_local`
+    //    AND saves `.pdd/records/prompts/app.json`!
+    let (c_pass, o_pass, e_pass) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "--json"],
+        &[
+            ("FAKE_CHECK_MODE", "pass"),
+            ("FAKE_TEST_PATH", "tests/my-app.json"),
+        ],
+    );
+    assert_eq!(
+        c_pass, 0,
+        "passing default local test must exit 0: {o_pass}{e_pass}"
+    );
+    let jp: Value = serde_json::from_str(o_pass.trim()).expect("single valid JSON doc on pass");
+    assert_eq!(jp["exit_code"], 0);
+    assert_eq!(jp["ok"], true);
+    assert_eq!(jp["batch_id"], "20261224-040000-fake");
+    assert_eq!(jp["summary_line"], "1 passed.");
+    assert_eq!(jp["rows"][0]["state"], "passed");
+    assert_eq!(jp["live_local"]["outcome"], "Proved");
+    assert_eq!(
+        jp["live_local"]["coverage"]["check"]["status"],
+        "Live-local"
+    );
+
+    let rec_path = repo.join(".pdd/records/prompts/app.json");
+    assert!(
+        rec_path.is_file(),
+        "full passing default pdd test in repo with live clauses must save prompt verification record"
+    );
+    let rec_json: Value = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_eq!(
+        rec_json["prompt_verification"]["verification_scope"],
+        "prompt"
+    );
+}
+
+#[test]
+fn p1_4_dot_and_dot_page_open_root_ui_prompt_identically_with_or_without_mock() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("ui-repo");
+    init_git(&repo);
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("prompts/dashboard.prompt.md"),
+        "---\nkind: screen\n---\n# Dashboard\n\n## Appearance\n\n![Dashboard](dashboard.ui.svg)\n\n## Entry\n\n- `render({ state })` -> `{ html, state }`\n",
+    )
+    .unwrap();
+    commit_all(&repo, "init root ui without stories");
+
+    for argv in [
+        &["."][..],
+        &[".", "--mock"],
+        &[".", "--page"],
+        &[".", "--page", "--mock"],
+    ] {
+        let (code, stdout, stderr) = run_pdd(&repo, &home, &state, Some(&fake_client), argv, &[]);
+        assert_eq!(code, 0, "{argv:?}: stdout={stdout} stderr={stderr}");
+        assert!(
+            stdout.contains("prompts/dashboard.prompt.md"),
+            "{argv:?} must select root UI prompt: stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    // Explicit local-proof flag on a Story-less repo remains guarded (exit 2).
+    let (c_exp, _, e_exp) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &[".", "--sandbox", "os"],
+        &[],
+    );
+    assert_eq!(
+        c_exp, 2,
+        "explicit local-proof flag on Story-less repo must stay guarded: {e_exp}"
+    );
+}
+
+#[test]
+fn p1_5_cache_clear_and_fresh_select_identical_execution_mode() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("cache-repo");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  }
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "my-app", "app", false);
+    commit_all(&repo, "init");
+
+    // Both `--cache-clear` and `--fresh` enter default local proof (unapproved -> exit 3, NOT exit 2!).
+    let (c_cc, _, e_cc) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--cache-clear"],
+        &[],
+    );
+    let (c_fr, _, e_fr) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--fresh"],
+        &[],
+    );
+    assert_eq!(c_cc, 3, "cache-clear stderr={e_cc}");
+    assert_eq!(c_fr, 3, "fresh stderr={e_fr}");
+    assert_eq!(e_cc, e_fr);
+
+    // Both compatible with `--sandbox os` (unapproved -> exit 3, NOT exit 2!).
+    let (c_cc_sb, _, e_cc_sb) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--cache-clear", "--sandbox", "os"],
+        &[],
+    );
+    let (c_fr_sb, _, e_fr_sb) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--fresh", "--sandbox", "os"],
+        &[],
+    );
+    assert_eq!(c_cc_sb, 3, "cache-clear+sandbox stderr={e_cc_sb}");
+    assert_eq!(c_fr_sb, 3, "fresh+sandbox stderr={e_fr_sb}");
+
+    // Both compatible with `--mock` (bypass local gate -> exit 0).
+    let (c_cc_m, _, e_cc_m) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--cache-clear", "--mock"],
+        &[],
+    );
+    let (c_fr_m, _, e_fr_m) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app", "--fresh", "--mock"],
+        &[],
+    );
+    assert_eq!(c_cc_m, 0, "cache-clear+mock stderr={e_cc_m}");
+    assert_eq!(c_fr_m, 0, "fresh+mock stderr={e_fr_m}");
+}
+
+#[test]
+fn p1_6_table_driven_diagnostic_and_narrowed_flags_never_start_local_proof() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("diag-repo");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  }
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "my-app", "app", false);
+    commit_all(&repo, "init");
+
+    // 1. Every diagnostic / narrowed / alternate flag must NOT trigger automatic local proof
+    //    (must NOT emit "Local proof is not ready" / exit 3 from local approval gate).
+    let auto_excluded: &[&[&str]] = &[
+        &["test", "my-app", "--single-request"],
+        &["test", "--retry", "20261224-040000-fake"],
+        &["test", "--reconcile", "20261224-040000-fake"],
+        &["test", "--reconcile-stale"],
+        &["test", "my-app", "--explain-bindings"],
+        &["test", "--request", "11111111-1111-4111-8111-111111111111"],
+        &["test", "my-app", "--lf"],
+        &["test", "--journeys"],
+        &[
+            "test",
+            "--screen",
+            "http://127.0.0.1:9",
+            "--drawing",
+            "missing.ui.svg",
+        ],
+        &["test", "--affected", "--files"],
+        &["test", "my-app", "--step", "s1"],
+        &["test", "tests/my-app.json", "--scenario-only"],
+        &["test", "my-app", "--jit", "--offline"],
+        &["my-app", "--serve", "0"],
+    ];
+    for argv in auto_excluded {
+        let (code, _out, err) = run_pdd(&repo, &home, &state, Some(&fake_client), argv, &[]);
+        assert!(
+            !err.contains("Local proof is not ready"),
+            "{argv:?} unexpectedly entered local proof (code={code}): {err}"
+        );
+    }
+
+    // 2. Every diagnostic / narrowed / alternate flag combined with explicit `--sandbox os` MUST exit 2!
+    let explicit_conflicts: &[&[&str]] = &[
+        &["test", "my-app", "--single-request", "--sandbox", "os"],
+        &["test", "--retry", "20261224-040000-fake", "--sandbox", "os"],
+        &[
+            "test",
+            "--reconcile",
+            "20261224-040000-fake",
+            "--sandbox",
+            "os",
+        ],
+        &["test", "--reconcile-stale", "--sandbox", "os"],
+        &["test", "my-app", "--explain-bindings", "--sandbox", "os"],
+        &[
+            "test",
+            "--request",
+            "11111111-1111-4111-8111-111111111111",
+            "--sandbox",
+            "os",
+        ],
+        &["test", "my-app", "--lf", "--sandbox", "os"],
+        &["test", "--journeys", "--sandbox", "os"],
+        &[
+            "test",
+            "--screen",
+            "http://127.0.0.1:9",
+            "--drawing",
+            "missing.ui.svg",
+            "--sandbox",
+            "os",
+        ],
+        &["test", "--affected", "--sandbox", "os"],
+        &["test", "my-app", "--step", "s1", "--sandbox", "os"],
+        &[
+            "test",
+            "tests/my-app.json",
+            "--scenario-only",
+            "--sandbox",
+            "os",
+        ],
+        &["test", "my-app", "--jit", "--sandbox", "os"],
+        &["my-app", "--serve", "0", "--sandbox", "os"],
+    ];
+    for argv in explicit_conflicts {
+        let (code, _out, err) = run_pdd(&repo, &home, &state, Some(&fake_client), argv, &[]);
+        assert_eq!(
+            code, 2,
+            "{argv:?} must reject explicit local proof with exit 2: {err}"
+        );
+    }
+}
+
+#[test]
+fn p1_8_and_p2_1_selection_aware_mock_reporting_plain_json_and_try() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    // Unapproved repo with `billing` (Live-local) and `display` (Simulated).
+    let repo = tmp.path().join("mock-repo");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "billing": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]},
+    "display": {"parts": ["app"], "level": "Simulated"}
+  }
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "billing", "billing", false);
+    add_story(&repo, "display", "display", false);
+    commit_all(&repo, "init mock repo");
+
+    // 1. P2-1 + P1-8: `pdd test billing --mock` (NO `--files`!) bypasses sandbox/approval and emits hint.
+    let (c_plain, o_plain, e_plain) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "billing", "--mock"],
+        &[],
+    );
+    assert_eq!(c_plain, 0, "{o_plain}{e_plain}");
+    assert!(
+        o_plain.contains("Run pdd test for local proof."),
+        "{o_plain}"
+    );
+
+    // 2. P1-8: `pdd test billing --mock --json` includes BOTH hosted Check fields AND `live_local` Simulated report + hint!
+    let (c_json, o_json, e_json) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "billing", "--mock", "--json"],
+        &[],
+    );
+    assert_eq!(c_json, 0, "{o_json}{e_json}");
+    let j: Value = serde_json::from_str(o_json.trim()).expect("valid JSON");
+    assert_eq!(j["batch_id"], "20261224-040000-fake");
+    assert_eq!(j["live_local"]["outcome"], "Simulated");
+    assert_eq!(
+        j["live_local"]["coverage"]["billing"]["status"],
+        "Simulated"
+    );
+    assert_eq!(j["live_local"]["hint"], "Run pdd test for local proof.");
+    assert!(j["live_local"]["coverage"].get("display").is_none());
+
+    // 3. P1-8: `pdd test display --mock` (unrelated Simulated-only Story) suppresses false hint in plain AND JSON!
+    let (c_dp, o_dp, e_dp) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "display", "--mock"],
+        &[],
+    );
+    assert_eq!(c_dp, 0, "{o_dp}{e_dp}");
+    assert!(
+        !o_dp.contains("Run pdd test for local proof."),
+        "unrelated Story must not print false hint: {o_dp}"
+    );
+    let (c_dj, o_dj, e_dj) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "display", "--mock", "--json"],
+        &[],
+    );
+    assert_eq!(c_dj, 0, "{o_dj}{e_dj}");
+    let jd: Value = serde_json::from_str(o_dj.trim()).expect("valid JSON");
+    assert_eq!(jd["live_local"]["outcome"], "Simulated");
+    assert!(jd["live_local"]["hint"].is_null());
+    assert!(jd["live_local"]["coverage"].get("billing").is_none());
+
+    // 4. P1-8 + P2-1: Direct mocked Try `pdd billing --mock` (NO `--files`!) emits hint;
+    //    `pdd display --mock` does NOT!
+    let (c_tb, o_tb, e_tb) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["billing", "--mock"],
+        &[],
+    );
+    assert_eq!(c_tb, 0, "{o_tb}{e_tb}");
+    assert!(o_tb.contains("Run pdd test for local proof."), "{o_tb}");
+
+    let (c_td, o_td, e_td) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["display", "--mock"],
+        &[],
+    );
+    assert_eq!(c_td, 0, "{o_td}{e_td}");
+    assert!(!o_td.contains("Run pdd test for local proof."), "{o_td}");
+}
+
+#[test]
+fn p1_9_prove_mock_exits_2_on_invalid_live_declarations() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let repo = tmp.path().join("bad-live");
+    init_git(&repo);
+    fs::write(repo.join("pdd.json"), "{}\n").unwrap();
+    commit_all(&repo, "init valid base");
+
+    // Syntactically valid JSON with invalid live dependency (`mounts` forbidden on spawn)
+    // AND an invalid verify field to prove live-decl validation runs BEFORE verify/config_errors!
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"pg": {"kind": "spawn", "image": "postgres", "mounts": ["/tmp"]}},
+  "verify": {"timeout_minutes": 0}
+}"#,
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        None,
+        &["prove", "--mock", "--trust-worktree"],
+        &[],
+    );
+    assert_eq!(
+        code, 2,
+        "pdd prove --mock --trust-worktree with invalid live decl must exit 2: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("pg") || stderr.contains("mount"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn p1_10_real_open_non_tty_stdin_pipe_never_hangs_and_ci_suppresses_prompt() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    let fake_client = tmp.path().join("fake-client");
+    let log_file = tmp.path().join("calls.jsonl");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_fake_runtime_client(&fake_client, &log_file);
+
+    let repo = tmp.path().join("headless-repo");
+    init_git(&repo);
+    fs::write(
+        repo.join("pdd.json"),
+        r#"{
+  "needs": {"sh": {"kind": "tool", "binary": "sh"}},
+  "runtime_parts": ["app"],
+  "proof_clauses": {
+    "check": {"parts": ["app"], "level": "Live-local", "needs": ["sh"]}
+  }
+}"#,
+    )
+    .unwrap();
+    add_story(&repo, "my-app", "app", false);
+    commit_all(&repo, "init headless");
+
+    // Helper: spawn `pdd` with an OPEN non-TTY stdin pipe (never closed or written by parent!)
+    // and ZERO `PDD_LIVE_LOCAL_INTERACTIVE` override, asserting bounded prompt-free exit.
+    let run_bounded_open_stdin = |args: &[&str], extra: &[(&str, &str)]| -> (i32, String, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
+        cmd.args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("PDD_STATE_DIR", &state)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_RUNTIME_CLIENT_PATH", &fake_client)
+            .env("PDD_RUNTIME_CLIENT_NO_INSTALL", "1")
+            .env("PDD_RUNTIME_CLIENT_NO_BG_REFRESH", "1")
+            .env_remove("PDD_LIVE_LOCAL_INTERACTIVE")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        // Deliberately HOLD child stdin handle open until after exit so any read_line() would deadlock!
+        let _keep_stdin_open = child.stdin.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(_status) = child.try_wait().unwrap() {
+                drop(_keep_stdin_open);
+                let out = child.wait_with_output().unwrap();
+                return (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                );
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{args:?} hung on open non-TTY stdin pipe!");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    // 1. Check (`pdd test my-app`) with open non-TTY stdin + CI=true -> exits 3 without hanging or prompting!
+    let (c_chk, _o_chk, e_chk) = run_bounded_open_stdin(&["test", "my-app"], &[("CI", "true")]);
+    assert_eq!(c_chk, 3, "{e_chk}");
+    assert!(!e_chk.contains("Approve this repo"), "{e_chk}");
+    assert!(
+        e_chk.contains("Local proof is not ready. Run pdd doctor, or pass --mock"),
+        "{e_chk}"
+    );
+
+    // 2. Direct Try (`pdd my-app` and `pdd my-app --no-open`) with open non-TTY stdin ->
+    //    opens ordinary mocked session + 1-line note instead of hanging!
+    for argv in [&["my-app"][..], &["my-app", "--no-open"]] {
+        let (c_try, o_try, e_try) = run_bounded_open_stdin(argv, &[("CI", "true")]);
+        assert_eq!(c_try, 0, "{argv:?}: stdout={o_try} stderr={e_try}");
+        assert!(o_try.contains("Try opened:"), "{o_try}");
+        assert!(
+            e_try.contains("Note: running mocked Prompt Space session"),
+            "{e_try}"
+        );
+        assert!(!e_try.contains("Approve this repo"), "{e_try}");
+    }
+
+    // 3. CI=true suppresses approval prompt even when PDD_LIVE_LOCAL_INTERACTIVE=1 is set!
+    let (c_ci, _o_ci, e_ci) = run_pdd(
+        &repo,
+        &home,
+        &state,
+        Some(&fake_client),
+        &["test", "my-app"],
+        &[("CI", "true"), ("PDD_LIVE_LOCAL_INTERACTIVE", "1")],
+    );
+    assert_eq!(c_ci, 3, "{e_ci}");
+    assert!(!e_ci.contains("Approve this repo"), "{e_ci}");
+}
+
+#[test]
+fn p2_2_mock_conflicts_with_alt_modes_and_preserves_prompt_file_passthrough() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let repo = tmp.path().join("alt-modes");
+    init_git(&repo);
+    add_story(&repo, "my-app", "app", false);
+    commit_all(&repo, "init");
+
+    // 1. `--mock` combined with `--jit`, `--target code`, `--target both`, or `--blind-build` exits 2!
+    let alt_conflicts: &[&[&str]] = &[
+        &["test", "my-app", "--mock", "--jit"],
+        &["test", "my-app", "--mock", "--target", "code"],
+        &["test", "my-app", "--mock", "--target", "both"],
+        &["test", "my-app", "--mock", "--blind-build"],
+    ];
+    for argv in alt_conflicts {
+        let (code, stdout, stderr) = run_pdd(&repo, &home, &state, None, argv, &[]);
+        assert_eq!(code, 2, "{argv:?}: stdout={stdout} stderr={stderr}");
+        assert!(stdout.is_empty(), "{argv:?}: stdout={stdout}");
+        assert!(stderr.contains("--mock"), "{argv:?}: stderr={stderr}");
+    }
+
+    // 2. `pdd prompts/app.prompt.md --mock` preserves `--mock` as a program argument,
+    //    while leading `pdd --mock prompts/app.prompt.md` and `pdd my-app --mock` parse `--mock` as PDD's flag!
+    let passthrough = parse_argv(
+        &["prompts/app.prompt.md".to_string(), "--mock".to_string()],
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(
+        passthrough.operands,
+        vec!["prompts/app.prompt.md".to_string(), "--mock".to_string()]
+    );
+    assert!(!passthrough.options.contains_key("--mock"));
+
+    let leading = parse_argv(
+        &["--mock".to_string(), "prompts/app.prompt.md".to_string()],
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(leading.operands, vec!["prompts/app.prompt.md".to_string()]);
+    assert_eq!(leading.options.get("--mock"), Some(&OptionValue::Flag));
+
+    let story_mock = parse_argv(&["my-app".to_string(), "--mock".to_string()], |w| {
+        (w == "my-app").then(|| pdd_cli::parser::ResolvedDirectTarget {
+            kind: "story".to_string(),
+            operand: "my-app".to_string(),
+        })
+    })
+    .unwrap();
+    assert_eq!(story_mock.operands, vec!["my-app".to_string()]);
+    assert_eq!(story_mock.options.get("--mock"), Some(&OptionValue::Flag));
+
+    // Sanity check log helper stays exercised cleanly.
+    let _ = read_log(&PathBuf::from("/nonexistent-log"));
+}

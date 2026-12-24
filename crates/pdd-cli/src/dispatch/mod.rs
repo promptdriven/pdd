@@ -555,7 +555,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
             }
         } else if !plan.options.contains_key("--cli")
             && !plan.options.contains_key("--shell")
-            && !crate::live_local::cli_bridge::plan_selects_local_proof(&plan, opts.cwd, false)
+            && !crate::live_local::cli_bridge::has_explicit_local_proof_flags(&plan.options)
         {
             if let Some(ui_entry) = select_root_ui_prompt_in_dir(&root) {
                 plan.operands

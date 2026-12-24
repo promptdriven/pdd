@@ -997,13 +997,30 @@ pub fn run_check(
     run_check_ext(cwd, words, &ext, env)
 }
 
-pub fn run_check_ext(
+/// Captured outcome from a hosted Check run so callers can merge `live_local` JSON fields
+/// and persist `prompt` verification records only after the full local-proof run passes.
+pub struct CapturedCheckRun {
+    pub exit_code: i32,
+    pub stdout: Option<String>,
+    pub passed_tests: BTreeSet<String>,
+    pub verification: Option<VerificationRun>,
+}
+
+impl CapturedCheckRun {
+    pub fn save_prompt_verification(&mut self) {
+        if let Some(verification) = self.verification.take() {
+            verification.save_passed(VerificationScope::Prompt, &self.passed_tests);
+        }
+    }
+}
+
+pub fn run_check_ext_captured(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
-) -> i32 {
-    let verification = if !ext.suppress_stdout && is_verification(ext) {
+) -> CapturedCheckRun {
+    let verification = if is_verification(ext) {
         git_root(cwd).and_then(|root| {
             let exclude_fixture_projects = words.is_empty();
             let runtime_policy = load_runtime_upload_policy(&root).ok()?;
@@ -1029,17 +1046,43 @@ pub fn run_check_ext(
         write_private_payload_file(&path, b"").ok()?;
         Some(PayloadTempFile(path))
     });
-    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), None);
-    if code == 0 {
-        if let (Some(verification), Some(receipt)) = (verification, receipt) {
-            let tests: BTreeSet<String> = fs::read(&receipt.0)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
-                .unwrap_or_default();
-            verification.save_passed(VerificationScope::Prompt, &tests);
-        }
+    let output = ext.base.json.then(CheckOutput::default);
+    let code = run_check_command(cwd, words, ext, env, receipt.as_ref(), output.clone());
+    let passed_tests = if code == 0 {
+        receipt
+            .as_ref()
+            .and_then(|r| fs::read(&r.0).ok())
+            .and_then(|raw| serde_json::from_slice::<BTreeSet<String>>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let stdout = output
+        .and_then(Arc::into_inner)
+        .and_then(|slot| slot.into_inner().ok())
+        .flatten();
+    CapturedCheckRun {
+        exit_code: code,
+        stdout,
+        passed_tests,
+        verification,
     }
-    code
+}
+
+pub fn run_check_ext(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> i32 {
+    if ext.suppress_stdout {
+        return run_check_command(cwd, words, ext, env, None, None);
+    }
+    let mut captured = run_check_ext_captured(cwd, words, ext, env);
+    if captured.exit_code == 0 {
+        captured.save_prompt_verification();
+    }
+    captured.exit_code
 }
 
 pub(crate) fn run_check_for_comparison(
@@ -1306,7 +1349,16 @@ fn run_check_command(
                             report["partial_story"] = json!(!partial_tests.is_empty());
                             report["summary_line"] = json!("Check did not complete.");
                         }
-                        let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+                        let formatted = format!("{report}\n");
+                        if ext.suppress_stdout {
+                            if let Some(slot) = bridge.check_output.as_ref() {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(formatted);
+                                }
+                            }
+                        } else {
+                            let _ = write_stdout_epipe_safe(&formatted);
+                        }
                     } else {
                         for problem in problems {
                             write_err(&format!(

@@ -407,6 +407,92 @@ pub(super) fn attribute_prompt_space_live_evidence(
     out
 }
 
+pub(super) fn extract_calls_used_from_json(raw: &str) -> u64 {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return 0;
+    };
+    if let Some(n) = val
+        .get("calls_used")
+        .or_else(|| val.get("total_calls"))
+        .and_then(|v| v.as_u64())
+    {
+        return n;
+    }
+    val.get("rows")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    r.get("calls_used")
+                        .or_else(|| r.get("calls"))
+                        .and_then(|v| v.as_u64())
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+pub(super) fn merge_hosted_check_json(outputs: &[String]) -> Option<serde_json::Value> {
+    let parsed: Vec<serde_json::Map<String, serde_json::Value>> = outputs
+        .iter()
+        .filter_map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+        })
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    if parsed.len() == 1 {
+        return Some(serde_json::Value::Object(
+            parsed.into_iter().next().unwrap(),
+        ));
+    }
+    let mut merged = parsed[0].clone();
+    let mut batch_ids: Vec<serde_json::Value> = Vec::new();
+    for map in &parsed {
+        if let Some(bid) = map.get("batch_id").filter(|v| !v.is_null()) {
+            if !batch_ids.contains(bid) {
+                batch_ids.push(bid.clone());
+            }
+        }
+    }
+    if let Some(first_bid) = batch_ids.first() {
+        merged.insert("batch_id".to_string(), first_bid.clone());
+    }
+    if batch_ids.len() > 1 {
+        merged.insert("batch_ids".to_string(), serde_json::Value::Array(batch_ids));
+    }
+    for array_key in ["rows", "stories", "warnings", "problems", "files"] {
+        let mut combined = Vec::new();
+        let mut saw_key = false;
+        for map in &parsed {
+            if let Some(arr) = map.get(array_key).and_then(|v| v.as_array()) {
+                saw_key = true;
+                combined.extend(arr.iter().cloned());
+            }
+        }
+        if saw_key {
+            merged.insert(array_key.to_string(), serde_json::Value::Array(combined));
+        }
+    }
+    for sum_key in ["calls_used", "total_calls"] {
+        let mut total = 0u64;
+        let mut saw_key = false;
+        for map in &parsed {
+            if let Some(n) = map.get(sum_key).and_then(|v| v.as_u64()) {
+                saw_key = true;
+                total = total.saturating_add(n);
+            }
+        }
+        if saw_key {
+            merged.insert(sum_key.to_string(), serde_json::json!(total));
+        }
+    }
+    Some(serde_json::Value::Object(merged))
+}
+
 #[cfg(test)]
 mod prompt_space_attribution_tests {
     use super::*;

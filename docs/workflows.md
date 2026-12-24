@@ -29,7 +29,7 @@ Open **Codex**, **Claude Code**, **Gemini CLI**, or **Antigravity** in your repo
    - Module ownership, prompt layout, and `// Prompt:` headers. [Prompting guide](../skills/pdd/references/prompting.md)
    - Acceptance criteria and compact scenario JSON. [Story guide](../skills/pdd/references/stories.md)
    - External ports, CLI boundaries, `kind: native-only`, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
-   - Shared worlds, simulation bindings, faults, and local proof (`--mock`). [Story harnesses](../skills/pdd/references/story-harnesses.md)
+   - Shared worlds, simulation bindings, faults, and local proof (real local execution by default; `--mock` for simulated-only). [Story harnesses](../skills/pdd/references/story-harnesses.md)
    - [`skills/pdd/references/ui-and-screens.md`](../skills/pdd/references/ui-and-screens.md): UI screens in plain prose, `.ui.svg` mockups, `Fidelity:`, timers, keys, and live runs.
    - [`skills/pdd/references/product.md`](../skills/pdd/references/product.md): multi-part roadmaps, topic contracts, and `product/architecture.md`.
    - [`skills/pdd/references/verification.md`](../skills/pdd/references/verification.md): real-path verification, property checks, Deliberate-Break Probe, and `pdd prove`.

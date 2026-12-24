@@ -691,6 +691,30 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     };
 
+    let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
+    let wt_raw = read_pdd_json_raw(&root, None);
+    let active_raw = if trust_base {
+        base_raw.as_deref()
+    } else {
+        wt_raw.as_deref()
+    };
+    let active_live_decl = match active_raw {
+        Some(raw) => parse_live_local_declarations(raw),
+        None => LiveLocalDeclarations::default(),
+    };
+    let active_json_syntax_ok =
+        active_raw.is_some_and(|raw| serde_json::from_str::<Value>(raw).is_ok());
+    if active_json_syntax_ok && active_live_decl.is_declared() && !active_live_decl.is_valid() {
+        for err in active_live_decl.errors() {
+            write_stderr_safe(&format!("{}\n", err.message()));
+        }
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
+
     let mut completed_phases: Vec<Value> = Vec::new();
     let mut not_proved_reasons: Vec<String> = Vec::new();
 
@@ -762,38 +786,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
 
     let base_verify = load_verify_config(&root, Some(&base_sha));
     let wt_verify = load_verify_config(&root, None);
-    let base_raw = read_pdd_json_raw(&root, Some(&base_sha));
-    let wt_raw = read_pdd_json_raw(&root, None);
     let base_fp = raw_verify_fingerprint(base_raw.as_deref());
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
     let base_ll_fp = raw_live_local_fingerprint(base_raw.as_deref());
     let wt_ll_fp = raw_live_local_fingerprint(wt_raw.as_deref());
-    let active_live_decl = match if trust_base {
-        base_raw.as_deref()
-    } else {
-        wt_raw.as_deref()
-    } {
-        Some(raw) => parse_live_local_declarations(raw),
-        None => LiveLocalDeclarations::default(),
-    };
-    let pdd_json_syntax_ok = !matches!(
-        if trust_base {
-            base_verify.load_status()
-        } else {
-            wt_verify.load_status()
-        },
-        VerifyLoadStatus::Invalid | VerifyLoadStatus::Unreadable
-    );
-    if pdd_json_syntax_ok && active_live_decl.is_declared() && !active_live_decl.is_valid() {
-        for err in active_live_decl.errors() {
-            write_stderr_safe(&format!("{}\n", err.message()));
-        }
-        return ProveOutput {
-            exit_code: EXIT_USAGE,
-            outcome: OUTCOME_FAILED.to_string(),
-            receipt: None,
-        };
-    }
     let mut untrusted_files = Vec::new();
     let mut protected_candidates = collected.touched_files.clone();
     let active_verify = if trust_base {
@@ -1196,14 +1192,15 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         }
     }
 
-    // 4c. Live-local proof stage when project declares live-local proof clauses.
+    // 4c. Live-local proof stage when project declares live-local proof clauses or explicit local-proof options are passed.
     let mut live_local_report: Option<LiveLocalReport> = None;
     let mut live_local_exit: Option<i32> = None;
     if active_live_decl.is_declared() && !active_live_decl.is_valid() {
         for err in active_live_decl.errors() {
-            config_errors.push(err.message().to_string());
+            write_stderr_safe(&format!("{}\n", err.message()));
         }
-    } else if active_live_decl.has_live_clauses() {
+        live_local_exit = Some(EXIT_USAGE);
+    } else if active_live_decl.has_live_clauses() || opts.explicit_local_proof {
         if opts.mock {
             let blocked: BTreeSet<String> =
                 active_live_decl.proof_clauses().keys().cloned().collect();

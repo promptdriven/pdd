@@ -8,7 +8,8 @@ use super::access::{run_approvals, run_auto_approve, run_connect};
 use super::agent_sandbox::run_sandboxed_agent;
 use super::manifest::load_command_manifest;
 use super::mutations::run_mutation_check_cli;
-use super::prompt_bridge::PromptSpaceBridgeConfig;
+use super::policy::is_interactive_terminal;
+use super::prompt_bridge::{discover_story_test_targets, PromptSpaceBridgeConfig};
 use super::runner::{
     evaluate_prior_live_state_with_hashes, execute_live_local, LiveLocalRunRequest,
     LiveLocalRunResult, LiveLocalTrigger,
@@ -17,14 +18,16 @@ use crate::catalog::NAME_TEST;
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::discovery::discover_project;
 use pdd_core::live_local::{
-    detect_repo_trust, load_repo_live_local_declarations, parse_live_local_declarations,
-    LiveLocalDeclarations, NeedSpec, PriorLiveState, RepoTrust, LIVE_LOCAL_HINT,
+    build_simulated_report, detect_repo_trust, load_repo_live_local_declarations,
+    parse_live_local_declarations, probe_host_readiness_readonly, EvidenceItem,
+    LiveLocalDeclarations, LiveLocalReport, NeedSpec, ProofLevel, RepoTrust,
 };
+use pdd_core::verify_paths::load_verify_config;
 use pdd_infra::git::{git_exec, git_root, merge_base, resolve_commit, resolve_default_base_ref};
 use pdd_infra::subprocess::{write_stderr_safe, write_stdout_epipe_safe};
 use pdd_prove::{LiveLocalProveHook, LiveLocalProveOutcome};
 use pdd_runtime::LiveLocalOptions;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
@@ -46,11 +49,14 @@ const LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS: &[&str] = &[
     "--look",
     "--full-page",
     "--affected",
+    "--base",
     "--journeys",
     "--lf",
-    "--cache-clear",
     "--request",
+    "--single-request",
     "--step",
+    "--scenario-only",
+    "--jit",
 ];
 
 const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
@@ -67,6 +73,8 @@ const LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--trust-proxy",
     "--serve-token",
     "--serve-header",
+    "--auto-rollover",
+    "--call",
     "--data",
     "--show-data",
     "--quiet",
@@ -112,14 +120,202 @@ const EXPLICIT_LOCAL_PROOF_FLAGS: &[&str] = &[
     "--agent-sandbox",
 ];
 
-fn has_explicit_local_proof_flags(options: &BTreeMap<String, OptionValue>) -> bool {
+const EXPLICIT_PROVE_LOCAL_PROOF_FLAGS: &[&str] = &[
+    "--dangerously-skip-permissions",
+    "--real",
+    "--sandbox",
+    "--agent-sandbox",
+];
+
+pub fn has_explicit_local_proof_flags(options: &BTreeMap<String, OptionValue>) -> bool {
     EXPLICIT_LOCAL_PROOF_FLAGS
         .iter()
         .any(|f| options.contains_key(*f))
 }
 
-fn decl_requires_local_execution(decl: &LiveLocalDeclarations) -> bool {
-    !decl.is_valid() || decl.has_live_clauses() || !decl.needs().is_empty()
+pub fn has_explicit_prove_local_proof_flags(options: &BTreeMap<String, OptionValue>) -> bool {
+    EXPLICIT_PROVE_LOCAL_PROOF_FLAGS
+        .iter()
+        .any(|f| options.contains_key(*f))
+}
+
+fn has_incompatible_local_proof_flags(
+    options: &BTreeMap<String, OptionValue>,
+    is_check: bool,
+) -> bool {
+    let incompatible = if is_check {
+        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
+    } else {
+        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
+    };
+    incompatible.iter().any(|f| options.contains_key(*f))
+}
+
+fn extract_selected_stems(operands: &[String]) -> BTreeSet<String> {
+    operands
+        .iter()
+        .filter_map(|op| {
+            let trimmed = op.trim().trim_start_matches("./").replace('\\', "/");
+            if trimmed.is_empty() || trimmed == "." {
+                return None;
+            }
+            Path::new(&trimmed)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.trim_end_matches(".prompt").to_string())
+        })
+        .collect()
+}
+
+/// Resolve which declared proof clauses (`Live-local` and `Simulated`) are in scope for
+/// `operands`. Whole-repo selections (`operands` empty or `.`) select all declared clauses;
+/// explicit Story targets match dedicated clause/part names first and never drag in unrelated
+/// `Live-local` clauses.
+pub fn selected_clause_ids_for_operands(
+    repo_root: &Path,
+    decl: &LiveLocalDeclarations,
+    operands: &[String],
+) -> BTreeSet<String> {
+    if decl.proof_clauses().is_empty() {
+        return BTreeSet::new();
+    }
+    let selected_stems = extract_selected_stems(operands);
+    if selected_stems.is_empty() {
+        return decl.proof_clauses().keys().cloned().collect();
+    }
+
+    let live_ids: Vec<&String> = decl
+        .proof_clauses()
+        .iter()
+        .filter(|(_, c)| c.level() == ProofLevel::LiveLocal)
+        .map(|(cid, _)| cid)
+        .collect();
+    let allow_bare_part = decl.proof_clauses().len() == 1 || live_ids.len() == 1;
+
+    let mut direct_matches = BTreeSet::new();
+    for (cid, clause) in decl.proof_clauses() {
+        let matched = selected_stems.contains(cid)
+            || clause.parts().iter().any(|part| {
+                selected_stems.contains(&format!("{cid}-{part}"))
+                    || selected_stems.contains(&format!("{cid}_{part}"))
+                    || (allow_bare_part && selected_stems.contains(part))
+            });
+        if matched {
+            direct_matches.insert(cid.clone());
+        }
+    }
+    if !direct_matches.is_empty() {
+        return direct_matches;
+    }
+
+    let all_stories = discover_story_test_targets(repo_root, &[]);
+    let verify_cfg = load_verify_config(repo_root, None);
+    // In a verify.checks-only repository with zero Story files on disk, no Story file can
+    // disambiguate clauses by filename, so all declared clauses remain in scope.
+    if all_stories.is_empty() && !verify_cfg.checks().is_empty() {
+        return decl.proof_clauses().keys().cloned().collect();
+    }
+
+    // No explicit name match: only fall back to a SINGLE live clause when there is no
+    // dedicated Story for that clause on disk AND either `verify.checks` exist or the
+    // selected Story is the repo's only Story or declares external ports.
+    if live_ids.len() == 1 {
+        let only_cid = live_ids[0];
+        let only_clause = &decl.proof_clauses()[only_cid];
+        let dedicated_story_exists = all_stories.iter().any(|st| {
+            st.stem == *only_cid
+                || only_clause.parts().iter().any(|part| {
+                    st.stem == format!("{only_cid}-{part}")
+                        || st.stem == format!("{only_cid}_{part}")
+                })
+        });
+        if dedicated_story_exists {
+            return BTreeSet::new();
+        }
+        if !verify_cfg.checks().is_empty() || all_stories.len() <= 1 {
+            return BTreeSet::from([only_cid.clone()]);
+        }
+        let selected_stories = discover_story_test_targets(repo_root, operands);
+        if selected_stories.iter().any(|st| !st.ports.is_empty()) {
+            return BTreeSet::from([only_cid.clone()]);
+        }
+    }
+
+    BTreeSet::new()
+}
+
+struct LocalProofGate {
+    enabled: bool,
+    has_explicit_local: bool,
+    has_incompatible: bool,
+}
+
+fn evaluate_local_proof_gate(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> LocalProofGate {
+    let mock = has_flag(&plan.options, "--mock");
+    let has_explicit_local = has_explicit_local_proof_flags(&plan.options);
+    let has_incompatible = has_incompatible_local_proof_flags(&plan.options, is_check);
+
+    if mock {
+        return LocalProofGate {
+            enabled: false,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    if has_explicit_local {
+        return LocalProofGate {
+            enabled: true,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    if has_incompatible
+        || (!is_check
+            && plan
+                .operands
+                .iter()
+                .any(|w| is_standalone_program_target(w)))
+    {
+        return LocalProofGate {
+            enabled: false,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let decl = load_repo_live_local_declarations(&repo_root);
+    if !decl.is_valid() {
+        return LocalProofGate {
+            enabled: true,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    if !decl.has_live_clauses() {
+        return LocalProofGate {
+            enabled: false,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    if !is_check && discover_project(&repo_root, false).is_ok_and(|proj| proj.tests().is_empty()) {
+        return LocalProofGate {
+            enabled: false,
+            has_explicit_local,
+            has_incompatible,
+        };
+    }
+    let selected = selected_clause_ids_for_operands(&repo_root, &decl, &plan.operands);
+    let has_selected_live = selected.iter().any(|cid| {
+        decl.proof_clauses()
+            .get(cid)
+            .is_some_and(|c| c.level() == ProofLevel::LiveLocal)
+    });
+    LocalProofGate {
+        enabled: has_selected_live,
+        has_explicit_local,
+        has_incompatible,
+    }
 }
 
 /// Validate `--mock`, default real local execution, optional `--command-manifest`,
@@ -134,7 +330,7 @@ pub fn validate_live_local_plan(
     let manifest = opt_str(&plan.options, "--command-manifest").map(String::from);
     let allow_live_writes = has_flag(&plan.options, "--allow-live-writes");
     let unsafe_no_sandbox = has_flag(&plan.options, "--unsafe-no-sandbox");
-    let has_explicit_local = has_explicit_local_proof_flags(&plan.options);
+    let gate = evaluate_local_proof_gate(plan, cwd, is_check);
 
     if unsafe_no_sandbox {
         write_stderr_safe(
@@ -144,7 +340,7 @@ pub fn validate_live_local_plan(
     }
 
     if mock {
-        if has_explicit_local {
+        if gate.has_explicit_local {
             let help_cmd = if is_check {
                 format!("pdd {NAME_TEST} --help")
             } else {
@@ -155,36 +351,20 @@ pub fn validate_live_local_plan(
             ));
             return Err(2);
         }
+        if is_check
+            && (plan.options.contains_key("--jit")
+                || plan.options.contains_key("--blind-build")
+                || plan.options.contains_key("--target"))
+        {
+            write_stderr_safe(&format!(
+                "--mock cannot be combined with --jit, --target code, --target both, or --blind-build. Run pdd {NAME_TEST} --help.\n"
+            ));
+            return Err(2);
+        }
         return Ok(LiveLocalOptions::default());
     }
 
-    let incompatible = if is_check {
-        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
-    } else {
-        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
-    };
-    let has_incompatible = incompatible.iter().any(|f| plan.options.contains_key(*f))
-        || (is_check
-            && (plan.options.contains_key("--jit")
-                || plan.options.contains_key("--scenario-only")));
-
-    let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let enabled = if has_explicit_local {
-        true
-    } else if has_incompatible
-        || (!is_check
-            && plan
-                .operands
-                .iter()
-                .any(|w| is_standalone_program_target(w)))
-    {
-        false
-    } else {
-        let decl = load_repo_live_local_declarations(&repo_root);
-        decl_requires_local_execution(&decl)
-    };
-
-    if !enabled {
+    if !gate.enabled {
         return Ok(LiveLocalOptions::default());
     }
 
@@ -201,7 +381,7 @@ pub fn validate_live_local_plan(
             return Err(2);
         }
     }
-    if has_incompatible {
+    if gate.has_incompatible {
         if is_check {
             write_stderr_safe(&format!(
                 "This option combination is unavailable with local proof. Run pdd {NAME_TEST} --help.\n"
@@ -218,7 +398,7 @@ pub fn validate_live_local_plan(
             .operands
             .iter()
             .any(|w| is_standalone_program_target(w));
-        let solo_no_stories = has_explicit_local
+        let solo_no_stories = gate.has_explicit_local
             && plan.operands.is_empty()
             && git_root(cwd).is_some_and(|r| {
                 discover_project(&r, false).is_ok_and(|proj| proj.tests().is_empty())
@@ -339,10 +519,23 @@ pub fn emit_live_local_cli_output(res: &LiveLocalRunResult, json: bool) {
         return;
     }
     if json {
-        let envelope = serde_json::json!({
-            "exit_code": res.exit_code,
-            "live_local": res.report,
-        });
+        let envelope = if let Some(serde_json::Value::Object(mut hosted)) = res.hosted_json.clone()
+        {
+            hosted.insert("exit_code".to_string(), serde_json::json!(res.exit_code));
+            if hosted.contains_key("ok") {
+                hosted.insert("ok".to_string(), serde_json::json!(res.exit_code == 0));
+            }
+            hosted.insert(
+                "live_local".to_string(),
+                serde_json::to_value(&res.report).unwrap_or(serde_json::Value::Null),
+            );
+            serde_json::Value::Object(hosted)
+        } else {
+            serde_json::json!({
+                "exit_code": res.exit_code,
+                "live_local": res.report,
+            })
+        };
         let _ = write_stdout_epipe_safe(&format!("{envelope}\n"));
     } else {
         let _ = write_stdout_epipe_safe(&res.report.format_plain());
@@ -350,36 +543,44 @@ pub fn emit_live_local_cli_output(res: &LiveLocalRunResult, json: bool) {
 }
 
 /// Returns true when a parsed plan activates real local sandboxed execution
-/// (via explicit local-proof flags or `pdd.json` `needs` / `Live-local` clauses,
-/// when `--mock` is not set and no incompatible mode flag is present).
+/// (using the single shared gate predicate).
 pub fn plan_selects_local_proof(plan: &ParsedPlan, cwd: &Path, is_check: bool) -> bool {
-    if has_flag(&plan.options, "--mock") {
-        return false;
-    }
+    evaluate_local_proof_gate(plan, cwd, is_check).enabled
+}
+
+/// When direct Try (`pdd <STORY|.>`) activates automatic (non-explicit) local proof in a
+/// non-interactive terminal, with `--no-open`, or in an unapproved repository, return a concise
+/// stderr note so `dispatch_try` opens the ordinary mocked Prompt Space session rather than
+/// blocking indefinitely.
+pub fn should_fallback_auto_try_to_mocked(
+    plan: &ParsedPlan,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdin_is_tty: bool,
+    no_open: bool,
+) -> Option<&'static str> {
     if has_explicit_local_proof_flags(&plan.options) {
-        return true;
-    }
-    let incompatible = if is_check {
-        LIVE_LOCAL_INCOMPATIBLE_TEST_FLAGS
-    } else {
-        LIVE_LOCAL_INCOMPATIBLE_TRY_FLAGS
-    };
-    let has_incompatible = incompatible.iter().any(|f| plan.options.contains_key(*f))
-        || (is_check
-            && (plan.options.contains_key("--jit")
-                || plan.options.contains_key("--scenario-only")));
-    if has_incompatible
-        || (!is_check
-            && plan
-                .operands
-                .iter()
-                .any(|w| is_standalone_program_target(w)))
-    {
-        return false;
+        return None;
     }
     let repo_root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let decl = load_repo_live_local_declarations(&repo_root);
-    decl_requires_local_execution(&decl)
+    if !decl.is_valid() {
+        return None;
+    }
+    if !stdin_is_tty || !is_interactive_terminal(env) || no_open {
+        return Some(
+            "Note: running mocked Prompt Space session (non-interactive or --no-open); run pdd test in a terminal for local proof.",
+        );
+    }
+    let snapshot = probe_host_readiness_readonly(&repo_root, &decl, env, 500);
+    let signed_skip_authorized =
+        snapshot.auto_approve() && snapshot.owner_approved() && snapshot.auto_approve_signed();
+    if !snapshot.approved() && !signed_skip_authorized {
+        return Some(
+            "Note: running mocked Prompt Space session (local proof not yet approved; run pdd doctor or pass --mock).",
+        );
+    }
+    None
 }
 
 /// Run `pdd test` or `pdd <STORY|.>` through the native controller.
@@ -411,6 +612,15 @@ pub fn run_live_local_cli_invocation_with_prompt_bridge(
     let json = has_flag(&plan.options, "--json");
     let real_needs = opt_list(&plan.options, "--real");
     let sandbox_mode = opt_str(&plan.options, "--sandbox");
+    let max_total_calls =
+        opt_str(&plan.options, "--max-total-calls").and_then(|s| s.parse::<u64>().ok());
+    let decl_for_scope = load_repo_live_local_declarations(&repo_root);
+    let selected_clauses = if !plan.operands.is_empty() && decl_for_scope.is_valid() {
+        let sel = selected_clause_ids_for_operands(&repo_root, &decl_for_scope, &plan.operands);
+        (!sel.is_empty()).then_some(sel)
+    } else {
+        None
+    };
     let res = execute_live_local(&LiveLocalRunRequest {
         repo_root: &repo_root,
         trigger: LiveLocalTrigger::ExplicitTest,
@@ -427,30 +637,107 @@ pub fn run_live_local_cli_invocation_with_prompt_bridge(
         simulated_evidence: Vec::new(),
         env,
         timeout_ms,
+        max_total_calls,
+        selected_clauses: selected_clauses.as_ref(),
         prompt_space_bridge,
     });
     emit_live_local_cli_output(&res, json);
     res.exit_code
 }
 
-/// Print `Run pdd test for local proof.` after a passing `--mock` `pdd test` when
-/// declared live-local clauses have missing or stale proof receipts (including offline hash drift).
-pub fn maybe_emit_stage1_live_hint(cwd: &Path, env: &BTreeMap<String, String>) {
-    if let Some(root) = git_root(cwd) {
-        let decl = load_repo_live_local_declarations(&root);
-        if decl.is_declared() && decl.is_valid() && decl.has_live_clauses() {
-            let (prior, stale) = evaluate_prior_live_state_with_hashes(&root, &decl, env);
-            if prior != PriorLiveState::Current {
-                if !stale.is_empty() {
-                    let _ = write_stdout_epipe_safe(&format!(
-                        "Stale proof hashes: {}\n",
-                        stale.join(", ")
-                    ));
-                }
-                let _ = write_stdout_epipe_safe(&format!("{LIVE_LOCAL_HINT}\n"));
+/// Build a selection-aware simulated proof report for `--mock` (and non-live ordinary) runs
+/// across `pdd test` and direct mocked Try. Returns `None` when the selected Stories map to
+/// zero declared clauses (preventing false hints for unrelated Stories).
+pub fn build_selected_simulated_report(
+    cwd: &Path,
+    operands: &[String],
+    env: &BTreeMap<String, String>,
+    hosted_exit_code: i32,
+) -> Option<LiveLocalReport> {
+    let root = git_root(cwd)?;
+    let decl = load_repo_live_local_declarations(&root);
+    if !decl.is_declared() || !decl.is_valid() || decl.proof_clauses().is_empty() {
+        return None;
+    }
+    let selected_ids = selected_clause_ids_for_operands(&root, &decl, operands);
+    if selected_ids.is_empty() {
+        return None;
+    }
+    let scoped_clauses: BTreeMap<String, pdd_core::live_local::ProofClause> = decl
+        .proof_clauses()
+        .iter()
+        .filter(|(cid, _)| selected_ids.contains(*cid))
+        .map(|(cid, c)| (cid.clone(), c.clone()))
+        .collect();
+    let scoped_decl = LiveLocalDeclarations::from_parts(
+        decl.needs().clone(),
+        decl.runtime_parts().to_vec(),
+        scoped_clauses,
+    );
+    let (prior, stale) = evaluate_prior_live_state_with_hashes(&root, &scoped_decl, env);
+    let mut sim_evidence = Vec::new();
+    for (cid, clause) in scoped_decl.proof_clauses() {
+        for part in clause.parts() {
+            if hosted_exit_code == 0 {
+                sim_evidence.push(EvidenceItem::passed(cid, part));
+            } else if hosted_exit_code == 1 {
+                sim_evidence.push(EvidenceItem::failed(cid, part));
             }
         }
     }
+    let (report, _) = build_simulated_report(&scoped_decl, &sim_evidence, prior);
+    Some(report.with_stale_hashes(stale))
+}
+
+/// Merge a `LiveLocalReport` into a captured hosted Check JSON stdout string without discarding
+/// any hosted Check fields.
+pub fn merge_live_local_into_json_stdout(
+    raw_stdout: Option<&str>,
+    report: &LiveLocalReport,
+    exit_code: i32,
+) -> String {
+    if let Some(raw) = raw_stdout {
+        if let Ok(serde_json::Value::Object(mut map)) =
+            serde_json::from_str::<serde_json::Value>(raw.trim())
+        {
+            map.insert(
+                "live_local".to_string(),
+                serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
+            );
+            return format!("{}\n", serde_json::Value::Object(map));
+        }
+        return raw.to_string();
+    }
+    let fallback = serde_json::json!({
+        "exit_code": exit_code,
+        "live_local": report,
+    });
+    format!("{fallback}\n")
+}
+
+/// Emit selection-aware simulated hint and stale-hash lines after a passing mocked Check or Try.
+pub fn emit_selected_stage1_live_hint(
+    cwd: &Path,
+    operands: &[String],
+    env: &BTreeMap<String, String>,
+) {
+    if let Some(report) = build_selected_simulated_report(cwd, operands, env, 0) {
+        if let Some(stale) = report.stale_hashes() {
+            if !stale.is_empty() {
+                let _ =
+                    write_stdout_epipe_safe(&format!("Stale proof hashes: {}\n", stale.join(", ")));
+            }
+        }
+        if let Some(hint) = report.hint() {
+            let _ = write_stdout_epipe_safe(&format!("{hint}\n"));
+        }
+    }
+}
+
+/// Print `Run pdd test for local proof.` after a passing `--mock` `pdd test` when
+/// declared live-local clauses have missing or stale proof receipts (including offline hash drift).
+pub fn maybe_emit_stage1_live_hint(cwd: &Path, env: &BTreeMap<String, String>) {
+    emit_selected_stage1_live_hint(cwd, &[], env);
 }
 
 /// Build the `pdd prove` live-local execution hook carrying CLI flags (`--dangerously-skip-permissions`,
@@ -479,6 +766,8 @@ pub fn build_prove_live_local_hook_for_plan(plan: &ParsedPlan) -> LiveLocalProve
             simulated_evidence: Vec::new(),
             env,
             timeout_ms: None,
+            max_total_calls: None,
+            selected_clauses: None,
             prompt_space_bridge: None,
         });
         LiveLocalProveOutcome {

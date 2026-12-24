@@ -15,7 +15,6 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--tab",
     "--new",
     "--fresh",
-    "--mock",
     "--command-manifest",
     "--allow-live-writes",
     "--unsafe-no-sandbox",

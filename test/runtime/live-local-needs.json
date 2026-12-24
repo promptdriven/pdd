@@ -51,7 +51,7 @@
       "checks": {
         "repo-approval": [
           ["result", "/exit_code", "=", 3],
-          ["result", "/stderr", "=", "Live-local is not ready. Run pdd doctor.\n"],
+          ["result", "/stderr", "=", "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"],
           ["calls", "sandbox.prepare", "=", 0],
           ["calls", "sandbox.run", "=", 0],
           ["calls", "sandbox.release", "=", 0],
@@ -85,7 +85,7 @@
           ["result", "/exit_code", "=", 3],
           ["result", "/stdout#json:/live_local/outcome", "=", "Not proved"],
           ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Not proved"],
-          ["result", "/stderr", "=", "Live-local is not ready. Run pdd doctor.\n"],
+          ["result", "/stderr", "=", "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.\n"],
           ["calls", "sandbox.prepare", "=", 0],
           ["calls", "sandbox.run", "=", 0],
           ["calls", "sandbox.release", "=", 0]

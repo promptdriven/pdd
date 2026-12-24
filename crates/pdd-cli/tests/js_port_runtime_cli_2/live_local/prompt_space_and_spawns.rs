@@ -5,7 +5,7 @@
 //! 2. 3/3 consecutive `postgres` spawns verifying zero `initdb` readiness race.
 //! 3. Ubuntu 24.04 Linux AppArmor `bwrap` vs `LockedDocker` `pdd doctor` honesty + clean
 //!    read-only `/pdd-tools/git` execution inside `LockedDocker`.
-//! 4. Pure Prompt-Space `pdd test --live-local` E2E (ZERO `src/`, ZERO `verify.checks`,
+//! 4. Pure Prompt-Space `pdd test` E2E (ZERO `src/`, ZERO `verify.checks`,
 //!    ZERO manual `--command-manifest`) driving the real `pdd` binary -> `runtime-runner.mjs`
 //!    -> `@promptdriven/runtime-client` `live-local-bridge.mjs` -> `SandboxExecBridge`
 //!    -> throwaway sandbox + real `git` + spawned Docker `postgres` & `redis`!
