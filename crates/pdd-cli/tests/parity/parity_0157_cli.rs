@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -171,8 +170,11 @@ fn parse_multipart_request_json(body: &[u8]) -> Option<Value> {
 fn make_stub_gh_dir() -> tempfile::TempDir {
     let dir = tempdir().unwrap();
     let gh = dir.path().join("gh");
-    fs::write(&gh, "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo ghp_cli_token_123456; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n").unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(
+        &gh,
+        "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo ghp_cli_token_123456; exit 0; fi\nif [ \"$1\" = \"api\" ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n",
+        0o755,
+    );
     dir
 }
 
@@ -348,8 +350,7 @@ fn cli_binary_e2e_uncited_clauses_and_all_four_3801_p0_fixes() {
     std::os::unix::fs::symlink(&git_bin, signed_out_bin.path().join("git")).unwrap();
     std::os::unix::fs::symlink(&node_bin, signed_out_bin.path().join("node")).unwrap();
     let bad_gh = signed_out_bin.path().join("gh");
-    fs::write(&bad_gh, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&bad_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&bad_gh, "#!/bin/sh\nexit 1\n", 0o755);
     let out_signed_out = Command::new(pdd)
         .args(["test", "--json"])
         .current_dir(repo.path())
@@ -683,21 +684,18 @@ fn matrix85_reconcile_lint_ai_and_direct_try_parity_regressions() {
     let fake_bin = tempdir().unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let gh_path = fake_bin.path().join("gh");
-        fs::write(
+        crate::test_executable::write_executable(
             &gh_path,
             "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo gho_matrix_tok; exit 0; fi\nif [ \"$1\" = \"api\" ] && [ \"$2\" = \"user\" ]; then echo \"octocat 12345\"; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let codex_path = fake_bin.path().join("codex");
-        fs::write(
+        crate::test_executable::write_executable(
             &codex_path,
             "#!/bin/sh\necho '{\"findings\":[],\"summary\":\"ok\"}'\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     }
     let full_path = format!(
         "{}:{}",

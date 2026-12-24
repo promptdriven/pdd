@@ -3,6 +3,8 @@
 
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
 
 use pdd_cli::dispatch::{
     build_lint_remote_check_options, build_test_check_options, build_try_options,
@@ -862,14 +864,12 @@ fn timeout_options_convert_minutes_to_seconds_for_test_and_remote_lint() {
     let fake_bin = tempdir().unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let gh = fake_bin.path().join("gh");
-        fs::write(
+        test_executable::write_executable(
             &gh,
             "#!/bin/sh\nif [ \"$1\" = auth ]; then echo ghp_mock_timeout_token; exit 0; fi\nif [ \"$1\" = api ]; then echo 'octo 4242'; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     }
     let sys_path = std::env::var("PATH").unwrap_or_default();
     let pdd_bin = env!("CARGO_BIN_EXE_pdd");
@@ -1214,10 +1214,8 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     let fake_bin = tempdir().unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let herdr_bin = fake_bin.path().join("herdr");
-        fs::write(&herdr_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&herdr_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        test_executable::write_executable(&herdr_bin, "#!/bin/sh\nexit 0\n", 0o755);
     }
     let with_herdr = Command::new(pdd_bin)
         .args(["autopilot", "--json"])
@@ -1252,13 +1250,11 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     // 2b. P1-3 regression: `pdd autopilot --json` also detects `~/.local/bin/herdr` when PATH is empty.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let local_home = tempdir().unwrap();
         let local_bin = local_home.path().join(".local/bin");
         fs::create_dir_all(&local_bin).unwrap();
         let local_herdr = local_bin.join("herdr");
-        fs::write(&local_herdr, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&local_herdr, fs::Permissions::from_mode(0o755)).unwrap();
+        test_executable::write_executable(&local_herdr, "#!/bin/sh\nexit 0\n", 0o755);
 
         let with_local_herdr = Command::new(pdd_bin)
             .args(["autopilot", "--json"])
@@ -1602,7 +1598,6 @@ fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
     // 2. Real compiled binary with `PDD_PACKAGE_ROOT` pointing at an npm-global JS dir + canary `npm` on PATH.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
         let spy_bin = tmp.path().join("spy-bin");
@@ -1618,17 +1613,14 @@ fn wave_c_update_check_flag_and_pdd_package_root_native_guard() {
         )
         .unwrap();
         let npm_spy = spy_bin.join("npm");
-        fs::write(
+        test_executable::write_executable(
             &npm_spy,
             format!(
                 "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
                 npm_log.display()
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&npm_spy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&npm_spy, perms).unwrap();
+            0o755,
+        );
 
         let pdd_bin = env!("CARGO_BIN_EXE_pdd");
         // Verify `pdd update` NEVER invokes canary `npm` when running as native binary even with npm PDD_PACKAGE_ROOT.
@@ -1754,19 +1746,15 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
     let gh_log = tmp.path().join("gh-called.log");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let gh_spy = empty_bin.join("gh");
-        fs::write(
+        test_executable::write_executable(
             &gh_spy,
             format!(
                 "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 99\n",
                 gh_log.display()
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&gh_spy).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&gh_spy, perms).unwrap();
+            0o755,
+        );
     }
 
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());

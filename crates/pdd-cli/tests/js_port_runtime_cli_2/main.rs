@@ -10,6 +10,9 @@
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
+
 use pdd_cli::parse_argv;
 use pdd_cli::parser::ResolvedDirectTarget;
 use serde_json::{json, Value};
@@ -203,12 +206,11 @@ fn sandbox() -> Sandbox {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&bin).unwrap();
     let gh = bin.join("gh");
-    fs::write(
+    test_executable::write_executable(
         &gh,
         "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_token_123456; exit 0; fi\nif [ \"$1\" = api ]; then echo '{\"login\":\"octo\",\"id\":4242}'; exit 0; fi\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     Sandbox {
         home,
         state: dir.path().join("state"),
@@ -527,7 +529,7 @@ fn bb_project() -> BbProject {
     let mode = agent_dir.join("mode");
     fs::write(&mode, "fail").unwrap();
     let script = agent_dir.join("agent.sh");
-    fs::write(
+    test_executable::write_executable(
         &script,
         format!(
             "#!/bin/sh\ncat >/dev/null\npwd >> '{calls}'\nmode=$(cat '{mode}')\n\
@@ -536,9 +538,8 @@ fn bb_project() -> BbProject {
             calls = calls.display(),
             mode = mode.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     bb_write(
         &home,
         ".config/pdd/agents.json",
@@ -878,12 +879,11 @@ fn pd_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
 fn pd_gh(login: &str, token: &str) -> tempfile::TempDir {
     let d = tempdir().unwrap();
     let gh = d.path().join("gh");
-    fs::write(
+    test_executable::write_executable(
         &gh,
         format!("#!/bin/sh\nif [ \"$1\" = auth ]; then echo {token}; exit 0; fi\nif [ \"$1\" = api ]; then echo '{login} 1001'; exit 0; fi\nexit 0\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     d
 }
 
@@ -1810,12 +1810,11 @@ fn pd_detailed_version_token_deadline_redirects_and_quiet_help() {
     let d = tempdir().unwrap();
     let log = d.path().join("gh.log");
     let gh = d.path().join("gh");
-    fs::write(
+    test_executable::write_executable(
         &gh,
         format!("#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$PD_GH_MODE\" = hang ]; then exec sleep 30; fi\nif [ \"$1\" = auth ]; then echo gho_version_test; exit 0; fi\nexit 1\n", log.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let meta = json!({"engine_sha": "0123456789ABCDEF0123456789ABCDEF01234567",
         "formats": {"interface": ["prompt-runtime.interface.v4"], "test": [], "app_map": []}})
     .to_string();

@@ -18,7 +18,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -28,8 +27,7 @@ use tempfile::tempdir;
 
 fn write_exe(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_executable::write_executable(&path, format!("#!/bin/sh\n{body}\n"), 0o700);
     path
 }
 

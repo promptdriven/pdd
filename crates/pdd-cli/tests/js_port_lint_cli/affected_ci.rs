@@ -2,7 +2,6 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
@@ -40,21 +39,19 @@ fn target_code_affected_scoping_and_inline_prompt_only_steps_work_end_to_end() {
     init_git(root);
 
     let billing_bin = root.join("src/billing.sh");
-    write_file(
-        root,
-        "src/billing.sh",
+    crate::test_executable::write_executable(
+        &billing_bin,
         "#!/bin/sh\n# Prompt: prompts/billing.prompt.md\nprintf 'billing-ok'\n",
+        0o755,
     );
-    fs::set_permissions(&billing_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Unimplemented orders binary intentionally exits 1 if invoked during billing-only PR.
     let orders_bin = root.join("src/orders.sh");
-    write_file(
-        root,
-        "src/orders.sh",
+    crate::test_executable::write_executable(
+        &orders_bin,
         "#!/bin/sh\n# Prompt: prompts/orders.prompt.md\nprintf 'orders-ok'\n",
+        0o755,
     );
-    fs::set_permissions(&orders_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     write_file(
         root,
@@ -197,10 +194,10 @@ fn target_code_affected_scoping_and_inline_prompt_only_steps_work_end_to_end() {
 
     // 3. Code diff on src/billing.sh (+ prompt-only edit on orders) runs ONLY billing,
     // leaving orders untouched even if orders' code is failing.
-    write_file(
-        root,
-        "src/billing.sh",
+    crate::test_executable::write_executable(
+        &billing_bin,
         "#!/bin/sh\n# Prompt: prompts/billing.prompt.md\n# changed\nprintf 'billing-ok'\n",
+        0o755,
     );
     let (code, doc, _) = run_pdd(&[
         "test",

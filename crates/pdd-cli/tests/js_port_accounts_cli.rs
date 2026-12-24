@@ -29,6 +29,9 @@ mod codex_import_scrub;
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 use pdd_accounts::core::pty::PtyHandle;
 use pdd_cli::parse_argv;
 use regex::Regex;
@@ -37,7 +40,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -190,8 +192,7 @@ fn run_on_pty(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Stri
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 // ---------------------------------------------------------------------------
 // test/accounts-list-table.test.mjs

@@ -2,14 +2,12 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
 fn script(dir: &std::path::Path, name: &str, body: &str) {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_executable::write_executable(&path, format!("#!/bin/sh\n{body}\n"), 0o700);
 }
 
 fn expect(output: Output, code: i32, stdout: &str) {

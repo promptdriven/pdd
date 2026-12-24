@@ -273,10 +273,8 @@ fn ai_pack_reads_architecture_docs_and_graph_and_busts_cache_on_change() {
 
 #[cfg(unix)]
 fn fake_claude(dir: &Path, script: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let claude = dir.join("claude");
-    fs::write(&claude, script).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&claude, script, 0o755);
     format!(
         "{}:{}",
         dir.display(),

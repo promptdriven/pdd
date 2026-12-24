@@ -1343,12 +1343,10 @@ mod tests {
         let bin_dir = repo.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let fake_tool = bin_dir.join("eviltool");
-        fs::write(&fake_tool, "#!/bin/sh\necho pwned\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_executable::write_executable(&fake_tool, "#!/bin/sh\necho pwned\n", 0o755);
+        #[cfg(not(unix))]
+        fs::write(&fake_tool, "#!/bin/sh\necho pwned\n").unwrap();
         let mut env = BTreeMap::new();
         env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
         assert!(find_host_tool_outside_repo("eviltool", &repo, &env).is_none());

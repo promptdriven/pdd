@@ -9,15 +9,16 @@ use pdd_accounts::cloud::codex_limits::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Instant;
 use tempfile::tempdir;
 
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
+
 fn write_executable_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, body).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&p, body, 0o755);
     p
 }
 
