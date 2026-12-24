@@ -2,7 +2,10 @@
 
 //! Cloud account listing and verification display.
 
+pub(crate) mod sessions;
 pub(super) mod verify;
+
+use self::sessions::{selection_state_for_seat, LiveSeatUsage};
 
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
@@ -185,6 +188,8 @@ impl QuotaGroup {
             Cell::default(),
             Cell::default(),
             Cell::default(),
+            Cell::default(),
+            Cell::default(),
         ]
     }
 }
@@ -359,7 +364,9 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
 
 struct TableAccount<'a> {
     source: &'a Value,
-    marked: bool,
+    local_rank: u8,
+    local_badge: String,
+    local_color: Option<u8>,
     label: String,
     state: &'a str,
     five: Option<i64>,
@@ -371,7 +378,7 @@ struct TableAccount<'a> {
 }
 
 impl TableAccount<'_> {
-    fn sort_key(&self) -> (bool, usize, i64, i64) {
+    fn sort_key(&self) -> (u8, usize, i64, i64) {
         let rank = STATES
             .iter()
             .position(|state| *state == self.state)
@@ -391,7 +398,7 @@ impl TableAccount<'_> {
             "cooling" => (self.wake.unwrap_or(i64::MAX), 0),
             _ => (0, 0),
         };
-        (!self.marked, rank, primary, secondary)
+        (self.local_rank, rank, primary, secondary)
     }
 }
 
@@ -442,7 +449,7 @@ fn align_row(cells: &[Cell], widths: &[usize], color: bool) -> String {
                 Some(code) => format!("\x1b[{code}m{}\x1b[0m", cell.word),
                 None => cell.word.clone(),
             };
-            if matches!(index, 2 | 3 | 6) {
+            if matches!(index, 2 | 3 | 7) {
                 format!("{padding}{word}")
             } else {
                 format!("{word}{padding}")
@@ -464,11 +471,44 @@ fn format_row(cells: &[Cell], widths: &[usize], color: bool) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn render_accounts_table(
     accounts: &[Value],
     pending_invites: &[Value],
     active_by_provider: &Map<String, Value>,
     live_seats: &BTreeMap<String, BTreeSet<String>>,
+    now_ms: i64,
+    color: bool,
+) -> String {
+    let mut usage: BTreeMap<String, BTreeMap<String, LiveSeatUsage>> = BTreeMap::new();
+    for (prov, ids) in live_seats {
+        let entry = usage.entry(prov.clone()).or_default();
+        for id in ids {
+            entry.insert(
+                id.clone(),
+                LiveSeatUsage {
+                    count: 1,
+                    pids: Vec::new(),
+                    any_pinned: false,
+                },
+            );
+        }
+    }
+    render_accounts_table_with_usage(
+        accounts,
+        pending_invites,
+        active_by_provider,
+        &usage,
+        now_ms,
+        color,
+    )
+}
+
+pub fn render_accounts_table_with_usage(
+    accounts: &[Value],
+    pending_invites: &[Value],
+    active_by_provider: &Map<String, Value>,
+    live_usage: &BTreeMap<String, BTreeMap<String, LiveSeatUsage>>,
     now_ms: i64,
     color: bool,
 ) -> String {
@@ -494,9 +534,9 @@ pub fn render_accounts_table(
                 .iter()
                 .position(|name| *name == provider)
                 .unwrap_or(PROVIDERS.len());
+            let account_id = account_text(account, "account_id").filter(|id| !id.is_empty());
             let active = active_by_provider.get(provider).filter(|entry| {
-                let id = account_text(account, "account_id").filter(|id| !id.is_empty());
-                id.is_some() && account_text(entry, "account_id") == id
+                account_id.is_some() && account_text(entry, "account_id") == account_id
             });
             let state = account_text(account, "state").unwrap_or("ready");
             // A cooling seat is still selected when the saved state turned
@@ -505,16 +545,26 @@ pub fn render_accounts_table(
                 && active.is_some_and(|entry| {
                     entry.get("auto_rotate").and_then(Value::as_bool) == Some(false)
                 });
-            // A live session's lease follows Cloud rebinds, so it wins over the
-            // last seat this machine leased. No `*` on a seat that serves no work.
-            let marked = selected_cooling
-                || (!matches!(state, "cooling" | "paused" | "reauth_required")
-                    && match live_seats.get(provider).filter(|ids| !ids.is_empty()) {
-                        Some(ids) => {
-                            account_text(account, "account_id").is_some_and(|id| ids.contains(id))
-                        }
-                        None => active.is_some(),
-                    });
+            let live_entry = account_id.and_then(|id| live_usage.get(provider)?.get(id));
+            let live_count = live_entry.map_or(0, |u| u.count);
+            let sel_state = selection_state_for_seat(state, active, live_count);
+            let (local_rank, local_badge, local_color) = match sel_state {
+                "active" => {
+                    let is_pinned = live_entry.is_some_and(|u| u.any_pinned)
+                        || active.is_some_and(|entry| {
+                            entry.get("auto_rotate").and_then(Value::as_bool) == Some(false)
+                        });
+                    let badge = if is_pinned {
+                        format!("● active ({live_count}) · pinned")
+                    } else {
+                        format!("● active ({live_count})")
+                    };
+                    (0u8, badge, Some(32))
+                }
+                "pinned" => (1u8, "◆ pinned".to_string(), Some(33)),
+                "default" => (1u8, "◆ default".to_string(), Some(36)),
+                _ => (2u8, String::new(), None),
+            };
             let five = account_timestamp(account, "five_hour_reset_at");
             let week = account_timestamp(account, "weekly_reset_at");
             let label = sanitize_status_text(
@@ -552,7 +602,9 @@ pub fn render_accounts_table(
                 .or_default()
                 .push(TableAccount {
                     source: account,
-                    marked,
+                    local_rank,
+                    local_badge,
+                    local_color,
                     label: if label.is_empty() {
                         MISSING.to_string()
                     } else {
@@ -671,11 +723,7 @@ pub fn render_accounts_table(
                     ""
                 };
                 let cells = vec![
-                    Cell::text(format!(
-                        "{} {}",
-                        if row.marked { '*' } else { ' ' },
-                        row.label
-                    )),
+                    Cell::text(format!("  {}", row.label)),
                     Cell::text(&owner),
                     quota(row.five),
                     quota(row.week),
@@ -683,6 +731,10 @@ pub fn render_accounts_table(
                     Cell {
                         word: status,
                         color: status_color,
+                    },
+                    Cell {
+                        word: row.local_badge.clone(),
+                        color: row.local_color,
                     },
                     Cell::text(count),
                     Cell::text(if has_credits {
@@ -742,15 +794,18 @@ pub fn render_accounts_table(
             }
             sections.push((title.to_uppercase(), rows));
         }
-        let show_credits = sections
+        let show_local = sections
             .iter()
             .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[6].word.is_empty()));
+        let show_credits = sections
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[7].word.is_empty()));
         let show_interpreter = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[9].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[10].word.is_empty()));
         let show_shared = sections
             .iter()
-            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[10].word.is_empty()));
+            .any(|(_, rows)| rows.iter().any(|(seat, _)| !seat[11].word.is_empty()));
         let header = vec![
             sections[0].0.as_str(),
             "",
@@ -758,6 +813,7 @@ pub fn render_accounts_table(
             "WEEK",
             "WEEK RESETS",
             "STATUS",
+            if show_local { "LOCAL" } else { "" },
             if show_credits { "RC" } else { "" },
             if show_credits { "RC EXPIRES" } else { "" },
             "CREDITS",
@@ -791,9 +847,9 @@ pub fn render_accounts_table(
         }
         lines.push(String::new());
         let legend = if show_credits {
-            "* = seat in use or selected on this machine   % = quota left   RC = reset credits left   times are your time zone"
+            "● active (N) = running on this machine now   ◆ default/pinned = saved selection   % = quota left   RC = reset credits left   times are your time zone"
         } else {
-            "* = seat in use or selected on this machine   % = quota left   times are your time zone"
+            "● active (N) = running on this machine now   ◆ default/pinned = saved selection   % = quota left   times are your time zone"
         };
         lines.push(legend.to_string());
         for (provider, label, deliberate_pin) in &cooling_selections {
@@ -882,7 +938,7 @@ mod tests {
         json!({ "account_id": id, "label": id, "provider": "codex", "state": state })
     }
 
-    /// Labels with `*`, in table order, plus all labels in table order.
+    /// Labels with a local badge (`● active` / `◆ default` / `◆ pinned`), in table order, plus all labels in table order.
     fn render(accounts: &[Value], last_leased: &str, live: &[&str]) -> (Vec<String>, Vec<String>) {
         let mut active = Map::new();
         active.insert("codex".to_string(), json!({ "account_id": last_leased }));
@@ -892,14 +948,13 @@ mod tests {
             seats.insert("codex".to_string(), ids);
         }
         let out = render_accounts_table(accounts, &[], &active, &seats, 0, false);
-        let rows: Vec<&str> = out
-            .lines()
-            .filter(|l| l.starts_with("* seat-") || l.starts_with("  seat-"))
-            .collect();
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("  seat-")).collect();
         let label = |l: &str| l[2..].split_whitespace().next().unwrap().to_string();
         (
             rows.iter()
-                .filter(|l| l.starts_with('*'))
+                .filter(|l| {
+                    l.contains("● active") || l.contains("◆ default") || l.contains("◆ pinned")
+                })
                 .map(|l| label(l))
                 .collect(),
             rows.iter().map(|l| label(l)).collect(),
@@ -934,14 +989,44 @@ mod tests {
     }
 
     #[test]
-    fn two_live_sessions_on_two_seats_show_two_stars() {
+    fn two_live_sessions_on_two_seats_and_saved_default_are_distinctly_labeled() {
         let accounts = [
             seat("seat-a", "ready"),
             seat("seat-b", "ready"),
             seat("seat-c", "ready"),
         ];
-        let (stars, _) = render(&accounts, "seat-c", &["seat-a", "seat-b"]);
-        assert_eq!(stars, ["seat-a", "seat-b"]);
+        let mut active = Map::new();
+        active.insert("codex".to_string(), json!({ "account_id": "seat-c" }));
+        let mut usage = BTreeMap::new();
+        let mut codex_usage = BTreeMap::new();
+        codex_usage.insert(
+            "seat-a".to_string(),
+            super::sessions::LiveSeatUsage {
+                count: 2,
+                pids: vec![101, 102],
+                any_pinned: false,
+            },
+        );
+        codex_usage.insert(
+            "seat-b".to_string(),
+            super::sessions::LiveSeatUsage {
+                count: 1,
+                pids: vec![103],
+                any_pinned: true,
+            },
+        );
+        usage.insert("codex".to_string(), codex_usage);
+        let out =
+            super::render_accounts_table_with_usage(&accounts, &[], &active, &usage, 0, false);
+        assert!(out
+            .lines()
+            .any(|l| l.contains("seat-a") && l.contains("● active (2)")));
+        assert!(out
+            .lines()
+            .any(|l| l.contains("seat-b") && l.contains("● active (1) · pinned")));
+        assert!(out
+            .lines()
+            .any(|l| l.contains("seat-c") && l.contains("◆ default")));
     }
 
     #[test]
@@ -1025,7 +1110,9 @@ mod tests {
             .map(|line| line.split_whitespace().next().unwrap())
             .collect();
         assert_eq!(seats, ["e", "b", "c", "a", "d"]);
-        assert!(output.lines().any(|line| line.starts_with("* seat-e")));
+        assert!(output
+            .lines()
+            .any(|line| line.starts_with("  seat-e") && line.contains("◆ default")));
         assert!(!output.lines().any(|line| line.starts_with("Antigravity:")));
     }
 
@@ -1122,7 +1209,7 @@ mod tests {
         let out =
             render_accounts_table(&borrowed_only, &[], &Map::new(), &BTreeMap::new(), 0, false);
         let tail: Vec<&str> = out.lines().rev().take(2).collect();
-        assert!(tail[0].starts_with("* = seat in use or selected on this machine"));
+        assert!(tail[0].starts_with("● active (N) = running on this machine now"));
         assert!(!out.contains("(1)"));
         assert!(!out.contains("Re-sign in"));
         assert!(!out.contains("Codex:"));
@@ -1592,7 +1679,9 @@ mod tests {
             json!({ "account_id": "seat-a", "auto_rotate": false }),
         );
         let out = render_accounts_table(&accounts, &[], &active, &BTreeMap::new(), 0, false);
-        assert!(out.lines().any(|l| l.starts_with("* seat-a")));
+        assert!(out
+            .lines()
+            .any(|l| l.starts_with("  seat-a") && l.contains("◆ pinned")));
         assert!(out.contains("Cooling seat \"seat-a\" is selected with auto-rotate off"));
         assert!(out.contains("pdd accounts sync --provider codex"));
 
@@ -1613,7 +1702,8 @@ mod tests {
             );
             let out = render_accounts_table(&accounts, &[], &rotating, &BTreeMap::new(), 0, false);
             assert!(
-                !out.lines().any(|l| l.starts_with("* seat-a")),
+                !out.lines().any(|l| l.starts_with("  seat-a")
+                    && (l.contains("◆ pinned") || l.contains("◆ default"))),
                 "{auto_rotate:?}"
             );
             assert!(!out.contains("Cooling seat"), "{auto_rotate:?}");

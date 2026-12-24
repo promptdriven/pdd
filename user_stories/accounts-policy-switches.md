@@ -13,7 +13,7 @@ As a developer with several Codex seats, I want one command for the saved-reset 
 
 ## What must not change
 
-- The saved-reset choice stays "manual" until the owner changes it.
+- The saved-reset choice stays as the owner set it. Without a choice it is "auto".
 
 ## Rules to check
 

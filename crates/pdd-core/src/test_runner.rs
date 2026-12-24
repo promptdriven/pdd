@@ -423,8 +423,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn discovery_does_not_execute_a_checkout_local_python() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = TempDir::new().unwrap();
         let bin = repo.path().join("python3");
         let marker = repo.path().join("ran-python");
@@ -433,8 +431,11 @@ mod tests {
             "[project]\nname='demo'\n",
         )
         .unwrap();
-        fs::write(&bin, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(
+            &bin,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+            0o755,
+        );
         let env = BTreeMap::from([("PATH".to_string(), repo.path().display().to_string())]);
         assert_eq!(
             detect_repo_test_command_with_env(repo.path(), &env).as_deref(),

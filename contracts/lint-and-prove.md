@@ -50,12 +50,19 @@ erDiagram
         string schema_version "pdd.migration-plan.v1"
         string plan_id PK "sha256 of the plan"
     }
+    SlicePlan {
+        string schema_version "pdd.slices.v1"
+        bool present "Runs table found"
+        bool has_owns "Owns column declared"
+        bool valid "zero DAG or ownership errors"
+    }
 
     PromptSpine ||..o{ ScenarioSpec : "tested by steps"
     PromptSpine ||..o| PromptCardSvg : "renders SVG card"
     PromptSpine ||..o{ ArchGraphSnapshot : "populates nodes"
     PromptSpine ||..o{ LintFinding : "checked by lint"
     ScenarioSpec ||..o{ LintFinding : "checked by scenario lint"
+    SlicePlan ||..o{ LintFinding : "reports DAG and ownership defects"
     VerifyPath ||..o{ ProveReceipt : "executed in receipt"
     LintFinding ||..o{ ProveReceipt : "summarized in lint"
     ScreenCompareResult ||..o{ LintFinding : "compares rendered page"
@@ -140,8 +147,8 @@ Emitted by offline `pdd lint` and advisory `pdd lint --ai` for one violation wit
 |---|---|---|---|
 | path | text | yes | Canonical repo-relative file path (prompt, Story, [ScenarioSpec](#scenariospec), contract, drawing, or code). |
 | line | integer | yes | 1-based line number. |
-| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`). |
-| category | text | yes | `prompt dependency`, `product boundary`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
+| code | text | yes | Stable code (`contract-anchor-missing`, `product-boundary-violation`, `pdd-config-invalid`, `broken-prompt-header`, `prompt-dependency-cycle`, `dropped-negative-probes`, `slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |
+| category | text | yes | `prompt dependency`, `product boundary`, `slice plan`, `prompt ownership`, `Story hygiene`, `svg layout`, `markdown integrity`, `diff gate`, or `ai-lint`. |
 | severity | text | yes | `error`, `warn`, or `info`; Offline errors exit `1`. Offline warnings exit `1` when the count exceeds the requested limit. AI findings stay advisory. |
 | message | text | yes | Violation detail, invariant, and fix; AI findings require verified file:line quotes. |
 | rerun | text | no | Suggested command (`pdd lint`, `pdd lint --diff`, `pdd prove`). |
@@ -196,11 +203,11 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | language | text | yes | `javascript` (covers `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`). |
 | limits | object | yes | `max_batch_files`, `max_batch_bytes`, `max_modules_read`. |
 | selections | array | yes | Sorted, de-duplicated selections as given: module ID, file path, or `module#operation`. |
-| modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`), `contract_digest` (exports, domain errors and effects), `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
+| modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`, `overloads?`: the other signatures of an overloaded function), `contract_digest` (exports, domain errors and effects), `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
 | edges | array | yes | Import edges of all code that runs: the selected modules and the code modules they reach through required imports, stopping at prompts. `from`, `to`, `kind` (`import`, `type`, `reexport`, `require`, `dynamic`), `required`, `path`, `line`, `specifier`, `names`, and `target`, the file the specifier resolved to (after extensions, `index` files and `tsconfig.json` path aliases). Sorted by `from`, `to`, `kind`, `line`, `specifier`. |
 | batches | array | yes | Dependency order. Each has `id`, `modules`, `cycle`, `prerequisites`, `contract_refs` (`module`, `route` `code` or `prompt`, `names`, digests, and for `code` the `pins` and `effects` of every file it runs until a prompt), `files`, `bytes`, `key`, `blocked`. `key` changes only when the batch's own files, the contracts it calls, or the contracts of the prerequisite modules it calls change; `pins` also change when code behind a contract changes. |
 | blocked | array | yes | Sorted selected module IDs that cannot be migrated yet. |
-| build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` of each file that runs, and the `tsconfig.json` files it extends, with `sha256`. |
+| build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` (or `jsconfig.json`) of each file that runs, and the config files it extends or refers to, with `sha256`. |
 | diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
 
@@ -236,3 +243,17 @@ Written by `generatePromptBatch` (`pdd.local-comparison.v1`) beside each staged 
 | resources | array | yes | The case's `resources`: the starting state. |
 | final_resources | array | no | The case's `final_resources`. Left out when the case has none. |
 | steps | array | yes | Per step in order: `step_id`, then `effects` and `trace` when the step has them. |
+### SlicePlan
+Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.
+
+| Field | Type | Req | Rules |
+|---|---|---|---|
+| schema_version | text | yes | `pdd.slices.v1`. |
+| plan_path | text | yes | Canonical repo-relative plan path (default `product/plan.md`). |
+| present | bool | yes | True when an unfenced `## Runs` table declares a `Run` header and at least one run row; when false, `has_owns` is `false`, `valid` is `true`, and `waves`, `rollup_commands`, and `findings` are `[]`. |
+| has_owns | bool | yes | True only when `present` is true and `## Runs` declares an `Owns` column; false keeps legacy plans 100% backward compatible with zero ownership findings. |
+| valid | bool | yes | True when `findings` contains zero errors; false forces `waves: []` and `rollup_commands: []` fail-closed. |
+| frozen_stage0_paths | array | yes | Stage 0 protected paths that Stage 1+ runs may never claim (`["product/", "contracts/", "pdd.json", "AGENTS.md", "CLAUDE.md", ".gitattributes", ".pdd/"]`). |
+| waves | array | yes | Ordered 1-based `{ wave: int, runs: { run, part, slice, stories, needs, owns, shared_surfaces, is_journey, line, verify_commands }[] }` topological waves; empty when `present` or `valid` is false. |
+| rollup_commands | array | yes | Deterministic post-wave rollup commands (`["pdd draw", "pdd lint", "pdd test --no-open"]`, plus `"pdd test --journeys --no-open"` when any run has `is_journey: true`); empty when `present` or `valid` is false. |
+| findings | array | yes | Sorted [LintFinding](#lintfinding) errors (`slice-duplicate-run`, `slice-unknown-need`, `slice-dependency-cycle`, `slice-empty-owns`, `slice-invalid-owns-path`, `slice-claims-frozen-stage0`, `slice-owns-overlap`). |

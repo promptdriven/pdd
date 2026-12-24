@@ -12,36 +12,43 @@ use super::codex_exec::{
 };
 pub use super::codex_session::{
     acquire_pinned_codex_session, acquire_shared_codex_session, apply_codex_heartbeat_refresh,
-    apply_pinned_codex_heartbeat_refresh, build_clean_codex_child_env, parse_pdd_codex_args,
+    apply_pinned_codex_heartbeat_refresh, build_clean_codex_child_env,
+    gc_abandoned_codex_runtime_dirs, parse_pdd_codex_args, plan_codex_runtime_home_hygiene,
     prepare_runtime_codex_home, release_shared_codex_session, resolve_codex_runtime_root,
-    shared_codex_runtime_dir_path, CodexRuntimeSession, ParsedCodexArgs, PDD_CODEX_HELP_TEXT,
+    resolve_codex_warm_lease_grace_secs, shared_codex_runtime_dir_path, AbandonedDirSnapshot,
+    CodexRuntimeSession, ParsedCodexArgs, PlanCodexRuntimeHomeHygieneInput,
+    PlanCodexRuntimeHomeHygieneOutput, RuntimeEntrySnapshot, DEFAULT_CODEX_WARM_LEASE_GRACE_SECS,
+    PDD_CODEX_HELP_TEXT,
 };
 use super::codex_session::{
     acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
-    build_clean_codex_child_env_with_refresh, inspect_codex_invocation,
-    normalize_writeback_under_lock, parse_codex_args, release_pinned_codex_session,
-    release_shared_codex_session_for_lease, repair_and_sweep_codex_panes, run_pdd_codex_logout,
-    start_codex_heartbeat, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
+    activate_stable_herdr_hooks, build_clean_codex_child_env_with_refresh,
+    deactivate_stable_herdr_hooks, inspect_codex_invocation, normalize_writeback_under_lock,
+    parse_codex_args, release_pinned_codex_session, release_shared_codex_session_for_lease,
+    repair_and_sweep_codex_panes, run_pdd_codex_logout, start_codex_heartbeat,
+    LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
 use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
 use super::session::resolve_launch_pin;
 use super::session::{
-    assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary,
-    spawn_wrapped_binary_observing_pid, strip_pdd_env, write_misplaced_wrapper_flag_hint,
-    WrapperInvocation, WrapperSignalGuard,
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
+    write_misplaced_wrapper_flag_hint, WrapperInvocation, WrapperSignalGuard,
 };
 #[cfg(test)]
 use super::session::{launch_pin_label, pinned_cooling_label_from_active};
 use crate::cloud::state::{is_cloud_accounts_active, local_codex_home};
+use crate::codex_proxy::{
+    ensure_loopback_no_proxy, is_codex_catalog_cache_enabled, resolve_codex_analytics_flag,
+    CodexCatalogProxy, CodexCatalogProxyConfig,
+};
 use crate::config::codex_gateway::{
-    build_codex_gateway_cli_args, resolve_effective_sqlite_home, strip_codex_cli_env_exclude_args,
-    CodexGatewayCliArgsInput,
+    build_codex_gateway_cli_args, codex_refresh_url_for_scope,
+    resolve_effective_codex_analytics_enabled, resolve_effective_sqlite_home,
+    strip_codex_cli_env_exclude_args, CodexGatewayCliArgsInput,
 };
 use crate::config::codex_mirror::{
     build_codex_home_mirror_cli_args, write_back_new_codex_runtime_entries,
 };
-#[cfg(unix)]
-use crate::config::codex_rollout_repair::{record_pane_child, write_pane_pid_marker};
 use crate::config::codex_rollout_repair::{resolve_codex_sqlite_home_dir, CodexHistory};
 use crate::config::wrapper_native_parity::{resolve_codex_launch_policy, CodexLaunchPolicyInput};
 use crate::leases::{
@@ -57,45 +64,6 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
-
-// Shared leases can have holders both inside and outside Herdr. Keep the
-// hook overlay per launch, while following rotations of the same gateway auth.
-#[cfg(unix)]
-fn pane_home(
-    session: &CodexRuntimeSession,
-    sqlite_home: Option<&Path>,
-) -> Option<tempfile::TempDir> {
-    let runtime = session.runtime_dir();
-    let home = tempfile::Builder::new()
-        .prefix("pane-")
-        .tempdir_in(runtime.parent()?)
-        .ok()?;
-    prepare_runtime_codex_home(session.user_codex_home(), home.path()).ok()?;
-    std::os::unix::fs::symlink(runtime.join("auth.json"), home.path().join("auth.json")).ok()?;
-    let path = home.path().join("hooks.json");
-    let mut settings = match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(_) => return None,
-    };
-    let hook_index = settings
-        .pointer("/hooks/SessionStart")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    super::herdr_socket::append_hook(&mut settings, "codex")?;
-    // Replace the mirror link itself. Never write through it to personal hooks.
-    pdd_infra::fs_safe::write_atomic_private(&path, settings.to_string().as_bytes(), 0o700, 0o600)
-        .ok()?;
-    write_pane_pid_marker(
-        home.path(),
-        std::process::id(),
-        hook_index,
-        sqlite_home,
-        None,
-    )
-    .ok()?;
-    Some(home)
-}
 
 fn repair_personal_codex_history(
     args: &[String],
@@ -539,7 +507,29 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
     let (code, spawn_failed) = if let Some(sig) = sig_guard.received_signal_name() {
         (signal_to_exit_code(sig), false)
     } else {
-        let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin);
+        let owner_solo_mode = session.is_owner() == Some(true) && !session.auto_rotate();
+        let catalog_proxy = if is_codex_catalog_cache_enabled(env) {
+            CodexCatalogProxy::start(
+                CodexCatalogProxyConfig {
+                    upstream_backend_api_url: session.backend_api_url().to_string(),
+                    lease_id: session.lease_id().map(str::to_string),
+                    account_id: session.account_id().map(str::to_string),
+                    plan_type: session.plan_type().map(str::to_string),
+                    owner_solo_mode,
+                    grant_token: session.grant_token().to_string(),
+                    runtime_dir: Some(session.runtime_dir().to_path_buf()),
+                    env: env.clone(),
+                },
+                stderr,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let proxy_invalidate_hook = catalog_proxy
+            .as_ref()
+            .map(CodexCatalogProxy::invalidate_lease_hook);
+        let mut hb = start_codex_heartbeat(&session, cwd, env, codex_bin, proxy_invalidate_hook);
         let user_cfg_text = fs::read_to_string(session.user_config_path()).unwrap_or_default();
         let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
         let history = CodexHistory {
@@ -554,13 +544,11 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             ),
         };
         #[cfg(unix)]
-        let pane = super::herdr::Pane::from_env(env)
-            .and_then(|_| pane_home(&session, history.sqlite_home.as_deref()));
+        let herdr_active =
+            super::herdr::Pane::from_env(env).is_some() && activate_stable_herdr_hooks(&session);
         #[cfg(not(unix))]
-        let pane: Option<tempfile::TempDir> = None;
-        let home = pane
-            .as_ref()
-            .map_or(session.runtime_dir(), |dir| dir.path());
+        let herdr_active = false;
+        let home = session.runtime_dir();
         let launch_policy = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
             argv: codex_args.to_vec(),
             is_owner: session.is_owner() == Some(true),
@@ -577,8 +565,11 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             gateway_base_url: session.gateway_base_url(),
             lease_id: session.lease_id().unwrap_or_default().to_string(),
         });
+        let effective_backend_api_url = catalog_proxy
+            .as_ref()
+            .map_or(session.backend_api_url(), |p| p.local_backend_api_url());
         let cli_flags = build_codex_gateway_cli_args(&CodexGatewayCliArgsInput {
-            backend_api_url: session.backend_api_url(),
+            backend_api_url: effective_backend_api_url,
             user_codex_home: Some(session.user_codex_home()),
             runtime_codex_home: Some(home),
             empty_subshell_codex_home: None,
@@ -589,15 +580,43 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             cwd: Some(cwd),
             env,
         });
+        let config_analytics_enabled = resolve_effective_codex_analytics_enabled(
+            Some(&user_cfg_text),
+            Some(session.user_codex_home()),
+            codex_args,
+            Some(cwd),
+        );
+        let analytics = resolve_codex_analytics_flag(
+            codex_args,
+            env.get("PDD_CODEX_ANALYTICS").map(String::as_str),
+            config_analytics_enabled,
+        );
         let forwarded = strip_codex_cli_env_exclude_args(codex_args);
         let mut full_args = cli_flags;
+        if let Some(cli_override) = analytics.cli_override {
+            full_args.push("-c".to_string());
+            full_args.push(cli_override);
+        }
         full_args.extend(forwarded);
+        let refresh_url = launch_policy
+            .refresh_token_url_override
+            .as_deref()
+            .map(|url| codex_refresh_url_for_scope(url, session.seat_scoped_ids()));
         let mut child_env = build_clean_codex_child_env_with_refresh(
             env,
             home,
             Some(session.grant_token()),
-            launch_policy.refresh_token_url_override.as_deref(),
+            refresh_url.as_deref(),
         );
+        if let Some(proxy) = catalog_proxy.as_ref() {
+            ensure_loopback_no_proxy(&mut child_env);
+            if let Some(ca_path) = proxy.ca_cert_path() {
+                child_env.insert(
+                    "CODEX_CA_CERTIFICATE".to_string(),
+                    ca_path.to_string_lossy().into_owned(),
+                );
+            }
+        }
         let seat_meta = CodexSeatMeta {
             label: session.label().map(str::to_string),
             account_id: session.account_id().map(str::to_string),
@@ -619,39 +638,15 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 let _ = stderr.flush();
             }
         }
-        if pane.is_some() {
+        if herdr_active {
             child_env.insert("HERDR_PDD_WRAPPER".into(), "codex".into());
         }
         if let Some(id) = invocation.resume_id() {
             super::herdr_socket::report_resume(env, "codex", id);
         }
-        let active_runtime_dirs = if home == session.runtime_dir() {
-            vec![session.runtime_dir().to_path_buf()]
-        } else {
-            vec![home.to_path_buf(), session.runtime_dir().to_path_buf()]
-        };
-        repair_and_sweep_codex_panes(
-            &history,
-            &active_runtime_dirs,
-            pane.as_ref().map(|d| d.path()),
-            env,
-            codex_bin,
-        );
-        let res =
-            spawn_wrapped_binary_observing_pid(codex_bin, &full_args, cwd, &child_env, &|pid| {
-                #[cfg(unix)]
-                if let Some(pane) = &pane {
-                    record_pane_child(pane.path(), pid);
-                }
-                #[cfg(not(unix))]
-                let _ = pid;
-            });
-        let daemon_stopped = pane.is_none()
-            || crate::config::codex_gateway::stop_codex_app_server_daemon(
-                home,
-                env,
-                Some(codex_bin),
-            );
+        let active_runtime_dirs = vec![session.runtime_dir().to_path_buf()];
+        repair_and_sweep_codex_panes(&history, &active_runtime_dirs, None, env, codex_bin);
+        let res = spawn_wrapped_binary(codex_bin, &full_args, cwd, &child_env);
         normalize_writeback_under_lock(
             session.user_codex_home(),
             home,
@@ -659,13 +654,14 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(&user_cfg_text),
             env,
         );
-        let report = history.repair(&active_runtime_dirs);
-        if let Some(pane) = pane {
-            if !daemon_stopped || !report.can_remove_pane(pane.path()) {
-                let _ = pane.keep();
-            }
+        history.repair(&active_runtime_dirs);
+        // Restore the stable hooks link only after writeback has stripped the
+        // injected hook approval and history has been checked.
+        if herdr_active {
+            deactivate_stable_herdr_hooks(&session);
         }
         hb.stop();
+        drop(catalog_proxy);
         let spawn_failed = if let Some(err) = res.spawn_error() {
             let _ = writeln!(
                 stderr,

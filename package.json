@@ -1,7 +1,26 @@
 {
   "name": "@promptdriven/pdd",
-  "version": "0.2.9",
-  "description": "PDD: local Prompting guide, skills and recipes for your coding agent",
+  "version": "0.2.10",
+  "description": "Run prompts in Prompt Space before code exists. Optimize and securely share your own Codex, Claude Code, and Antigravity plans via PDD Accounts.",
+  "keywords": [
+    "prompt-driven-development",
+    "pdd",
+    "prompt-space",
+    "pdd-accounts",
+    "ai-coding",
+    "coding-agent",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "usage-limits",
+    "prompt-interpreter",
+    "spec-driven-development",
+    "autopilot",
+    "mcp",
+    "testing",
+    "cli",
+    "developer-tools"
+  ],
   "type": "module",
   "repository": {
     "type": "git",

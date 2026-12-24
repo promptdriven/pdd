@@ -1,0 +1,455 @@
+{
+  "entry_path": "prompts/cli/login-pool.prompt.md",
+  "initial_world": {
+    "credential_reads": [],
+    "remembered_secrets": [],
+    "fs_reads": [],
+    "fs_writes": [],
+    "spawns": []
+  },
+  "simulation": {
+    "credentials.read_token": {
+      "action": "port.write",
+      "world_pointer": "/credential_reads",
+      "result_template": {"token": "fixture-cloud-token"}
+    },
+    "secret-redaction.rememberSecrets": {
+      "action": "port.write",
+      "world_pointer": "/remembered_secrets",
+      "result_template": {"remembered": 1}
+    },
+    "fs.read": {
+      "action": "port.write",
+      "world_pointer": "/fs_reads",
+      "result_template": {"value": null}
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/fs_writes",
+      "result_template": {"ok": true}
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawns",
+      "result_template": {"exit_code": 0}
+    },
+    "http.request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "url": "https://gzip-list.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 43579,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-1",
+                  "label": "agy-team-1",
+                  "provider": "agy",
+                  "status": "ready"
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://gzip-lifecycle.example.invalid/v1/accounts/lease",
+            "method": "POST",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip",
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "provider": "agy",
+              "holder_id": "pdd-agy"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 2378,
+            "data": {
+              "ok": true,
+              "lease": {
+                "lease_id": "ls-9",
+                "account_id": "acc-1",
+                "provider": "agy",
+                "gateway_bearer_token": "pddg_lse_fixture_token"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://gzip-lifecycle.example.invalid/v1/accounts/leases/ls-9/heartbeat",
+            "method": "POST",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "x-gzip",
+            "decoded_bytes": 128,
+            "data": {
+              "ok": true,
+              "lease_id": "ls-9",
+              "active": true
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://gzip-lifecycle.example.invalid/v1/accounts/leases/ls-9/release",
+            "method": "POST",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 96,
+            "data": {
+              "ok": true,
+              "released": true
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://gzip-lifecycle.example.invalid/v1/accounts/acc-1",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 512,
+            "data": {
+              "account": {
+                "account_id": "acc-1",
+                "label": "agy-team-1",
+                "provider": "agy",
+                "status": "ready"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://plain-list.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "identity",
+            "decoded_bytes": 420,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-2",
+                  "label": "cx-1",
+                  "provider": "codex",
+                  "status": "ready"
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://cap-exact.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 4194304,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc-cap",
+                  "label": "cap-ok",
+                  "provider": "codex",
+                  "status": "ready"
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://cap-bomb.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 4194305,
+            "data": {
+              "lease": {
+                "gateway_bearer_token": "pddg_lse_bomb_secret"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://corrupt-gzip.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decode_error": true,
+            "body": ""
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "list-accounts-gzip",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://gzip-list.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "list-advertises-and-decodes-gzip": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/accounts/0/account_id", "=", "acc-1"],
+          ["result", "/data/accounts/0/label", "=", "agy-team-1"],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "lease-gzip",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "POST",
+        "path": "/v1/accounts/lease",
+        "body": {
+          "provider": "agy",
+          "holder_id": "pdd-agy"
+        },
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://gzip-lifecycle.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "lease-lifecycle-and-status-use-gzip": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/lease/lease_id", "=", "ls-9"],
+          ["calls", "http.request", "=", 1],
+          ["calls", "secret-redaction.rememberSecrets", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "heartbeat-xgzip",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "POST",
+        "path": "/v1/accounts/leases/ls-9/heartbeat",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://gzip-lifecycle.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "lease-lifecycle-and-status-use-gzip": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/active", "=", true],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "release-gzip",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "POST",
+        "path": "/v1/accounts/leases/ls-9/release",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://gzip-lifecycle.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "lease-lifecycle-and-status-use-gzip": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/released", "=", true],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "account-status-detail-gzip",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts/acc-1",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://gzip-lifecycle.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "lease-lifecycle-and-status-use-gzip": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/account/account_id", "=", "acc-1"],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "plain-identity-fallback",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://plain-list.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "plain-uncompressed-fallback-works": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/accounts/0/account_id", "=", "acc-2"],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "gzip-exact-4mib-cap",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cap-exact.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "gzip-cap-boundary-allows-exact-limit": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/accounts/0/account_id", "=", "acc-cap"],
+          ["calls", "http.request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "oversized-gzip-bomb",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "max_retries": 1,
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cap-bomb.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "oversized-gzip-bomb-rejected-without-retry": [
+          ["error", "/code", "=", "response_too_large"],
+          ["calls", "http.request", "=", 1],
+          ["calls", "secret-redaction.rememberSecrets", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "corrupt-gzip-stream",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "max_retries": 1,
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://corrupt-gzip.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "corrupt-gzip-rejected-without-retry": [
+          ["error", "/code", "=", "decode_error"],
+          ["calls", "http.request", "=", 1],
+          ["calls", "secret-redaction.rememberSecrets", "=", 1]
+        ]
+      }
+    }
+  ]
+}

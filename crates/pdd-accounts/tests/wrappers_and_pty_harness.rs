@@ -22,6 +22,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 #[derive(Debug, Clone)]
 struct LeaseCall {
     provider: String,
@@ -265,8 +268,7 @@ fn handle_wrapper_http(
 
 fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, content).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&p, content, 0o755);
     p
 }
 
@@ -370,6 +372,10 @@ exit 7
     env.insert(
         "PDD_CODEX_RUNTIME_ROOT".to_string(),
         rt_root.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_CODEX_WARM_LEASE_GRACE_SECONDS".to_string(),
+        "0".to_string(),
     );
 
     // C01a: --pdd-help exits 0 without touching Cloud
@@ -712,7 +718,8 @@ exit 5
     assert!(out.contains("pddg_lse_1_cl-alpha_cl"));
     assert!(out.contains("\"model\": \"opus\""));
     assert!(out.contains("\"USER_FLAG\": \"yes\""));
-    // Extract SETTINGS_FILE path and assert it was unlinked immediately on exit!
+    // Extract SETTINGS_FILE path and assert it was unlinked immediately on exit (SEC-7),
+    // even while the unpinned -p run keeps its shared lease warm during the 120s idle grace window!
     let settings_line = out
         .lines()
         .find(|l| l.starts_with("SETTINGS_FILE="))
@@ -722,6 +729,19 @@ exit 5
         !settings_path.exists(),
         "0600 settings token file must be unlinked on exit"
     );
+    assert!(
+        server.state.lock().unwrap().released_leases.is_empty(),
+        "unpinned -p exit keeps shared lease warm within the 120s idle grace window"
+    );
+    // Explicit `logout` revokes the warm shared lease on Cloud immediately.
+    let logout = Command::new(pdd_claude_bin)
+        .arg("logout")
+        .current_dir(tmp.path())
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert_eq!(logout.status.code(), Some(0));
     assert_eq!(server.state.lock().unwrap().released_leases, vec!["lse_1"]);
     // Personal ~/.claude/settings.json untouched!
     assert!(fs::read_to_string(home.join(".claude/settings.json"))
@@ -822,6 +842,10 @@ exit 0
     env.insert(
         "PDD_CODEX_RUNTIME_ROOT".to_string(),
         rt_root.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "PDD_CODEX_WARM_LEASE_GRACE_SECONDS".to_string(),
+        "0".to_string(),
     );
 
     // C02/C03/C04: Interactive multi-turn + SIGWINCH resize over pure native POSIX PTY!
@@ -1144,9 +1168,8 @@ esac
         let start = Instant::now();
         while ids.len() < 2 {
             if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
+                // Darwin returns EINVAL when the peer already closed; the read still succeeds.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let _ = writeln!(stream, "{{\"result\":{{}}}}");

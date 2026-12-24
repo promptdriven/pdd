@@ -18,6 +18,8 @@ mod accounts_verify;
 
 #[path = "parity/accounts/accounts_claude_reset.rs"]
 mod accounts_claude_reset;
+#[path = "parity/accounts/accounts_leave_ux.rs"]
+mod accounts_leave_ux;
 #[path = "parity/accounts/accounts_policy_switches.rs"]
 mod accounts_policy_switches;
 
@@ -27,6 +29,9 @@ mod codex_import_scrub;
 #[path = "parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 use pdd_accounts::core::pty::PtyHandle;
 use pdd_cli::parse_argv;
 use regex::Regex;
@@ -35,7 +40,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -188,8 +192,7 @@ fn run_on_pty(args: &[&str], cwd: &Path, env: &BTreeMap<String, String>) -> Stri
 }
 
 fn write_exec(path: &Path, body: &str) {
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 // ---------------------------------------------------------------------------
 // test/accounts-list-table.test.mjs
@@ -464,7 +467,7 @@ fn accounts_table_groups_sorts_masks_stale_values_and_uses_local_time() {
         .unwrap()
         .is_match(&output));
 
-    assert_match(&output, r"\* default-cx\s+you\s+20%\s+19%");
+    assert_match(&output, r"  default-cx\s+you\s+20%\s+19%.*◆ default");
     assert_match(row(&lines, "claude-cx"), r"ready$");
     assert_eq!(
         row(&lines, "fast-cx").find('%'),
@@ -568,6 +571,9 @@ fn accounts_list_shows_antigravity_model_group_quotas() {
     expected["access_token_expires_at"] = json!("[redacted]");
     expected["five_hour_left_percent"] = json!(27);
     expected["weekly_left_percent"] = json!(64);
+    expected["active_sessions"] = json!(0);
+    expected["active_pids"] = json!([]);
+    expected["selection_state"] = json!("none");
     assert_eq!(payload["accounts"], json!([expected]));
     fx.assert_only_refresh_gets(3);
 }
@@ -719,7 +725,13 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     keys.sort();
     assert_eq!(
         keys,
-        ["accounts", "active", "list_source", "pending_invites"]
+        [
+            "accounts",
+            "active",
+            "list_source",
+            "live_sessions",
+            "pending_invites",
+        ]
     );
     assert_eq!(payload["list_source"], "live");
     let left: [(Option<i64>, Option<i64>); 15] = [
@@ -751,6 +763,13 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
             }
             r["five_hour_left_percent"] = json!(five);
             r["weekly_left_percent"] = json!(week);
+            r["active_sessions"] = json!(0);
+            r["active_pids"] = json!([]);
+            r["selection_state"] = json!(if r["account_id"] == "default-cx" {
+                "default"
+            } else {
+                "none"
+            });
             r
         })
         .collect();
@@ -789,6 +808,62 @@ fn accounts_list_json_contract_terminal_color_and_rejects_wide() {
     assert!(!ansi_re().is_match(&plain));
     assert_eq!(ansi_re().replace_all(&colored, ""), plain);
     fx.assert_only_refresh_gets(4);
+}
+
+#[test]
+fn accounts_whoami_and_current_cli_work_offline_on_binary() {
+    let root = tempdir().unwrap();
+    let state = root.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("accounts-state.json"),
+        json!({
+            "version": 1,
+            "enrolled": true,
+            "providers": ["claude", "codex"],
+            "active": {
+                "claude": { "account_id": "cl-1", "label": "glt-claude2", "provider": "claude", "pin": false, "auto_rotate": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Point PDD_ACCOUNTS_URL at an unreachable port to prove whoami/current never hit the network.
+    let env = env_map(&[
+        ("HOME", root.path().to_string_lossy().into_owned()),
+        ("PDD_STATE_DIR", state.to_string_lossy().into_owned()),
+        ("PDD_NO_UPDATE_CHECK", "1".to_string()),
+        ("PDD_ACCOUNTS_URL", "http://127.0.0.1:1".to_string()),
+        ("NO_COLOR", "1".to_string()),
+    ]);
+
+    let whoami_help = run(&["accounts", "whoami", "--help"], root.path(), &env);
+    assert_eq!(whoami_help.code, 0, "stderr: {}", whoami_help.stderr);
+    assert!(
+        whoami_help.stdout.contains("whoami"),
+        "{}",
+        whoami_help.stdout
+    );
+
+    let whoami_json = run(&["accounts", "whoami", "--json"], root.path(), &env);
+    assert_eq!(whoami_json.code, 0, "stderr: {}", whoami_json.stderr);
+    let parsed: Value = serde_json::from_str(&whoami_json.stdout).unwrap();
+    assert_eq!(parsed["live_sessions"], json!([]));
+    assert_eq!(parsed["current_pane"], Value::Null);
+    assert_eq!(parsed["defaults"]["claude"]["label"], "glt-claude2");
+    assert_eq!(parsed["defaults"]["claude"]["selection_state"], "default");
+
+    let current_text = run(
+        &["accounts", "current", "--provider", "claude"],
+        root.path(),
+        &env,
+    );
+    assert_eq!(current_text.code, 0, "stderr: {}", current_text.stderr);
+    assert!(
+        current_text.stdout.contains("glt-claude2") && current_text.stdout.contains("default"),
+        "stdout: {}",
+        current_text.stdout
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -865,6 +940,7 @@ impl ToolFixture {
                 root.path().join("state").display().to_string(),
             ),
             ("PDD_CODEX_BIN", fake_s.clone()),
+            ("PDD_CODEX_WARM_LEASE_GRACE_SECONDS", "0".to_string()),
             ("PDD_CLAUDE_BIN", fake_s.clone()),
             ("PDD_AGY_BIN", fake_s),
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
@@ -1061,12 +1137,33 @@ printf '{"result":"ok"}\n'
     assert!(preserved.stderr.is_empty(), "stderr: {}", preserved.stderr);
     assert_eq!(preserved.stdout, "{\"result\":\"ok\"}\n");
 
+    // Sequential unpinned -p runs share one warm lease inside the 120s idle-grace window
+    // while unlinking per-session settings-<pid>-<uuid>.json immediately on exit (SEC-7).
+    let leases = cloud
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/v1/accounts/lease")
+        .count();
     let releases = cloud
         .requests()
         .iter()
         .filter(|r| r.path.ends_with("/release"))
         .count();
-    assert_eq!(releases, 3);
+    assert_eq!(leases, 1);
+    assert_eq!(releases, 0);
+    let claude_runtime = root.path().join("state").join("claude-runtime");
+    if let Ok(entries) = fs::read_dir(&claude_runtime) {
+        for entry in entries.flatten() {
+            let sessions_dir = entry.path().join("v2").join("sessions");
+            if let Ok(files) = fs::read_dir(&sessions_dir) {
+                let remaining: Vec<_> = files.flatten().collect();
+                assert!(
+                    remaining.is_empty(),
+                    "SEC-7: settings files must be unlinked immediately on -p exit: {remaining:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1354,10 +1451,13 @@ fn accounts_use_agy_emits_shell_quoted_command_and_help_surfaces_agy_selection()
     assert_eq!(pinned_state["active"]["agy"]["auto_rotate"], false);
     assert_eq!(pinned_state["active"]["agy"]["pinned_while_cooling"], true);
 
-    // `pdd accounts list` marks the pinned default agy seat with `*`.
+    // `pdd accounts list` marks the pinned default agy seat with `◆ pinned`.
     let listed = run(&["accounts", "list"], &fx.cwd, &use_env);
     assert_eq!(listed.code, 0);
-    assert!(listed.stdout.lines().any(|l| l.starts_with("* test-agy2")));
+    assert!(listed
+        .stdout
+        .lines()
+        .any(|l| l.starts_with("  test-agy2") && l.contains("◆ pinned")));
 
     let legacy_out = run(&["accounts", "use", r"legacy\seat's 1"], &fx.cwd, &use_env);
     assert_eq!(legacy_out.code, 0);
@@ -1885,98 +1985,5 @@ fn interpreter_toggle_and_list_use_the_unified_accounts_contract() {
     }
 }
 
-#[test]
-fn accounts_policy_why_and_use_pin_help_and_dispatch() {
-    let fx = TableFixture::new(vec![]);
-    let help = run(&["accounts", "--help"], &fx.cwd, &fx.env);
-    assert_eq!(help.code, 0);
-    assert!(
-        help.stdout.contains("pdd accounts policy"),
-        "{}",
-        help.stdout
-    );
-    assert!(help.stdout.contains("pdd accounts why"), "{}", help.stdout);
-    assert!(help.stdout.contains("--pin"), "{}", help.stdout);
-
-    let policy_help = run(&["accounts", "policy", "--help"], &fx.cwd, &fx.env);
-    assert_eq!(policy_help.code, 0);
-    assert!(policy_help.stdout.contains("--extra-credits"));
-    assert!(policy_help.stdout.contains("--reset-credits"));
-
-    let why_help = run(&["accounts", "why", "--help"], &fx.cwd, &fx.env);
-    assert_eq!(why_help.code, 0);
-    assert!(why_help.stdout.contains("pdd accounts why"));
-
-    let cloud = FakeCloud::start(|req, _| {
-        if req.method == "GET" && req.path.starts_with("/v1/accounts") {
-            (
-                200,
-                json!({
-                    "accounts": [{
-                        "account_id": "cx-1",
-                        "label": "cx-1",
-                        "provider": "codex",
-                        "state": "ready",
-                        "is_owner": true,
-                        "five_hour_used_percent": 15,
-                        "weekly_used_percent": 30,
-                        "funding_mode": "paid_eligible",
-                        "reset_credits_mode": "auto",
-                        "rotation_advisory": {
-                            "badge": "READY",
-                            "drain_first": false,
-                            "safe_to_reset": false
-                        }
-                    }]
-                }),
-            )
-        } else if req.method == "PATCH" && req.path == "/v1/accounts/cx-1/policy" {
-            (
-                200,
-                json!({
-                    "account_id": "cx-1",
-                    "policy": req.body.clone()
-                }),
-            )
-        } else {
-            (404, json!({ "error": "not_found" }))
-        }
-    });
-    let mut env = fx.env.clone();
-    env.insert("PDD_CLOUD_URL".into(), cloud.origin.clone());
-
-    let why_out = run(&["accounts", "why", "--provider", "codex"], &fx.cwd, &env);
-    assert_eq!(why_out.code, 0, "stderr={}", why_out.stderr);
-    assert!(
-        why_out.stdout.contains("Codex rotation order:"),
-        "{}",
-        why_out.stdout
-    );
-    assert!(why_out.stdout.contains("cx-1"), "{}", why_out.stdout);
-
-    let pol_out = run(
-        &[
-            "accounts",
-            "policy",
-            "cx-1",
-            "--extra-credits",
-            "on",
-            "--reset-credits",
-            "expiring",
-            "--daily-cap",
-            "20",
-            "--json",
-        ],
-        &fx.cwd,
-        &env,
-    );
-    assert_eq!(pol_out.code, 0, "stderr={}", pol_out.stderr);
-    let parsed: Value = serde_json::from_str(&pol_out.stdout).expect("json");
-    // The mock echoes the request body: credit fields are nested, the mode is top level.
-    assert_eq!(parsed["policy"]["paid_credits_policy"]["enabled"], true);
-    assert_eq!(parsed["policy"]["reset_credits_mode"], "expiring_only");
-    assert_eq!(
-        parsed["policy"]["paid_credits_policy"]["max_daily_spend_delta"],
-        20
-    );
-}
+#[path = "parity/accounts/accounts_policy_why.rs"]
+mod accounts_policy_why;
