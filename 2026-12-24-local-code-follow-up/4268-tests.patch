@@ -1,0 +1,87 @@
+diff --git a/test/review-4268-b.test.mjs b/test/review-4268-b.test.mjs
+new file mode 100644
+index 000000000..d95e63929
+--- /dev/null
++++ b/test/review-4268-b.test.mjs
+@@ -0,0 +1,81 @@
++// Second review of #4268, at 7778cad3f. Every test here fails on that commit.
++// Run: node --test test/review-4268-b.test.mjs
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import test from 'node:test';
++import { fileURLToPath } from 'node:url';
++import { captureCases } from '../runtime-jit/case-capture.mjs';
++import { isolationLevel } from '../runtime-jit/hybrid-host.mjs';
++
++const SHOP = fileURLToPath(new URL('./fixtures/migration-plan/shop/', import.meta.url));
++const plan = name => JSON.parse(readFileSync(join(SHOP, name), 'utf8'));
++const skip = isolationLevel() ? false : 'this Node has no permission model';
++const sha = text => createHash('sha256').update(text).digest('hex');
++function shop(t) {
++  const root = mkdtempSync(join(tmpdir(), 'pdd-review-4268-b-'));
++  t.after(() => rmSync(root, { recursive: true, force: true }));
++  cpSync(join(SHOP, 'repo'), root, { recursive: true });
++  return root;
++}
++// Replace a file and pin it again in a copy of the plan, as a fresh plan would.
++function edit(root, record, path, text) {
++  writeFileSync(join(root, path), text);
++  const copy = structuredClone(record);
++  for (const batch of copy.batches) for (const ref of batch.contract_refs) for (const pin of ref.pins ?? []) if (pin.path === path) pin.sha256 = sha(text);
++  for (const module of copy.modules) for (const file of module.files) if (file.path === path) file.sha256 = sha(text);
++  return copy;
++}
++
++// Checkout calls reserve(), whose body is `code`. `src/db.js` reaches the case's own simulated database.
++const CHECKOUT = "import { reserve } from './inventory.js';\nexport async function checkout(cart) {\n  return { total: await reserve(cart.lines[0].sku, cart.lines[0].qty) };\n}\n";
++function capture(t, code, seed) {
++  const root = shop(t);
++  let record = edit(root, plan('expected-checkout.json'), 'src/inventory.js', `import { query } from './db.js';\nexport async function reserve(sku, qty) {\n  ${code}\n}\n`);
++  record = edit(root, record, 'src/checkout.js', CHECKOUT);
++  const kase = (case_id, qty, more = {}) => ({ case_id, module: 'src/checkout.js', origin: 'request', ref: 'request', summary: `Case ${case_id}.`, held_out: false, resource_set: 'default',
++    steps: [{ step_id: 'buy', operation: 'checkout', input: { cart: { lines: [{ sku: 'tea', qty, price: 7 }] } } }], ...more });
++  return captureCases({ root, plan: record, batch: 'batch:src/checkout.js', cases: [kase('one', 1), kase('two', 2, { origin: 'challenge', ref: 'challenge', held_out: true })],
++    resourceSets: { default: { 'inventory-db': { kind: 'simulation', adapter: 'src/db.js', grants: ['read', 'write'], seed } } } });
++}
++const result = out => out.inventory?.cases[0].steps[0].outcome.result.total;
++
++test('1. an order row that also stores the time can be captured', { skip }, async t => {
++  const insert = "await query('insert into orders (sku, qty) values (?, ?)', [sku, qty]);\n  return (await query('select count(*) as n from orders', []))[0].n;";
++  const control = await capture(t, insert, { sql: 'create table orders (sku text, qty integer)' });
++  assert.equal(result(control), 1, 'the same code without a time column is captured');
++  const out = await capture(t, insert, { sql: 'create table orders (sku text, qty integer, created_at text default current_timestamp)' });
++  assert.equal(out.ok, true, JSON.stringify(out.diagnostics?.[0]));
++  assert.equal(result(out), 1);
++  assert.ok(!JSON.stringify(out.inventory).includes(new Date().toISOString().slice(0, 10)), 'the time of this run is not recorded as a fact');
++});
++
++test('2. a recorded table keeps its key, its default and its unique rule', { skip }, async t => {
++  const insert = "return (await query('insert into orders (sku) values (?) returning id, state', [sku]))[0];";
++  const first = await capture(t, insert, { sql: "create table orders (id integer primary key, sku text unique, state text default 'open')" });
++  assert.deepEqual(result(first), { id: 1, state: 'open' });
++  const again = await capture(t, insert, { tables: first.inventory.cases[0].resources[0].tables });
++  assert.deepEqual(result(again), { id: 1, state: 'open' }, 'the same code, started from the recorded table');
++});
++
++test('3. whole days between two dates of the case do not depend on today', { skip }, async t => {
++  const out = await capture(t, "return (await query('select (unixepoch(?) - unixepoch(?)) / 86400 as days', ['2026-01-02 12:00:00', '2026-01-01 00:00:00']))[0].days;", { sql: 'create table t (a integer)' });
++  assert.equal(out.ok, true, JSON.stringify(out.diagnostics?.[0]));
++  assert.equal(result(out), 1);
++});
++
++test('4. a call made by passing a function to map keeps its input and answer', { skip }, async t => {
++  const root = shop(t);
++  let record = edit(root, plan('expected-checkout.json'), 'src/pricing.js', 'export function quote(line) {\n  return line.qty * line.price;\n}\n');
++  record = edit(root, record, 'src/checkout.js', "import { quote } from './pricing.js';\nexport async function checkout(cart) {\n  return { total: cart.lines.map(quote).reduce((a, b) => a + b, 0) };\n}\n");
++  record.modules.find(m => m.id === 'src/pricing.js').exports[0].signature = 'line';
++  const line = qty => ({ sku: 'tea', qty, price: 7 });
++  const kase = (case_id, qty, more = {}) => ({ case_id, module: 'src/checkout.js', origin: 'request', ref: 'request', summary: `Case ${case_id}.`, held_out: false, resource_set: 'default',
++    steps: [{ step_id: 'buy', operation: 'checkout', input: { cart: { lines: [line(qty)] } } }], ...more });
++  const out = await captureCases({ root, plan: record, batch: 'batch:src/checkout.js', cases: [kase('one', 1), kase('two', 2, { origin: 'challenge', ref: 'challenge', held_out: true })],
++    resourceSets: { default: { 'inventory-db': { kind: 'simulation', adapter: 'src/db.js', grants: ['read', 'write'], seed: { sql: 'create table t (a integer)' } } } } });
++  assert.equal(out.ok, true, JSON.stringify(out.diagnostics));
++  assert.deepEqual(out.inventory.cases[1].steps[0].calls, [{ module: 'src/pricing.js', operation: 'quote', input: { line: line(2) }, outcome: { status: 'returned', result: 14 } }]);
++});

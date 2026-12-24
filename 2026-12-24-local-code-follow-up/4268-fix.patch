@@ -1,0 +1,44 @@
+diff --git a/runtime-jit/hybrid-host.mjs b/runtime-jit/hybrid-host.mjs
+index a77f286cc..650634569 100644
+--- a/runtime-jit/hybrid-host.mjs
++++ b/runtime-jit/hybrid-host.mjs
+@@ -132,7 +132,12 @@ function moveClock(DatabaseSync, db, shiftMs) {
+   if (!shiftMs) return;
+   const real = new DatabaseSync(':memory:');
+   const now = () => new Date(Date.now() + shiftMs).toISOString().replace('T', ' ').replace('Z', '');
+-  const ask = (name, args) => real.prepare(`select ${name}(${args.map(() => '?').join(', ')}) as value`).get(...args).value;
++  // Whole numbers come back as BigInt, so `unixepoch(a) / 86400` still divides whole numbers.
++  const ask = (name, args) => {
++    const statement = real.prepare(`select ${name}(${args.map(() => '?').join(', ')}) as value`);
++    statement.setReadBigInts(true);
++    return statement.get(...args).value;
++  };
+   // The position of the first time value in each function's arguments. A missing one means now.
+   for (const [name, at] of Object.entries({ date: 0, time: 0, datetime: 0, julianday: 0, unixepoch: 0, strftime: 1, timediff: 0 })) {
+     db.function(name, { varargs: true, deterministic: true }, (...args) => {
+@@ -494,8 +499,10 @@ let domainErrors = [];
+ const recorded = (module, operation, names, adapter, fn) => typeof fn !== 'function' ? fn : new Proxy(fn, { apply(target, self, args) {
+   const entry = { module, operation };
+   calls?.push(entry);
+-  const given = names && args.length <= names.length && args.every(value => value === undefined || jsonValue(value))
+-    ? JSON.stringify(Object.fromEntries(args.flatMap((value, i) => value === undefined ? [] : [[names[i], value]]))) : null;
++  // lines.map(price) passes two more arguments than price(line) names. The function ignores them.
++  const used = names ? args.slice(0, names.length) : [];
++  const given = names && used.every(value => value === undefined || jsonValue(value))
++    ? JSON.stringify(Object.fromEntries(used.flatMap((value, i) => value === undefined ? [] : [[names[i], value]]))) : null;
+   // Copied at once, because the code may change these values later. A call that returns nothing answers null.
+   const settle = outcome => {
+     if (given !== null && (!('result' in outcome) || jsonValue(outcome.result))) Object.assign(entry, { input: JSON.parse(given), outcome: JSON.parse(JSON.stringify(outcome)) });
+diff --git a/runtime-jit/operations.mjs b/runtime-jit/operations.mjs
+index 03ca391bc..c0987410b 100644
+--- a/runtime-jit/operations.mjs
++++ b/runtime-jit/operations.mjs
+@@ -894,6 +894,8 @@ function deriveStepVector({ path, step, first, initial }, { readFields, writes,
+   if ((reads || writes) && (!first || hasReference(initial))) return { vector: null, decline: null };
+   const vector = { input: step.input };
+   for (const check of step.checks) {
++    // A migrated test also counts its calls. The local record holds them, so they do not hide the outcome.
++    if (check?.target === 'calls' && (records.has(path) || bound)) continue;
+     if (!plainObject(check) || check.op !== 'equals') return { vector: null, decline: null };
+     if (check.target === 'result' && isWhole(check.path)) vector.expected = check.value;
+     else if (check.target === 'error' && check.path === '/code' && typeof check.value === 'string') {
