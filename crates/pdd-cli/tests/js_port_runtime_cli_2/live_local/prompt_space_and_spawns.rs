@@ -1309,6 +1309,7 @@ Live-local check of git, Postgres, and Redis in pure Prompt Space.
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state_dir)
         .env("PDD_LIVE_LOCAL_INTERACTIVE", "1")
+        .env_remove("CI")
         .env("PDD_RUNTIME_URL", &mock_url)
         .env("PDD_RUNTIME_TOKEN", "test-live-local-token")
         .env("PDD_RUNTIME_CLIENT_PATH", &runtime_client_dir)

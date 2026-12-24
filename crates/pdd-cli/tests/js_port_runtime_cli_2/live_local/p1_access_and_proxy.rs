@@ -60,6 +60,7 @@ fn run_pdd(
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
         .env("NO_COLOR", "1")
+        .env_remove("CI")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

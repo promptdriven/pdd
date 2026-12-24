@@ -55,6 +55,7 @@ fn run_pdd_stdin(
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
         .env("NO_COLOR", "1")
+        .env_remove("CI")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
