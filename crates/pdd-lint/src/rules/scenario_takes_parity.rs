@@ -145,9 +145,7 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
         let raw_key = if is_braced {
             p.split(':').next().unwrap_or("").trim().trim_matches('`')
         } else {
-            let Some((lhs, rhs)) = p.split_once(':') else {
-                return None;
-            };
+            let (lhs, rhs) = p.split_once(':')?;
             if rhs.trim().is_empty() {
                 return None;
             }
