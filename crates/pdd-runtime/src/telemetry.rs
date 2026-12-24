@@ -3,19 +3,25 @@
 //! Persisted coding-agent timing telemetry opt-out (`~/.pdd/telemetry.json`) and
 //! PDD Cloud preference sync (`GET`/`PUT /v2/runtime/telemetry-preferences`).
 
-use pdd_infra::fs_safe::{read_bounded_utf8, write_atomic_private};
+use pdd_infra::fs_safe::{
+    open_options_mode, open_options_nofollow, read_bounded_utf8, write_atomic_private,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub const DEFAULT_ACCOUNTS_URL: &str = "https://accounts.promptdriven.ai";
 pub const PRIVACY_SUMMARY: &str =
     "Only active time numbers are shared — never code, prompt text, or file names.";
 pub const TELEMETRY_FILE_NAME: &str = "telemetry.json";
+pub const TELEMETRY_LOCK_FILE_NAME: &str = "telemetry.json.lock";
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(25);
 
 /// The PDD Cloud accounts endpoint: `https://` only, or plain `http://` to a
 /// loopback host (`127.0.0.1`, `localhost`, `[::1]`), with no user name,
@@ -123,6 +129,7 @@ pub struct TelemetryCommandOutput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedTelemetryPreference {
+    pub preserved_existing: bool,
     pub local_enabled: bool,
     pub resolved: TelemetrySetting,
     pub cloud: CloudTelemetryStatus,
@@ -130,6 +137,10 @@ pub struct AppliedTelemetryPreference {
 
 pub fn telemetry_file_path(home: &Path) -> PathBuf {
     home.join(".pdd").join(TELEMETRY_FILE_NAME)
+}
+
+pub fn telemetry_lock_path(home: &Path) -> PathBuf {
+    home.join(".pdd").join(TELEMETRY_LOCK_FILE_NAME)
 }
 
 fn parse_env_override(env: &BTreeMap<String, String>) -> Option<bool> {
@@ -213,9 +224,7 @@ pub fn is_telemetry_enabled(env: &BTreeMap<String, String>, home: &Path) -> bool
     resolve_telemetry_setting_in_home(env, home).enabled
 }
 
-/// Persists `{"enabled":true|false}\n` to `<home>/.pdd/telemetry.json` with mode `0600`,
-/// refusing symlinks fail-closed.
-pub fn write_local_telemetry(home: &Path, enabled: bool) -> Result<(), String> {
+fn validate_telemetry_targets(home: &Path) -> Result<(PathBuf, PathBuf), String> {
     let dot_pdd = home.join(".pdd");
     if let Ok(meta) = fs::symlink_metadata(&dot_pdd) {
         if meta.file_type().is_symlink() {
@@ -239,9 +248,83 @@ pub fn write_local_telemetry(home: &Path, enabled: bool) -> Result<(), String> {
             );
         }
     }
+    Ok((dot_pdd, file))
+}
+
+fn acquire_telemetry_lock(home: &Path) -> Result<File, String> {
+    let (dot_pdd, _) = validate_telemetry_targets(home)?;
+    if !dot_pdd.exists() {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dot_pdd)
+            .map_err(|e| format!("Failed to create ~/.pdd for telemetry preference: {e}"))?;
+        validate_telemetry_targets(home)?;
+    }
+    let lock_path = telemetry_lock_path(home);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(
+                "Refusing to lock telemetry preference through symlinked ~/.pdd/telemetry.json.lock."
+                    .into(),
+            );
+        }
+        if meta.is_dir() {
+            return Err(
+                "Cannot lock telemetry preference: ~/.pdd/telemetry.json.lock is a directory."
+                    .into(),
+            );
+        }
+    }
+    let mut open = OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    open_options_mode(&mut open, 0o600);
+    open_options_nofollow(&mut open);
+    let lock_file = open
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open ~/.pdd/telemetry.json.lock: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) => {
+                let elapsed = start.elapsed();
+                if elapsed >= LOCK_WAIT {
+                    return Err(
+                        "Timed out waiting for ~/.pdd/telemetry.json.lock (another pdd process is updating telemetry)."
+                            .into(),
+                    );
+                }
+                thread::sleep(LOCK_POLL.min(LOCK_WAIT - elapsed));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(format!(
+                    "Failed to acquire ~/.pdd/telemetry.json.lock: {err}"
+                ));
+            }
+        }
+    }
+}
+
+fn write_local_telemetry_locked(home: &Path, enabled: bool) -> Result<String, String> {
+    let (_, file) = validate_telemetry_targets(home)?;
     let body = format!("{}\n", json!({ "enabled": enabled }));
     write_atomic_private(&file, body.as_bytes(), 0o700, 0o600)
-        .map_err(|e| format!("Failed to write ~/.pdd/telemetry.json: {e}"))
+        .map_err(|e| format!("Failed to write ~/.pdd/telemetry.json: {e}"))?;
+    Ok(body)
+}
+
+/// Persists `{"enabled":true|false}\n` to `<home>/.pdd/telemetry.json` with mode `0600`,
+/// serialized via `~/.pdd/telemetry.json.lock` and refusing symlinks fail-closed.
+pub fn write_local_telemetry(home: &Path, enabled: bool) -> Result<(), String> {
+    let _lock = acquire_telemetry_lock(home)?;
+    let _ = write_local_telemetry_locked(home, enabled)?;
+    Ok(())
 }
 
 fn telemetry_http_client() -> Option<reqwest::blocking::Client> {
@@ -349,28 +432,73 @@ fn sync_cloud_preference(
 }
 
 /// Persists `{"enabled":true|false}\n` to `<home>/.pdd/telemetry.json` (mode `0600`,
-/// refusing symlinks fail-closed), resolves effective precedence against `PDD_TELEMETRY`,
-/// and syncs `agent_timing_opt_out` to PDD Cloud when signed in (fail-open on cloud errors).
+/// serialized via `~/.pdd/telemetry.json.lock`, refusing symlinks fail-closed), resolves
+/// effective precedence against `PDD_TELEMETRY`, and optionally syncs `agent_timing_opt_out`
+/// to PDD Cloud when signed in (fail-open on cloud errors).
+///
+/// When `only_if_unset` is `true`, re-reads `<home>/.pdd/telemetry.json` while holding the
+/// exclusive lock: if a valid boolean preference already appeared (e.g. from a concurrent
+/// `pdd telemetry off`), preserves that file untouched and skips cloud sync.
+/// When `sync_cloud` is `false`, makes zero PDD Cloud requests (used by first-time `pdd setup`
+/// Enter/`y` so a second machine never undoes an account-wide opt-out).
+pub fn apply_telemetry_preference_with_options(
+    enabled: bool,
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    token: Option<&str>,
+    only_if_unset: bool,
+    sync_cloud: bool,
+) -> Result<AppliedTelemetryPreference, String> {
+    let written_text = {
+        let _lock = acquire_telemetry_lock(home)?;
+        if only_if_unset {
+            let existing = resolve_telemetry_setting_in_home(env, home);
+            if let Some(existing_enabled) = existing.file_enabled {
+                return Ok(AppliedTelemetryPreference {
+                    preserved_existing: true,
+                    local_enabled: existing_enabled,
+                    resolved: existing,
+                    cloud: CloudTelemetryStatus {
+                        status: "skipped".to_string(),
+                        agent_timing_opt_out: None,
+                        updated_at: None,
+                    },
+                });
+            }
+        }
+        write_local_telemetry_locked(home, enabled)?
+    };
+    let resolved = resolve_telemetry_setting(env, Some(&written_text), false);
+    let cloud = if sync_cloud {
+        let action = if enabled {
+            TelemetryAction::On
+        } else {
+            TelemetryAction::Off
+        };
+        sync_cloud_preference(action, env, token)
+    } else {
+        CloudTelemetryStatus {
+            status: "skipped".to_string(),
+            agent_timing_opt_out: None,
+            updated_at: None,
+        }
+    };
+    Ok(AppliedTelemetryPreference {
+        preserved_existing: false,
+        local_enabled: enabled,
+        resolved,
+        cloud,
+    })
+}
+
+/// Persists `{"enabled":true|false}\n` unconditionally and syncs to PDD Cloud when signed in.
 pub fn apply_telemetry_preference(
     enabled: bool,
     env: &BTreeMap<String, String>,
     home: &Path,
     token: Option<&str>,
 ) -> Result<AppliedTelemetryPreference, String> {
-    write_local_telemetry(home, enabled)?;
-    let written_text = format!("{}\n", json!({ "enabled": enabled }));
-    let resolved = resolve_telemetry_setting(env, Some(&written_text), false);
-    let action = if enabled {
-        TelemetryAction::On
-    } else {
-        TelemetryAction::Off
-    };
-    let cloud = sync_cloud_preference(action, env, token);
-    Ok(AppliedTelemetryPreference {
-        local_enabled: enabled,
-        resolved,
-        cloud,
-    })
+    apply_telemetry_preference_with_options(enabled, env, home, token, false, true)
 }
 
 pub fn run_telemetry_command(
@@ -768,6 +896,75 @@ mod tests {
             assert!(read_res.enabled && read_res.source == TelemetrySource::Default);
             let write_err = write_local_telemetry(sym_home.path(), true).unwrap_err();
             assert!(write_err.contains("symlink"), "{write_err}");
+        }
+    }
+
+    #[test]
+    fn only_if_unset_serializes_under_lock_preserves_concurrent_opt_out_and_refuses_symlink_lock() {
+        let home = tempdir().unwrap();
+        // 1. Hold the telemetry lock in the main thread while a background thread attempts
+        //    only_if_unset=true, enabled=true. Write {"enabled":false} before releasing the lock
+        //    so the waiter must observe the concurrent opt-out and preserve it untouched.
+        let lock = acquire_telemetry_lock(home.path()).unwrap();
+        let home_path = home.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            apply_telemetry_preference_with_options(
+                true,
+                &env_of(&[]),
+                &home_path,
+                Some("gho_tok"),
+                true,
+                false,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        write_local_telemetry_locked(home.path(), false).unwrap();
+        drop(lock);
+
+        let res = waiter.join().unwrap().unwrap();
+        assert!(res.preserved_existing);
+        assert!(!res.local_enabled);
+        assert!(!res.resolved.enabled);
+        assert_eq!(res.cloud.status, "skipped");
+        assert_eq!(
+            fs::read_to_string(telemetry_file_path(home.path())).unwrap(),
+            "{\"enabled\":false}\n"
+        );
+
+        // 2. sync_cloud=false skips cloud sync even with a token and safe endpoint.
+        let fresh = tempdir().unwrap();
+        let local_only = apply_telemetry_preference_with_options(
+            true,
+            &env_of(&[("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")]),
+            fresh.path(),
+            Some("gho_tok"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!local_only.preserved_existing);
+        assert!(local_only.local_enabled);
+        assert_eq!(local_only.cloud.status, "skipped");
+
+        // 3. Symlinked telemetry.json.lock fails closed without touching target.
+        #[cfg(unix)]
+        {
+            let sym_home = tempdir().unwrap();
+            let outside = sym_home.path().join("outside-lock.txt");
+            fs::write(&outside, "keep").unwrap();
+            fs::create_dir_all(sym_home.path().join(".pdd")).unwrap();
+            std::os::unix::fs::symlink(&outside, telemetry_lock_path(sym_home.path())).unwrap();
+            let err = apply_telemetry_preference_with_options(
+                false,
+                &env_of(&[]),
+                sym_home.path(),
+                None,
+                true,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
         }
     }
 }

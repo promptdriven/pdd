@@ -21,7 +21,7 @@ Timing sync stays on by default so people see active prompt and code time per re
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolve_telemetry_setting` | `{ env, file_text?: text, file_is_symlink?: bool }` | `{ enabled: bool, source: "env" \| "file" \| "default", file_enabled?: bool, env_override: bool }` | — | — |
-| `apply_telemetry_preference` | `{ enabled: bool, env, home: path, token?: text }` | `{ local_enabled: bool, resolved: object, cloud: object }` | `write_error` | `fs.read`, `fs.write`, `telemetry.resolve_telemetry_setting`, `cloud.request` |
+| `apply_telemetry_preference` | `{ enabled: bool, env, home: path, token?: text, only_if_unset?: bool, sync_cloud?: bool }` | `{ preserved_existing: bool, local_enabled: bool, resolved: object, cloud: object }` | `write_error` | `fs.read`, `fs.write`, `telemetry.resolve_telemetry_setting`, `cloud.request` |
 | `run_telemetry_command` | `{ action: "status" \| "on" \| "off", json?: bool, env, home: path, token?: text }` | `{ exit_code: int, stdout: text, stderr: text }` | — | `fs.read`, `telemetry.resolve_telemetry_setting`, `telemetry.apply_telemetry_preference`, `cloud.request` |
 
 ## External ports
@@ -76,24 +76,27 @@ For example: when `~/.pdd/telemetry.json` contains `{"enabled": false}` and `PDD
 
 ### `apply_telemetry_preference`
 
-Persists `{"enabled":true}\n` or `{"enabled":false}\n` to `<home>/.pdd/telemetry.json` (mode `0600`) and syncs `{"agent_timing_opt_out": !enabled}` to PDD Cloud when signed in, shared by `pdd telemetry on|off` and the interactive privacy choice in `pdd setup`.
+Persists `{"enabled":true}\n` or `{"enabled":false}\n` to `<home>/.pdd/telemetry.json` (mode `0600`) under an exclusive advisory lock (`<home>/.pdd/telemetry.json.lock`) and optionally syncs `{"agent_timing_opt_out": !enabled}` to PDD Cloud when signed in, shared by `pdd telemetry on|off` and the interactive privacy choice in `pdd setup`.
 
-**Local file writes refuse symlinks and fail closed with `write_error` before touching the network, while cloud sync stays fail-open after the local save succeeds.**
+**Local file writes acquire an exclusive lock, refuse symlinks fail-closed with `write_error` before touching the network, preserve any concurrently saved preference when `only_if_unset` is `true`, and skip cloud sync when `sync_cloud` is `false` so first-time setup defaults never undo an account-wide opt-out.**
 
-1. Inspect `<home>/.pdd` and `<home>/.pdd/telemetry.json` via `fs.read` first. If either path is a symlink (`kind: "symlink"`) or `<home>/.pdd/telemetry.json` is a directory (or `<home>/.pdd` is a non-directory file), fail closed immediately with `write_error` without calling `fs.write` or `cloud.request`. Otherwise write `{"enabled":true}\n` (when `enabled` is `true`) or `{"enabled":false}\n` (when `enabled` is `false`) atomically to `<home>/.pdd/telemetry.json` with mode `0600` via `fs.write` (storing a file record `{ kind: "file", owned_by_user: true, mode: 384, content }` when `fs.write` takes `{ path, file }`, or raw text when it takes `{ path, content }`).
-2. Resolve the effective local setting via `resolve_telemetry_setting` using the newly written JSON and `env`.
-3. When `token` is non-empty after trimming and the cloud endpoint (`PDD_ACCOUNTS_URL`, else `PDD_BYOK_API_URL`, else `https://accounts.promptdriven.ai`, allowing only `https://` or loopback `http://` without credentials, query, or fragment) is safe, call `cloud.request` with `method: "PUT"`, `url: "<endpoint>/v2/runtime/telemetry-preferences"`, `token`, and `body: { "agent_timing_opt_out": !enabled }` (redirects disabled):
+1. Inspect `<home>/.pdd`, `<home>/.pdd/telemetry.json`, and `<home>/.pdd/telemetry.json.lock` via `fs.read` first. If any path is a symlink (`kind: "symlink"`), `<home>/.pdd` is a non-directory file, or `telemetry.json` / `telemetry.json.lock` is a directory, fail closed immediately with `write_error` without calling `fs.write` or `cloud.request`.
+2. Acquire the exclusive advisory lock on `<home>/.pdd/telemetry.json.lock` (mode `0600`, no symlinks) and re-read `<home>/.pdd/telemetry.json` under the lock:
+   - When `only_if_unset` is `true` and `<home>/.pdd/telemetry.json` already contains a valid boolean `"enabled"` value, write nothing, release the lock, make zero `cloud.request` calls, and return `{ preserved_existing: true, local_enabled: existing_bool, resolved, cloud: { status: "skipped" } }`.
+   - Otherwise write `{"enabled":true}\n` (when `enabled` is `true`) or `{"enabled":false}\n` (when `enabled` is `false`) atomically to `<home>/.pdd/telemetry.json` with mode `0600` via `fs.write` (storing a file record `{ kind: "file", owned_by_user: true, mode: 384, content }` when `fs.write` takes `{ path, file }`, or raw text when it takes `{ path, content }`) and release the lock before any network I/O.
+3. Resolve the effective local setting via `resolve_telemetry_setting` using the newly written JSON and `env`.
+4. When `sync_cloud` is `false`, make zero `cloud.request` calls and set `cloud = { status: "skipped" }`. Otherwise (`sync_cloud` omitted or `true`), when `token` is non-empty after trimming and the cloud endpoint (`PDD_ACCOUNTS_URL`, else `PDD_BYOK_API_URL`, else `https://accounts.promptdriven.ai`, allowing only `https://` or loopback `http://` without credentials, query, or fragment) is safe, call `cloud.request` with `method: "PUT"`, `url: "<endpoint>/v2/runtime/telemetry-preferences"`, `token`, and `body: { "agent_timing_opt_out": !enabled }` (redirects disabled):
    - HTTP `200` with JSON `{ "agent_timing_opt_out": bool, "updated_at": text|null }` → `cloud = { status: "synced", agent_timing_opt_out, updated_at }`.
    - Any other status, error, or invalid JSON → `cloud = { status: "unavailable" }`.
    - Absent/blank `token` → `cloud = { status: "signed_out" }` with zero `cloud.request` calls.
    - Unsafe endpoint → `cloud = { status: "unsafe_endpoint" }` with zero `cloud.request` calls.
-4. Return `{ local_enabled: enabled, resolved, cloud }`.
+5. Return `{ preserved_existing: false, local_enabled: enabled, resolved, cloud }`.
 
 It says no when:
 
-- `<home>/.pdd` or `<home>/.pdd/telemetry.json` is a symlink, a non-regular target, or cannot be written → `write_error`
+- `<home>/.pdd`, `<home>/.pdd/telemetry.json`, or `<home>/.pdd/telemetry.json.lock` is a symlink, a non-regular target, cannot be locked, or cannot be written → `write_error`
 
-For example: calling `apply_telemetry_preference` with `{ enabled: false, env: {}, home: "maya" }` (signed out) writes `{"enabled":false}\n`, makes `0` `cloud.request` calls, and returns `{ local_enabled: false, resolved: { enabled: false, source: "file", file_enabled: false, env_override: false }, cloud: { status: "signed_out" } }`.
+For example: calling `apply_telemetry_preference` with `{ enabled: true, env: {}, home: "maya", token: "gho_tok", only_if_unset: true, sync_cloud: false }` when `<home>/.pdd/telemetry.json` already holds `{"enabled":false}\n` writes nothing, makes `0` `cloud.request` calls, and returns `{ preserved_existing: true, local_enabled: false, resolved: { enabled: false, source: "file", file_enabled: false, env_override: false }, cloud: { status: "skipped" } }`.
 
 ### `run_telemetry_command`
 

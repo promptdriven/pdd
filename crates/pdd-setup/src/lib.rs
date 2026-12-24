@@ -38,7 +38,7 @@ use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
 use pdd_runtime::client::auth::read_gh_token;
 use pdd_runtime::telemetry::{
-    apply_telemetry_preference, resolve_telemetry_setting_in_home, TelemetrySetting,
+    apply_telemetry_preference_with_options, resolve_telemetry_setting_in_home, TelemetrySetting,
     TelemetrySource,
 };
 use project::{apply_global_prompt_space_default, refresh_existing_global_pdd_blocks};
@@ -1262,7 +1262,7 @@ where
 }
 
 const TELEMETRY_SETUP_PROMPT: &str =
-    "  Share anonymous active timing stats (never code, prompt text, or file names; recommended: on)? [Y/n] ";
+    "  Share active coding-agent timing stats (never code, prompt text, or file names; recommended: on)? [Y/n] ";
 
 fn format_telemetry_status_line(resolved: &TelemetrySetting) -> String {
     let state = if resolved.enabled { "on" } else { "off" };
@@ -1281,7 +1281,7 @@ fn format_telemetry_status_line(resolved: &TelemetrySetting) -> String {
             )
         }
         TelemetrySource::Default => {
-            "  • Coding-agent timing telemetry: on (default; anonymous active timing stats only — change anytime with `pdd telemetry off`)."
+            "  • Coding-agent timing telemetry: on (default; active coding-agent timing stats only — change anytime with `pdd telemetry off`)."
                 .to_string()
         }
     }
@@ -1300,7 +1300,8 @@ fn handle_setup_telemetry<R: BufRead, WOut: Write, WErr: Write>(
         return true;
     }
     let existing = resolve_telemetry_setting_in_home(env, home);
-    if !guided_interactive || existing.file_enabled.is_some() {
+    let env_disabled = existing.env_override && !existing.enabled;
+    if !guided_interactive || existing.file_enabled.is_some() || env_disabled {
         let _ = writeln!(stdout, "{}", format_telemetry_status_line(&existing));
         return true;
     }
@@ -1312,13 +1313,32 @@ fn handle_setup_telemetry<R: BufRead, WOut: Write, WErr: Write>(
         }
         Some(raw) => {
             let enabled = matches!(raw.to_ascii_lowercase().as_str(), "" | "y" | "yes");
-            let token = if gh_connected {
+            // On Enter/`y`, save local preference only (`sync_cloud = false`) so pressing Enter
+            // on a second machine never undoes an account-wide PDD Cloud opt-out.
+            // Opting out (`n`) is protective and syncs `agent_timing_opt_out: true` when signed in.
+            let sync_cloud = !enabled;
+            let token = if sync_cloud && gh_connected {
                 read_gh_token(env)
             } else {
                 None
             };
-            match apply_telemetry_preference(enabled, env, home, token.as_deref()) {
+            match apply_telemetry_preference_with_options(
+                enabled,
+                env,
+                home,
+                token.as_deref(),
+                true,
+                sync_cloud,
+            ) {
                 Ok(applied) => {
+                    if applied.preserved_existing {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            format_telemetry_status_line(&applied.resolved)
+                        );
+                        return true;
+                    }
                     let cloud_note = if applied.cloud.status == "synced" {
                         ", synced to PDD Cloud"
                     } else {

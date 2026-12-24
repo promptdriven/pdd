@@ -52,25 +52,12 @@
             "method": "PUT",
             "url": "https://accounts.promptdriven.ai/v2/runtime/telemetry-preferences",
             "token": "gho_setup_tok",
-            "body": {"agent_timing_opt_out": false}
+            "body": {"agent_timing_opt_out": true}
           },
           "call_index": 1,
           "result": {
             "status": 200,
-            "body": {"agent_timing_opt_out": false, "updated_at": "2026-12-23T21:00:00Z"}
-          }
-        },
-        {
-          "args": {
-            "method": "PUT",
-            "url": "https://accounts.promptdriven.ai/v2/runtime/telemetry-preferences",
-            "token": "gho_setup_tok",
-            "body": {"agent_timing_opt_out": true}
-          },
-          "call_index": 2,
-          "result": {
-            "status": 200,
-            "body": {"agent_timing_opt_out": true, "updated_at": "2026-12-23T21:01:00Z"}
+            "body": {"agent_timing_opt_out": true, "updated_at": "2026-12-24T00:05:00Z"}
           }
         }
       ]
@@ -95,7 +82,7 @@
   },
   "steps": [
     {
-      "id": "interactive-enter-enables-telemetry",
+      "id": "interactive-enter-enables-locally-only",
       "op": "run_setup",
       "input": {
         "cwd": "/home/ava",
@@ -109,18 +96,19 @@
         "package_root": "/opt/pdd"
       },
       "checks": {
-        "interactive-enter-enables-and-syncs": [
+        "interactive-enter-enables-locally-without-cloud-override": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/stdout", "contains", "Share anonymous active timing stats (never code, prompt text, or file names; recommended: on)? [Y/n]"],
+          ["result", "/stdout", "contains", "Share active coding-agent timing stats (never code, prompt text, or file names; recommended: on)? [Y/n]"],
+          ["result", "/stdout", "not_contains", "anonymous"],
           ["result", "/stdout", "contains", "Coding-agent timing telemetry: on"],
           ["result", "/stdout", "contains", "pdd telemetry off"],
           ["world", "/files/~1home~1ava~1.pdd~1telemetry.json/content", "contains", "\"enabled\":true"],
-          ["calls", "telemetry.cloud.request", "=", 1]
+          ["calls", "telemetry.cloud.request", "=", 0]
         ]
       }
     },
     {
-      "id": "interactive-no-persists-opt-out",
+      "id": "interactive-no-persists-and-syncs-opt-out",
       "op": "run_setup",
       "input": {
         "cwd": "/home/ben",
@@ -134,9 +122,10 @@
         "package_root": "/opt/pdd"
       },
       "checks": {
-        "interactive-no-persists-opt-out": [
+        "interactive-no-persists-and-syncs-opt-out": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/stdout", "contains", "Share anonymous active timing stats (never code, prompt text, or file names; recommended: on)? [Y/n]"],
+          ["result", "/stdout", "contains", "Share active coding-agent timing stats (never code, prompt text, or file names; recommended: on)? [Y/n]"],
+          ["result", "/stdout", "not_contains", "anonymous"],
           ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
           ["result", "/stdout", "contains", "pdd telemetry on"],
           ["world", "/files/~1home~1ben~1.pdd~1telemetry.json/content", "contains", "\"enabled\":false"],
@@ -159,11 +148,33 @@
         "package_root": "/opt/pdd"
       },
       "checks": {
-        "interactive-repeat-respects-saved-opt-out": [
+        "interactive-repeat-and-concurrent-save-preserve-opt-out": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stdout", "not_contains", "recommended: on)? [Y/n]"],
           ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
           ["result", "/stdout", "contains", "pdd telemetry on"],
+          ["world", "/files/~1home~1cora~1.pdd~1telemetry.json/content", "=", "{\"enabled\":false}\n"],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "concurrent-only-if-unset-preserves-existing-opt-out",
+      "entry_path": "prompts/cli/telemetry.prompt.md",
+      "op": "apply_telemetry_preference",
+      "input": {
+        "enabled": true,
+        "env": {},
+        "home": "/home/cora",
+        "token": "gho_setup_tok",
+        "only_if_unset": true,
+        "sync_cloud": false
+      },
+      "checks": {
+        "interactive-repeat-and-concurrent-save-preserve-opt-out": [
+          ["result", "/preserved_existing", "=", true],
+          ["result", "/local_enabled", "=", false],
+          ["result", "/resolved/enabled", "=", false],
           ["world", "/files/~1home~1cora~1.pdd~1telemetry.json/content", "=", "{\"enabled\":false}\n"],
           ["calls", "telemetry.cloud.request", "=", 0]
         ]

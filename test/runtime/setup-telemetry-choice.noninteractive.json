@@ -10,6 +10,8 @@
       "/home/dan/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
       "/home/fay/.codex": {"kind": "directory", "entries": ["config.toml"]},
       "/home/fay/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
+      "/home/gia/.codex": {"kind": "directory", "entries": ["config.toml"]},
+      "/home/gia/.codex/config.toml": {"kind": "file", "owned_by_user": true, "mode": 384, "content": "# Codex config\n"},
       "/opt/pdd/bin/pdd.mjs": {"kind": "file", "executable": true, "mode": 493},
       "/opt/pdd/package.json": {"kind": "file", "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.10\"}"},
       "/opt/pdd/skills": {"kind": "directory", "entries": ["pdd", "autopilot"]},
@@ -63,6 +65,31 @@
   },
   "steps": [
     {
+      "id": "interactive-env-zero-skips-prompt",
+      "op": "run_setup",
+      "input": {
+        "cwd": "/home/gia",
+        "env": {"HOME": "/home/gia", "GH_TOKEN": "gho_setup_tok", "PDD_TELEMETRY": "0", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
+        "yes": false,
+        "update": false,
+        "interactive": true,
+        "stdin": "n\n\n",
+        "agents": ["codex"],
+        "prompt_space": false,
+        "package_root": "/opt/pdd"
+      },
+      "checks": {
+        "env-disable-yes-and-noninteractive-never-prompt-or-write": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "not_contains", "recommended: on)? [Y/n]"],
+          ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
+          ["result", "/stdout", "contains", "PDD_TELEMETRY"],
+          ["world", "/files/~1home~1gia~1.pdd~1telemetry.json", "exists", false],
+          ["calls", "telemetry.cloud.request", "=", 0]
+        ]
+      }
+    },
+    {
       "id": "yes-preserves-default-on-without-writing",
       "op": "run_setup",
       "input": {
@@ -77,35 +104,11 @@
         "package_root": "/opt/pdd"
       },
       "checks": {
-        "yes-and-noninteractive-preserve-existing-and-env": [
+        "env-disable-yes-and-noninteractive-never-prompt-or-write": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stdout", "not_contains", "[Y/n]"],
+          ["result", "/stdout", "not_contains", "anonymous"],
           ["result", "/stdout", "contains", "Coding-agent timing telemetry: on"],
-          ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
-          ["calls", "telemetry.cloud.request", "=", 0]
-        ]
-      }
-    },
-    {
-      "id": "yes-respects-env-zero-precedence",
-      "op": "run_setup",
-      "input": {
-        "cwd": "/home/dan",
-        "env": {"HOME": "/home/dan", "GH_TOKEN": "gho_setup_tok", "PDD_TELEMETRY": "0", "PDD_SETUP_NO_INSTALL": "1", "PATH": "/usr/bin"},
-        "yes": true,
-        "update": false,
-        "interactive": false,
-        "stdin": "",
-        "agents": ["codex"],
-        "prompt_space": false,
-        "package_root": "/opt/pdd"
-      },
-      "checks": {
-        "yes-and-noninteractive-preserve-existing-and-env": [
-          ["result", "/exit_code", "=", 0],
-          ["result", "/stdout", "not_contains", "[Y/n]"],
-          ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
-          ["result", "/stdout", "contains", "PDD_TELEMETRY"],
           ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
           ["calls", "telemetry.cloud.request", "=", 0]
         ]
@@ -126,7 +129,7 @@
         "package_root": "/opt/pdd"
       },
       "checks": {
-        "yes-and-noninteractive-preserve-existing-and-env": [
+        "env-disable-yes-and-noninteractive-never-prompt-or-write": [
           ["result", "/exit_code", "=", 0],
           ["result", "/stdout", "not_contains", "[Y/n]"],
           ["result", "/stdout", "contains", "Coding-agent timing telemetry: off"],
@@ -174,7 +177,7 @@
       "checks": {
         "eof-and-update-never-overwrite-or-hang": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/stdout", "not_contains", "Share anonymous active timing stats"],
+          ["result", "/stdout", "not_contains", "Share active coding-agent timing stats"],
           ["world", "/files/~1home~1dan~1.pdd~1telemetry.json", "exists", false],
           ["calls", "telemetry.cloud.request", "=", 0]
         ]
