@@ -93,15 +93,14 @@ fn listed_from(data: &Value) -> ListedAccounts {
     }
 }
 
-pub fn is_non_owner_account(acc: &Value) -> bool {
+pub fn is_explicitly_owned_account(acc: &Value) -> bool {
     let Some(obj) = acc.as_object() else {
         return false;
     };
-    if let Some(owner) = obj.get("is_owner").and_then(Value::as_bool) {
-        return !owner;
+    if obj.get("is_owner").and_then(Value::as_bool) == Some(true) {
+        return true;
     }
-    if obj
-        .get("role")
+    obj.get("role")
         .and_then(Value::as_str)
         .is_some_and(|r| r.trim().eq_ignore_ascii_case("owner"))
         || obj
@@ -111,13 +110,22 @@ pub fn is_non_owner_account(acc: &Value) -> bool {
                 let t = k.trim();
                 t.eq_ignore_ascii_case("owner") || t.eq_ignore_ascii_case("owned")
             })
-    {
+}
+
+pub fn is_non_owner_account(acc: &Value) -> bool {
+    let Some(obj) = acc.as_object() else {
+        return false;
+    };
+    if let Some(owner) = obj.get("is_owner").and_then(Value::as_bool) {
+        return !owner;
+    }
+    if is_explicitly_owned_account(acc) {
         return false;
     }
     if obj.get("shared").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    for key in ["role", "access_type", "share_type", "share_kind"] {
+    for key in ["share_type", "share_kind"] {
         if let Some(kind) = obj
             .get(key)
             .and_then(Value::as_str)
@@ -126,23 +134,45 @@ pub fn is_non_owner_account(acc: &Value) -> bool {
         {
             if matches!(
                 kind.to_ascii_lowercase().as_str(),
-                "member"
-                    | "borrower"
-                    | "recipient"
-                    | "shared"
-                    | "direct"
+                "direct"
                     | "direct_share"
                     | "org"
                     | "org_share"
-                    | "org_member"
                     | "team"
                     | "team_share"
-                    | "team_member"
-                    | "viewer"
-                    | "user"
+                    | "shared"
+                    | "member"
+                    | "borrower"
+                    | "recipient"
             ) {
                 return true;
             }
+        }
+    }
+    if let Some(kind) = obj
+        .get("access_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "shared" | "direct_share" | "org_share" | "team_share" | "borrower" | "recipient"
+        ) {
+            return true;
+        }
+    }
+    if let Some(role) = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            role.to_ascii_lowercase().as_str(),
+            "borrower" | "recipient" | "shared" | "org_member" | "team_member"
+        ) {
+            return true;
         }
     }
     false
@@ -156,6 +186,9 @@ pub fn is_owned_account(acc: &Value) -> bool {
 }
 
 pub(super) fn is_non_owner_delete_error(err: &CloudAccountsError, account: &Value) -> bool {
+    if is_explicitly_owned_account(account) || err.status() != 403 {
+        return false;
+    }
     let code = err.code().trim().to_ascii_lowercase();
     if matches!(
         code.as_str(),
@@ -167,14 +200,18 @@ pub(super) fn is_non_owner_delete_error(err: &CloudAccountsError, account: &Valu
     ) {
         return true;
     }
-    if err.status() != 403 {
-        return false;
-    }
     if is_non_owner_account(account) {
         return true;
     }
     let msg = err.message().to_ascii_lowercase();
-    msg.contains("owner")
+    msg.contains("only the owner")
+        || msg.contains("only the account owner")
+        || msg.contains("only the seat owner")
+        || msg.contains("not the owner")
+        || msg.contains("not the account owner")
+        || msg.contains("not the seat owner")
+        || msg.contains("owner can delete")
+        || msg.contains("owner can remove")
         || msg.contains("shared account")
         || msg.contains("shared seat")
         || msg.contains("pdd accounts leave")
@@ -266,9 +303,24 @@ pub(super) fn format_cleanup_failure_message(
     accounts: &[Value],
     provider_filter: Option<&str>,
     failures: &[String],
+    force_account_id_target: bool,
 ) -> String {
-    let (display_label, target_args) =
+    let (display_label, mut target_args) =
         format_account_action_target(account, accounts, provider_filter);
+    if force_account_id_target {
+        if let Some(acc_id) = account
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean_id = quote_shell_arg_portable(&sanitize_inline_text(Some(acc_id)));
+            target_args = match provider_filter {
+                Some(p) => format!("{clean_id} --provider {}", sanitize_inline_text(Some(p))),
+                None => clean_id,
+            };
+        }
+    }
     let steps = failures.join(", ");
     let prefix = match (action, already_remote) {
         ("leave", true) => format!("Account \"{display_label}\" was already left in PDD Cloud"),
@@ -282,6 +334,20 @@ pub(super) fn format_cleanup_failure_message(
         ),
         &[],
     )
+}
+
+pub(super) fn confirm_seat_absent_remotely(
+    acc_id: &str,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<Vec<Value>> {
+    let relisted = fetch_accounts_list(cwd, env, false).ok()?;
+    let accounts = relisted.accounts().to_vec();
+    let still_present = accounts.iter().any(|a| {
+        a.get("account_id").and_then(Value::as_str) == Some(acc_id)
+            && a.get("revoked").and_then(Value::as_bool) != Some(true)
+    });
+    (!still_present).then_some(accounts)
 }
 
 pub fn resolve_github_user(
@@ -1184,7 +1250,8 @@ mod tests {
             json!({ "is_owner": false }),
             json!({ "is_owner": false, "shared": true }),
             json!({ "shared": true }),
-            json!({ "role": "member" }),
+            json!({ "role": "borrower" }),
+            json!({ "role": "org_member" }),
             json!({ "access_type": "org_share" }),
             json!({ "share_type": "team_share" }),
             json!({ "share_kind": "direct" }),
@@ -1196,12 +1263,18 @@ mod tests {
             assert!(!is_owned_account(&shared), "expected not owned: {shared}");
         }
 
-        assert!(!is_non_owner_account(
-            &json!({ "role": "owner", "access_type": "owned" })
-        ));
-        assert!(is_owned_account(
-            &json!({ "role": "owner", "access_type": "owned" })
-        ));
+        for generic_non_shared in [
+            json!({ "role": "user" }),
+            json!({ "role": "member" }),
+            json!({ "role": "viewer" }),
+            json!({ "role": "owner", "access_type": "owned" }),
+        ] {
+            assert!(
+                !is_non_owner_account(&generic_non_shared),
+                "must not misclassify generic role as non-owner: {generic_non_shared}"
+            );
+            assert!(is_owned_account(&generic_non_shared));
+        }
     }
 
     #[test]
@@ -1218,15 +1291,27 @@ mod tests {
         let generic_403 = CloudAccountsError::new("Forbidden", "forbidden").with_status(403);
         let waitlist_403 =
             CloudAccountsError::new("Waitlist approval required.", "waitlist").with_status(403);
+        let org_owner_policy_403 = CloudAccountsError::new(
+            "Organization owner approval required before changing billing.",
+            "policy_blocked",
+        )
+        .with_status(403);
+        let owner_only_403 =
+            CloudAccountsError::new("Only the owner can delete this seat.", "owner_only")
+                .with_status(403);
+        let owner_only_500 =
+            CloudAccountsError::new("Only the owner can delete this seat.", "owner_only")
+                .with_status(500);
         assert!(!is_non_owner_delete_error(&billing_403, &owned));
         assert!(!is_non_owner_delete_error(&generic_403, &owned));
         assert!(!is_non_owner_delete_error(&generic_403, &minimal));
         assert!(!is_non_owner_delete_error(&waitlist_403, &owned));
+        assert!(!is_non_owner_delete_error(&org_owner_policy_403, &owned));
+        assert!(!is_non_owner_delete_error(&org_owner_policy_403, &minimal));
+        assert!(!is_non_owner_delete_error(&owner_only_403, &owned));
+        assert!(!is_non_owner_delete_error(&owner_only_500, &minimal));
         assert!(is_non_owner_delete_error(&generic_403, &shared));
 
-        let owner_only_403 =
-            CloudAccountsError::new("Only the owner can delete this seat.", "owner_only")
-                .with_status(403);
         let plain_owner_msg = CloudAccountsError::new(
             "Only the account owner can remove this account.",
             "http_403",
@@ -1236,7 +1321,6 @@ mod tests {
             CloudAccountsError::new("Cannot delete a shared seat; use leave.", "http_403")
                 .with_status(403);
         assert!(is_non_owner_delete_error(&owner_only_403, &minimal));
-        assert!(is_non_owner_delete_error(&owner_only_403, &owned));
         assert!(is_non_owner_delete_error(&plain_owner_msg, &minimal));
         assert!(is_non_owner_delete_error(&shared_msg, &minimal));
     }

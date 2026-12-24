@@ -217,7 +217,29 @@ pub fn purge_codex_catalog_cache_for_account_checked(
                         continue;
                     }
                     let path = ent.path();
-                    if let Some(entry) = read_cache_entry_file(&path) {
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            first_err.get_or_insert_with(|| err.to_string());
+                            continue;
+                        }
+                    };
+                    if meta.file_type().is_symlink()
+                        || !meta.file_type().is_file()
+                        || metadata_uid(&meta) != current_uid()
+                    {
+                        continue;
+                    }
+                    let raw = match fs::read_to_string(&path) {
+                        Ok(raw) => raw,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            first_err.get_or_insert_with(|| err.to_string());
+                            continue;
+                        }
+                    };
+                    if let Ok(entry) = serde_json::from_str::<DiskCacheEntry>(&raw) {
                         if entry.account_id == trimmed {
                             if let Err(err) = fs::remove_file(&path) {
                                 if err.kind() != std::io::ErrorKind::NotFound {

@@ -12,10 +12,10 @@ use super::agy_proxy::{
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
-    parse_wrapper_leading_args, read_safe_json_regular_file, spawn_session_binary, strip_pdd_env,
-    sweep_live_pids, write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle,
-    WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    parse_wrapper_leading_args, purge_idle_lease_dirs_under, read_safe_json_regular_file,
+    spawn_session_binary, strip_pdd_env, sweep_live_pids, write_misplaced_wrapper_flag_hint,
+    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
@@ -173,50 +173,7 @@ pub(crate) fn purge_idle_agy_leases_for_account(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(io_error(err)),
     }
-    locked(&root, || {
-        let entries = fs::read_dir(&root).map_err(io_error)?;
-        let uid = Some(current_uid());
-        let mut first_err: Option<CloudAccountsError> = None;
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    first_err.get_or_insert_with(|| io_error(err));
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("lease-") {
-                continue;
-            }
-            let dir = entry.path();
-            if !is_safe_readable_dir(&dir, uid) {
-                continue;
-            }
-            let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), uid) else {
-                continue;
-            };
-            if meta
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(trimmed)
-            {
-                continue;
-            }
-            if sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty() {
-                if let Err(err) = fs::remove_dir_all(&dir) {
-                    if err.kind() != io::ErrorKind::NotFound {
-                        first_err.get_or_insert_with(|| io_error(err));
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    })
+    locked(&root, || purge_idle_lease_dirs_under(&root, trimmed))
 }
 
 fn locked<T>(

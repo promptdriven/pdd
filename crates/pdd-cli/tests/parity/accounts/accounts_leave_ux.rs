@@ -722,6 +722,14 @@ fn non_owner_remove_returns_leave_hint_preflight_and_on_server_403_without_mutat
             "is_owner": true,
             "revoked": false
         }),
+        json!({
+            "account_id": "acc_org_owner_policy_owned",
+            "label": "org-owner-policy-owned",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "revoked": false
+        }),
     ]);
     {
         let mut st = cloud.state.lock().unwrap();
@@ -739,11 +747,22 @@ fn non_owner_remove_returns_leave_hint_preflight_and_on_server_403_without_mutat
                 json!({ "error": { "code": "forbidden", "message": "Forbidden" } }),
             ),
         );
+        st.delete_override.insert(
+            "acc_org_owner_policy_owned".into(),
+            (
+                403,
+                json!({ "error": { "code": "policy_blocked", "message": "Organization owner approval required before deleting this account." } }),
+            ),
+        );
     }
     for (label, expected_err) in [
         ("waitlist-seat", "Waitlist approval required"),
         ("billing-owned", "billing policy"),
         ("generic-403-owned", "Forbidden"),
+        (
+            "org-owner-policy-owned",
+            "Organization owner approval required",
+        ),
     ] {
         let out = run_pdd(
             &home,
@@ -1174,7 +1193,8 @@ fn leave_surfaces_local_cleanup_failures_and_supports_idempotent_retry_on_404_or
         "stderr: {}",
         cx_fail.stderr
     );
-    // Re-add team-codex to remote list with POST /leave returning 404 to test 404 recovery path
+    // Re-add team-codex to remote list with POST /leave returning 404.
+    // First prove a route-level 404 (seat STILL present on re-list) does NOT wipe local state!
     cloud.state.lock().unwrap().accounts.push(json!({
         "account_id": "acc_team_codex",
         "label": "team-codex",
@@ -1192,24 +1212,125 @@ fn leave_surfaces_local_cleanup_failures_and_supports_idempotent_retry_on_404_or
             json!({ "error": { "code": "not_found", "message": "Account not found" } }),
         ),
     );
-    let cx_retry_404 = run_pdd(
+    let cx_route_404 = run_pdd(
         &home,
         &state_dir,
         &cloud.origin,
         &["accounts", "leave", "team-codex"],
     );
-    assert_eq!(cx_retry_404.code, 0, "stderr: {}", cx_retry_404.stderr);
     assert_eq!(
-        cx_retry_404.stdout.trim(),
+        cx_route_404.code, 1,
+        "route-level 404 must not wipe local state"
+    );
+    assert!(paths.codex_managed_auth.exists());
+    assert!(paths.codex_cache_left.exists());
+
+    // Now remove team-codex from remote list (confirmed absent) and retry by label -> succeeds!
+    cloud
+        .state
+        .lock()
+        .unwrap()
+        .accounts
+        .retain(|a| a["account_id"].as_str() != Some("acc_team_codex"));
+    cloud
+        .state
+        .lock()
+        .unwrap()
+        .leave_override
+        .remove("acc_team_codex");
+    let cx_retry_clean = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "team-codex"],
+    );
+    assert_eq!(cx_retry_clean.code, 0, "stderr: {}", cx_retry_clean.stderr);
+    assert_eq!(
+        cx_retry_clean.stdout.trim(),
         "Account \"team-codex\" was already left in PDD Cloud; cleared remaining local state."
     );
     assert!(!paths.codex_managed_auth.exists());
     assert!(!paths.codex_cache_left.exists());
 
-    // Scenario C: unwritable agy-runtime/lease-* removal error is surfaced (not swallowed).
+    // Scenario B2: ONLY Codex catalog cache fails (codex-home & shared lease succeed) ->
+    // retrying by LABEL (`pdd accounts leave cache-only-cx`) STILL finds and clears the cache!
+    let cache_only_file = codex_cache.join("cache-only-cx.json");
+    write_private_file(
+        &cache_only_file,
+        &json!({
+            "cache_key": "k_cache_only",
+            "account_id": "acc_cache_only",
+            "canonical_path": "/codex/models",
+            "content_type": "application/json",
+            "fetched_at_unix_s": 1_700_000_000,
+            "last_accessed_unix_s": 1_700_000_000,
+            "stale": false,
+            "body_utf8": "{}"
+        })
+        .to_string(),
+    );
+    let mut st_cur: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.state_file).unwrap()).unwrap();
+    st_cur["active"]["codex"] = json!({
+        "account_id": "acc_cache_only",
+        "label": "cache-only-cx",
+        "provider": "codex",
+        "is_owner": false,
+        "state": "ready"
+    });
+    write_private_file(&paths.state_file, &st_cur.to_string());
+    cloud.state.lock().unwrap().accounts.push(json!({
+        "account_id": "acc_cache_only",
+        "label": "cache-only-cx",
+        "provider": "codex",
+        "state": "ready",
+        "is_owner": false,
+        "shared": true,
+        "owner_login": "owner-a",
+        "revoked": false
+    }));
+    let _ = fs::remove_file(&epochs_symlink);
+    std::os::unix::fs::symlink(&outside_target, &epochs_symlink).unwrap();
+    let cache_fail = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "cache-only-cx"],
+    );
+    let _ = fs::remove_file(&epochs_symlink);
+    assert_eq!(cache_fail.code, 1, "stderr: {}", cache_fail.stderr);
+    assert!(
+        cache_fail.stderr.contains("Codex catalog cache"),
+        "stderr: {}",
+        cache_fail.stderr
+    );
+    assert!(
+        cache_fail
+            .stderr
+            .contains("pdd accounts leave cache-only-cx"),
+        "stderr: {}",
+        cache_fail.stderr
+    );
+    assert!(cache_only_file.exists());
+    let cache_retry = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "cache-only-cx"],
+    );
+    assert_eq!(cache_retry.code, 0, "stderr: {}", cache_retry.stderr);
+    assert_eq!(
+        cache_retry.stdout.trim(),
+        "Account \"cache-only-cx\" was already left in PDD Cloud; cleared remaining local state."
+    );
+    assert!(!cache_only_file.exists());
+
+    // Scenario C: unwritable agy-runtime/lease-*/pids dir is NEVER misread as idle or deleted;
+    // it surfaces "idle Antigravity lease cache" (exit 1) and cleans cleanly on retry once readable.
     let agy_idle_again = agy_rt.join("lease-33333333-3333-3333-3333-333333333333");
+    let agy_pids_again = agy_idle_again.join("pids");
     make_private_dir(&agy_idle_again);
-    make_private_dir(&agy_idle_again.join("pids"));
+    make_private_dir(&agy_pids_again);
     write_private_file(
         &agy_idle_again.join("lease.json"),
         &json!({
@@ -1230,19 +1351,23 @@ fn leave_surfaces_local_cleanup_failures_and_supports_idempotent_retry_on_404_or
         "owner_login": "owner-b",
         "revoked": false
     }));
-    fs::set_permissions(&agy_idle_again, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&agy_pids_again, fs::Permissions::from_mode(0o000)).unwrap();
     let agy_fail = run_pdd(
         &home,
         &state_dir,
         &cloud.origin,
         &["accounts", "leave", "agy-perm", "--provider", "agy"],
     );
-    fs::set_permissions(&agy_idle_again, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&agy_pids_again, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(agy_fail.code, 1, "stderr: {}", agy_fail.stderr);
     assert!(
         agy_fail.stderr.contains("idle Antigravity lease cache"),
         "stderr: {}",
         agy_fail.stderr
+    );
+    assert!(
+        agy_idle_again.exists(),
+        "unreadable pids dir must NOT be treated as idle or deleted"
     );
     let agy_retry = run_pdd(
         &home,

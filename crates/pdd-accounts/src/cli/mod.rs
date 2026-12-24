@@ -39,15 +39,15 @@ use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
-    apply_share_payloads_to_accounts, build_unshare_payloads, fetch_accounts_list,
-    format_cleanup_failure_message, format_non_owner_remove_hint, is_non_owner_account,
-    is_non_owner_delete_error, is_owned_account, parse_with_targets, resolve_account,
-    resolve_account_from_listed, resolve_share_payloads,
+    apply_share_payloads_to_accounts, build_unshare_payloads, confirm_seat_absent_remotely,
+    fetch_accounts_list, format_cleanup_failure_message, format_non_owner_remove_hint,
+    is_non_owner_account, is_non_owner_delete_error, is_owned_account, parse_with_targets,
+    resolve_account, resolve_account_from_listed, resolve_share_payloads,
 };
 use status_sync::{
     accessible_accounts, find_local_stale_account_for_cleanup, has_local_reference_to_account,
-    reconcile_listed_state, run_status_command, run_sync_command, sync_state_after_account_removal,
-    SyncCommandInput,
+    reconcile_listed_state, run_status_command, run_sync_command,
+    sync_state_after_account_removal_with_retry, SyncCommandInput,
 };
 use why::render_accounts_why;
 
@@ -177,10 +177,7 @@ fn cleanup_local_state_after_account_removal(
     accounts: &[Value],
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    let mut failures = Vec::new();
-    if let Err(mut state_failures) = sync_state_after_account_removal(account, accounts, env) {
-        failures.append(&mut state_failures);
-    }
+    let mut provider_failures = Vec::new();
     let provider = account["provider"].as_str().unwrap_or("");
     let acc_id = account["account_id"].as_str().unwrap_or("");
     let lease_res = match provider {
@@ -190,13 +187,23 @@ fn cleanup_local_state_after_account_removal(
         _ => Ok(()),
     };
     if lease_res.is_err() {
-        failures.push(format!("shared {provider} lease cache"));
+        provider_failures.push(format!("shared {provider} lease cache"));
     }
     if provider == "codex" && purge_codex_catalog_cache_for_account_checked(env, acc_id).is_err() {
-        failures.push("Codex catalog cache".to_string());
+        provider_failures.push("Codex catalog cache".to_string());
     } else if provider == "agy" && purge_idle_agy_leases_for_account(env, acc_id).is_err() {
-        failures.push("idle Antigravity lease cache".to_string());
+        provider_failures.push("idle Antigravity lease cache".to_string());
     }
+    let mut failures = Vec::new();
+    if let Err(mut state_failures) = sync_state_after_account_removal_with_retry(
+        account,
+        accounts,
+        env,
+        !provider_failures.is_empty(),
+    ) {
+        failures.append(&mut state_failures);
+    }
+    failures.append(&mut provider_failures);
     failures
 }
 
@@ -219,6 +226,9 @@ fn finish_removal_cleanup(
         .unwrap_or(acc_id);
     let failures = cleanup_local_state_after_account_removal(account, accounts, env);
     if !failures.is_empty() {
+        let force_id = find_local_stale_account_for_cleanup(lbl, provider_filter, env).is_none()
+            && !acc_id.is_empty()
+            && find_local_stale_account_for_cleanup(acc_id, provider_filter, env).is_some();
         return AccountsCliResult::new(
             1,
             format_cleanup_failure_message(
@@ -228,6 +238,7 @@ fn finish_removal_cleanup(
                 accounts,
                 provider_filter,
                 &failures,
+                force_id,
             ),
         );
     }
@@ -1719,14 +1730,19 @@ fn dispatch_accounts_inner(
                     if (err.status() == 404 || err.code() == "not_found")
                         && has_local_reference_to_account(account, input.env) =>
                 {
-                    Ok(finish_removal_cleanup(
-                        "leave",
-                        true,
-                        account,
-                        resolved.accounts(),
-                        provider_filter,
-                        input.env,
-                    ))
+                    if let Some(remaining) =
+                        confirm_seat_absent_remotely(acc_id, input.cwd, input.env)
+                    {
+                        return Ok(finish_removal_cleanup(
+                            "leave",
+                            true,
+                            account,
+                            &remaining,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    Err(err)
                 }
                 Err(err) => Err(err),
             }
@@ -1811,14 +1827,19 @@ fn dispatch_accounts_inner(
                     if (err.status() == 404 || err.code() == "not_found")
                         && has_local_reference_to_account(account, input.env) =>
                 {
-                    Ok(finish_removal_cleanup(
-                        "remove",
-                        true,
-                        account,
-                        resolved.accounts(),
-                        provider_filter,
-                        input.env,
-                    ))
+                    if let Some(remaining) =
+                        confirm_seat_absent_remotely(acc_id, input.cwd, input.env)
+                    {
+                        return Ok(finish_removal_cleanup(
+                            "remove",
+                            true,
+                            account,
+                            &remaining,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    Err(err)
                 }
                 Err(err) => Err(err),
             }

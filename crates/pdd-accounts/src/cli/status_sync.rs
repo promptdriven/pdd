@@ -42,8 +42,9 @@ use crate::wrappers::claude::{
 use crate::wrappers::codex_session::{resolve_codex_runtime_root, shared_codex_runtime_dir_path};
 use crate::wrappers::seat_visibility::summarize_codex_runtime_status;
 use crate::wrappers::session::{
-    default_is_pid_alive, is_safe_readable_dir, read_live_codex_runtime_leases_with_options,
-    read_safe_json_regular_file, sweep_live_pids, ReadLiveCodexLeasesOptions,
+    default_is_pid_alive, has_live_pids_readonly, is_safe_readable_dir,
+    read_live_codex_runtime_leases_with_options, read_safe_json_regular_file,
+    ReadLiveCodexLeasesOptions,
 };
 use pdd_infra::fs_safe::{current_uid, resolve_absolute, resolve_pdd_state_base};
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -1498,6 +1499,15 @@ pub fn sync_state_after_account_removal(
     accounts: &[Value],
     env: &BTreeMap<String, String>,
 ) -> Result<(), Vec<String>> {
+    sync_state_after_account_removal_with_retry(account, accounts, env, false)
+}
+
+pub(super) fn sync_state_after_account_removal_with_retry(
+    account: &Value,
+    accounts: &[Value],
+    env: &BTreeMap<String, String>,
+    retain_removed_active_for_retry: bool,
+) -> Result<(), Vec<String>> {
     let mut failures = Vec::new();
     let lock = match lock_cloud_accounts_state(env) {
         Ok(lock) => lock,
@@ -1575,14 +1585,30 @@ pub fn sync_state_after_account_removal(
             }
         }
     }
-    if restore_local_claude_gateway_config(env, None, !next_active.contains_key("claude")).is_err()
+    let prev_claude = current.active_for("claude");
+    if !next_active.contains_key("claude")
+        && (prev_claude.is_some() || removed_provider == "claude")
+        && restore_local_claude_gateway_config(env, None, true).is_err()
     {
         failures.push("managed Claude credentials".to_string());
-        if let Some(prev) = current.active_for("claude") {
-            if !next_active.contains_key("claude") {
-                next_active.insert("claude".to_string(), Value::Object(prev.clone()));
-                if !next_providers.iter().any(|p| p == "claude") {
-                    next_providers.push("claude".to_string());
+        if let Some(prev) = prev_claude {
+            next_active.insert("claude".to_string(), Value::Object(prev.clone()));
+            if !next_providers.iter().any(|p| p == "claude") {
+                next_providers.push("claude".to_string());
+            }
+            retained_uncleaned_active = true;
+        }
+    }
+
+    if retain_removed_active_for_retry
+        && !removed_provider.is_empty()
+        && !next_active.contains_key(removed_provider)
+    {
+        if let Some(prev) = current.active_for(removed_provider) {
+            if prev.get("account_id").and_then(Value::as_str) == Some(removed_id) {
+                next_active.insert(removed_provider.to_string(), Value::Object(prev.clone()));
+                if !next_providers.iter().any(|p| p == removed_provider) {
+                    next_providers.push(removed_provider.to_string());
                 }
                 retained_uncleaned_active = true;
             }
@@ -1768,9 +1794,11 @@ fn collect_local_stale_candidates(
                         continue;
                     }
                     let is_shared_ptr = shared_group.as_deref() == Some(name.as_str());
-                    let is_idle =
-                        sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive).is_empty();
-                    if !is_shared_ptr && !is_idle {
+                    let is_live = matches!(
+                        has_live_pids_readonly(&dir.join("pids"), &default_is_pid_alive),
+                        Ok(true)
+                    );
+                    if !is_shared_ptr && is_live {
                         continue;
                     }
                     if let Some(meta) = read_safe_json_regular_file(&dir.join("lease.json"), uid) {
