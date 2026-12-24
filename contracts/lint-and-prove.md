@@ -210,7 +210,6 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` (or `jsconfig.json`) of each file that runs, and the config files it extends or refers to, with `sha256`. |
 | diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
-
 ### CaseInventory
 
 Taken by `generatePromptBatch` (`pdd.case-inventory.v1`) and written by the capture of #4262: the cases the original code was seen to pass, frozen for one batch of a [MigrationPlan](#migrationplan) before any prompt is written. Never sent to the provider that writes the prompt.
@@ -243,6 +242,7 @@ Written by `generatePromptBatch` (`pdd.local-comparison.v1`) beside each staged 
 | resources | array | yes | The case's `resources`: the starting state. |
 | final_resources | array | no | The case's `final_resources`. Left out when the case has none. |
 | steps | array | yes | Per step in order: `step_id`, then `effects` and `trace` when the step has them. |
+
 ### SlicePlan
 Derived offline from `product/plan.md ## Runs` by `pdd lint` and `pdd status --slices [--json]` as deterministic JSON (`pdd.slices.v1`) for topological parallel slice waves and disjoint write-boundary enforcement; never saved.
 
