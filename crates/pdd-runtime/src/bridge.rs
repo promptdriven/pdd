@@ -1205,19 +1205,24 @@ fn run_check_command(
             .any(|flag| options_map.contains_key(*flag));
             // A refused compact scenario has no compiled overlay. Delegating it
             // would diagnose the raw document as a malformed canonical scenario.
-            // Last-failure filtering can narrow a multi-Story selection in the client.
+            // Client-narrowed runs (--affected or multi-Story --lf) may drop a
+            // malformed scenario in the runtime client, so only refuse when the
+            // bridge owns the final selection. Two tests without a Story
+            // (story_path == None) are unrelated and never count as one Story.
             let single_story_lf = ext.base.last_failed
-                && selected.first().is_some_and(|first| {
-                    selected
-                        .iter()
-                        .all(|test| test.story_path() == first.story_path())
-                });
-            let refused_binding =
-                (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
-                    && selected.iter().any(|test| {
-                        test.short_refusal()
-                            .is_some_and(|r| r.code() == "invalid-simulation-binding")
+                && selected
+                    .first()
+                    .and_then(|first| first.story_path())
+                    .is_some_and(|story| {
+                        selected.iter().all(|test| test.story_path() == Some(story))
                     });
+            let client_narrows = ext.base.affected || (ext.base.last_failed && !single_story_lf);
+            let refused_binding = !client_narrows
+                && (ext.base.files || is_step || single_story_lf || ext.live_local.enabled)
+                && selected.iter().any(|test| {
+                    test.short_refusal()
+                        .is_some_and(|r| r.code() == "invalid-simulation-binding")
+                });
             let all: Vec<_> = found.tests().iter().collect();
             let plan = plan(
                 &found,

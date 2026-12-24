@@ -155,6 +155,26 @@ fn is_ephemeral_pdd_local_artifact(path: &str) -> bool {
         || p.starts_with(".pdd/records/")
 }
 
+fn scenario_entry_paths(doc: &Value) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    if let Some(ep) = doc.get("entry_path").and_then(Value::as_str) {
+        seeds.insert(ep.to_string());
+    }
+    if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
+        for ep in eps.iter().filter_map(Value::as_str) {
+            seeds.insert(ep.to_string());
+        }
+    }
+    if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+        for s in steps {
+            if let Some(ep) = s.get("entry_path").and_then(Value::as_str) {
+                seeds.insert(ep.to_string());
+            }
+        }
+    }
+    seeds
+}
+
 pub(super) fn plan_code_affected_scope(
     root: &Path,
     found: &DiscoveredProject,
@@ -212,24 +232,7 @@ pub(super) fn plan_code_affected_scope(
 
     let mut stories_by_prompt: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for test in found.tests() {
-        let mut seeds: BTreeSet<String> = BTreeSet::new();
-        if let Some(doc) = test.doc() {
-            if let Some(ep) = doc.get("entry_path").and_then(Value::as_str) {
-                seeds.insert(ep.to_string());
-            }
-            if let Some(eps) = doc.get("entry_paths").and_then(Value::as_array) {
-                for ep in eps.iter().filter_map(Value::as_str) {
-                    seeds.insert(ep.to_string());
-                }
-            }
-            if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
-                for s in steps {
-                    if let Some(ep) = s.get("entry_path").and_then(Value::as_str) {
-                        seeds.insert(ep.to_string());
-                    }
-                }
-            }
-        }
+        let seeds = test.doc().map(scenario_entry_paths).unwrap_or_default();
         let mut reachable: BTreeSet<String> = seeds.clone();
         let mut queue: VecDeque<String> = seeds.into_iter().collect();
         while let Some(cur) = queue.pop_front() {
@@ -365,19 +368,9 @@ pub(super) fn select_tests_affected_by_paths(
             let direct_hit = changed_set.contains(test.path())
                 || test.story_path().is_some_and(|sp| changed_set.contains(sp));
             let prompt_hit = test.doc().is_some_and(|doc| {
-                doc.get("entry_path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|ep| touched_prompts.contains(ep))
-                    || doc
-                        .get("steps")
-                        .and_then(Value::as_array)
-                        .is_some_and(|steps| {
-                            steps.iter().any(|s| {
-                                s.get("entry_path")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|ep| touched_prompts.contains(ep))
-                            })
-                        })
+                scenario_entry_paths(doc)
+                    .iter()
+                    .any(|ep| touched_prompts.contains(ep))
             });
             direct_hit || prompt_hit
         })
