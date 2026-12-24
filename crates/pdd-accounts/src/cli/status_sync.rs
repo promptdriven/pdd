@@ -1559,14 +1559,34 @@ pub(super) fn sync_state_after_account_removal_with_retry(
     }
 
     let mut retained_uncleaned_active = false;
+    let make_retry_entry = |provider: &str| {
+        let mut obj = Map::new();
+        obj.insert(
+            "account_id".to_string(),
+            Value::String(removed_id.to_string()),
+        );
+        let lbl = account
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(removed_id);
+        obj.insert("label".to_string(), Value::String(lbl.to_string()));
+        obj.insert("provider".to_string(), Value::String(provider.to_string()));
+        if let Some(owner) = account.get("is_owner").and_then(Value::as_bool) {
+            obj.insert("is_owner".to_string(), Value::Bool(owner));
+        }
+        Value::Object(obj)
+    };
     let prev_codex = current.active_for("codex");
+    let prev_codex_matches_removed =
+        prev_codex.and_then(|c| c.get("account_id").and_then(Value::as_str)) == Some(removed_id);
     let next_codex = next_active.get("codex").and_then(Value::as_object);
     let prev_gw = prev_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
         == Some(true);
     let next_gw = next_codex.and_then(|c| c.get("managed_codex_gateway").and_then(Value::as_bool))
         == Some(true);
-    if (next_codex.is_none() && (prev_codex.is_some() || removed_provider == "codex"))
-        || (prev_gw && !next_gw)
+    if (next_codex.is_none() && (removed_provider == "codex" || prev_codex_matches_removed))
+        || (prev_gw && !next_gw && (removed_provider == "codex" || prev_codex_matches_removed))
     {
         let prev_prov = prev_codex.and_then(|c| {
             c.get("previous_codex_model_provider")
@@ -1574,30 +1594,34 @@ pub(super) fn sync_state_after_account_removal_with_retry(
         });
         if restore_local_codex_gateway_config(env, prev_prov, next_codex.is_none()).is_err() {
             failures.push("managed Codex credentials".to_string());
-            if let Some(prev) = prev_codex {
-                if !next_active.contains_key("codex") {
-                    next_active.insert("codex".to_string(), Value::Object(prev.clone()));
-                    if !next_providers.iter().any(|p| p == "codex") {
-                        next_providers.push("codex".to_string());
-                    }
-                    retained_uncleaned_active = true;
+            if !next_active.contains_key("codex") {
+                let retained = prev_codex
+                    .map(|p| Value::Object(p.clone()))
+                    .unwrap_or_else(|| make_retry_entry("codex"));
+                next_active.insert("codex".to_string(), retained);
+                if !next_providers.iter().any(|p| p == "codex") {
+                    next_providers.push("codex".to_string());
                 }
+                retained_uncleaned_active = true;
             }
         }
     }
     let prev_claude = current.active_for("claude");
+    let prev_claude_matches_removed =
+        prev_claude.and_then(|c| c.get("account_id").and_then(Value::as_str)) == Some(removed_id);
     if !next_active.contains_key("claude")
-        && (prev_claude.is_some() || removed_provider == "claude")
+        && (removed_provider == "claude" || prev_claude_matches_removed)
         && restore_local_claude_gateway_config(env, None, true).is_err()
     {
         failures.push("managed Claude credentials".to_string());
-        if let Some(prev) = prev_claude {
-            next_active.insert("claude".to_string(), Value::Object(prev.clone()));
-            if !next_providers.iter().any(|p| p == "claude") {
-                next_providers.push("claude".to_string());
-            }
-            retained_uncleaned_active = true;
+        let retained = prev_claude
+            .map(|p| Value::Object(p.clone()))
+            .unwrap_or_else(|| make_retry_entry("claude"));
+        next_active.insert("claude".to_string(), retained);
+        if !next_providers.iter().any(|p| p == "claude") {
+            next_providers.push("claude".to_string());
         }
+        retained_uncleaned_active = true;
     }
 
     if retain_removed_active_for_retry

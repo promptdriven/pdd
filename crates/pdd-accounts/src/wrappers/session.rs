@@ -437,7 +437,13 @@ pub(crate) fn purge_idle_lease_dirs_under(
             continue;
         }
         let dir = entry.path();
-        if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        if Some(metadata_uid(&dir_meta)) != uid {
             continue;
         }
         if !is_safe_readable_dir(&dir, uid) {

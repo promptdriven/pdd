@@ -1325,6 +1325,61 @@ fn leave_surfaces_local_cleanup_failures_and_supports_idempotent_retry_on_404_or
     );
     assert!(!cache_only_file.exists());
 
+    // Scenario B3: leaving an INACTIVE Codex seat (no active.codex entry) when managed Codex
+    // credential removal fails still records a retry pointer so `pdd accounts leave inactive-cx`
+    // succeeds after fixing permissions and deletes `codex-home/auth.json`.
+    write_private_file(
+        &paths.codex_managed_auth,
+        r#"{"tokens":{"refresh_token":"leftover"}}"#,
+    );
+    let st_no_cx: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.state_file).unwrap()).unwrap();
+    assert!(st_no_cx["active"].get("codex").is_none());
+    cloud.state.lock().unwrap().accounts.push(json!({
+        "account_id": "acc_inactive_cx",
+        "label": "inactive-cx",
+        "provider": "codex",
+        "state": "ready",
+        "is_owner": false,
+        "shared": true,
+        "owner_login": "owner-a",
+        "revoked": false
+    }));
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o500)).unwrap();
+    let inactive_fail = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "inactive-cx"],
+    );
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(inactive_fail.code, 1, "stderr: {}", inactive_fail.stderr);
+    assert!(
+        inactive_fail.stderr.contains("managed Codex credentials"),
+        "stderr: {}",
+        inactive_fail.stderr
+    );
+    assert!(
+        inactive_fail
+            .stderr
+            .contains("pdd accounts leave inactive-cx"),
+        "stderr: {}",
+        inactive_fail.stderr
+    );
+    assert!(paths.codex_managed_auth.exists());
+    let inactive_retry = run_pdd(
+        &home,
+        &state_dir,
+        &cloud.origin,
+        &["accounts", "leave", "inactive-cx"],
+    );
+    assert_eq!(inactive_retry.code, 0, "stderr: {}", inactive_retry.stderr);
+    assert_eq!(
+        inactive_retry.stdout.trim(),
+        "Account \"inactive-cx\" was already left in PDD Cloud; cleared remaining local state."
+    );
+    assert!(!paths.codex_managed_auth.exists());
+
     // Scenario C: unwritable agy-runtime/lease-*/pids dir is NEVER misread as idle or deleted;
     // it surfaces "idle Antigravity lease cache" (exit 1) and cleans cleanly on retry once readable.
     let agy_idle_again = agy_rt.join("lease-33333333-3333-3333-3333-333333333333");

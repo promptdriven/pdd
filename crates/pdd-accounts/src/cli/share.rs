@@ -97,8 +97,8 @@ pub fn is_explicitly_owned_account(acc: &Value) -> bool {
     let Some(obj) = acc.as_object() else {
         return false;
     };
-    if obj.get("is_owner").and_then(Value::as_bool) == Some(true) {
-        return true;
+    if let Some(owner) = obj.get("is_owner").and_then(Value::as_bool) {
+        return owner;
     }
     obj.get("role")
         .and_then(Value::as_str)
@@ -1248,6 +1248,7 @@ mod tests {
 
         for shared in [
             json!({ "is_owner": false }),
+            json!({ "is_owner": false, "role": "owner" }),
             json!({ "is_owner": false, "shared": true }),
             json!({ "shared": true }),
             json!({ "role": "borrower" }),
