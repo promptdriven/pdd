@@ -160,4 +160,80 @@ fn lint_counts_prose_operation_table_outside_interface_and_exempts_interface_tab
         .filter(|f| f["code"] == "referenced-contract-cap-exceeded")
         .collect();
     assert!(iface_cap_findings.is_empty(), "{iface_doc:#}");
+
+    // Policy prefix headings (## Operation ordering / ## Command history) and prose/unclosed
+    // bullets inside ## Interface stay inline policy and trigger cap refusal, while
+    // ## Interface -> ### Routes with single-char root route `/` stays executable (0 bytes).
+    write(
+        root,
+        "prompts/policy_prefix.prompt.md",
+        &format!(
+            "# Policy prefix\n\n## Operation ordering\n\nAlways apply writes in order.\n\n## Command history\n\nRetain thirty days.\n\n## Interface\n\n- retention (30 days) applies\n- render(\n\nSee [Base](../contracts/base.md).\n\n{}\n",
+            "Ordering invariant.\n".repeat(500)
+        ),
+    );
+    write(
+        root,
+        "prompts/caller_policy_prefix.prompt.md",
+        "# Caller prefix\n\n## Operations\n\n### `render`\n\nSee [Policy](policy_prefix.prompt.md).\n",
+    );
+    write(
+        root,
+        "prompts/root_route_worker.prompt.md",
+        &format!(
+            "# Root route\n\n## Interface\n\n### Routes\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n\nSee [Base](../contracts/base.md).\n\n{}\n",
+            "Route notes.\n".repeat(500)
+        ),
+    );
+    write(
+        root,
+        "prompts/caller_root_route.prompt.md",
+        "# Caller route\n\n## Operations\n\n### `render`\n\nSee [Root](root_route_worker.prompt.md).\n",
+    );
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["add", "."])
+        .status()
+        .unwrap()
+        .success());
+
+    let prefix_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .current_dir(root)
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", home.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .args(["lint", "--json", "prompts/caller_policy_prefix.prompt.md"])
+        .output()
+        .unwrap();
+    assert_eq!(prefix_out.status.code(), Some(1), "{prefix_out:?}");
+    let prefix_doc: Value = serde_json::from_slice(&prefix_out.stdout).unwrap();
+    let prefix_caps: Vec<&Value> = prefix_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "referenced-contract-cap-exceeded")
+        .collect();
+    assert_eq!(prefix_caps.len(), 1, "{prefix_doc:#}");
+
+    let route_out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .current_dir(root)
+        .env("HOME", home.path())
+        .env("PDD_STATE_DIR", home.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .args(["lint", "--json", "prompts/caller_root_route.prompt.md"])
+        .output()
+        .unwrap();
+    assert_eq!(route_out.status.code(), Some(0), "{route_out:?}");
+    let route_doc: Value = serde_json::from_slice(&route_out.stdout).unwrap();
+    let route_caps: Vec<&Value> = route_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "referenced-contract-cap-exceeded")
+        .collect();
+    assert!(route_caps.is_empty(), "{route_doc:#}");
 }

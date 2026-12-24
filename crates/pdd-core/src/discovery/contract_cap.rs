@@ -33,7 +33,7 @@ static TRAILING_SPACES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)[ \t]+(?:\r?
 static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| re(r"\n{3,}"));
 static EXECUTABLE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?im)^##\s+(?:public\s+)?(?:operations?|commands?|controls?|routes?|triggers?|port\s+bindings|external\s+ports|screen\s+state|shared\s+state)\b|^###\s+`[a-z][a-z0-9_-]*`\s*$|^-\s+\*\*(?:required\s+)?input\b|^own\s+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>",
+        r"(?im)^ {0,3}##[ \t]+(?:public[ \t]+)?(?:operations?(?:[ \t]+(?:and|&)[ \t]+ports)?|commands?|controls?|routes?|triggers?|port[ \t]+bindings|external[ \t]+ports|screen[ \t]+state|shared[ \t]+state)(?:[ \t]+#+)?[ \t]*$|^###[ \t]+`[a-z][a-z0-9_-]*`[ \t]*$|^-[ \t]+\*\*(?:required[ \t]+)?input\b|^own[ \t]+\S+|<summary\b[^>]*>\s*Inputs,\s*outputs\s*&(?:amp;)?\s*dependencies\s*</summary\s*>",
     )
 });
 
@@ -903,12 +903,19 @@ mod tests {
             ("interface command multi-word table", "# Peer\n\n## Interface\n\n| Command | Takes | Returns |\n|---|---|---|\n| `pdd lint` | paths | findings |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface control table", "# Peer\n\n## Interface\n\n| Control | Tag#id | Action |\n|---|---|---|\n| Save | `button#save` | saves |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface route table", "# Peer\n\n## Interface\n\n| Route | Takes | Returns |\n|---|---|---|\n| `GET /items` | query | list |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface single-char backticked root route", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface single-char plain root route", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| / | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface subheading controls table", "# Peer\n\n## Interface\n\n### Controls\n\n| Control | Tag#id | Action |\n|---|---|---|\n| Save | `button#save` | saves |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface subheading routes root slash", "# Peer\n\n## Interface\n\n### Routes\n\n| Route | Handler |\n|---|---|\n| `/` | home |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface trigger table", "# Peer\n\n## Interface\n\n| Trigger | Takes | Returns |\n|---|---|---|\n| `on_push` | event | status |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface crlf and bom", "\u{feff}# Peer\r\n\r\n## Interface\r\n\r\n| Operation | Summary |\r\n| --- | --- |\r\n| render | Renders. |\r\n\r\n[Huge](../contracts/huge.md)\r\n".to_owned()),
             ("interface backtick bullet", "# Peer\n\n## Interface\n\n- `render`\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface call bullet", "# Peer\n\n## Interface\n\n- render()\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface call bullet with args and desc", "# Peer\n\n## Interface\n\n- render(id) — renders item\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("interface subheading", "# Peer\n\n## Interface\n\n### render()\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("operations heading", "# Peer\n\n## Operations\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("operations and ports heading", "# Peer\n\n## Operations and ports\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("operations heading with closing hashes", "# Peer\n\n## Operations ##\n\nHandles rendering.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
             ("pdd-interface json entries", "# Peer\n\n<pdd-interface>{\"entries\":[{\"operation\":\"render\"}]}</pdd-interface>\n\n[Huge](../contracts/huge.md)\n".to_owned()),
         ] {
             let clean = strip_interface(&peer_text);
@@ -940,6 +947,20 @@ mod tests {
             ("setext interface heading", format!("# Peer\n\nInterface\n---------\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
             ("unclosed fence before interface", format!("# Peer\n\n```markdown\nexample\n## Interface\n\n{table}\n\n[Huge](../contracts/huge.md)\n")),
             ("crlf bom prose table outside interface", "\u{feff}---\r\nkind: native-only\r\nreason: Policy.\r\n---\r\n\r\n# Peer\r\n\r\n### Notes\r\n\r\n| Operation | Summary |\r\n| --- | --- |\r\n| render | Renders. |\r\n\r\n[Huge](../contracts/huge.md)\r\n".to_owned()),
+            ("policy prefix heading operation ordering", "# Peer\n\n## Operation ordering\n\nAlways apply writes in order.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading command history", "# Peer\n\n## Command history\n\nRetain thirty days.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading control plane invariants", "# Peer\n\n## Control plane invariants\n\nFail closed.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading route selection notes", "# Peer\n\n## Route selection notes\n\nPrefer local.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("policy prefix heading trigger conditions", "# Peer\n\n## Trigger conditions\n\nRetry with backoff.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface prose bullet with parenthetical", "# Peer\n\n## Interface\n\n- retention (30 days) applies to archived records\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface unclosed call bullet", "# Peer\n\n## Interface\n\n- render(\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface call bullet missing boundary", "# Peer\n\n## Interface\n\n- render()extra\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface route backticked dash placeholder", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `-` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface route backticked question placeholder", "# Peer\n\n## Interface\n\n| Route | Handler |\n|---|---|\n| `?` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface control plain dash placeholder", "# Peer\n\n## Interface\n\n| Control | Action |\n|---|---|\n| - | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface command single slash rejected", "# Peer\n\n## Interface\n\n| Command | Action |\n|---|---|\n| `/` | none |\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface empty controls subheading", "# Peer\n\n## Interface\n\n### Controls\n\nNo interactive controls.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
+            ("interface empty routes subheading", "# Peer\n\n## Interface\n\n### Routes\n\nNo routes exposed.\n\n[Huge](../contracts/huge.md)\n".to_owned()),
         ] {
             let clean = strip_interface(&peer_text);
             assert!(

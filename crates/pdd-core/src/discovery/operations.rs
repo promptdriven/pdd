@@ -26,11 +26,14 @@ patterns! {
     OPS_SECTION = r"(?i)^(?:public[ \t]+)?(?:operations|interface|api|commands|functions|methods|handlers|triggers)\b";
     INTERFACE_SECTION = r"(?i)^(?:public[ \t]+)?interface$";
     NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|external[ \t]+ports|port[ \t]+bindings|resources|tools|controls?|routes?|screen[ \t]+state|shared[ \t]+state|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
+    INTERFACE_NON_OP_SUBHEADING = r"(?i)^(?:(?:peer|child|prompt)[ \t]+)?(?:calls|ports|external[ \t]+ports|port[ \t]+bindings|resources|tools|screen[ \t]+state|shared[ \t]+state|errors?|error[ \t]+codes?|dependencies|limits|conventions|notes?|examples?|state|storage|environment|cli|routing|behavior|subcommands?|inputs?|outputs?|returns?|side[ \t]+effects?|error[ \t]+handling|validation|invariants?|overview|summary|contracts?|schemas?|types?)\b";
+    INTERFACE_CONTAINER_SUBHEADING = r"(?i)^(?:public[ \t]+)?(?:operations?|commands?|controls?|routes?|triggers?)$";
     OP_HEADING = r"^(?:Operation[ \t]+)?`?([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`?(?:\s*\([^)]*\))?(?:[ \t]*[:—–-].*)?$";
     BACKTICK_H3_OP = r"^`([a-z][a-z0-9_]{1,63})(?:\s*\([^)]*\))?`$";
     NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|controls?|routes?|tag#id|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
     INTERFACE_NON_OP_TABLE = r"(?i)^(?:fields?|param(?:eter)?s?|arg(?:ument)?s?|inputs?|outputs?|errors?|codes?|exit[ \t]+codes?|ports?|resources?|calls?|status(?:es)?|flags?|options?|keys?|propert(?:y|ies)|env(?:ironment)?|var(?:iable)?s?|types?|returns?|results?|states?|headers?|columns?|examples?|cases?|scenarios?|rules?|checks?|constraints?|targets?)\b";
     INTERFACE_FLEX_TABLE = r"(?i)^(?:commands?|controls?|routes?|triggers?)\b";
+    INTERFACE_ROUTE_TABLE = r"(?i)^routes?\b";
     BACKTICKED_ENTRY = r"^`([^`\r\n]+)`(?:[ \t]*(?:->|=>|→).*)?$";
     TABLE_SEPARATOR = r"^[ \t]*:?-{1,}:?[ \t]*$";
     TICKED_CELL = r"^`([A-Za-z_][A-Za-z0-9_.-]{0,63})(?:[ \t]*\([^)]*\))?`(?:[ \t]*(?:\([^)]*\))?(?:[ \t]*(?:->|=>|→).*)?)?$";
@@ -41,7 +44,8 @@ patterns! {
     OPS_FIELD = r"(?i)^([ \t]*)(?:[-*+][ \t]+)?(?:\*\*)?(?:Public[ \t]+)?(?:Operations?|Commands?|Exports?)(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*(.*)$";
     FIELD_LABEL_BULLET = r"(?i)^[ \t]*[-*+][ \t]+(?:\*\*)?(?:Inputs?|Outputs?|Returns?|Result|Errors?|Calls|Peer[ \t]+calls|Child[ \t]+calls|Prompt[ \t]+calls|Ports|Resources|Side[ \t]+effects?|Notes?|Arguments?|Parameters?|Behavior|Example|Examples|Purpose|Preconditions?|Postconditions?|Requires?|Produces?|Writes?|Reads?|State|Env|Environment|Exit[ \t]+codes?|Flags?|Options?)(?:\*\*)?[ \t]*:";
     OP_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`(?:\*\*)?";
-    INTERFACE_CALL_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`?([A-Za-z_][A-Za-z0-9_.-]{0,63})`?(?:\*\*)?[ \t]*\(";
+    INTERFACE_CALL_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?([A-Za-z_][A-Za-z0-9_.-]{0,63})\([^()\r\n]*\)(?:\*\*)?(?:$|[ \t—–\-:→]|=>)";
+    INTERFACE_BACKTICK_BULLET = r"^[ \t]*[-*+][ \t]+(?:Operation[ \t]+)?(?:\*\*)?`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\([^()\r\n]*\))?`(?:\([^()\r\n]*\))?(?:\*\*)?(?:$|[ \t—–\-:→]|=>)";
     OP_SPAN = r"`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
     BARE_OP = r"^[A-Za-z][A-Za-z0-9_-]{1,63}$";
     INLINE_OP = r"(?i)\b(?:Operation|Export|Exposes?)[ \t]+`([A-Za-z][A-Za-z0-9_.-]{1,63})(?:\s*\([^)]*\))?`";
@@ -223,10 +227,19 @@ fn add_table_cell(ops: &mut BTreeSet<String>, cell: &str) {
 enum TableMode {
     Skip,
     Ops,
-    FlexInterfaceEntry,
+    FlexInterfaceEntry { is_route: bool },
 }
 
-fn add_flex_entry_cell(ops: &mut BTreeSet<String>, cell: &str) {
+fn is_valid_flex_entry(entry: &str, is_route: bool) -> bool {
+    if is_route && entry == "/" {
+        return true;
+    }
+    entry.chars().count() >= 2
+        && entry.chars().any(char::is_alphanumeric)
+        && !HEADER_WORDS.contains(&entry.to_lowercase().as_str())
+}
+
+fn add_flex_entry_cell(ops: &mut BTreeSet<String>, cell: &str, is_route: bool) {
     let cell = unwrap_bold_cell(cell);
     if let Some(name) = match_op_cell(cell) {
         add_candidate(ops, name);
@@ -234,9 +247,13 @@ fn add_flex_entry_cell(ops: &mut BTreeSet<String>, cell: &str) {
     }
     if let Some(capture) = BACKTICKED_ENTRY.captures(cell) {
         let entry = trim(&capture[1]);
-        if entry.chars().count() >= 2 && !HEADER_WORDS.contains(&entry.to_lowercase().as_str()) {
+        if is_valid_flex_entry(entry, is_route) {
             ops.insert(entry.to_owned());
         }
+        return;
+    }
+    if is_route && cell == "/" {
+        ops.insert("/".to_owned());
         return;
     }
     let words: Vec<_> = cell.split_whitespace().collect();
@@ -245,7 +262,7 @@ fn add_flex_entry_cell(ops: &mut BTreeSet<String>, cell: &str) {
             w.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | ':'))
         })
-        && !HEADER_WORDS.contains(&cell.to_lowercase().as_str())
+        && is_valid_flex_entry(cell, is_route)
     {
         ops.insert(cell.to_owned());
     }
@@ -302,9 +319,15 @@ fn extract_operations(source: &str, interface_only: bool) -> BTreeSet<String> {
                 if ignored_depth.is_some_and(|ignored| depth <= ignored) {
                     ignored_depth = None;
                 }
-                if NON_OP_SUBHEADING.is_match(title) {
+                if if interface_only {
+                    INTERFACE_NON_OP_SUBHEADING.is_match(title)
+                } else {
+                    NON_OP_SUBHEADING.is_match(title)
+                } {
                     ignored_depth = Some(depth);
-                } else if ignored_depth.is_none() {
+                } else if ignored_depth.is_none()
+                    && !(interface_only && INTERFACE_CONTAINER_SUBHEADING.is_match(title))
+                {
                     let prefix = title
                         .split_once(':')
                         .map_or(title, |(prefix, _)| trim(prefix));
@@ -333,7 +356,9 @@ fn extract_operations(source: &str, interface_only: bool) -> BTreeSet<String> {
                     if INTERFACE_NON_OP_TABLE.is_match(header) {
                         TableMode::Skip
                     } else if INTERFACE_FLEX_TABLE.is_match(header) {
-                        TableMode::FlexInterfaceEntry
+                        TableMode::FlexInterfaceEntry {
+                            is_route: INTERFACE_ROUTE_TABLE.is_match(header),
+                        }
                     } else {
                         TableMode::Ops
                     }
@@ -355,7 +380,9 @@ fn extract_operations(source: &str, interface_only: bool) -> BTreeSet<String> {
                     match mode {
                         TableMode::Skip => {}
                         TableMode::Ops => add_table_cell(&mut ops, cell),
-                        TableMode::FlexInterfaceEntry => add_flex_entry_cell(&mut ops, cell),
+                        TableMode::FlexInterfaceEntry { is_route } => {
+                            add_flex_entry_cell(&mut ops, cell, is_route);
+                        }
                     }
                 }
                 continue;
@@ -371,7 +398,7 @@ fn extract_operations(source: &str, interface_only: bool) -> BTreeSet<String> {
         if interface_only {
             if !FIELD_LABEL_BULLET.is_match(line) {
                 add_matches(&mut ops, &INTERFACE_CALL_BULLET, line);
-                add_matches(&mut ops, &OP_BULLET, line);
+                add_matches(&mut ops, &INTERFACE_BACKTICK_BULLET, line);
             }
             continue;
         }
