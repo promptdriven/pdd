@@ -1,3 +1,5 @@
+mod telemetry_choice_4329;
+
 use pdd_setup::doctor::{collect_doctor_report, format_doctor_report, DoctorOptions};
 use pdd_setup::guided::NextStep;
 use pdd_setup::mcp::{setup_agent_mcp, SetupMcpOptions};
