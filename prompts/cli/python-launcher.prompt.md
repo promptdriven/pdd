@@ -43,10 +43,10 @@ The four entry points select `pdd`, `pdd-codex`, `pdd-claude` and `pdd-agy`; Win
 | What goes wrong | What the person or caller sees | What the adapter does next |
 |---|---|---|
 | No executable on a supported platform | Generic wheel diagnostic with OS, CPU and Python bitness | Exits `1` and gives a reinstall command. |
-| No executable on an unsupported platform | Cargo build instructions with the matching release tag and `pip uninstall pdd-cli` | Exits `1`. |
+| No executable on an unsupported platform | Cargo build instructions with the matching `v` release tag and matching uninstall command (`uv tool uninstall pdd-cli`, `pipx uninstall pdd-cli`, or `pip uninstall pdd-cli`) | Exits `1`. |
 | OS error launching the executable | `<command>: cannot run <binary>: <reason>. Fix: pip install --force-reinstall pdd-cli` | Exits `1`. |
 
-When `_bin/<command>` is missing, gather host OS, CPU, Python bitness, `sys.prefix`, whether `<prefix>/uv-receipt.toml` exists, `sys.executable`, and Windows platform flag, then delegate the diagnostic and exit code to [PyPI launcher missing-binary guidance](python-launcher-fallback.prompt.md#missing_binary_guidance) (using the `v`-prefixed Cargo release tag on unsupported platforms). Write its returned `stderr` text and return its exit code `1`.
+When `_bin/<command>` is missing, gather host OS, CPU, Python bitness, `sys.prefix`, whether `<prefix>/uv-receipt.toml` exists (treating any `OSError`, such as `PermissionError`, as `false` so an unreadable prefix never suppresses recovery guidance), `sys.executable`, and Windows platform flag, then delegate the diagnostic and exit code to [PyPI launcher missing-binary guidance](python-launcher-fallback.prompt.md#missing_binary_guidance) (using the `v`-prefixed Cargo release tag on unsupported platforms). Write its returned `stderr` text and return its exit code `1`.
 
 ## Launcher checks
 

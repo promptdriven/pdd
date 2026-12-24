@@ -78,7 +78,11 @@ When `(system, machine)` is **supported**:
 When `(system, machine)` is **unsupported**:
 
 1. Compute `<tag>` from `release_tag({ version })`.
-2. Return `stderr` equal to:
-   `<command>: pdd has no native build for this platform (<system> <machine>); build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd --tag <tag> pdd-cli pdd-accounts\nThen run \`pip uninstall pdd-cli\` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n`
+2. Choose `<uninstall>` in this top-to-bottom order:
+   - `has_uv_receipt` is `true` → `uv tool uninstall pdd-cli`
+   - `prefix` (treating `\` as `/`) contains `pipx/venvs/` → `pipx uninstall pdd-cli`
+   - Otherwise → `pip uninstall pdd-cli`
+3. Return `stderr` equal to:
+   `<command>: pdd has no native build for this platform (<system> <machine>); build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd --tag <tag> pdd-cli pdd-accounts\nThen run \`<uninstall>\` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n`
 
 For example: on `Linux` `x86_64` with `is_64bit: true`, `has_uv_receipt: false`, `prefix: "/usr"`, `executable: "/usr/bin/python3"`, and `is_windows: false`, `stderr` is `pdd: pip installed the generic pdd-cli package, which has no native pdd, but Linux x86_64 has a native build (64-bit Python here). Upgrade pip (and use 64-bit Python) and reinstall: /usr/bin/python3 -m pip install -U pip && /usr/bin/python3 -m pip install --force-reinstall pdd-cli\n`.

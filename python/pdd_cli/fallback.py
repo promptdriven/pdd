@@ -31,8 +31,8 @@ def release_tag(version: str) -> str:
 def reinstall_command(
     prefix: str,
     has_uv_receipt: bool,
-    executable: str | None,
-    is_windows: bool,
+    executable: str | None = None,
+    is_windows: bool = False,
 ) -> str:
     """Format the environment-specific reinstall command for a supported platform."""
     if has_uv_receipt:
@@ -44,6 +44,15 @@ def reinstall_command(
     return f"{python} -m pip install -U pip && {python} -m pip install --force-reinstall pdd-cli"
 
 
+def uninstall_command(prefix: str, has_uv_receipt: bool) -> str:
+    """Format the environment-specific uninstall command for an unsupported platform."""
+    if has_uv_receipt:
+        return "uv tool uninstall pdd-cli"
+    if "pipx/venvs/" in prefix.replace("\\", "/"):
+        return "pipx uninstall pdd-cli"
+    return "pip uninstall pdd-cli"
+
+
 def missing_binary_guidance(
     command: str,
     version: str,
@@ -52,8 +61,8 @@ def missing_binary_guidance(
     is_64bit: bool,
     prefix: str,
     has_uv_receipt: bool,
-    executable: str | None,
-    is_windows: bool,
+    executable: str | None = None,
+    is_windows: bool = False,
 ) -> tuple[int, str]:
     """Return `(exit_code, stderr)` guidance when the packaged native binary is absent."""
     if machine.lower() in NATIVE_TARGETS.get(system.lower(), set()):
@@ -65,10 +74,11 @@ def missing_binary_guidance(
             f"has a native build ({bits} Python here). Upgrade pip (and use 64-bit Python) and reinstall: "
             f"{reinstall}\n",
         )
+    uninstall = uninstall_command(prefix, has_uv_receipt)
     return (
         1,
         f"{command}: pdd has no native build for this platform ({system} {machine}); "
         "build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd "
         f"--tag {release_tag(version)} pdd-cli pdd-accounts\n"
-        "Then run `pip uninstall pdd-cli` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n",
+        f"Then run `{uninstall}` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n",
     )

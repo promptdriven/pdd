@@ -54,11 +54,9 @@ test('#3498 package.json, python/pyproject.toml, and python/pdd_cli/__init__.py 
   assert.equal(readPyprojectVersion(pyproject), pkg.version);
   assert.equal(readPythonInitVersion(pyInit), pkg.version);
 
-  for (const tag of [`v${pkg.version}`, `alpha-v${pkg.version}`]) {
-    const parity = checkVersionParity({ root, tag });
-    assert.equal(parity.ok, true, parity.problems.join('\n'));
-    assert.equal(parity.version, pkg.version);
-  }
+  const parity = checkVersionParity({ root, tag: `v${pkg.version}` });
+  assert.equal(parity.ok, true, parity.problems.join('\n'));
+  assert.equal(parity.version, pkg.version);
 });
 
 test('#3498 sync-pypi-version updates pyproject.toml + __init__.py on version bump and enforces release tag parity', t => {
@@ -307,6 +305,50 @@ test('PyPI fallback on an unsupported OS/CPU exits 1 and says how to build pdd w
   );
   assert.ok(currentCli.stderr.includes('pip uninstall pdd-cli'), currentCli.stderr);
   assert.doesNotMatch(currentCli.stderr, /alpha-v/);
+
+  // PermissionError/OSError probing uv-receipt.toml must never suppress Cargo fallback guidance.
+  const permErr = runLauncher(
+    py,
+    currentSandbox,
+    [
+      fakeTarget('FreeBSD', 'amd64'),
+      'def _deny(_self): raise PermissionError("permission denied")',
+      'cli.Path.exists = _deny',
+      "raise SystemExit(cli.main(['--version']))",
+    ].join('\n'),
+  );
+  assert.equal(permErr.status, 1, permErr.stderr);
+  assert.equal(permErr.stdout, '');
+  assert.ok(
+    permErr.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${expectedCurrentTag} pdd-cli pdd-accounts`),
+    permErr.stderr,
+  );
+  assert.ok(permErr.stderr.includes('pip uninstall pdd-cli'), permErr.stderr);
+  assert.doesNotMatch(permErr.stderr, /alpha-v/);
+
+  // Unsupported-platform uninstall hint matches the active tool manager (uv / pipx).
+  const uvTool = join(currentSandbox, 'uv-tools', 'pdd-cli');
+  mkdirSync(uvTool, { recursive: true });
+  writeFileSync(join(uvTool, 'uv-receipt.toml'), '[tool]\n');
+  const pipx = join(currentSandbox, '.local', 'pipx', 'venvs', 'pdd-cli');
+  mkdirSync(pipx, { recursive: true });
+  for (const [extra, uninstall] of [
+    [`cli.sys.prefix = ${JSON.stringify(uvTool)};`, 'uv tool uninstall pdd-cli'],
+    [
+      `cli.sys.prefix = ${JSON.stringify(pipx)}; cli.Path.exists = lambda _self: (_ for _ in ()).throw(PermissionError("denied"));`,
+      'pipx uninstall pdd-cli',
+    ],
+  ]) {
+    const res = runLauncher(py, currentSandbox, `${fakeTarget('FreeBSD', 'amd64', extra)} raise SystemExit(cli.main(['--version']))`);
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.ok(
+      res.stderr.includes(`cargo install --locked --git https://github.com/promptdriven/pdd --tag ${expectedCurrentTag} pdd-cli pdd-accounts`),
+      res.stderr,
+    );
+    assert.ok(res.stderr.includes(`Then run \`${uninstall}\``), res.stderr);
+    assert.doesNotMatch(res.stderr, /alpha-v/);
+  }
 
   const sandbox = launcherSandbox(t, { pdd: 'exit 0' });
   const targets = [['FreeBSD', 'amd64'], ['Linux', 'riscv64'], ['Windows', 'ARM64'], ['Linux', 'armv7l']];

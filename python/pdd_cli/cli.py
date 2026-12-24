@@ -24,6 +24,13 @@ def _release_tag() -> str:
     return release_tag(__version__)
 
 
+def _has_uv_receipt(prefix: Path) -> bool:
+    try:
+        return (prefix / "uv-receipt.toml").exists()
+    except OSError:
+        return False
+
+
 def _no_native_build(command: str) -> int:
     prefix = Path(sys.prefix)
     code, stderr = missing_binary_guidance(
@@ -33,7 +40,7 @@ def _no_native_build(command: str) -> int:
         machine=platform.machine(),
         is_64bit=sys.maxsize > 2**32,
         prefix=prefix.as_posix(),
-        has_uv_receipt=(prefix / "uv-receipt.toml").exists(),
+        has_uv_receipt=_has_uv_receipt(prefix),
         executable=sys.executable,
         is_windows=os.name == "nt",
     )

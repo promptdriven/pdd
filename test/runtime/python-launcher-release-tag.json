@@ -158,6 +158,50 @@
           ["result", "/stderr", "=", "pdd: pip installed the generic pdd-cli package, which has no native pdd, but Windows AMD64 has a native build (32-bit Python here). Upgrade pip (and use 64-bit Python) and reinstall: python -m pip install -U pip && python -m pip install --force-reinstall pdd-cli\n"]
         ]
       }
+    },
+    {
+      "id": "unsupported-uv",
+      "op": "missing_binary_guidance",
+      "input": {
+        "command": "pdd",
+        "version": "0.2.10",
+        "system": "FreeBSD",
+        "machine": "amd64",
+        "is_64bit": true,
+        "prefix": "/home/user/.local/share/uv/tools/pdd-cli",
+        "has_uv_receipt": true,
+        "executable": "/home/user/.local/share/uv/tools/pdd-cli/bin/python",
+        "is_windows": false
+      },
+      "checks": {
+        "unsupported-platform-uv-and-pipx": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "=", "pdd: pdd has no native build for this platform (FreeBSD amd64); build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd --tag v0.2.10 pdd-cli pdd-accounts\nThen run `uv tool uninstall pdd-cli` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n"],
+          ["result", "/stderr", "not_contains", "alpha-v"]
+        ]
+      }
+    },
+    {
+      "id": "unsupported-pipx",
+      "op": "missing_binary_guidance",
+      "input": {
+        "command": "pdd",
+        "version": "0.2.10",
+        "system": "FreeBSD",
+        "machine": "amd64",
+        "is_64bit": true,
+        "prefix": "/home/user/.local/pipx/venvs/pdd-cli",
+        "has_uv_receipt": false,
+        "executable": "/home/user/.local/pipx/venvs/pdd-cli/bin/python",
+        "is_windows": false
+      },
+      "checks": {
+        "unsupported-platform-uv-and-pipx": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "=", "pdd: pdd has no native build for this platform (FreeBSD amd64); build it with cargo: cargo install --locked --git https://github.com/promptdriven/pdd --tag v0.2.10 pdd-cli pdd-accounts\nThen run `pipx uninstall pdd-cli` so the cargo build (~/.cargo/bin) is the pdd on your PATH.\n"],
+          ["result", "/stderr", "not_contains", "alpha-v"]
+        ]
+      }
     }
   ]
 }
