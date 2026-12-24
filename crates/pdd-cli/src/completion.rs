@@ -36,6 +36,7 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    let mut direct_flags: BTreeSet<String> = BTreeSet::new();
     let mut second: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut third: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut fourth: Vec<(String, BTreeSet<String>)> = Vec::new();
@@ -59,6 +60,11 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
             }
         }
         if route.prefix.is_empty() {
+            for opt in route.options {
+                if !opt.hidden && matches!(opt.name, "--host-mode" | "--surfaces") {
+                    direct_flags.insert(opt.name.to_string());
+                }
+            }
             continue;
         }
         first.insert(route.prefix[0].to_string());
@@ -151,6 +157,7 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
             .map(|(k, v)| format!("      {k}) choices='{}' ;;", quote_words(v)))
             .collect::<Vec<_>>()
             .join("\n");
+        let direct_fallback = quote_words(&direct_flags);
         return Ok([
             "# Bash completion for pdd".to_string(),
             "_pdd_complete() {".to_string(),
@@ -162,17 +169,17 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
             format!("    1) choices='{}' ;;", quote_words(&first)),
             "    2) case \"${COMP_WORDS[1]}\" in".to_string(),
             second_cases,
-            "      *) choices=\"\" ;;".to_string(),
+            format!("      *) choices='{direct_fallback}' ;;"),
             "    esac ;;".to_string(),
             "    3) case \"${COMP_WORDS[1]}:${COMP_WORDS[2]}\" in".to_string(),
             third_cases,
-            "      *) choices=\"\" ;;".to_string(),
+            format!("      *) choices='{direct_fallback}' ;;"),
             "    esac ;;".to_string(),
             "    4) case \"${COMP_WORDS[1]}:${COMP_WORDS[2]}:${COMP_WORDS[3]}\" in".to_string(),
             fourth_cases,
-            "      *) choices=\"\" ;;".to_string(),
+            format!("      *) choices='{direct_fallback}' ;;"),
             "    esac ;;".to_string(),
-            "    *) choices=\"\" ;;".to_string(),
+            format!("    *) choices='{direct_fallback}' ;;"),
             "  esac".to_string(),
             "  COMPREPLY=( $(compgen -W \"$choices\" -- \"$current\") )".to_string(),
             "}".to_string(),
@@ -207,6 +214,7 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
         .map(|(k, v)| format!("      {k}) choices=({}) ;;", quote_words(v)))
         .collect::<Vec<_>>()
         .join("\n");
+    let direct_fallback = quote_words(&direct_flags);
     Ok([
         "#compdef pdd".to_string(),
         "_pdd() {".to_string(),
@@ -218,17 +226,17 @@ pub fn render_completion(shell: &str) -> Result<String, String> {
         format!("    2) choices=({}) ;;", quote_words(&first)),
         "    3) case $words[2] in".to_string(),
         second_cases,
-        "      *) choices=() ;;".to_string(),
+        format!("      *) choices=({direct_fallback}) ;;"),
         "    esac ;;".to_string(),
         "    4) case \"$words[2]:$words[3]\" in".to_string(),
         third_cases,
-        "      *) choices=() ;;".to_string(),
+        format!("      *) choices=({direct_fallback}) ;;"),
         "    esac ;;".to_string(),
         "    5) case \"$words[2]:$words[3]:$words[4]\" in".to_string(),
         fourth_cases,
-        "      *) choices=() ;;".to_string(),
+        format!("      *) choices=({direct_fallback}) ;;"),
         "    esac ;;".to_string(),
-        "    *) choices=() ;;".to_string(),
+        format!("    *) choices=({direct_fallback}) ;;"),
         "  esac".to_string(),
         "  _describe \"PDD command\" choices".to_string(),
         "}".to_string(),

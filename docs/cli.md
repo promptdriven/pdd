@@ -135,13 +135,26 @@ The forms that people use most:
 | `pdd <STORY\|.> --live-local [--command-manifest PATH] [--allow-live-writes] [--real NEED] [--sandbox os\|vm] [--agent-sandbox] [--new] [--max-calls N] [--tab call\|screen\|terminal\|world] [--no-open]` | Run a Story or project session with sandboxed local proof (OS, native Windows, VM, or --agent-sandbox); --command-manifest optionally narrows local commands (stays in the foreground; --allow-live-writes enables manifest write commands with fresh terminal yes confirmation). |
 | `pdd <PROMPT.md\|STORY\|.> --page [--new] [--fresh]` | Open the Prompt Interpreter browser page explicitly. |
 | `pdd <PROMPT.md\|STORY\|.> --cli [--shell] [--max-calls N] [--new] [--fresh]` | Run your program in your terminal through a Prompt Interpreter session; prints a PATH line, or opens a shell with --shell. Use --shell alone to open the shell. |
-| `pdd <PROMPT.md\|STORY\|.> --serve [PORT] [--host-mode mcp-app\|web\|embed] [--surfaces CSV] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--auto-rollover] [--max-calls N] [--new] [--fresh]` | Serve HTTP routes, managed multi-surface previews, or plain-prose UI screens (render / handle_event) through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). --host-mode <mcp-app\|web\|embed> selects the managed host mode (requiring --serve, bypassing plain-UI auto-selection, and failing closed when pins, capabilities, or audiences are invalid) and --surfaces CSV narrows admitted surfaces (non-empty comma-separated list; requires --serve). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, --serve-token (with optional --serve-header) gates requests behind a bearer or header token, and --auto-rollover extends the same session after budget exhaustion within the server owner ceiling. |
+| `pdd <PROMPT.md\|STORY\|.> --serve [PORT] [--host-mode mcp-app\|web\|embed] [--surfaces CSV] [--allow-origins CSV] [--trust-proxy] [--serve-token TOKEN] [--serve-header NAME] [--auto-rollover] [--max-calls N] [--new] [--fresh]` | Serve HTTP routes, managed multi-surface previews, or plain-prose UI screens (render / handle_event) through your Prompt Interpreter session on 127.0.0.1 (port 0..65535, default 8080; 0 picks an ephemeral port). --host-mode <mcp-app\|web\|embed> selects the managed host mode (requiring --serve, bypassing plain-UI auto-selection, reading trusted pins/views from PDD_TRUSTED_HOST_CONFIG or absolute PDD_TRUSTED_HOST_CONFIG_FILE, and failing closed when pins, capabilities, or audiences are invalid) and --surfaces CSV narrows admitted surfaces (non-empty comma-separated list; requires --serve and trusted host views). Opt-in --allow-origins CSV permits listed cross-origin clients (with CORS), --trust-proxy accepts forwarded Host headers from a local tunnel while binding 127.0.0.1, --serve-token (with optional --serve-header) gates requests behind a bearer or header token, and --auto-rollover extends the same session after budget exhaustion within the server owner ceiling. |
 | `pdd <STORY\|PROMPT.md> --call <operation> [--input JSON \| --input-file PATH \| --stdin] [--prompt REL_PATH] [--fresh] [--new] [--max-calls N] [--no-repo-metadata] [--json] [--quiet]` | Invoke one operation on a Story or prompt headlessly through the Prompt Interpreter without opening a browser or printing private hosted session URLs. Reuses an open Prompt Interpreter session (or starts a fresh one with --new), reads JSON input (default {}), and emits strictly machine-readable JSON ({"ok": true, "result": ...} or {"ok": false, "error": ...}) on stdout with --json. |
 | `pdd --save-last [STORY]` | Save the last terminal command and its output in the original Story test file. |
 | `pdd --stop [STORY\|PROMPT.md]` | Stop the open Prompt Interpreter session for a Story, prompt, or run ID. |
 <!-- END GENERATED: cli-commands:interpreter -->
 
 </details>
+
+### Managed preview environment
+
+Set `PDD_TRUSTED_HOST_CONFIG` (inline JSON) or `PDD_TRUSTED_HOST_CONFIG_FILE` (absolute non-symlink JSON file path) when running `pdd <PROMPT.md|STORY|.> --serve [PORT]` with `--host-mode` or `--surfaces`:
+
+```json
+{
+  "hostOrigin": "https://host.example.com",
+  "audience": "player",
+  "principal_session_id": "sess_player_1",
+  "views": [{ "surfaceId": "player", "endpoint": "player-mcp", "audience": "player", "hostModes": ["mcp-app", "web"], "frameAncestors": ["https://host.example.com"], "admitted": true }]
+}
+```
 
 ### Exit codes
 

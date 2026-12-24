@@ -30,23 +30,8 @@ import {
   withJobContextHeaders,
 } from './hosted-context.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
-import {
-  isSupportedManagedServeClientVersion,
-  loadTrustedHostConfig,
-  parseSurfacesCsv,
-  planManagedServe,
-  prepareManagedServeRun,
-  runtimeSupportsMcpAppPreview,
-} from './managed-serve.mjs';
+import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
-export {
-  isSupportedManagedServeClientVersion,
-  loadTrustedHostConfig,
-  parseSurfacesCsv,
-  planManagedServe,
-  prepareManagedServeRun,
-  runtimeSupportsMcpAppPreview,
-};
 import {
   RuntimeScopeError,
   allowsUploadPath,

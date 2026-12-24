@@ -1208,9 +1208,15 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             let mut items = Vec::new();
             for part in raw.split(',') {
                 let trimmed = part.trim();
-                if trimmed.is_empty() {
+                let valid_surface_id = !trimmed.is_empty()
+                    && trimmed.len() <= 128
+                    && trimmed.as_bytes()[0].is_ascii_alphanumeric()
+                    && trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid_surface_id {
                     write_stderr_safe(
-                        "Invalid value for --surfaces. Expected a non-empty comma-separated list of surface names with no empty items. Run pdd . --help.\n",
+                        "Invalid value for --surfaces. Expected a non-empty comma-separated list of valid surface identifiers with no empty items. Run pdd . --help.\n",
                     );
                     return 2;
                 }
@@ -1220,7 +1226,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             }
             if items.is_empty() {
                 write_stderr_safe(
-                    "Invalid value for --surfaces. Expected a non-empty comma-separated list of surface names with no empty items. Run pdd . --help.\n",
+                    "Invalid value for --surfaces. Expected a non-empty comma-separated list of valid surface identifiers with no empty items. Run pdd . --help.\n",
                 );
                 return 2;
             }
@@ -1243,6 +1249,16 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             "--show-data",
             "--quiet",
             "-q",
+            "--live-local",
+            "--sandbox",
+            "--real",
+            "--agent-sandbox",
+            "--command-manifest",
+            "--allow-live-writes",
+            "--dangerously-skip-permissions",
+            "--unsafe-no-sandbox",
+            "--agent",
+            "--ports",
         ] {
             if plan.options.contains_key(flag) {
                 let which = if host_mode.is_some() {
@@ -1256,10 +1272,12 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         }
         if host_mode.as_deref() == Some("mcp-app")
             && (has_flag(&plan.options, "--trust-proxy")
-                || plan.options.contains_key("--allow-origins"))
+                || plan.options.contains_key("--allow-origins")
+                || plan.options.contains_key("--serve-token")
+                || plan.options.contains_key("--serve-header"))
         {
             write_stderr_safe(
-                "--host-mode mcp-app requires an isolated listener (omit --trust-proxy and --allow-origins).\n",
+                "--host-mode mcp-app requires an isolated listener (omit --trust-proxy, --allow-origins, --serve-token, and --serve-header).\n",
             );
             return 2;
         }

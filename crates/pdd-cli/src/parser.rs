@@ -508,8 +508,17 @@ fn is_valid_integer_in_range(val: &str, min: i64, max: i64) -> bool {
         && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
 }
 
+fn is_valid_surface_id(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val.as_bytes()[0].is_ascii_alphanumeric()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn is_valid_surfaces_csv(val: &str) -> bool {
-    !val.trim().is_empty() && val.split(',').all(|part| !part.trim().is_empty())
+    !val.trim().is_empty() && val.split(',').all(|part| is_valid_surface_id(part.trim()))
 }
 
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
@@ -670,7 +679,21 @@ fn consume_option(
         _ => {
             let (next_val, next_index) = match inline_val {
                 Some(v) => (Some(v), index),
-                None => (words.get(index + 1).map(String::as_str), index + 1),
+                None => {
+                    let candidate = words.get(index + 1).map(String::as_str);
+                    if (opt_name == "--host-mode" || opt_name == "--surfaces")
+                        && candidate.is_some_and(|s| s.starts_with('-'))
+                    {
+                        // Missing value followed by another option: never echo the following
+                        // option (which could carry a secret such as --serve-token=...) to stderr.
+                        return if speculative {
+                            Ok(None)
+                        } else {
+                            Err(fail_option_value(route, option, None))
+                        };
+                    }
+                    (candidate, index + 1)
+                }
             };
             if !valid_option_value(option, next_val) {
                 return if speculative {
@@ -729,7 +752,13 @@ fn refused_optional_integer(
     }
     words
         .get(index + 1)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|s| {
+            !s.is_empty()
+                && (s.bytes().all(|b| b.is_ascii_digit())
+                    || (s.starts_with('-')
+                        && s.len() > 1
+                        && s[1..].bytes().all(|b| b.is_ascii_digit())))
+        })
         .and_then(|digits| {
             (!is_valid_integer_in_range(digits, min, max))
                 .then(|| (fail_option_value(route, option, Some(digits)), 2))
@@ -737,27 +766,43 @@ fn refused_optional_integer(
 }
 
 /// Returns the refused error and step increment when `--host-mode` or `--surfaces` after a prompt
-/// file receives an invalid value (such as `--host-mode bogus` or `--surfaces player,`), so a bad
-/// managed-serve flag is rejected locally instead of leaking as a program operand.
+/// file is duplicated, missing a value (including when followed by another `-` flag), or given an
+/// invalid value, so bad managed-serve flags are rejected locally instead of leaking as program
+/// operands or echoing following flag tokens (such as `--serve-token=...`) to stderr.
 fn refused_managed_serve_option(
     route: &RouteSpec,
     words: &[String],
     index: usize,
+    prefix_options: &BTreeMap<String, OptionValue>,
+    trailing: &BTreeMap<String, OptionValue>,
 ) -> Option<(CommandInputError, usize)> {
     let (opt_name, inline_val) = split_option_token(&words[index]);
     if opt_name != "--host-mode" && opt_name != "--surfaces" {
         return None;
     }
     let option = route.options.iter().find(|o| o.name == opt_name)?;
+    if prefix_options.contains_key(opt_name) || trailing.contains_key(opt_name) {
+        let step = if inline_val.is_some()
+            || words
+                .get(index + 1)
+                .is_none_or(|next| next.starts_with('-'))
+        {
+            1
+        } else {
+            2
+        };
+        return Some((fail_duplicate_option(route, opt_name), step));
+    }
     if let Some(val) = inline_val {
         return (!valid_option_value(option, Some(val)))
             .then(|| (fail_option_value(route, option, Some(val)), 1));
     }
     match words.get(index + 1).map(String::as_str) {
+        None => Some((fail_option_value(route, option, None), 1)),
+        Some(next) if next.starts_with('-') => Some((fail_option_value(route, option, None), 1)),
         Some(next) if !valid_option_value(option, Some(next)) => {
             Some((fail_option_value(route, option, Some(next)), 2))
         }
-        None => Some((fail_option_value(route, option, None), 1)),
         _ => None,
     }
 }
@@ -870,6 +915,7 @@ fn parse_direct_file(
     // A removed option or a refused `--serve` port only says no when every trailing word is a
     // pdd option; any program word keeps the whole tail as program arguments.
     let mut refused = None;
+    let mut hard_managed_refusal = None;
     let mut i = 0usize;
     while i < tail.len() {
         let word = &tail[i];
@@ -877,6 +923,14 @@ fn parse_direct_file(
         if RETIRED_DIRECT_TRAILING_OPTIONS.contains(&opt_name) {
             refused.get_or_insert_with(|| fail_unknown_option(direct, opt_name));
             i += if inline_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+        if let Some((err, step)) =
+            refused_managed_serve_option(direct, tail, i, &prefix_options, &trailing)
+        {
+            hard_managed_refusal.get_or_insert_with(|| err.clone());
+            refused.get_or_insert(err);
+            i += step;
             continue;
         }
         if !word.starts_with('-')
@@ -888,11 +942,9 @@ fn parse_direct_file(
             break;
         }
         if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
-            refused.get_or_insert(err);
-            i += step;
-            continue;
-        }
-        if let Some((err, step)) = refused_managed_serve_option(direct, tail, i) {
+            if opt_name == "--serve" {
+                hard_managed_refusal.get_or_insert_with(|| err.clone());
+            }
             refused.get_or_insert(err);
             i += step;
             continue;
@@ -904,6 +956,9 @@ fn parse_direct_file(
                 break;
             }
         }
+    }
+    if let Some(err) = hard_managed_refusal {
+        return Err(err);
     }
     if all_trailing {
         if let Some(err) = refused {

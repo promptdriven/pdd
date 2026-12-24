@@ -31,6 +31,7 @@ fn write_fake_runtime_client(
     version: &str,
     supports_preview: bool,
     supports_interactive: bool,
+    supports_embed: bool,
     capture_path: &Path,
 ) {
     fs::create_dir_all(dir.join("src/runtime")).unwrap();
@@ -40,7 +41,7 @@ fn write_fake_runtime_client(
             "name": "@promptdriven/runtime-client",
             "version": version,
             "type": "module",
-            "main": "./src/runtime/index.mjs"
+            "main": "./src/index.mjs"
         })
         .to_string(),
     )
@@ -56,6 +57,11 @@ fn write_fake_runtime_client(
     } else {
         ""
     };
+    let embed_prop = if supports_embed {
+        "Object.defineProperty(runTry, 'supportsEmbedHostMode', { value: true });"
+    } else {
+        ""
+    };
     let index_js = format!(
         r#"import {{ writeFileSync }} from 'node:fs';
 export function runtimeClientVersion() {{ return {version:?}; }}
@@ -64,7 +70,6 @@ export async function runTry(request, ports) {{
     words: request.words,
     options: request.options,
     mcpApp: ports?.mcpApp ?? null,
-    managedHost: ports?.managedHost ?? null,
     client: request.client ?? null,
   }};
   writeFileSync({capture_lit}, JSON.stringify(record, null, 2));
@@ -72,6 +77,7 @@ export async function runTry(request, ports) {{
 }}
 {preview_prop}
 {interactive_prop}
+{embed_prop}
 "#
     );
     fs::write(dir.join("src/runtime/index.mjs"), index_js).unwrap();
@@ -127,16 +133,43 @@ fn managed_serve_flags_parse_help_and_completion_without_retired_forms() {
         assert!(parsed.options.contains_key("--surfaces"));
     }
 
-    // Invalid --host-mode and malformed --surfaces CSV fail closed with exit 2.
+    // Invalid --host-mode, malformed/option-shaped --surfaces CSV, duplicates, and negative ports
+    // fail closed with exit 2.
     for bad in [
         &[".", "--serve", "--host-mode", "foo"][..],
         &[".", "--serve", "--host-mode="],
         &["prompts/ui.prompt.md", "--serve", "--host-mode", "foo"],
+        &[
+            "prompts/ui.prompt.md",
+            "--serve",
+            "--host-mode",
+            "web",
+            "--host-mode",
+            "embed",
+        ],
+        &[
+            "prompts/ui.prompt.md",
+            "--serve",
+            "--surfaces",
+            "player",
+            "--surfaces",
+            "viewer",
+        ],
+        &[
+            "prompts/ui.prompt.md",
+            "--serve",
+            "--surfaces",
+            "--host-mode",
+            "web",
+        ],
+        &["prompts/ui.prompt.md", "--serve", "-1"],
         &[".", "--serve", "--surfaces", ""],
         &[".", "--serve", "--surfaces", "   "],
         &[".", "--serve", "--surfaces", "player,"],
         &[".", "--serve", "--surfaces", ",player"],
         &[".", "--serve", "--surfaces", "player, ,viewer"],
+        &[".", "--serve", "--surfaces=--flag"],
+        &[".", "--serve", "--surfaces=player,--admin"],
         &["prompts/ui.prompt.md", "--serve", "--surfaces", "player,"],
         // Strictly out-of-scope forms must remain rejected with exit 2.
         &["run", "--serve", "4317"],
@@ -149,7 +182,44 @@ fn managed_serve_flags_parse_help_and_completion_without_retired_forms() {
         assert_eq!(err.exit_code, 2, "{bad:?}");
     }
 
-    // Program operands after a prompt file remain verbatim when non-option words appear.
+    // Missing managed option value followed by --serve-token=SECRET must never echo the secret.
+    for leak_probe in [
+        &[
+            ".",
+            "--serve",
+            "--host-mode",
+            "--serve-token=TOPSECRET_4278_TOKEN",
+        ][..],
+        &[
+            "prompts/ui.prompt.md",
+            "--serve",
+            "--host-mode",
+            "--serve-token=TOPSECRET_4278_TOKEN",
+        ],
+        &[
+            ".",
+            "--serve",
+            "--surfaces",
+            "--serve-token=TOPSECRET_4278_TOKEN",
+        ],
+        &[
+            "prompts/ui.prompt.md",
+            "--serve",
+            "--surfaces",
+            "--serve-token=TOPSECRET_4278_TOKEN",
+        ],
+    ] {
+        let err = parse_argv(&words(leak_probe), |_| None)
+            .expect_err(&format!("expected {leak_probe:?} to fail with exit 2"));
+        assert_eq!(err.exit_code, 2, "{leak_probe:?}");
+        assert!(
+            !err.message.contains("TOPSECRET_4278_TOKEN"),
+            "secret leaked in parser error for {leak_probe:?}: {}",
+            err.message
+        );
+    }
+
+    // Program operands after a prompt file remain verbatim when non-option words or `--` appear.
     let prog = parse_argv(
         &words(&["prompts/calc.prompt.md", "add", "--host-mode", "foo"]),
         |_| None,
@@ -159,17 +229,31 @@ fn managed_serve_flags_parse_help_and_completion_without_retired_forms() {
         prog.operands,
         vec!["prompts/calc.prompt.md", "add", "--host-mode", "foo"]
     );
+    let passthrough = parse_argv(
+        &words(&["prompts/calc.prompt.md", "--", "--host-mode", "foo"]),
+        |_| None,
+    )
+    .expect("explicit -- passthrough should stay verbatim");
+    assert_eq!(
+        passthrough.operands,
+        vec!["prompts/calc.prompt.md", "--host-mode", "foo"]
+    );
 
-    // Completions expose --host-mode choices cleanly.
+    // Completions expose BOTH --host-mode / --surfaces flag names AND --host-mode value choices.
     for shell in ["bash", "zsh"] {
         let script = render_completion(shell).expect("completion should render");
         assert!(
             script.contains("*:--host-mode") && script.contains("embed mcp-app web"),
             "{shell} completion missing --host-mode choices:\n{script}"
         );
+        assert!(
+            script.contains("--host-mode --surfaces"),
+            "{shell} completion missing --host-mode / --surfaces flag names:\n{script}"
+        );
     }
 
-    // `pdd . --help --all` documents --host-mode and --surfaces with zero retired/out-of-scope forms.
+    // `pdd . --help --all` documents --host-mode, --surfaces, and trusted host env vars
+    // with zero retired/out-of-scope forms.
     let tmp = tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
         .args([".", "--help", "--all"])
@@ -181,6 +265,7 @@ fn managed_serve_flags_parse_help_and_completion_without_retired_forms() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--host-mode"), "{help}");
     assert!(help.contains("--surfaces"), "{help}");
+    assert!(help.contains("PDD_TRUSTED_HOST_CONFIG"), "{help}");
     assert!(!help.contains("pdd run"), "{help}");
     assert!(!help.contains("--dev-oauth"), "{help}");
     assert!(!help.contains("--endpoints"), "{help}");
@@ -217,8 +302,17 @@ fn managed_serve_flags_require_serve_and_reject_incompatible_modes_locally() {
             "--allow-origins",
             "https://host.example.com",
         ],
+        &[
+            ".",
+            "--serve",
+            "--host-mode",
+            "mcp-app",
+            "--serve-token",
+            "secret_tok",
+        ],
         &[".", "--serve", "--host-mode", "web", "--page"],
-        &[".", "--live-local", "--host-mode", "web"],
+        &[".", "--serve", "--live-local", "--host-mode", "web"],
+        &[".", "--serve", "--host-mode", "web", "--sandbox", "os"],
         &[
             "prompts/ui.prompt.md",
             "--call",
@@ -275,7 +369,9 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     let runner_path = repo_root().join("runtime-jit/runtime-runner.mjs");
     let capture_path = tmp.path().join("captured-run-try.json");
     let client_ok = tmp.path().join("rc-ok");
-    write_fake_runtime_client(&client_ok, "2.6.2", true, true, &capture_path);
+    write_fake_runtime_client(&client_ok, "2.6.2", true, true, false, &capture_path);
+    let client_embed = tmp.path().join("rc-embed");
+    write_fake_runtime_client(&client_embed, "2.6.2", true, true, true, &capture_path);
 
     let trusted_host_config = json!({
         "hostOrigin": "https://host.example.com",
@@ -311,36 +407,42 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     })
     .to_string();
 
-    let run_pdd =
-        |client_dir: &Path, host_cfg: Option<&str>, args: &[&str]| -> (i32, String, String) {
-            let _ = fs::remove_file(&capture_path);
-            let path_env = format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            );
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
-            cmd.args(args)
-                .current_dir(&repo)
-                .env("HOME", &home)
-                .env("PDD_STATE_DIR", tmp.path().join("state"))
-                .env("PDD_RUNTIME_CLIENT_PATH", client_dir)
-                .env("PDD_RUNTIME_RUNNER_PATH", &runner_path)
-                .env("PDD_RUNTIME_CLIENT_NO_BG_REFRESH", "1")
-                .env("PDD_NO_BROWSER", "1")
-                .env("PATH", path_env)
-                .env_remove("PDD_TRUSTED_HOST_CONFIG")
-                .env_remove("PDD_TRUSTED_HOST_CONFIG_FILE");
-            if let Some(cfg) = host_cfg {
-                cmd.env("PDD_TRUSTED_HOST_CONFIG", cfg);
-            }
-            let out = cmd.output().unwrap();
-            (
-                out.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            )
-        };
+    let run_pdd_with_runner = |client_dir: &Path,
+                               runner: &Path,
+                               host_cfg: Option<&str>,
+                               args: &[&str]|
+     -> (i32, String, String) {
+        let _ = fs::remove_file(&capture_path);
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
+        cmd.args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("PDD_STATE_DIR", tmp.path().join("state"))
+            .env("PDD_RUNTIME_CLIENT_PATH", client_dir)
+            .env("PDD_RUNTIME_RUNNER_PATH", runner)
+            .env("PDD_RUNTIME_CLIENT_NO_BG_REFRESH", "1")
+            .env("PDD_NO_BROWSER", "1")
+            .env("PATH", path_env)
+            .env_remove("PDD_TRUSTED_HOST_CONFIG")
+            .env_remove("PDD_TRUSTED_HOST_CONFIG_FILE");
+        if let Some(cfg) = host_cfg {
+            cmd.env("PDD_TRUSTED_HOST_CONFIG", cfg);
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let run_pdd = |client_dir: &Path, host_cfg: Option<&str>, args: &[&str]| {
+        run_pdd_with_runner(client_dir, &runner_path, host_cfg, args)
+    };
 
     // 1. Valid mcp-app preview: bypasses plain-UI, forwards exact mcpApp pins, excludes admin.
     let (code, _, stderr) = run_pdd(
@@ -361,7 +463,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         serde_json::from_str(&fs::read_to_string(&capture_path).unwrap()).unwrap();
     assert_eq!(captured["options"]["--host-mode"], json!("mcp-app"));
     assert_eq!(captured["options"]["--serve"], json!("4317"));
-    assert_eq!(captured["options"]["--surfaces"], json!("player"));
+    assert!(captured["options"].get("--surfaces").is_none());
     assert_eq!(
         captured["mcpApp"]["hostOrigin"],
         json!("https://host.example.com")
@@ -373,7 +475,6 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         captured["mcpApp"]["principal_session_id"],
         json!("sess_player_4278")
     );
-    assert_eq!(captured["managedHost"]["surfaces"], json!(["player"]));
 
     // 2. Valid web multi-surface CSV: bypasses plain-UI, strips mcpApp pin, excludes admin.
     let (code, _, stderr) = run_pdd(
@@ -393,16 +494,33 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     let captured: Value =
         serde_json::from_str(&fs::read_to_string(&capture_path).unwrap()).unwrap();
     assert_eq!(captured["options"]["--host-mode"], json!("web"));
-    assert_eq!(captured["options"]["--surfaces"], json!("player,viewer"));
+    assert!(captured["options"].get("--surfaces").is_none());
     assert_eq!(captured["mcpApp"], Value::Null);
-    assert_eq!(
-        captured["managedHost"]["surfaces"],
-        json!(["player", "viewer"])
-    );
 
-    // 3. Valid embed multi-surface CSV: configures surfaceProfile.mode="embed" + frameAncestors.
+    // 3a. Fail-closed: embed on 2.6.x lacking supportsEmbedHostMode -> exit 5, 0 runTry calls.
     let (code, _, stderr) = run_pdd(
         &client_ok,
+        Some(&trusted_host_config),
+        &[
+            ".",
+            "--serve",
+            "4319",
+            "--host-mode",
+            "embed",
+            "--surfaces",
+            "player,viewer",
+        ],
+    );
+    assert_eq!(code, 5, "stderr: {stderr}");
+    assert!(stderr.contains("supportsEmbedHostMode"), "{stderr}");
+    assert!(
+        !capture_path.exists(),
+        "runTry must not be called when supportsEmbedHostMode is absent"
+    );
+
+    // 3b. Valid embed when client advertises supportsEmbedHostMode === true: keeps --host-mode=embed.
+    let (code, _, stderr) = run_pdd(
+        &client_embed,
         Some(&trusted_host_config),
         &[
             ".",
@@ -417,6 +535,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let captured: Value =
         serde_json::from_str(&fs::read_to_string(&capture_path).unwrap()).unwrap();
+    assert_eq!(captured["options"]["--host-mode"], json!("embed"));
     assert_eq!(
         captured["options"]["surfaceProfile"]["mode"],
         json!("embed")
@@ -426,10 +545,6 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         json!(["https://embed.example.com"])
     );
     assert_eq!(captured["mcpApp"], Value::Null);
-    assert_eq!(
-        captured["managedHost"]["surfaces"],
-        json!(["player", "viewer"])
-    );
 
     // 4. Fail-closed: missing pin (no trusted host config) -> exit 2, runTry NOT called.
     let (code, _, stderr) = run_pdd(
@@ -453,7 +568,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
 
     // 5. Fail-closed: unsupported version (< 2.6.0) -> exit 5, runTry NOT called.
     let client_old = tmp.path().join("rc-old");
-    write_fake_runtime_client(&client_old, "2.5.9", true, true, &capture_path);
+    write_fake_runtime_client(&client_old, "2.5.9", true, true, true, &capture_path);
     let (code, _, stderr) = run_pdd(
         &client_old,
         Some(&trusted_host_config),
@@ -480,7 +595,14 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         (true, false, "missing supportsInteractiveMcpApp"),
     ] {
         let dir = tmp.path().join(label.replace(' ', "-"));
-        write_fake_runtime_client(&dir, "2.6.2", preview_cap, interactive_cap, &capture_path);
+        write_fake_runtime_client(
+            &dir,
+            "2.6.2",
+            preview_cap,
+            interactive_cap,
+            false,
+            &capture_path,
+        );
         let (code, _, stderr) = run_pdd(
             &dir,
             Some(&trusted_host_config),
@@ -532,7 +654,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         "runTry must not be called on mismatched audience"
     );
 
-    // 8. Fail-closed: excluded admin surface -> exit 2, runTry NOT called.
+    // 8. Fail-closed: excluded admin surface & --surfaces without trusted views -> exit 2.
     let (code, _, stderr) = run_pdd(
         &client_ok,
         Some(&trusted_host_config),
@@ -552,7 +674,6 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         "runTry must not be called on excluded surface"
     );
 
-    // 8b. Fail-closed: --surfaces without trusted host config -> exit 2, runTry NOT called.
     let (code, _, stderr) = run_pdd(
         &client_ok,
         None,
@@ -572,7 +693,7 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
         "runTry must not be called when --surfaces has no trusted host views"
     );
 
-    // 9. Fail-closed: ambiguous multi-surface selection under mcp-app -> exit 2, runTry NOT called.
+    // 9. Fail-closed: ambiguous multi-surface selection under mcp-app -> exit 2.
     let (code, _, stderr) = run_pdd(
         &client_ok,
         Some(&trusted_host_config),
@@ -590,5 +711,67 @@ fn compiled_pdd_binary_end_to_end_managed_serve_and_fail_closed_matrix() {
     assert!(
         !capture_path.exists(),
         "runTry must not be called on ambiguous selection"
+    );
+
+    // 10. Fail-closed: mixed-install stale on-disk runner lacking managed-serve.mjs -> exit 5.
+    let stale_dir = tmp.path().join("stale-runner");
+    fs::create_dir_all(&stale_dir).unwrap();
+    let stale_runner = stale_dir.join("runtime-runner.mjs");
+    fs::write(&stale_runner, "// stale runner without managed serve\n").unwrap();
+    let (code, _, stderr) = run_pdd_with_runner(
+        &client_ok,
+        &stale_runner,
+        Some(&trusted_host_config),
+        &[
+            ".",
+            "--serve",
+            "4317",
+            "--host-mode",
+            "mcp-app",
+            "--surfaces",
+            "player",
+        ],
+    );
+    assert_eq!(code, 5, "stale runner must exit 5: {stderr}");
+    assert!(stderr.contains("managed-serve.mjs"), "{stderr}");
+    assert!(
+        !capture_path.exists(),
+        "stale runner must fail closed before spawning Node"
+    );
+}
+
+#[test]
+fn real_bundled_runtime_client_managed_preview_suite_passes() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let bundled_try_http = repo_root
+        .join("node_modules")
+        .join("@promptdriven")
+        .join("runtime-client")
+        .join("src")
+        .join("runtime")
+        .join("try-http.mjs");
+    if !bundled_try_http.is_file() {
+        return;
+    }
+    let out = Command::new("node")
+        .args([
+            "--test",
+            "--test-name-pattern",
+            "real bundled @promptdriven/runtime-client",
+            "test/headless-call-and-ui-serve.test.mjs",
+        ])
+        .current_dir(repo_root)
+        .env("PDD_REQUIRE_REAL_RUNTIME_CLIENT", "1")
+        .output()
+        .expect("node must run real bundled runtime-client suite");
+    assert!(
+        out.status.success(),
+        "real bundled @promptdriven/runtime-client suite failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
