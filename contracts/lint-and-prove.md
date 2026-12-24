@@ -203,11 +203,11 @@ Returned by `plan_prompt_batches` as deterministic JSON (`pdd.migration-plan.v1`
 | language | text | yes | `javascript` (covers `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`). |
 | limits | object | yes | `max_batch_files`, `max_batch_bytes`, `max_modules_read`. |
 | selections | array | yes | Sorted, de-duplicated selections as given: module ID, file path, or `module#operation`. |
-| modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`), `contract_digest` (exports, domain errors and effects), `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
+| modules | array | yes | Selected modules and the modules they import directly, sorted by `id`. Each has `role` (`selected`, `code`, `prompt`), pinned `files` (`path`, `sha256`, `bytes`), `operations`, `exports` (`name`, `kind`, `signature?`, `returns?`, `overloads?`: the other signatures of an overloaded function), `contract_digest` (exports, domain errors and effects), `implementation_digest`, and optional `owner_prompt`, `scc`, `domain_errors`, `effects`, `externals`. |
 | edges | array | yes | Import edges of all code that runs: the selected modules and the code modules they reach through required imports, stopping at prompts. `from`, `to`, `kind` (`import`, `type`, `reexport`, `require`, `dynamic`), `required`, `path`, `line`, `specifier`, `names`, and `target`, the file the specifier resolved to (after extensions, `index` files and `tsconfig.json` path aliases). Sorted by `from`, `to`, `kind`, `line`, `specifier`. |
 | batches | array | yes | Dependency order. Each has `id`, `modules`, `cycle`, `prerequisites`, `contract_refs` (`module`, `route` `code` or `prompt`, `names`, digests), `files`, `bytes`, `key`, `blocked`. `key` changes only when the batch's own files, the contracts it calls, or the contracts of the prerequisite modules it calls change. |
 | blocked | array | yes | Sorted selected module IDs that cannot be migrated yet. |
-| build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` of each file that runs, and the `tsconfig.json` files it extends, with `sha256`. |
+| build_inputs | array | yes | Nearest `package.json` and `tsconfig.json` (or `jsconfig.json`) of each file that runs, and the config files it extends or refers to, with `sha256`. |
 | diagnostics | array | yes | Sorted `{ code, severity, module?, path?, line?, specifier?, message, options[] }`. An `error` blocks its module and every selected module that needs it, directly or through code modules. |
 
 ### SlicePlan
