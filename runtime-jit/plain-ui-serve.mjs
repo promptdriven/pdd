@@ -152,7 +152,13 @@ export const UI_BRIDGE_CLIENT_JS = `(() => {
 `;
 
 export function classifyPlainUiServe(input = {}) {
-  if (input.has_app_map || input.has_http_routes || input.has_surfaces) {
+  if (
+    input.has_host_mode
+    || input.has_explicit_surfaces
+    || input.has_app_map
+    || input.has_http_routes
+    || input.has_surfaces
+  ) {
     return { mode: 'delegate' };
   }
   if (input.has_ui_render || input.has_ui_controls) {
@@ -353,7 +359,10 @@ async function readRequestBodyText(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-export function detectPlainUiTarget({ cwd, root, words = [], mod, ports }) {
+export function detectPlainUiTarget({ cwd, root, words = [], options = {}, mod, ports }) {
+  const hasHostMode = options?.['--host-mode'] !== undefined;
+  const hasExplicitSurfaces = options?.['--surfaces'] !== undefined;
+  if (hasHostMode || hasExplicitSurfaces) return null;
   if (!Array.isArray(words) || words.length > 1) return null;
   let realRoot = resolve(root ?? cwd);
   try { realRoot = realpathSync(realRoot); } catch { /* keep resolved */ }
@@ -374,6 +383,8 @@ export function detectPlainUiTarget({ cwd, root, words = [], mod, ports }) {
       has_surfaces: hasSurfaces,
       has_ui_render: analysis.hasUiRender,
       has_ui_controls: analysis.hasUiControls,
+      has_host_mode: hasHostMode,
+      has_explicit_surfaces: hasExplicitSurfaces,
     });
     if (decision.mode !== 'plain_ui') return null;
     return {
@@ -417,6 +428,8 @@ export function detectPlainUiTarget({ cwd, root, words = [], mod, ports }) {
     has_surfaces: hasSurfaces,
     has_ui_render: analysis.hasUiRender,
     has_ui_controls: analysis.hasUiControls,
+    has_host_mode: hasHostMode,
+    has_explicit_surfaces: hasExplicitSurfaces,
   });
   if (decision.mode !== 'plain_ui') return null;
   return {
@@ -758,6 +771,8 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
   const options = payload.options ?? {};
   if (
     options['--serve'] === undefined
+    || options['--host-mode'] !== undefined
+    || options['--surfaces'] !== undefined
     || options['--stop']
     || options['--cli']
     || options['--shell']
@@ -777,6 +792,7 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
     cwd,
     root: realRoot,
     words: payload.words ?? [],
+    options,
     mod,
     ports,
   });

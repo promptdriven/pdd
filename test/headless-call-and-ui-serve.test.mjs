@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -18,9 +20,19 @@ import {
   analyzePromptForPlainUi,
   classifyPlainUiServe,
   createPlainUiHttpServer,
+  detectPlainUiTarget,
+  maybeServePlainUiTry,
   parsePlainUiServeOptions,
   wrapUiHtmlDocument,
 } from '../runtime-jit/plain-ui-serve.mjs';
+import {
+  isSupportedManagedServeClientVersion,
+  loadTrustedHostConfig,
+  parseSurfacesCsv,
+  planManagedServe,
+  prepareManagedServeRun,
+  runtimeSupportsMcpAppPreview,
+} from '../runtime-jit/managed-serve.mjs';
 
 test('planHeadlessCall validates inputs, exclusivity, prompt paths, and call budget', () => {
   assert.deepEqual(
@@ -438,5 +450,297 @@ test('createPlainUiHttpServer serves render/handle_event interactively with secu
     assert.equal(err, '');
   } finally {
     await handle.close();
+  }
+});
+
+test('plain-UI serve guard immediately delegates whenever --host-mode or --surfaces is present', async () => {
+  assert.deepEqual(
+    classifyPlainUiServe({
+      has_app_map: false,
+      has_http_routes: false,
+      has_surfaces: false,
+      has_ui_render: true,
+      has_ui_controls: true,
+      has_host_mode: true,
+      has_explicit_surfaces: false,
+    }),
+    { mode: 'delegate' },
+  );
+  assert.deepEqual(
+    classifyPlainUiServe({
+      has_app_map: false,
+      has_http_routes: false,
+      has_surfaces: false,
+      has_ui_render: true,
+      has_ui_controls: false,
+      has_host_mode: false,
+      has_explicit_surfaces: true,
+    }),
+    { mode: 'delegate' },
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'pdd-managed-bypass-'));
+  try {
+    mkdirSync(join(root, 'prompts'), { recursive: true });
+    writeFileSync(
+      join(root, 'prompts', 'screen.prompt.md'),
+      '# Screen\n\n## Controls\n- Play\n\n### `render`\nReturns HTML.\n',
+    );
+    // Without managed flags, plain-UI detects the screen prompt.
+    assert.ok(
+      detectPlainUiTarget({ cwd: root, root, words: ['prompts/screen.prompt.md'], options: {} }),
+    );
+    // With --host-mode or --surfaces, plain-UI never activates.
+    assert.equal(
+      detectPlainUiTarget({
+        cwd: root,
+        root,
+        words: ['prompts/screen.prompt.md'],
+        options: { '--serve': true, '--host-mode': 'mcp-app' },
+      }),
+      null,
+    );
+    assert.equal(
+      detectPlainUiTarget({
+        cwd: root,
+        root,
+        words: ['prompts/screen.prompt.md'],
+        options: { '--serve': true, '--surfaces': 'player' },
+      }),
+      null,
+    );
+    assert.equal(
+      await maybeServePlainUiTry({
+        mod: {},
+        located: { version: '2.6.2' },
+        payload: {
+          cwd: root,
+          root,
+          words: ['prompts/screen.prompt.md'],
+          options: { '--serve': '4317', '--host-mode': 'web' },
+        },
+        ports: {},
+      }),
+      null,
+    );
+    assert.equal(
+      await maybeServePlainUiTry({
+        mod: {},
+        located: { version: '2.6.2' },
+        payload: {
+          cwd: root,
+          root,
+          words: ['prompts/screen.prompt.md'],
+          options: { '--serve': '4317', '--surfaces': 'player' },
+        },
+        ports: {},
+      }),
+      null,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('planManagedServe and prepareManagedServeRun enforce capability, version, pin, audience, and selection guards', () => {
+  assert.deepEqual(parseSurfacesCsv(' player , viewer , player '), { ok: true, surfaces: ['player', 'viewer'] });
+  assert.equal(parseSurfacesCsv('').ok, false);
+  assert.equal(parseSurfacesCsv('player,').ok, false);
+  assert.equal(parseSurfacesCsv(',player').ok, false);
+  assert.equal(parseSurfacesCsv('player, ,viewer').ok, false);
+
+  assert.equal(isSupportedManagedServeClientVersion('2.6.0'), true);
+  assert.equal(isSupportedManagedServeClientVersion('2.6.2'), true);
+  assert.equal(isSupportedManagedServeClientVersion('2.5.9'), false);
+  assert.equal(isSupportedManagedServeClientVersion('2.6.0-rc.1'), false);
+  assert.equal(isSupportedManagedServeClientVersion('3.0.0'), false);
+
+  const capableRunTry = async () => 0;
+  Object.defineProperty(capableRunTry, 'supportsMcpAppPreview', { value: true });
+  Object.defineProperty(capableRunTry, 'supportsInteractiveMcpApp', { value: true });
+  assert.equal(runtimeSupportsMcpAppPreview({ runTry: capableRunTry }), true);
+
+  const missingInteractive = async () => 0;
+  Object.defineProperty(missingInteractive, 'supportsMcpAppPreview', { value: true });
+  assert.equal(runtimeSupportsMcpAppPreview({ runTry: missingInteractive }), false);
+
+  const trustedHostConfig = {
+    hostOrigin: 'https://host.example.com',
+    audience: 'player',
+    principal_session_id: 'sess_player_1',
+    frameAncestors: ['https://embed.example.com'],
+    views: [
+      {
+        surfaceId: 'player',
+        endpoint: 'player-mcp',
+        audience: 'player',
+        hostModes: ['mcp-app', 'web', 'embed'],
+        frameAncestors: ['https://host.example.com', 'https://embed.example.com'],
+        actions: ['play_move'],
+        admitted: true,
+      },
+      {
+        surfaceId: 'viewer',
+        endpoint: 'viewer-web',
+        audience: 'player',
+        hostModes: ['web', 'embed'],
+        frameAncestors: ['https://embed.example.com'],
+        admitted: true,
+      },
+      {
+        surfaceId: 'admin',
+        endpoint: 'admin-mcp',
+        audience: 'admin',
+        hostModes: ['web', 'mcp-app'],
+        admitted: false,
+      },
+    ],
+  };
+
+  // Valid mcp-app
+  const mcpOk = prepareManagedServeRun({
+    mod: { runTry: capableRunTry },
+    located: { version: '2.6.2' },
+    payload: {
+      options: { '--serve': '4317', '--host-mode': 'mcp-app', '--surfaces': 'player' },
+    },
+    ports: { trustedHostConfig },
+    env: {},
+  });
+  assert.equal(mcpOk.ok, true);
+  assert.equal(mcpOk.managed, true);
+  assert.equal(mcpOk.options['--host-mode'], 'mcp-app');
+  assert.equal(mcpOk.options['--surfaces'], 'player');
+  assert.equal(mcpOk.options.surfaceProfile, undefined);
+  assert.deepEqual(mcpOk.ports.mcpApp, {
+    hostOrigin: 'https://host.example.com',
+    endpoint: 'player-mcp',
+    surfaceId: 'player',
+    audience: 'player',
+    principal_session_id: 'sess_player_1',
+    actions: ['play_move'],
+  });
+  assert.deepEqual(mcpOk.ports.managedHost.surfaces, ['player']);
+
+  // Valid embed (maps to surfaceProfile.mode='embed' for 2.6.x compatibility and omits mcpApp)
+  const embedOk = prepareManagedServeRun({
+    mod: { runTry: capableRunTry },
+    located: { version: '2.6.2' },
+    payload: {
+      options: { '--serve': '4318', '--host-mode': 'embed', '--surfaces': 'player, viewer' },
+    },
+    ports: { trustedHostConfig, mcpApp: { stale: true } },
+    env: {},
+  });
+  assert.equal(embedOk.ok, true);
+  assert.equal(embedOk.options['--host-mode'], undefined);
+  assert.deepEqual(embedOk.options.surfaceProfile, {
+    mode: 'embed',
+    frameAncestors: ['https://embed.example.com'],
+  });
+  assert.equal(embedOk.ports.mcpApp, undefined);
+  assert.deepEqual(embedOk.ports.managedHost.surfaces, ['player', 'viewer']);
+
+  // Fail-closed: missing pin, unsupported version, omitted capability, mismatched audience, ambiguous selection
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'mcp-app',
+      surfaces_csv: 'player',
+      client_version: '2.6.2',
+      supports_mcp_app_preview: true,
+      supports_interactive_mcp_app: true,
+    }).error_code,
+    'missing_pin',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'mcp-app',
+      surfaces_csv: 'player',
+      client_version: '2.5.9',
+      supports_mcp_app_preview: true,
+      supports_interactive_mcp_app: true,
+      trusted_host_config: trustedHostConfig,
+    }).error_code,
+    'unsupported_runtime_client_version',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'mcp-app',
+      surfaces_csv: 'player',
+      client_version: '2.6.2',
+      supports_mcp_app_preview: false,
+      supports_interactive_mcp_app: true,
+      trusted_host_config: trustedHostConfig,
+    }).error_code,
+    'missing_mcp_app_capability',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'mcp-app',
+      surfaces_csv: 'player',
+      client_version: '2.6.2',
+      supports_mcp_app_preview: true,
+      supports_interactive_mcp_app: true,
+      trusted_host_config: { ...trustedHostConfig, audience: 'other' },
+    }).error_code,
+    'mismatched_audience',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'mcp-app',
+      surfaces_csv: 'player,viewer',
+      client_version: '2.6.2',
+      supports_mcp_app_preview: true,
+      supports_interactive_mcp_app: true,
+      trusted_host_config: trustedHostConfig,
+    }).error_code,
+    'ambiguous_selection',
+  );
+  assert.equal(
+    planManagedServe({
+      serve: true,
+      host_mode: 'web',
+      surfaces_csv: 'admin',
+      client_version: '2.6.2',
+      trusted_host_config: trustedHostConfig,
+    }).error_code,
+    'surface_not_admitted',
+  );
+
+  // Trusted host config file loader: rejects both-set and symlinks.
+  const bothEnv = loadTrustedHostConfig({
+    env: {
+      PDD_TRUSTED_HOST_CONFIG: '{}',
+      PDD_TRUSTED_HOST_CONFIG_FILE: '/tmp/host.json',
+    },
+  });
+  assert.equal(bothEnv.ok, false);
+  assert.equal(bothEnv.exitCode, 2);
+
+  const dir = mkdtempSync(join(tmpdir(), 'pdd-host-cfg-'));
+  try {
+    const realFile = join(dir, 'host.json');
+    const linkFile = join(dir, 'host-link.json');
+    writeFileSync(realFile, JSON.stringify(trustedHostConfig));
+    symlinkSync(realFile, linkFile);
+    const loadedReal = loadTrustedHostConfig({
+      cwd: dir,
+      env: { PDD_TRUSTED_HOST_CONFIG_FILE: 'host.json' },
+    });
+    assert.equal(loadedReal.ok, true);
+    assert.equal(loadedReal.config.hostOrigin, 'https://host.example.com');
+    const loadedLink = loadTrustedHostConfig({
+      cwd: dir,
+      env: { PDD_TRUSTED_HOST_CONFIG_FILE: 'host-link.json' },
+    });
+    assert.equal(loadedLink.ok, false);
+    assert.equal(loadedLink.exitCode, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

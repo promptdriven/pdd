@@ -1135,6 +1135,8 @@ const CALL_ONLY_TRY_FLAGS: &[&str] = &["--input", "--input-file", "--stdin", "--
 
 const CALL_INCOMPATIBLE_TRY_FLAGS: &[&str] = &[
     "--serve",
+    "--host-mode",
+    "--surfaces",
     "--allow-origins",
     "--trust-proxy",
     "--serve-token",
@@ -1184,6 +1186,84 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         write_stderr_safe("--auto-rollover requires --serve.\n");
         return 2;
     }
+    let host_mode = opt_str(&plan.options, "--host-mode").map(String::from);
+    if let Some(ref mode) = host_mode {
+        if !matches!(mode.as_str(), "mcp-app" | "web" | "embed") {
+            write_stderr_safe(&format!(
+                "Invalid value \"{mode}\" for --host-mode. Expected: mcp-app, web, embed. Run pdd . --help.\n"
+            ));
+            return 2;
+        }
+        if try_opts.serve.is_none() {
+            write_stderr_safe("--host-mode requires --serve.\n");
+            return 2;
+        }
+    }
+    let surfaces = match opt_str(&plan.options, "--surfaces") {
+        Some(raw) => {
+            if try_opts.serve.is_none() {
+                write_stderr_safe("--surfaces requires --serve.\n");
+                return 2;
+            }
+            let mut items = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    write_stderr_safe(
+                        "Invalid value for --surfaces. Expected a non-empty comma-separated list of surface names with no empty items. Run pdd . --help.\n",
+                    );
+                    return 2;
+                }
+                if !items.iter().any(|existing: &String| existing == trimmed) {
+                    items.push(trimmed.to_string());
+                }
+            }
+            if items.is_empty() {
+                write_stderr_safe(
+                    "Invalid value for --surfaces. Expected a non-empty comma-separated list of surface names with no empty items. Run pdd . --help.\n",
+                );
+                return 2;
+            }
+            Some(items.join(","))
+        }
+        None => None,
+    };
+    if host_mode.is_some() || surfaces.is_some() {
+        for flag in [
+            "--stop",
+            "--no-wait",
+            "--cli",
+            "--shell",
+            "--save-last",
+            "--page",
+            "--tab",
+            "--direct",
+            "--product",
+            "--data",
+            "--show-data",
+            "--quiet",
+            "-q",
+        ] {
+            if plan.options.contains_key(flag) {
+                let which = if host_mode.is_some() {
+                    "--host-mode"
+                } else {
+                    "--surfaces"
+                };
+                write_stderr_safe(&format!("{which} cannot be combined with {flag}.\n"));
+                return 2;
+            }
+        }
+        if host_mode.as_deref() == Some("mcp-app")
+            && (has_flag(&plan.options, "--trust-proxy")
+                || plan.options.contains_key("--allow-origins"))
+        {
+            write_stderr_safe(
+                "--host-mode mcp-app requires an isolated listener (omit --trust-proxy and --allow-origins).\n",
+            );
+            return 2;
+        }
+    }
     let serve_options = ServeOptions {
         allow_origins: opt_str(&plan.options, "--allow-origins").map(String::from),
         trust_proxy: has_flag(&plan.options, "--trust-proxy"),
@@ -1191,6 +1271,8 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         serve_header: opt_str(&plan.options, "--serve-header").map(String::from),
         explicit_port: opt_str(&plan.options, "--serve").is_some(),
         auto_rollover: has_flag(&plan.options, "--auto-rollover"),
+        host_mode,
+        surfaces,
     };
 
     if live_local.enabled {

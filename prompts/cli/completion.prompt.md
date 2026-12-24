@@ -44,6 +44,7 @@ Builds a ready-to-source `bash` or `zsh` completion script ending with one trail
 Common context-scoped choices include:
 
 - `--tab`: `call`, `screen`, `terminal`, `world`
+- `--host-mode`: `embed`, `mcp-app`, `web`
 - `--theme` on `draw`: `auto`, `light`, `dark`
 - `--provider` on `lint --ai`: `auto`, `codex`, `claude`, `gemini`, `pdd-codex`, `pdd-claude`
 

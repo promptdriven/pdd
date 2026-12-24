@@ -68,6 +68,11 @@ pub const EMBEDDED_RUNNERS: &[EmbeddedRunner] = &[
         executable: false,
     },
     EmbeddedRunner {
+        name: "managed-serve.mjs",
+        contents: include_str!("../../../runtime-jit/managed-serve.mjs"),
+        executable: false,
+    },
+    EmbeddedRunner {
         name: "runtime-scope.mjs",
         contents: include_str!("../../../runtime-jit/runtime-scope.mjs"),
         executable: false,

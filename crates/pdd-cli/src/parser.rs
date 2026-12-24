@@ -27,6 +27,8 @@ const DIRECT_TRAILING_OPTIONS: &[&str] = &[
     "--cli",
     "--shell",
     "--serve",
+    "--host-mode",
+    "--surfaces",
     "--allow-origins",
     "--trust-proxy",
     "--serve-token",
@@ -210,7 +212,14 @@ fn fail_option_value(
         }
         OptionKind::Uuid => "Expected a UUID".to_string(),
         OptionKind::UuidOrBatch => "Expected a UUID or batch ID (YYYYMMDD-HHMMSS-xxxx)".to_string(),
-        OptionKind::Text | OptionKind::RepeatText | OptionKind::OptionalText => String::new(),
+        OptionKind::Text | OptionKind::RepeatText | OptionKind::OptionalText => {
+            if name == "--surfaces" {
+                "Expected a non-empty comma-separated list of surface names with no empty items"
+                    .to_string()
+            } else {
+                String::new()
+            }
+        }
         OptionKind::Flag => return fail_flag_unexpected_value(route, name),
     };
     let msg = match raw_val {
@@ -499,6 +508,10 @@ fn is_valid_integer_in_range(val: &str, min: i64, max: i64) -> bool {
         && val.parse::<i64>().is_ok_and(|n| (min..=max).contains(&n))
 }
 
+fn is_valid_surfaces_csv(val: &str) -> bool {
+    !val.trim().is_empty() && val.split(',').all(|part| !part.trim().is_empty())
+}
+
 fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
     static UUID_RE: OnceLock<Regex> = OnceLock::new();
     static BATCH_RE: OnceLock<Regex> = OnceLock::new();
@@ -528,7 +541,13 @@ fn valid_option_value(spec: &OptionSpec, value: Option<&str>) -> bool {
                 .is_match(val);
             uuid_ok || batch_ok
         }
-        OptionKind::Text | OptionKind::RepeatText => !val.trim().is_empty(),
+        OptionKind::Text | OptionKind::RepeatText => {
+            if spec.name == "--surfaces" {
+                is_valid_surfaces_csv(val)
+            } else {
+                !val.trim().is_empty()
+            }
+        }
         OptionKind::Value(choices) => choices.contains(&val),
         _ => false,
     }
@@ -717,6 +736,32 @@ fn refused_optional_integer(
         })
 }
 
+/// Returns the refused error and step increment when `--host-mode` or `--surfaces` after a prompt
+/// file receives an invalid value (such as `--host-mode bogus` or `--surfaces player,`), so a bad
+/// managed-serve flag is rejected locally instead of leaking as a program operand.
+fn refused_managed_serve_option(
+    route: &RouteSpec,
+    words: &[String],
+    index: usize,
+) -> Option<(CommandInputError, usize)> {
+    let (opt_name, inline_val) = split_option_token(&words[index]);
+    if opt_name != "--host-mode" && opt_name != "--surfaces" {
+        return None;
+    }
+    let option = route.options.iter().find(|o| o.name == opt_name)?;
+    if let Some(val) = inline_val {
+        return (!valid_option_value(option, Some(val)))
+            .then(|| (fail_option_value(route, option, Some(val)), 1));
+    }
+    match words.get(index + 1).map(String::as_str) {
+        Some(next) if !valid_option_value(option, Some(next)) => {
+            Some((fail_option_value(route, option, Some(next)), 2))
+        }
+        None => Some((fail_option_value(route, option, None), 1)),
+        _ => None,
+    }
+}
+
 fn tail_activates_call_mode(direct: &RouteSpec, tail: &[String]) -> bool {
     let mut i = 0usize;
     while i < tail.len() {
@@ -843,6 +888,11 @@ fn parse_direct_file(
             break;
         }
         if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
+            refused.get_or_insert(err);
+            i += step;
+            continue;
+        }
+        if let Some((err, step)) = refused_managed_serve_option(direct, tail, i) {
             refused.get_or_insert(err);
             i += step;
             continue;

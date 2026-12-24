@@ -156,6 +156,8 @@ pub struct ServeOptions {
     pub serve_header: Option<String>,
     pub explicit_port: bool,
     pub auto_rollover: bool,
+    pub host_mode: Option<String>,
+    pub surfaces: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -666,6 +668,12 @@ fn build_try_options_json(
     }
     if ext.serve_options.auto_rollover {
         map.insert("--auto-rollover".to_string(), Value::Bool(true));
+    }
+    if let Some(ref host_mode) = ext.serve_options.host_mode {
+        map.insert("--host-mode".to_string(), Value::String(host_mode.clone()));
+    }
+    if let Some(ref surfaces) = ext.serve_options.surfaces {
+        map.insert("--surfaces".to_string(), Value::String(surfaces.clone()));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
