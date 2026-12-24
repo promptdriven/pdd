@@ -22,6 +22,16 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::io::Write;
 
+fn missing_call_index(section: &str, idx: usize, step: Option<usize>) -> ScenarioRefusal {
+    ScenarioRefusal::new(
+        "invalid-simulation-binding",
+        format!("{section}.cases[{idx}].call_index"),
+        format!("Missing {section}.cases[{idx}].call_index for fixture.lookup. Add an explicit one-based call_index per call or remove world_pointer and all indices for repeatable matches with distinct args."),
+        None,
+        step,
+    )
+}
+
 pub const FIXTURE_FIELDS: &[&str] = &["action", "cases", "result_template", "result_value_pointer"];
 pub const COMPUTE_FIELDS: &[&str] = &["action", "result_template", "result_value_pointer"];
 pub const PORT_FIELDS: &[&str] = &["action", "world_pointer", "result_template"];

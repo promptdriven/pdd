@@ -1345,9 +1345,23 @@ pub fn discover_project_with_runtime_policy(
     exclude_fixture_projects: bool,
     runtime_policy: &RuntimeUploadPolicy,
 ) -> Result<DiscoveredProject, WorkspaceError> {
-    discover_project_with_mode_and_policy(
+    discover_project_with_files_and_runtime_policy(
         root,
         None,
+        exclude_fixture_projects,
+        runtime_policy,
+    )
+}
+
+pub fn discover_project_with_files_and_runtime_policy(
+    root: &Path,
+    files: Option<&[String]>,
+    exclude_fixture_projects: bool,
+    runtime_policy: &RuntimeUploadPolicy,
+) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_mode_and_policy(
+        root,
+        files,
         exclude_fixture_projects,
         false,
         Some(runtime_policy),
