@@ -148,10 +148,13 @@ test('3. an approved copy of a generated test does not stop the next run', async
 });
 
 // Lint wants a simulation binding when a prompt lists exactly one port, as a prompt for src/report.js would.
-test('4. a prompt that lists its one call under External ports passes pdd lint', { skip: needsPdd, todo: 'capture must record calls between modules first (#4268)' }, async t => {
+test('4. a prompt that lists its one call under External ports passes pdd lint', { skip: needsPdd }, async t => {
   const root = shop(t);
   const prompt = '# Checkout\n\nPrices the cart.\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `checkout` | `{ cart: Cart }` | `{ total: int }` | `OUT_OF_STOCK` | `pricing.quote` |\n\n## External ports\n\n- `pricing.quote`\n';
-  const out = await generate(root, CHECKOUT, CHECKOUT_CASES, { prompt });
+  // What capture (#4268) records for the same cases. An order that fails is never priced.
+  const recorded = CHECKOUT_CASES.map(c => ({ ...c, steps: c.steps.map(s => ({ ...s, calls: s.outcome.status === 'returned'
+    ? [{ module: 'src/pricing.js', operation: 'quote', input: { lines: s.input.cart.lines }, outcome: ok(s.outcome.result.total) }] : [] })) }));
+  const out = await generate(root, CHECKOUT, recorded, { prompt });
   assert.equal(out.status, 'staged');
   const staged = mkdtempSync(join(tmpdir(), 'pdd-review-4254-lint-'));
   t.after(() => rmSync(staged, { recursive: true, force: true }));
