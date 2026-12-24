@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="911" viewBox="0 0 920 911" role="img"><title>Inputs, outputs and dependencies of cli/hybrid-host</title><style>.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="910" rx="12" class="f14 s1a"/>
+<rect x="296" y="23" width="256" height="677" rx="10" class="f10" opacity="0.07"/>
+<rect x="295" y="20" width="258" height="677" rx="10" class="f1g s1b"/>
+<path d="M295 56V30A10 10 0 0 1 305 20H543A10 10 0 0 1 553 30V56Z" class="f10"/>
+<line x1="295" y1="345" x2="553" y2="345" class="s1a"/>
+<line x1="295" y1="499" x2="553" y2="499" class="s1a"/>
+<rect x="89" y="132" width="168" height="137" rx="7" class="f1h"/>
+<path d="M89 156V139A7 7 0 0 1 96 132H250A7 7 0 0 1 257 139V156Z" class="f1j"/>
+<line x1="89" y1="156" x2="257" y2="156" class="s1b"/>
+<rect x="89" y="156" width="168" height="22" class="f1h"/>
+<rect x="89" y="178" width="168" height="22" class="f1i"/>
+<rect x="151" y="181" width="96" height="16" rx="4" class="fw sx"/>
+<rect x="89" y="200" width="168" height="22" class="f1h"/>
+<rect x="89" y="222" width="168" height="22" class="f1i"/>
+<path d="M89 244H257V262A7 7 0 0 1 250 269H96A7 7 0 0 1 89 262Z" class="f1h"/>
+<rect x="89" y="132" width="168" height="137" rx="7" fill="none" class="s1b"/>
+<rect x="89" y="355" width="168" height="134" rx="7" class="f1h"/>
+<path d="M89 379V362A7 7 0 0 1 96 355H250A7 7 0 0 1 257 362V379Z" class="f1j"/>
+<line x1="89" y1="379" x2="257" y2="379" class="s1b"/>
+<rect x="89" y="379" width="168" height="22" class="f1h"/>
+<rect x="89" y="401" width="168" height="22" class="f1i"/>
+<rect x="89" y="423" width="168" height="22" class="f1h"/>
+<rect x="89" y="445" width="168" height="19" class="f1j"/>
+<line x1="89" y1="445" x2="257" y2="445" class="s1b"/>
+<line x1="89" y1="464" x2="257" y2="464" class="s1a"/>
+<path d="M89 464H257V482A7 7 0 0 1 250 489H96A7 7 0 0 1 89 482Z" class="f1h"/>
+<rect x="89" y="355" width="168" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="89" y="509" width="168" height="178" rx="7" class="f1h"/>
+<path d="M89 533V516A7 7 0 0 1 96 509H250A7 7 0 0 1 257 516V533Z" class="f1j"/>
+<line x1="89" y1="533" x2="257" y2="533" class="s1b"/>
+<rect x="89" y="533" width="168" height="22" class="f1h"/>
+<rect x="89" y="555" width="168" height="22" class="f1i"/>
+<rect x="89" y="577" width="168" height="22" class="f1h"/>
+<rect x="89" y="599" width="168" height="19" class="f1j"/>
+<line x1="89" y1="599" x2="257" y2="599" class="s1b"/>
+<line x1="89" y1="618" x2="257" y2="618" class="s1a"/>
+<rect x="89" y="618" width="168" height="22" class="f1h"/>
+<rect x="89" y="640" width="168" height="22" class="f1i"/>
+<path d="M89 662H257V680A7 7 0 0 1 250 687H96A7 7 0 0 1 89 680Z" class="f1h"/>
+<rect x="89" y="509" width="168" height="178" rx="7" fill="none" class="s1b"/>
+<rect x="591" y="66" width="240" height="269" rx="7" class="f1g"/>
+<path d="M591 90V73A7 7 0 0 1 598 66H824A7 7 0 0 1 831 73V90Z" class="f1m"/>
+<line x1="591" y1="90" x2="831" y2="90" class="s1b"/>
+<rect x="591" y="90" width="240" height="22" class="f1g"/>
+<rect x="655" y="93" width="166" height="16" rx="4" class="fw sx"/>
+<rect x="591" y="112" width="240" height="22" class="f1l"/>
+<rect x="591" y="134" width="240" height="22" class="f1g"/>
+<rect x="591" y="156" width="240" height="22" class="f1l"/>
+<rect x="591" y="178" width="240" height="22" class="f1g"/>
+<rect x="591" y="200" width="240" height="22" class="f1l"/>
+<rect x="591" y="222" width="240" height="22" class="f1g"/>
+<rect x="591" y="244" width="240" height="22" class="f1l"/>
+<rect x="591" y="266" width="240" height="22" class="f1g"/>
+<rect x="591" y="288" width="240" height="22" class="f1l"/>
+<path d="M591 310H831V328A7 7 0 0 1 824 335H598A7 7 0 0 1 591 328Z" class="f1g"/>
+<rect x="591" y="66" width="240" height="269" rx="7" fill="none" class="s1b"/>
+<rect x="591" y="375.5" width="240" height="93" rx="7" class="f1g"/>
+<path d="M591 399.5V382.5A7 7 0 0 1 598 375.5H824A7 7 0 0 1 831 382.5V399.5Z" class="f1m"/>
+<line x1="591" y1="399.5" x2="831" y2="399.5" class="s1b"/>
+<rect x="591" y="399.5" width="240" height="22" class="f1g"/>
+<rect x="591" y="421.5" width="240" height="22" class="f1l"/>
+<path d="M591 443.5H831V461.5A7 7 0 0 1 824 468.5H598A7 7 0 0 1 591 461.5Z" class="f1g"/>
+<rect x="591" y="375.5" width="240" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="591" y="562.5" width="240" height="71" rx="7" class="f1g"/>
+<path d="M591 586.5V569.5A7 7 0 0 1 598 562.5H824A7 7 0 0 1 831 569.5V586.5Z" class="f1m"/>
+<line x1="591" y1="586.5" x2="831" y2="586.5" class="s1b"/>
+<rect x="591" y="586.5" width="240" height="22" class="f1g"/>
+<path d="M591 608.5H831V626.5A7 7 0 0 1 824 633.5H598A7 7 0 0 1 591 626.5Z" class="f1l"/>
+<rect x="591" y="562.5" width="240" height="71" rx="7" fill="none" class="s1b"/>
+<rect x="20" y="727" width="473" height="164" rx="10" class="f1g s1b"/>
+<rect x="142.3" y="739" width="334.7" height="26" rx="13" class="fe sf"/>
+<circle cx="156.3" cy="752" r="8" class="fd"/>
+<rect x="142.3" y="771" width="334.7" height="26" rx="13" class="fe sf"/>
+<circle cx="156.3" cy="784" r="8" class="fd"/>
+<rect x="142.3" y="803" width="334.7" height="26" rx="13" class="fe sf"/>
+<circle cx="156.3" cy="816" r="8" class="fd"/>
+<line x1="20" y1="841" x2="493" y2="841" class="s1a"/>
+<rect x="142.3" y="853" width="334.7" height="26" rx="13" class="f2 s3"/>
+<circle cx="156.3" cy="866" r="8" class="f1"/>
+<rect x="509" y="727" width="391" height="164" rx="10" class="f1g s1b"/>
+<rect x="525" y="772" width="359" height="26" rx="13" class="f8 s9"/>
+<circle cx="539" cy="785" r="8" class="f7"/>
+<rect x="525" y="804" width="359" height="26" rx="13" class="f8 s9"/>
+<circle cx="539" cy="817" r="8" class="f7"/>
+<rect x="525" y="836" width="359" height="26" rx="13" class="f8 s9"/>
+<circle cx="539" cy="849" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M531 697V719" class="s6"/>
+<path d="M257 200.5H287M257 422H287M257 598H287M553 200.5H583M553 422H583M553 598H583M394 697V719" class="s1d"/>
+</g>
+<path d="M531 726l-5 -8h10z" class="f6"/>
+<path d="M294 200.5l-8 -5v10zM294 422l-8 -5v10zM294 598l-8 -5v10zM394 726l-5 -8h10zM590 200.5l-8 -5v10zM590 422l-8 -5v10zM590 598l-8 -5v10z" class="f1d"/>
+<circle cx="257" cy="200.5" r="3" class="f1d"/>
+<circle cx="257" cy="422" r="3" class="f1d"/>
+<circle cx="257" cy="598" r="3" class="f1d"/>
+<circle cx="553" cy="200.5" r="3" class="f1d"/>
+<circle cx="553" cy="422" r="3" class="f1d"/>
+<circle cx="553" cy="598" r="3" class="f1d"/>
+<circle cx="394" cy="697" r="3" class="f1d"/>
+<circle cx="531" cy="697" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11.5" text-anchor="end" class="f12"><text x="537" y="43">3 operations</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="309" y="205">1</text><text x="309" y="426.5">2</text><text x="309" y="602.5">3</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="89" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="591" y="43">OUTPUTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="247" y="147.5">5 req</text><text x="247" y="370.5">3 req · 1 opt</text><text x="247" y="524.5">3 req · 3 opt</text><text x="821" y="81.5">11 req</text><text x="821" y="391">3 req</text><text x="821" y="578">2 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="100" y="457.8">OPTIONAL (1)</text><text x="100" y="611.8">OPTIONAL (3)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="756">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="755.5">P</text><text x="156.3" y="787.5">P</text><text x="156.3" y="819.5">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="870">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="869.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="525" y="763">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="539" y="788.5">E</text><text x="539" y="820.5">E</text><text x="539" y="852.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="311" y="43">cli/hybrid-host</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="331" y="205">resolveHybrid</text><text x="331" y="426.5">createCodeExecutor</text><text x="331" y="602.5">openScenario().call</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="100" y="171">root</text><text x="100" y="193">plan</text><text x="100" y="215">batch</text><text x="100" y="237">resources</text><text x="100" y="259">results</text><text x="100" y="394">root</text><text x="100" y="416">hybrid</text><text x="100" y="438">resources</text><text x="100" y="548">path</text><text x="100" y="570">operation</text><text x="100" y="592">input</text><text x="602" y="105">schema</text><text x="602" y="127">ok</text><text x="602" y="149">plan_id</text><text x="602" y="171">batch</text><text x="602" y="193">root_candidates</text><text x="602" y="215">operations</text><text x="602" y="237">routes</text><text x="602" y="259">links</text><text x="602" y="281">resources</text><text x="602" y="303">build_inputs</text><text x="602" y="325">diagnostics</text><text x="602" y="414.5">isolation</text><text x="602" y="436.5">openScenario</text><text x="602" y="458.5">check</text><text x="602" y="601.5">outcome</text><text x="602" y="623.5">evidence</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="199" y="192.7">MigrationPlan</text><text x="738" y="104.7">&quot;pdd.hybrid-bindings.v1&quot;</text></g>
+<g font-size="10.3" class="f1c"><text x="100" y="479">limits</text><text x="100" y="633">call_id</text><text x="100" y="655">depth</text><text x="100" y="677">signal</text></g>
+<g font-size="11.5" class="fh"><text x="170.3" y="756">cli/migration-plan</text><text x="170.3" y="788">cli/migration-batch</text><text x="170.3" y="820">cli/client-jit-host</text></g>
+<g font-size="11.5" class="f5"><text x="170.3" y="870">MigrationPlan</text></g>
+<g font-size="11.5" class="fb"><text x="553" y="789">fs.read</text><text x="553" y="821">node.exec</text><text x="553" y="853">sqlite.open</text></g>
+</g>
+</svg>
