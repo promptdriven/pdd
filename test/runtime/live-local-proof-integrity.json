@@ -1,0 +1,351 @@
+{
+  "entry_path": "prompts/cli/live-local-integrity.prompt.md",
+  "initial_world": {},
+  "steps": [
+    {
+      "id": "matching-hashes-current",
+      "op": "verify_proof_hashes",
+      "input": {
+        "recorded": {
+          "prompt": "aaaa1111",
+          "story": "bbbb2222",
+          "fixtures": "cccc3333",
+          "engine": "dddd4444",
+          "os": "linux-x86_64-6.8"
+        },
+        "current": {
+          "prompt": "aaaa1111",
+          "story": "bbbb2222",
+          "fixtures": "cccc3333",
+          "engine": "dddd4444",
+          "os": "linux-x86_64-6.8"
+        },
+        "clauses": {
+          "sync": {
+            "parts": [
+              "app"
+            ],
+            "level": "Live-local"
+          }
+        }
+      },
+      "checks": {
+        "fresh-proof-hashes": [
+          [
+            "result",
+            "/state",
+            "=",
+            "current"
+          ],
+          [
+            "result",
+            "/stale_fields",
+            "=",
+            []
+          ],
+          [
+            "result",
+            "/coverage/sync",
+            "=",
+            "Live-local"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "changed-prompt-and-os-stale",
+      "op": "verify_proof_hashes",
+      "input": {
+        "recorded": {
+          "prompt": "aaaa1111",
+          "story": "bbbb2222",
+          "fixtures": "cccc3333",
+          "engine": "dddd4444",
+          "os": "linux-x86_64-6.8"
+        },
+        "current": {
+          "prompt": "ffff9999",
+          "story": "bbbb2222",
+          "fixtures": "cccc3333",
+          "engine": "dddd4444",
+          "os": "macos-arm64-15"
+        },
+        "clauses": {
+          "sync": {
+            "parts": [
+              "app"
+            ],
+            "level": "Live-local"
+          }
+        }
+      },
+      "checks": {
+        "stale-hash-invalidates": [
+          [
+            "result",
+            "/state",
+            "=",
+            "stale"
+          ],
+          [
+            "result",
+            "/stale_fields",
+            "=",
+            [
+              "os",
+              "prompt"
+            ]
+          ],
+          [
+            "result",
+            "/affected_clauses",
+            "=",
+            [
+              "sync"
+            ]
+          ],
+          [
+            "result",
+            "/coverage/sync",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "changed-fixtures-and-engine-stale",
+      "op": "verify_proof_hashes",
+      "input": {
+        "recorded": {
+          "prompt": "aaaa1111",
+          "story": "bbbb2222",
+          "fixtures": "cccc3333",
+          "engine": "dddd4444",
+          "os": "linux-x86_64-6.8"
+        },
+        "current": {
+          "prompt": "aaaa1111",
+          "story": "bbbb2222",
+          "fixtures": "eeee8888",
+          "engine": "9999aaaa",
+          "os": "linux-x86_64-6.8"
+        },
+        "clauses": {
+          "sync": {
+            "parts": [
+              "app"
+            ],
+            "level": "Live-local"
+          }
+        }
+      },
+      "checks": {
+        "stale-hash-invalidates": [
+          [
+            "result",
+            "/state",
+            "=",
+            "stale"
+          ],
+          [
+            "result",
+            "/stale_fields",
+            "=",
+            [
+              "engine",
+              "fixtures"
+            ]
+          ],
+          [
+            "result",
+            "/coverage/sync",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "strong-story-all-killed",
+      "op": "check_story_mutation",
+      "input": {
+        "prompt_path": "prompts/billing.prompt.md",
+        "story_path": "user_stories/billing.md",
+        "rules": [
+          {
+            "id": "cap-check",
+            "rule": "Block calls above cap",
+            "mutant_story_result": "failed"
+          },
+          {
+            "id": "mask-secret",
+            "rule": "Mask secret in logs",
+            "mutant_story_result": "failed"
+          }
+        ]
+      },
+      "checks": {
+        "strong-story-kills-mutants": [
+          [
+            "result",
+            "/status",
+            "=",
+            "strong"
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/killed_rules",
+            "=",
+            [
+              "cap-check",
+              "mask-secret"
+            ]
+          ],
+          [
+            "result",
+            "/surviving_rules",
+            "=",
+            []
+          ]
+        ]
+      }
+    },
+    {
+      "id": "weak-story-surviving-rule",
+      "op": "check_story_mutation",
+      "input": {
+        "prompt_path": "prompts/billing.prompt.md",
+        "story_path": "user_stories/billing.md",
+        "rules": [
+          {
+            "id": "cap-check",
+            "rule": "Block calls above cap",
+            "mutant_story_result": "failed"
+          },
+          {
+            "id": "mask-secret",
+            "rule": "Mask secret in logs",
+            "mutant_story_result": "passed"
+          }
+        ]
+      },
+      "checks": {
+        "weak-story-flagged": [
+          [
+            "result",
+            "/status",
+            "=",
+            "weak"
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "Failed"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/surviving_rules",
+            "=",
+            [
+              "mask-secret"
+            ]
+          ],
+          [
+            "result",
+            "/diagnostic",
+            "=",
+            "Weak Story: removing rule(s) mask-secret still passed user_stories/billing.md."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unevaluated-rule-not-proved",
+      "op": "check_story_mutation",
+      "input": {
+        "prompt_path": "prompts/billing.prompt.md",
+        "story_path": "user_stories/billing.md",
+        "rules": [
+          {
+            "id": "cap-check",
+            "rule": "Block calls above cap",
+            "mutant_story_result": "failed"
+          },
+          {
+            "id": "mask-secret",
+            "rule": "Mask secret in logs",
+            "mutant_story_result": "not_proved"
+          }
+        ]
+      },
+      "checks": {
+        "incomplete-mutation-check": [
+          [
+            "result",
+            "/status",
+            "=",
+            "not_proved"
+          ],
+          [
+            "result",
+            "/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/unevaluated_rules",
+            "=",
+            [
+              "mask-secret"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

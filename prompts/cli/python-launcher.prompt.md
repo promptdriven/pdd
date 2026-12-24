@@ -23,10 +23,14 @@ Python installations use the same native CLI and agent wrappers as other distrib
 
 | Function | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `main` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | OS process |
-| `main_codex` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | OS process |
-| `main_claude` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | OS process |
-| `main_agy` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | OS process |
+| `main` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | `missing_binary_guidance`, OS process |
+| `main_codex` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | `missing_binary_guidance`, OS process |
+| `main_claude` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | `missing_binary_guidance`, OS process |
+| `main_agy` | Optional argv and environment | Exit code or native process replacement | Launcher diagnostic | `missing_binary_guidance`, OS process |
+
+## Dependencies
+
+- [PyPI launcher missing-binary guidance](python-launcher-fallback.prompt.md#missing_binary_guidance)
 
 </details>
 
@@ -39,10 +43,10 @@ The four entry points select `pdd`, `pdd-codex`, `pdd-claude` and `pdd-agy`; Win
 | What goes wrong | What the person or caller sees | What the adapter does next |
 |---|---|---|
 | No executable on a supported platform | Generic wheel diagnostic with OS, CPU and Python bitness | Exits `1` and gives a reinstall command. |
-| No executable on an unsupported platform | Cargo build instructions with the matching release tag and `pip uninstall pdd-cli` | Exits `1`. |
+| No executable on an unsupported platform | Cargo build instructions with the matching `v` release tag and matching uninstall command (`uv tool uninstall pdd-cli`, `pipx uninstall pdd-cli`, or `pip uninstall pdd-cli`) | Exits `1`. |
 | OS error launching the executable | `<command>: cannot run <binary>: <reason>. Fix: pip install --force-reinstall pdd-cli` | Exits `1`. |
 
-Supported pairs are Darwin `arm64` or `x86_64`, Linux `x86_64`, `amd64`, `aarch64` or `arm64`, and Windows `amd64` or `x86_64`, compared without case. Use `uv tool install --reinstall pdd-cli` when the environment prefix contains `uv-receipt.toml`. Otherwise a prefix containing `pipx/venvs/` gets `pipx upgrade-shared && pipx reinstall pdd-cli`. Other environments get a pip upgrade and force reinstall with the platform-quoted Python executable. Map PEP 440 `a`, `b` and `rc` suffixes to `alpha`, `beta` and `rc` SemVer labels for the `alpha-v` Cargo tag.
+When `_bin/<command>` is missing, gather host OS, CPU, Python bitness, `sys.prefix`, whether `<prefix>/uv-receipt.toml` exists (treating any `OSError`, such as `PermissionError`, as `false` so an unreadable prefix never suppresses recovery guidance), `sys.executable`, and Windows platform flag, then delegate the diagnostic and exit code to [PyPI launcher missing-binary guidance](python-launcher-fallback.prompt.md#missing_binary_guidance) (using the `v`-prefixed Cargo release tag on unsupported platforms). Write its returned `stderr` text and return its exit code `1`.
 
 ## Launcher checks
 

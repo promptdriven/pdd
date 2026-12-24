@@ -331,7 +331,10 @@ pub fn resolve_codex_launch_policy(input: &CodexLaunchPolicyInput) -> CodexLaunc
     };
 
     let is_leased = matches!(route, "leased_interactive" | "leased_exec");
-    let features_apps = input.is_owner && !input.auto_rotate;
+    // Zero-Bucket-B parity policy: keep native apps/connectors enabled on every leased seat
+    // regardless of is_owner or auto_rotate; disable only on non-leased routes.
+    let _ = (input.is_owner, input.auto_rotate);
+    let features_apps = is_leased;
     let refresh_token_url_override = if is_leased {
         let trimmed = input.gateway_base_url.trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -390,6 +393,10 @@ pub struct ClaudeLaunchPolicyInput {
     pub gateway_origin: String,
     #[serde(default)]
     pub rate_limit_tier: Option<String>,
+    #[serde(default)]
+    pub seat_label: Option<String>,
+    #[serde(default)]
+    pub owner_login: Option<String>,
     pub has_bare_flag: bool,
     pub has_print_flag: bool,
     #[serde(default)]
@@ -549,10 +556,6 @@ pub fn resolve_claude_launch_policy(input: &ClaudeLaunchPolicyInput) -> ClaudeLa
             "CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH".to_string(),
             "1".to_string(),
         );
-        env_map.insert(
-            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".to_string(),
-            "1".to_string(),
-        );
         env_map.insert("DISABLE_LOGIN_COMMAND".to_string(), "1".to_string());
         env_map.insert("DISABLE_LOGOUT_COMMAND".to_string(), "1".to_string());
         env_map.insert("ANTHROPIC_AUTH_TOKEN".to_string(), String::new());
@@ -563,6 +566,22 @@ pub fn resolve_claude_launch_policy(input: &ClaudeLaunchPolicyInput) -> ClaudeLa
             .filter(|s| !s.is_empty())
         {
             env_map.insert("CLAUDE_CODE_RATE_LIMIT_TIER".to_string(), tier.to_string());
+        }
+        if let Some(seat) = input
+            .seat_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            env_map.insert("PDD_ACTIVE_SEAT".to_string(), seat.to_string());
+        }
+        if let Some(owner) = input
+            .owner_login
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            env_map.insert("PDD_ACTIVE_ACCOUNT_OWNER".to_string(), owner.to_string());
         }
         let mode = if input.has_bare_flag {
             env_map.insert("ANTHROPIC_API_KEY".to_string(), input.pddg_grant.clone());

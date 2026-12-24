@@ -1,0 +1,397 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "events": [],
+    "human_auth": {
+      "verified": false
+    },
+    "prepare": {
+      "state": "unavailable"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "check",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "vm-unavailable-no-downgrade",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--sandbox",
+          "vm",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "vm_sandbox": "unavailable",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "vm-fails-closed-no-downgrade": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Blocked by VM sandbox. Run pdd doctor.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/sandbox_mode",
+            "=",
+            "vm"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "untrusted-repo-vm-self-test-failed",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "trust": "untrusted",
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "simulation_overrides": [
+        {
+          "operation": "sandbox.prepare",
+          "criterion_id": "vm-fails-closed-no-downgrade",
+          "failure_quote": "fails self-test",
+          "reason": "Untrusted repo refuses to downgrade when VM self-test fails.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/events",
+            "result_template": {
+              "state": "self-test-failed",
+              "mode": "vm"
+            }
+          }
+        }
+      ],
+      "checks": {
+        "vm-fails-closed-no-downgrade": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Blocked by VM sandbox. Run pdd doctor.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "windows-sandbox-unavailable-fail-closed",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "platform": "windows",
+          "windows_sandbox": "unavailable",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "native-windows-sandbox": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Blocked by sandbox. Run pdd doctor.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "agent-sandbox-unavailable-fail-closed",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--agent-sandbox",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "unavailable",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "whole-agent-sandbox": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Blocked by sandbox. Run pdd doctor.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    }
+  ]
+}

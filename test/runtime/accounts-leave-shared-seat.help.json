@@ -1,0 +1,58 @@
+{
+  "entry_path": "prompts/cli/pdd-cli.prompt.md",
+  "initial_world": { "unused": [] },
+  "simulation": {
+    "package.readVersion": "port.write(/unused)",
+    "skills.findSkills": "port.write(/unused)",
+    "diagnostics.pathDiagnostic": "port.write(/unused)",
+    "setup.setupSkills": "port.write(/unused)",
+    "setup.setupProject": "port.write(/unused)",
+    "setup.setupAgentMcp": "port.write(/unused)",
+    "dispatch.prove": "port.write(/unused)",
+    "dispatch.startRun": "port.write(/unused)",
+    "dispatch.requestUptake": "port.write(/unused)",
+    "agents.checkWorkflowAgents": "port.write(/unused)",
+    "agents.detectHerdr": "port.write(/unused)",
+    "agents.autopilotProfile": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "accounts-help-lists-leave",
+      "op": "runPdd",
+      "input": { "argv": ["accounts", "--help"] },
+      "checks": {
+        "accounts-help-surfaces-leave": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "pdd accounts leave LABEL"]
+        ]
+      }
+    },
+    {
+      "id": "accounts-leave-help",
+      "op": "runPdd",
+      "input": { "argv": ["accounts", "leave", "--help"] },
+      "checks": {
+        "accounts-help-surfaces-leave": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Usage: pdd accounts leave LABEL"],
+          ["result", "/stdout", "contains", "org/team"]
+        ]
+      }
+    },
+    {
+      "id": "accounts-remove-help",
+      "op": "runPdd",
+      "input": { "argv": ["accounts", "remove", "--help"] },
+      "checks": {
+        "accounts-help-surfaces-leave": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout", "contains", "Usage: pdd accounts remove LABEL"],
+          ["result", "/stdout", "contains", "pdd accounts leave LABEL"]
+        ]
+      }
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 
 pub mod claude_gateway;
 pub mod codex_gateway;
+pub mod codex_identity;
 pub mod codex_mirror;
 pub mod codex_rollout_repair;
 pub mod local_pool;

@@ -1,12 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="518" viewBox="0 0 920 518" role="img"><title>Inputs, outputs and dependencies of cli/scenario-hygiene</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f8{fill:#F5F3FF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f8{fill:#1F1638}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
-<rect x="0.5" y="0.5" width="919" height="517" rx="12" class="f14 s1a"/>
-<rect x="365.16" y="23" width="300" height="398" rx="10" class="f10" opacity="0.07"/>
-<rect x="364.16" y="20" width="302" height="398" rx="10" class="f1g s1b"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="694" viewBox="0 0 920 694" role="img"><title>Inputs, outputs and dependencies of cli/scenario-hygiene</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f8{fill:#F5F3FF}.fb{fill:#5B21B6}.fd{fill:#2563EB}.fe{fill:#EFF6FF}.fg{fill:#FFFFFF}.fh{fill:#1E40AF}.fq{fill:#FFFBEB}.ft{fill:#92400E}.fw{fill:#F1F5F9}.fz{fill:#334155}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f13{fill:#334155}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1e{fill:#F1F5F9}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s9{stroke:#DDD6FE}.sf{stroke:#BFDBFE}.sr{stroke:#FDE68A}.sx{stroke:#CBD5E1}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f8{fill:#1F1638}.fb{fill:#C4B5FD}.fd{fill:#60A5FA}.fe{fill:#0F1E3A}.fg{fill:#0B1F47}.fh{fill:#93C5FD}.fq{fill:#2A1F0A}.ft{fill:#FCD34D}.fw{fill:#1C2128}.fz{fill:#C9D1D9}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f13{fill:#C9D1D9}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1e{fill:#1C2128}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s9{stroke:#4C1D95}.sf{stroke:#1E3A8A}.sr{stroke:#78350F}.sx{stroke:#3D444D}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="919" height="693" rx="12" class="f14 s1a"/>
+<rect x="365.16" y="23" width="300" height="574" rx="10" class="f10" opacity="0.07"/>
+<rect x="364.16" y="20" width="302" height="574" rx="10" class="f1g s1b"/>
 <path d="M364.16 56V30A10 10 0 0 1 374.16 20H656.16A10 10 0 0 1 666.16 30V56Z" class="f10"/>
 <rect x="400.16" y="100.5" width="133.4" height="18" rx="9" class="fe sf"/>
 <circle cx="410.16" cy="109.5" r="6" class="fd"/>
 <line x1="364.16" y1="129" x2="666.16" y2="129" class="s1a"/>
 <line x1="364.16" y1="264" x2="666.16" y2="264" class="s1a"/>
+<line x1="364.16" y1="418" x2="666.16" y2="418" class="s1a"/>
 <rect x="31.84" y="79.5" width="294.32" height="26" rx="6" class="f1e s1b"/>
 <rect x="31.84" y="139" width="294.32" height="115" rx="7" class="f1h"/>
 <path d="M31.84 163V146A7 7 0 0 1 38.84 139H319.16A7 7 0 0 1 326.16 146V163Z" class="f1j"/>
@@ -35,53 +36,72 @@
 <path d="M31.84 383H326.16V401A7 7 0 0 1 319.16 408H38.84A7 7 0 0 1 31.84 401Z" class="f1h"/>
 <rect x="283.16" y="386" width="33" height="16" rx="4" class="f8 s9"/>
 <rect x="31.84" y="274" width="294.32" height="134" rx="7" fill="none" class="s1b"/>
+<rect x="31.84" y="428" width="294.32" height="156" rx="7" class="f1h"/>
+<path d="M31.84 452V435A7 7 0 0 1 38.84 428H319.16A7 7 0 0 1 326.16 435V452Z" class="f1j"/>
+<line x1="31.84" y1="452" x2="326.16" y2="452" class="s1b"/>
+<rect x="31.84" y="452" width="294.32" height="22" class="f1h"/>
+<rect x="283.16" y="455" width="33" height="16" rx="4" class="fe sf"/>
+<rect x="31.84" y="474" width="294.32" height="22" class="f1i"/>
+<rect x="252.16" y="477" width="64" height="16" rx="4" class="fq sr"/>
+<rect x="31.84" y="496" width="294.32" height="19" class="f1j"/>
+<line x1="31.84" y1="496" x2="326.16" y2="496" class="s1b"/>
+<line x1="31.84" y1="515" x2="326.16" y2="515" class="s1a"/>
+<rect x="31.84" y="515" width="294.32" height="22" class="f1h"/>
+<rect x="264.16" y="518" width="52" height="16" rx="4" class="fq sr"/>
+<rect x="31.84" y="537" width="294.32" height="22" class="f1i"/>
+<rect x="252.16" y="540" width="64" height="16" rx="4" class="fq sr"/>
+<path d="M31.84 559H326.16V577A7 7 0 0 1 319.16 584H38.84A7 7 0 0 1 31.84 577Z" class="f1h"/>
+<rect x="271.16" y="562" width="45" height="16" rx="4" class="fe sf"/>
+<rect x="31.84" y="428" width="294.32" height="156" rx="7" fill="none" class="s1b"/>
 <rect x="704.16" y="79.5" width="184" height="26" rx="13" class="f2 s3"/>
 <circle cx="718.16" cy="92.5" r="8" class="f1"/>
-<rect x="704.16" y="244.25" width="184" height="49" rx="7" class="f1g"/>
-<path d="M704.16 268.25V251.25A7 7 0 0 1 711.16 244.25H881.16A7 7 0 0 1 888.16 251.25V268.25Z" class="f1m"/>
-<line x1="704.16" y1="268.25" x2="888.16" y2="268.25" class="s1b"/>
-<path d="M704.16 268.25H888.16V286.25A7 7 0 0 1 881.16 293.25H711.16A7 7 0 0 1 704.16 286.25Z" class="f1g"/>
-<rect x="782.16" y="271.25" width="96" height="16" rx="4" class="fw sx"/>
-<rect x="704.16" y="244.25" width="184" height="49" rx="7" fill="none" class="s1b"/>
-<rect x="315.16" y="448" width="400" height="50" rx="10" class="f1g s1b"/>
-<rect x="437.46" y="460" width="144.32" height="26" rx="13" class="f2 s3"/>
-<circle cx="451.46" cy="473" r="8" class="f1"/>
+<rect x="704.16" y="323.33" width="184" height="49" rx="7" class="f1g"/>
+<path d="M704.16 347.33V330.33A7 7 0 0 1 711.16 323.33H881.16A7 7 0 0 1 888.16 330.33V347.33Z" class="f1m"/>
+<line x1="704.16" y1="347.33" x2="888.16" y2="347.33" class="s1b"/>
+<path d="M704.16 347.33H888.16V365.33A7 7 0 0 1 881.16 372.33H711.16A7 7 0 0 1 704.16 365.33Z" class="f1g"/>
+<rect x="782.16" y="350.33" width="96" height="16" rx="4" class="fw sx"/>
+<rect x="704.16" y="323.33" width="184" height="49" rx="7" fill="none" class="s1b"/>
+<rect x="315.16" y="624" width="400" height="50" rx="10" class="f1g s1b"/>
+<rect x="437.46" y="636" width="144.32" height="26" rx="13" class="f2 s3"/>
+<circle cx="451.46" cy="649" r="8" class="f1"/>
 <g fill="none" stroke-width="1.5">
 <path d="M666.16 92.5H696.16" class="s0"/>
-<path d="M326.16 92.5H356.16M326.16 196.5H356.16M326.16 341H356.16M666.16 196.5C681.16 196.5 681.16 268.75 696.16 268.75M666.16 341C681.16 341 681.16 268.75 696.16 268.75M515.16 418V440" class="s1d"/>
+<path d="M326.16 92.5H356.16M326.16 196.5H356.16M326.16 341H356.16M326.16 506H356.16M666.16 196.5C681.16 196.5 681.16 347.83 696.16 347.83M666.16 341C681.16 341 681.16 347.83 696.16 347.83M666.16 506C681.16 506 681.16 347.83 696.16 347.83M515.16 594V616" class="s1d"/>
 </g>
 <path d="M703.16 92.5l-8 -5v10z" class="f0"/>
-<path d="M363.16 196.5l-8 -5v10zM363.16 341l-8 -5v10zM363.16 92.5l-8 -5v10zM515.16 447l-5 -8h10zM703.16 268.75l-8 -5v10z" class="f1d"/>
+<path d="M363.16 196.5l-8 -5v10zM363.16 341l-8 -5v10zM363.16 506l-8 -5v10zM363.16 92.5l-8 -5v10zM515.16 623l-5 -8h10zM703.16 347.83l-8 -5v10z" class="f1d"/>
 <circle cx="326.16" cy="92.5" r="3" class="f1d"/>
 <circle cx="326.16" cy="196.5" r="3" class="f1d"/>
 <circle cx="326.16" cy="341" r="3" class="f1d"/>
+<circle cx="326.16" cy="506" r="3" class="f1d"/>
 <circle cx="666.16" cy="92.5" r="3" class="f0"/>
 <circle cx="666.16" cy="196.5" r="3" class="f1d"/>
 <circle cx="666.16" cy="341" r="3" class="f1d"/>
-<circle cx="515.16" cy="418" r="3" class="f1d"/>
+<circle cx="666.16" cy="506" r="3" class="f1d"/>
+<circle cx="515.16" cy="594" r="3" class="f1d"/>
 <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
-<g font-size="11.5" text-anchor="end" class="f12"><text x="650.16" y="43">3 operations</text></g>
+<g font-size="11.5" text-anchor="end" class="f12"><text x="650.16" y="43">4 operations</text></g>
 <g font-size="10" class="f1c"><text x="400.16" y="91">An invalid scenario is rejected before it can run</text></g>
 <g font-size="8" font-weight="700" text-anchor="middle" class="fg"><text x="410.16" y="112.5">P</text></g>
-<g font-size="11" font-weight="700" class="f15"><text x="378.16" y="75.5">1</text><text x="378.16" y="201">2</text><text x="378.16" y="345.5">3</text></g>
+<g font-size="11" font-weight="700" class="f15"><text x="378.16" y="75.5">1</text><text x="378.16" y="201">2</text><text x="378.16" y="345.5">3</text><text x="378.16" y="510.5">4</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="31.84" y="43">INPUTS</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="704.16" y="43">OUTPUTS</text></g>
-<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="316.16" y="154.5">4 req</text><text x="316.16" y="289.5">3 req · 1 opt</text><text x="878.16" y="259.75">1 req</text></g>
-<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="42.84" y="376.8">OPTIONAL (1)</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="718.16" y="96">C</text><text x="451.46" y="476.5">C</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="331.16" y="477">CONTRACTS</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="316.16" y="154.5">4 req</text><text x="316.16" y="289.5">3 req · 1 opt</text><text x="316.16" y="443.5">2 req · 3 opt</text><text x="878.16" y="338.83">1 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="42.84" y="376.8">OPTIONAL (1)</text><text x="42.84" y="508.8">OPTIONAL (3)</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="718.16" y="96">C</text><text x="451.46" y="652.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="331.16" y="653">CONTRACTS</text></g>
 </g>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
 <g font-size="13.5" font-weight="700" class="f11"><text x="380.16" y="43">cli/scenario-hygiene</text></g>
 <g font-size="10" class="fh"><text x="421.16" y="113">scenario-compile</text></g>
-<g font-size="12" font-weight="700" class="f19"><text x="400.16" y="75.5">lint_scenario</text><text x="400.16" y="201">check_negative_probe_retention</text><text x="400.16" y="345.5">check_scenario_size</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="400.16" y="75.5">lint_scenario</text><text x="400.16" y="201">check_negative_probe_retention</text><text x="400.16" y="345.5">check_scenario_size</text><text x="400.16" y="510.5">check_mocked_port_takes_parity</text></g>
 <g font-size="11.5" class="f13"><text x="42.84" y="96.5">Scenario file and repository snapshot</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="299.66" y="177.7">str</text><text x="293.66" y="243.7">str[]</text><text x="299.66" y="312.7">str</text></g>
-<g font-size="10.5" font-weight="700" class="f19"><text x="42.84" y="178">story_path</text><text x="42.84" y="200">base_scenarios</text><text x="42.84" y="222">head_scenarios</text><text x="42.84" y="244">surviving_criteria</text><text x="42.84" y="313">path</text><text x="42.84" y="335">step_count</text><text x="42.84" y="357">authored_lines</text><text x="715.16" y="283.25">findings</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="284.16" y="199.7">object[]</text><text x="284.16" y="221.7">object[]</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="299.66" y="177.7">str</text><text x="293.66" y="243.7">str[]</text><text x="299.66" y="312.7">str</text><text x="299.66" y="466.7">str</text><text x="293.66" y="573.7">str[]</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="42.84" y="178">story_path</text><text x="42.84" y="200">base_scenarios</text><text x="42.84" y="222">head_scenarios</text><text x="42.84" y="244">surviving_criteria</text><text x="42.84" y="313">path</text><text x="42.84" y="335">step_count</text><text x="42.84" y="357">authored_lines</text><text x="42.84" y="467">scenario_path</text><text x="42.84" y="489">prompts</text><text x="715.16" y="362.33">findings</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="ft"><text x="284.16" y="199.7">object[]</text><text x="284.16" y="221.7">object[]</text><text x="284.16" y="488.7">object[]</text><text x="290.16" y="529.7">object</text><text x="284.16" y="551.7">object[]</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="299.66" y="334.7">int</text><text x="299.66" y="356.7">int</text><text x="299.66" y="397.7">int</text></g>
-<g font-size="10.3" class="f1c"><text x="42.84" y="398">compiled_lines</text></g>
-<g font-size="11.5" class="f5"><text x="732.16" y="96.5">LintFinding list</text><text x="465.46" y="477">ScenarioSpec</text></g>
-<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="830.16" y="282.95">LintFinding[]</text></g>
+<g font-size="10.3" class="f1c"><text x="42.84" y="398">compiled_lines</text><text x="42.84" y="530">simulation</text><text x="42.84" y="552">steps</text><text x="42.84" y="574">lint_suppress</text></g>
+<g font-size="11.5" class="f5"><text x="732.16" y="96.5">LintFinding list</text><text x="465.46" y="653">ScenarioSpec</text></g>
+<g font-size="9.6" font-weight="700" text-anchor="middle" class="fz"><text x="830.16" y="362.03">LintFinding[]</text></g>
 </g>
 </svg>

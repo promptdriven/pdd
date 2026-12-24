@@ -116,9 +116,9 @@ fn accounts_policy_help_explains_the_modes_and_the_times() {
     let fx = TableFixture::new(vec![]);
     let help = run(&["accounts", "policy", "--help"], &fx.cwd, &fx.env).stdout;
     for text in [
-        "  manual    PDD never uses one by itself (default).",
+        "  manual    PDD never uses one by itself.",
         "  expiring  PDD Cloud may use one shortly before it expires.",
-        "  auto      PDD Cloud may also use one when a seat has no weekly quota left.",
+        "  auto      PDD Cloud may also use one when a seat has no weekly quota left (default).",
         "A month is 30 days. A date means 00:00 UTC at the start of that day.",
         "A time without a zone is UTC",
     ] {
