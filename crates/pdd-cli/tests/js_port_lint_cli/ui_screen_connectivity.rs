@@ -184,6 +184,15 @@ fn nested_multi_surface_layouts_and_multi_entry_pdd_json_isolate_without_hiding_
     let check = sandbox.run(&["lint", "--json", "--fail-on-warning"]);
     assert_eq!(check.code, 0, "{check:?}");
 
+    // Targeting a nested surface screen with repeated slashes on CLI terminates cleanly.
+    let slash_check = sandbox.run(&[
+        "lint",
+        "prompts/v2//surface_a/home.prompt.md",
+        "--json",
+        "--fail-on-warning",
+    ]);
+    assert_eq!(slash_check.code, 0, "{slash_check:?}");
+
     // Adding an unlinked screen inside surface_a STILL warns inside surface_a only.
     let a_orphan = "prompts/v2/surface_a/orphan.prompt.md";
     screen(&sandbox, a_orphan, "Unlinked screen.");

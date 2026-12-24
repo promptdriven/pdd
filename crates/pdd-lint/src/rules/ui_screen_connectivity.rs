@@ -21,15 +21,23 @@ pub(super) fn is_excluded_ui_path(path: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case(".pdd") || part.eq_ignore_ascii_case("testdata"))
 }
 
-fn surface_dir(path: &str) -> &str {
-    if let Some(part_end) = path
-        .strip_prefix("prompts/")
-        .and_then(|tail| tail.find('/'))
-    {
-        &path[.."prompts/".len() + part_end]
-    } else {
-        posix_dirname(path)
+fn path_dir_segments(path: &str) -> Vec<&str> {
+    let mut segs: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+    if !segs.is_empty() {
+        segs.pop();
     }
+    segs
+}
+
+fn coarse_surface_dir(path: &str) -> String {
+    let segs: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segs.first().copied() == Some("prompts") {
+        if segs.len() >= 3 {
+            return format!("prompts/{}", segs[1]);
+        }
+        return "prompts".to_owned();
+    }
+    posix_dirname(path).to_owned()
 }
 
 struct Screen {
@@ -104,11 +112,24 @@ fn normalize_entries(explicit_entries: &[String]) -> BTreeSet<String> {
 }
 
 fn match_explicit_surface_root<'a>(path: &str, roots: &'a [String]) -> Option<&'a str> {
+    let dir_segs = path_dir_segments(path);
     roots.iter().find_map(|root| {
-        path.strip_prefix(root.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
+        let root_segs: Vec<&str> = root.split('/').filter(|seg| !seg.is_empty()).collect();
+        (!root_segs.is_empty()
+            && dir_segs.len() >= root_segs.len()
+            && dir_segs[..root_segs.len()] == root_segs[..])
             .then_some(root.as_str())
     })
+}
+
+fn immediate_child_dir(dir: &str, path: &str) -> Option<String> {
+    let dir_segs: Vec<&str> = dir.split('/').filter(|seg| !seg.is_empty()).collect();
+    let path_dirs = path_dir_segments(path);
+    if path_dirs.len() <= dir_segs.len() || path_dirs[..dir_segs.len()] != dir_segs[..] {
+        return None;
+    }
+    let child_seg = path_dirs[dir_segs.len()];
+    Some(format!("{dir}/{child_seg}"))
 }
 
 fn refine_nested_surfaces<'a>(
@@ -116,26 +137,26 @@ fn refine_nested_surfaces<'a>(
     screens: BTreeMap<&'a str, Screen>,
     explicit_entries: &BTreeSet<String>,
 ) -> BTreeMap<String, BTreeMap<&'a str, Screen>> {
-    if screens.keys().any(|&path| posix_dirname(path) == dir) {
-        return BTreeMap::from([(dir, screens)]);
+    // Guarantee strict recursion progress: if any screen lives directly in `dir`
+    // or lacks a strictly deeper child directory (including repeated-slash or
+    // malformed paths), stop splitting immediately and keep `dir` as one surface.
+    let mut child_dirs: Vec<(&'a str, String)> = Vec::with_capacity(screens.len());
+    for &path in screens.keys() {
+        let Some(child_dir) = immediate_child_dir(&dir, path) else {
+            return BTreeMap::from([(dir, screens)]);
+        };
+        child_dirs.push((path, child_dir));
     }
 
+    let mut screens_by_path = screens;
     let mut children: BTreeMap<String, BTreeMap<&'a str, Screen>> = BTreeMap::new();
-    for (path, screen) in screens {
-        let Some(child_name) = path
-            .strip_prefix(&dir)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .and_then(|tail| tail.split('/').next())
-            .filter(|seg| !seg.is_empty())
-        else {
-            children
-                .entry(dir.clone())
-                .or_default()
-                .insert(path, screen);
-            continue;
-        };
-        let child_dir = format!("{dir}/{child_name}");
-        children.entry(child_dir).or_default().insert(path, screen);
+    for (path, child_dir) in child_dirs {
+        if let Some(screen) = screens_by_path.remove(path) {
+            children.entry(child_dir).or_default().insert(path, screen);
+        }
+    }
+    if children.is_empty() {
+        return BTreeMap::from([(dir, screens_by_path)]);
     }
 
     if children.len() == 1 {
@@ -236,7 +257,7 @@ pub(super) fn check_ui_screen_connectivity(
                 .insert(path, screen);
         } else {
             coarse_groups
-                .entry(surface_dir(path).to_owned())
+                .entry(coarse_surface_dir(path))
                 .or_default()
                 .insert(path, screen);
         }
@@ -562,5 +583,79 @@ mod tests {
         assert_eq!(res.findings.len(), 1, "{:?}", res.findings);
         assert_eq!(res.findings[0].code(), "ui-dead-end-screen");
         assert_eq!(res.findings[0].file_path(), "prompts/deep/b/home.prompt.md");
+    }
+
+    #[test]
+    fn repeated_slashes_and_malformed_paths_terminate_cleanly_without_stack_overflow() {
+        // Repeated slashes between directory segments split cleanly with zero stack overflow.
+        let nested_slashes = BTreeMap::from([
+            (
+                "prompts/v2//workspace/home.prompt.md".to_owned(),
+                screen_doc("Independent workspace."),
+            ),
+            (
+                "prompts///v2//visitor//home.prompt.md".to_owned(),
+                screen_doc("Independent visitor."),
+            ),
+        ]);
+        let report: HashSet<String> = nested_slashes.keys().cloned().collect();
+        let res = check_ui_screen_connectivity(&nested_slashes, &[], &[], &report);
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+        assert_eq!(res.surfaces.len(), 2);
+
+        // Direct screen under prompts/v2 with repeated slashes stops splitting instead of recursing.
+        let direct_slash = BTreeMap::from([
+            (
+                "prompts/v2//home.prompt.md".to_owned(),
+                screen_doc("Direct screen."),
+            ),
+            (
+                "prompts/v2//workspace/orphan.prompt.md".to_owned(),
+                screen_doc("Unlinked nested screen."),
+            ),
+        ]);
+        let report: HashSet<String> = direct_slash.keys().cloned().collect();
+        let res = check_ui_screen_connectivity(&direct_slash, &[], &[], &report);
+        assert_eq!(res.surfaces.len(), 1);
+        assert!(
+            res.findings
+                .iter()
+                .any(|f| f.code() == "ui-unreachable-screen"
+                    && f.file_path() == "prompts/v2//workspace/orphan.prompt.md"),
+            "{:?}",
+            res.findings
+        );
+
+        // Explicit surface_roots match cleanly even with repeated slashes in screen paths.
+        let root_slash = BTreeMap::from([
+            (
+                "prompts/v2//visitor/lobby.prompt.md".to_owned(),
+                screen_doc("Standalone lobby."),
+            ),
+            (
+                "prompts/v2//workspace/canvas.prompt.md".to_owned(),
+                screen_doc("Standalone canvas."),
+            ),
+        ]);
+        let report: HashSet<String> = root_slash.keys().cloned().collect();
+        let res = check_ui_screen_connectivity(
+            &root_slash,
+            &[],
+            &[
+                "prompts/v2/visitor".to_owned(),
+                "prompts/v2/workspace".to_owned(),
+            ],
+            &report,
+        );
+        assert!(res.findings.is_empty(), "{:?}", res.findings);
+        assert_eq!(res.surfaces.len(), 2);
+
+        // Malformed trailing-slash / empty-segment paths terminate without panicking.
+        let malformed = BTreeMap::from([
+            ("prompts/v2//".to_owned(), screen_doc("Malformed trailing.")),
+            ("prompts///.prompt.md".to_owned(), screen_doc("Empty segs.")),
+        ]);
+        let report: HashSet<String> = malformed.keys().cloned().collect();
+        let _ = check_ui_screen_connectivity(&malformed, &[], &[], &report);
     }
 }
