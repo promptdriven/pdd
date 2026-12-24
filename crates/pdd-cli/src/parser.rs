@@ -942,9 +942,6 @@ fn parse_direct_file(
             break;
         }
         if let Some((err, step)) = refused_optional_integer(direct, tail, i) {
-            if opt_name == "--serve" {
-                hard_managed_refusal.get_or_insert_with(|| err.clone());
-            }
             refused.get_or_insert(err);
             i += step;
             continue;
