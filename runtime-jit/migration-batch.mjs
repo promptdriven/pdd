@@ -15,7 +15,7 @@ import { expandScenario } from './operations.mjs';
 export const BATCH_SCHEMA = 'pdd.migration-batch.v1';
 export const PLAN_SCHEMA = 'pdd.migration-plan.v1';
 export const SCENARIO_SCHEMA = 'prompt-runtime.program-scenario.v1';
-export const GENERATOR_VERSION = 'migration-batch/3';
+export const GENERATOR_VERSION = 'migration-batch/4';
 export const STAGE_ROOT = '.pdd/migrate/staged';
 export const REVISION_ROOT = '.pdd/migrate/revisions';
 export const LOCAL_COMPARISON_ROOT = '.pdd/local-comparison';
@@ -23,6 +23,11 @@ export const LOCAL_COMPARISON_SCHEMA = 'pdd.local-comparison.v1';
 
 export const CASES_SCHEMA = 'pdd.case-inventory.v1';
 export const CASE_ORIGINS = Object.freeze(['existing-test', 'contract', 'request', 'reviewed', 'challenge']);
+
+// Where a test counts its calls to a port whose answer changes from call to call.
+const CALL_COUNTS = 'pdd_call_counts';
+// The runtime accepts this many recorded answers per port.
+const MAX_ANSWERS = 1000;
 
 export const DEFAULT_LIMITS = Object.freeze({
   max_attempts: 2,
@@ -120,7 +125,10 @@ function approvedSteps(root) {
           const before = scenario.steps.slice(0, index).map(earlier => [earlier?.operation, earlier?.input]);
           const key = `${step.entry_path}#${step.operation}`;
           if (!out.has(key)) out.set(key, []);
-          out.get(key).push({ path, step, before, world: scenario.initial_world });
+          // A generated test's call counters are not part of its starting state.
+          const world = plainObject(scenario.initial_world) ? { ...scenario.initial_world } : scenario.initial_world;
+          if (plainObject(world)) delete world[CALL_COUNTS];
+          out.get(key).push({ path, step, before, world, simulation: scenario.simulation });
         }
       }
     }
@@ -229,6 +237,11 @@ const validTrace = trace => Array.isArray(trace) && trace.every(e => plainObject
   Object.keys(e).every(key => ['resource', 'access', 'args', 'result'].includes(key)) &&
   typeof e.resource === 'string' && ['read', 'write'].includes(e.access) && Array.isArray(e.args) && isJson(e.args) &&
   (!Object.hasOwn(e, 'result') || isJson(e.result)));
+// Calls to code outside the batch, in order. A call whose values are not plain JSON has only its name.
+const validCalls = calls => Array.isArray(calls) && calls.every(e => plainObject(e) &&
+  Object.keys(e).every(key => ['module', 'operation', 'input', 'outcome'].includes(key)) &&
+  typeof e.module === 'string' && typeof e.operation === 'string' && Object.hasOwn(e, 'input') === Object.hasOwn(e, 'outcome') &&
+  (!Object.hasOwn(e, 'input') || (plainObject(e.input) && isJson(e.input) && validOutcome(e.outcome) && isJson(e.outcome))));
 const validResources = resources => Array.isArray(resources) && resources.every(r => plainObject(r) && typeof r.resource === 'string' && isJson(r));
 
 /** The ID of a frozen case inventory: the sha256 of the record without `inventory_id`. */
@@ -294,6 +307,9 @@ export function checkCaseInventory(record, { plan, batch }) {
       if (step.trace !== undefined && !validTrace(step.trace)) {
         bad(`Step ${step.step_id} of case ${c.case_id} has a malformed trace. Each entry needs resource, access read or write, args as a JSON array, and an optional JSON result.`, where);
       }
+      if (step.calls !== undefined && !validCalls(step.calls)) {
+        bad(`Step ${step.step_id} of case ${c.case_id} has malformed calls. Each entry needs module and operation, and either both input and a whole outcome or neither.`, where);
+      }
       if (c.resources.length && step.effects === undefined) {
         out.push(diag('missing-effect-observation', `Case ${c.case_id} uses ${c.resources.map(r => r?.resource).join(', ')}, but step ${step.step_id} records no reads or writes.`, where));
       }
@@ -314,6 +330,77 @@ export function checkCaseInventory(record, { plan, batch }) {
   }
   if (!challenge) out.push(diag('missing-challenge', `${batch.id} has no held-out challenge case, so a prompt written to pass the visible cases could not be caught.`));
   return out;
+}
+
+/**
+ * The functions a batch calls in code outside it, each with the port name a prompt lists it under:
+ * `pricing.quote` for `quote` of `src/pricing.js`. Two modules with the same file name use their whole path.
+ */
+function batchPorts(plan, batch) {
+  const prompts = new Set((batch.contract_refs ?? []).filter(ref => ref.route === 'prompt').map(ref => ref.module));
+  const found = new Map();
+  for (const edge of plan.edges ?? []) {
+    if (!edge.required || !batch.modules.includes(edge.from) || batch.modules.includes(edge.to) || prompts.has(edge.to)) continue;
+    const functions = (plan.modules.find(m => m.id === edge.to)?.exports ?? []).filter(x => x.kind === 'function').map(x => x.name);
+    if (!found.has(edge.to)) found.set(edge.to, new Set());
+    for (const name of functions) if (edge.names.includes(name) || edge.names.includes('*')) found.get(edge.to).add(name);
+  }
+  const short = id => slugFor(`prompts/${targetPrompt(id).split('/').at(-1)}`);
+  const all = [...found.keys()].map(short);
+  return [...found].sort(([a], [b]) => byString(a, b)).flatMap(([module, names]) => {
+    const stem = all.filter(name => name === short(module)).length > 1 ? slugFor(targetPrompt(module)) : short(module);
+    return [...names].sort(byString).map(operation => ({ port: `${stem}.${operation}`, module, operation }));
+  });
+}
+
+// The names listed under `## External ports` of a prompt.
+function externalPorts(prompt) {
+  const names = new Set();
+  let inside = false;
+  for (const line of prompt.split(/\r?\n/)) {
+    if (/^ {0,3}#{1,2}[ \t]/.test(line)) inside = /^ {0,3}##[ \t]+external ports[ \t]*$/i.test(line);
+    const item = inside && /^[ \t]*[-*+][ \t]+`([^`]+)`/.exec(line);
+    if (item) names.add(item[1].trim());
+  }
+  return names;
+}
+
+/**
+ * The answers a test gives when the prompt calls one of `ports`: what the original code got for the same input. The
+ * list is empty when the original code never made the call, so a prompt that makes it is refused.
+ */
+function answersFor(ports, c) {
+  const simulation = {};
+  const counts = {};
+  const missing = [];
+  for (const { port, module, operation } of ports) {
+    const made = c.steps.flatMap(step => step.calls ?? []).filter(call => call.module === module && call.operation === operation);
+    const reason = c.steps.some(step => step.calls === undefined) ? 'its calls were not recorded'
+      : made.some(call => !Object.hasOwn(call, 'outcome')) ? 'the values of a call were not recorded'
+        : made.length > MAX_ANSWERS ? `it makes more than ${MAX_ANSWERS} calls` : null;
+    if (reason) { missing.push({ port, reason }); continue; }
+    const rows = made.map(({ input, outcome }) => ({ args: input, result: outcome.status === 'returned' ? outcome.result : { error: outcome.error.code } }));
+    const once = [];
+    let changes = false;
+    for (const row of rows) {
+      const same = once.find(other => isDeepStrictEqual(other.args, row.args));
+      if (!same) once.push(row);
+      else if (!isDeepStrictEqual(same.result, row.result)) changes = true;
+    }
+    simulation[port] = { action: 'fixture.lookup', cases: changes ? rows.map((row, i) => ({ call_index: i + 1, ...row })) : once,
+      result_template: null, result_value_pointer: '', ...(changes ? { world_pointer: `/${CALL_COUNTS}/${port}` } : {}) };
+    if (changes) counts[port] = 0;
+  }
+  return { simulation, counts, missing };
+}
+
+// Whether an approved test's answers are the ones this case would give. Null when it has none to compare.
+function sameAnswers(ports, simulation, c) {
+  if (!plainObject(simulation)) return null;
+  const used = ports.filter(({ port }) => simulation[port]?.action === 'fixture.lookup');
+  if (!used.length) return null;
+  const mine = answersFor(used, c);
+  return mine.missing.length ? null : used.every(({ port }) => isDeepStrictEqual(simulation[port], mine.simulation[port]));
 }
 
 function stageDirFor(root, batchId) {
@@ -422,6 +509,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
   // An approved test that disagrees with a frozen case is never overruled silently. Every check
   // it makes on the result or the error code is compared, down to a single field such as /total.
   const approved = approvedSteps(root);
+  const ports = batchPorts(plan, batch);
   const unresolvedSeen = new Set();
   const unclear = new Map();
   for (const t of targets) {
@@ -434,7 +522,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
       const start = startOf(c);
       for (const [index, step] of c.steps.entries()) {
         const before = c.steps.slice(0, index).map(earlier => [earlier.operation, earlier.input]);
-        for (const { path, step: other, before: otherBefore, world = {} } of approved.steps.get(`${t.entry_path}#${step.operation}`) ?? []) {
+        for (const { path, step: other, before: otherBefore, world = {}, simulation } of approved.steps.get(`${t.entry_path}#${step.operation}`) ?? []) {
           if (hasReference(other.input) || hasReference(world)) {
             const key = `${path}#${other.step_id}`;
             if (unresolvedSeen.has(key)) continue;
@@ -446,7 +534,10 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
           // A step compares only with one that has the same input and came after the same calls.
           if (!isDeepStrictEqual(other.input, step.input) || !isDeepStrictEqual(otherBefore, before)) continue;
           const checks = Array.isArray(other.checks) ? other.checks : [];
-          if (!isDeepStrictEqual(world, c.initial_world) && !isDeepStrictEqual(world, start)) {
+          // A test with recorded answers starts from those answers. Other answers make it a different case.
+          const answers = sameAnswers(ports, simulation, c);
+          if (answers === false) continue;
+          if (!(answers && isDeepStrictEqual(world, {})) && !isDeepStrictEqual(world, c.initial_world) && !isDeepStrictEqual(world, start)) {
             // It states the same resources with other rows, so it is a different case. A resource with no rows in `start` is not known.
             if (c.resources.every(r => Object.hasOwn(start, r.resource)) && Object.keys(start).every(name => Object.hasOwn(world, name))) continue;
             const key = `${path}#${other.step_id}`;
@@ -500,6 +591,7 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
       effects: t.module.effects ?? [],
       files: t.module.files.map(f => ({ path: f.path, text: readText(root, f.path) })),
     })),
+    ports,
     dependencies: batch.contract_refs.map(ref => {
       const dep = plan.modules.find(m => m.id === ref.module);
       return { module: ref.module, route: ref.route, names: ref.names, exports: dep?.exports ?? [], contract_digest: ref.contract_digest };
@@ -528,14 +620,32 @@ export async function generatePromptBatch({ root, plan, batch: batchId, cases, p
   const operations = [];
   const files = [];
   const locals = [];
+  // Prompts of one batch run together, so a test answers every port that any of them lists.
+  const listed = new Set(reply.modules.flatMap(m => [...externalPorts(m.prompt)]));
+  const declared = ports.filter(({ port }) => listed.has(port) || listed.has(port.slice(0, port.indexOf('.'))));
+  // A listed port hides the code behind it. A call that is made but not listed has no answer in any test.
+  for (const { port, module, operation } of declared.length ? ports.filter(item => !declared.includes(item)) : []) {
+    const made = cases.cases.filter(c => c.steps.some(step => step.calls?.some(call => call.module === module && call.operation === operation)));
+    if (made.length) {
+      diagnostics.push(diag('call-not-listed', `The original code calls ${port} in ${made.map(c => c.case_id).join(', ')}, but no prompt lists it under External ports, so the tests cannot say what it answered. Add it to the prompt that calls it.`,
+        { port, cases: made.map(c => c.case_id) }));
+    }
+  }
   for (const t of targets) {
     const answer = reply.modules.find(m => m.module === t.module.id);
     // The Story item and the test criterion carry the same text, as pdd lint requires.
     const criteria = t.cases.map(c => ({ id: c.case_id, text: criterionText(c) }));
     for (const { case: c, path } of t.tests) {
+      const { simulation, counts, missing } = answersFor(declared, c);
+      for (const { port, reason } of missing) {
+        diagnostics.push(diag('call-not-recorded', `The prompt lists ${port}, but test ${path} has no answer for it, because ${reason}. Capture case ${c.case_id} again with a simulated resource, or add the answer to the test's simulation.`,
+          { module: t.module.id, case: c.case_id, path, port }));
+      }
       const scenario = {
         schema_version: SCENARIO_SCHEMA, story_path: t.story_path, criteria: [{ id: c.case_id, text: criterionText(c) }],
-        initial_world: startOf(c), context: [],
+        // A prompt that lists ports reaches the stock only through them, so its test gives their answers instead.
+        ...(Object.keys(simulation).length ? { initial_world: Object.keys(counts).length ? { [CALL_COUNTS]: counts } : {}, simulation }
+          : { initial_world: startOf(c) }), context: [],
         steps: c.steps.map(step => ({ step_id: step.step_id, entry_path: t.entry_path, operation: step.operation, input: step.input,
           checks: outcomeChecks(step.outcome, c.case_id) })),
       };
@@ -645,7 +755,8 @@ function localComparison(testPath, c) {
     ...(c.final_resources !== undefined ? { final_resources: c.final_resources } : {}),
     steps: c.steps.map(step => ({ step_id: step.step_id,
       ...(step.effects !== undefined ? { effects: step.effects } : {}),
-      ...(step.trace !== undefined ? { trace: step.trace } : {}) })),
+      ...(step.trace !== undefined ? { trace: step.trace } : {}),
+      ...(step.calls !== undefined ? { calls: step.calls } : {}) })),
   };
 }
 

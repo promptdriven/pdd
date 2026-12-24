@@ -63,20 +63,20 @@ It says no, before any provider call, when:
 - the cases were frozen for another plan, batch or batch key → `cases-stale`
 - a case ran fewer than 2 times from a clean state → `unconfirmed-case`
 - a case that uses a resource has a step with no observed reads and writes → `missing-effect-observation`
-- a step's `trace` or a case's `final_resources` is malformed → `cases-invalid`
+- a step's `trace` or `calls`, or a case's `final_resources` is malformed → `cases-invalid`
 - an operation of the batch has no case → `missing-case`
 - an operation has cases from only one starting state and input → `thin-coverage`
 - the batch has no held-out challenge case → `missing-challenge`
 
 A step with only a partial check, such as `/total` alone, is malformed. A partial check cannot tell a right prompt from a wrong one.
 
-Two fields are optional, for richer capture (#4268). A step may have `trace`: each resource call in order, as `{ resource, access: "read" | "write", args: [JSON], result?: JSON }` and no other keys. A case may have `final_resources`: the resources after the case, in the same `{ resource, ... }` shape as `resources`. Neither is required. The count form of `effects` stays valid.
+Three fields are optional, for richer capture (#4268). A step may have `trace`: each resource call in order, as `{ resource, access: "read" | "write", args: [JSON], result?: JSON }` and no other keys. A case may have `final_resources`: the resources after the case, in the same `{ resource, ... }` shape as `resources`. A step may have `calls`: each call to code outside the batch in order, as `{ module, operation, input, outcome }`, with `input` keyed by parameter name. A call whose values are not plain JSON has only `module` and `operation`. None of the three is required. The count form of `effects` stays valid.
 
 For example: a suite whose only cases are two empty carts from the same seed gives `thin-coverage`, because nothing in it buys anything.
 
 ## What the provider sees
 
-**The provider never sees a case, a test file or an expected value.** Its request holds the batch's module code, exports, domain errors and effects, the target prompt paths, and the names and exports of the contracts the batch calls. Held-out cases stay held out because no case is ever sent.
+**The provider never sees a case, a test file or an expected value.** Its request holds the batch's module code, exports, domain errors and effects, the target prompt paths, the names and exports of the contracts the batch calls, and `ports`: the name a prompt lists each called function under, as `{ port, module, operation }`. Held-out cases stay held out because no case is ever sent.
 
 The provider returns, for every module in the batch, `prompt`, `story.title` and `story.role`. A reply that carries `cases`, `expected`, `expected_error` or `checks` is invalid.
 
@@ -84,11 +84,30 @@ PDD retries an invalid reply or a provider error up to `max_attempts` times. It 
 
 ## Tests and Story criteria
 
-Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world` plus the rows of each simulated resource, as `{ "inventory-db": { "items": [{ "sku": "tea", "stock": 1 }] } }`, and each step gets one `equals` check: the whole result, or the error code at `/code`. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
+Each case becomes one scenario file, `<slug>.<case_id>.json`, in `test/runtime/` if it exists, else `tests/runtime/`. Its criterion has ID `<case_id>` and text `**<case_id>** <summary>`, its starting world is the case's `initial_world` plus the rows of each simulated resource, as `{ "inventory-db": { "items": [{ "sku": "tea", "stock": 1 }] } }`, and each step gets one `equals` check: the whole result, or the error code at `/code`. A test of a prompt that lists ports starts from their answers instead, as the next section says. Steps hold only `step_id`, `entry_path`, `operation`, `input` and `checks`, the keys the scenario compiler accepts, so `pdd lint` passes on the staged tree.
 
 **A test states the stock it starts from.** Buying two teas gives `{"total": 14}` from three in stock and `OUT_OF_STOCK` from one, so without the stock the two tests would contradict each other. Only seeds that a person wrote go into a test. Rows from a real database (`mode: "local"`) stay in the local comparison record.
 
 The Story lists every case of the module as a numbered criterion, `**<case_id>** <summary>`, in inventory order. That is the same text as the test's criterion, which `pdd lint` requires. Held-out cases are in the tests and the Story. They are only kept from the provider.
+
+## Calls to code outside the batch
+
+**When a prompt lists a call under `## External ports`, its tests answer that call as the original code did.** The port name is the file name and the function, such as `pricing.quote` for `quote` of `src/pricing.js`. Two called modules with the same file name use their whole path, such as `web-pricing.quote`. A bare `pricing` lists all its functions.
+
+For each listed port, the test's `simulation` has a `fixture.lookup` with one answer per different input, from the case's `calls`:
+
+- A result is given as it was. A domain error is given as `{ "error": "OUT_OF_STOCK" }`.
+- A call that the original code never made in this case has an empty list. A prompt that makes it is refused.
+- When the same input got different answers, every call is listed in order with a `call_index`, counted at `/pdd_call_counts/<port>` in the starting world.
+
+**Such a test holds no stock rows.** The prompt reaches the stock only through its ports, so their answers say what it starts from, and `pdd lint` refuses rows that no port reads. The rows stay in the local comparison record.
+
+For example: with one tea left, buying two makes `inventory.reserve` answer `{ "error": "OUT_OF_STOCK" }`, and `pricing.quote` has an empty list, because the original code never priced that order.
+
+Two problems do not stop staging, and are listed in `diagnostics`:
+
+- a listed port has no recorded answer in a case, such as a case captured from a real database → `call-not-recorded`, and `pdd lint` may ask for the answer
+- the original code makes a call that no prompt of the batch lists, although one lists others → `call-not-listed`
 
 ## Local comparison records
 
@@ -101,7 +120,7 @@ The Story lists every case of the module as a numbered criterion, `**<case_id>**
 | `case_id` | the case |
 | `resources` | the case's `resources`: the starting state |
 | `final_resources` | the case's `final_resources`, left out when the case has none |
-| `steps` | per step in order: `step_id`, then `effects` and `trace` when the step has them |
+| `steps` | per step in order: `step_id`, then `effects`, `trace` and `calls` when the step has them |
 
 Every test gets a record, even one with no resources. `.pdd/local-comparison/.gitignore` holds `*`, so the records stay out of Git and out of `pdd lint`'s file list, even in a project with no `.pdd/.gitignore`. The manifest lists them under `local_comparisons`, each with its `sha256`.
 
@@ -113,7 +132,7 @@ Every test gets a record, even one with no resources. `.pdd/local-comparison/.gi
 - target `error` at `/code`
 - operators `equals`, `not_equals`, `one_of`, `exists`, `at_least`, `at_most`, `lt` and `gt`, or their other names such as `=` and `lte`
 
-A check on a result when the case failed, or on an error when it returned, disagrees. Other targets, such as `world` or `calls`, and other operators are not compared, because the case did not capture them. A disagreement blocks the batch with `expectation-conflict` before any provider call. The diagnostic's `evidence` lists the approved check (`target`, `path`, `op`, `value`) and what the case saw at that place.
+A check on a result when the case failed, or on an error when it returned, disagrees. An approved test with recorded answers for the batch's ports is compared only with a case that gives the same answers. Other targets, such as `world` or `calls`, and other operators are not compared, because the case did not capture them. A disagreement blocks the batch with `expectation-conflict` before any provider call. The diagnostic's `evidence` lists the approved check (`target`, `path`, `op`, `value`) and what the case saw at that place.
 
 For example: an approved test says `checkout` of two single lines has `/total` `17`, and the frozen case says `{"total": 14}`. The batch is blocked, listing `existing-test /total 17` and `case /total 14`.
 
