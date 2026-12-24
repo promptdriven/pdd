@@ -14,7 +14,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
-#[path = "../../test-support/executable.rs"]
+#[path = "../../../test-support/executable.rs"]
 mod test_executable;
 
 /// Tests in this file write fake executables and spawn them. Running them one at a time
