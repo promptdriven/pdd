@@ -12,10 +12,10 @@ use super::agy_proxy::{
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
-    parse_wrapper_leading_args, read_safe_json_regular_file, spawn_session_binary, strip_pdd_env,
-    sweep_live_pids, write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle,
-    WrapperInvocation, WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    MIN_REUSABLE_LEASE_REMAINING_MS,
+    parse_wrapper_leading_args, purge_idle_lease_dirs_under, read_safe_json_regular_file,
+    spawn_session_binary, strip_pdd_env, sweep_live_pids, write_misplaced_wrapper_flag_hint,
+    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
@@ -155,6 +155,25 @@ pub(crate) fn invalidate_shared_agy_lease(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io_error(err)),
     })
+}
+
+pub(crate) fn purge_idle_agy_leases_for_account(
+    env: &BTreeMap<String, String>,
+    account_id: &str,
+) -> Result<(), CloudAccountsError> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let root = root(env);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {
+            assert_safe_runtime_dir(&root, true, None, LOCK_LABEL)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(err)),
+    }
+    locked(&root, || purge_idle_lease_dirs_under(&root, trimmed))
 }
 
 fn locked<T>(

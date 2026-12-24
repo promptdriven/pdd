@@ -270,8 +270,8 @@ Most people do not need these commands. Open a group to see its table.
 | `pdd accounts accept INVITE` | Accept a pending Cloud account share invite. |
 | `pdd accounts unshare LABEL [--provider codex\|claude\|agy] --user USER` | Revoke shared access to LABEL for USER. |
 | `pdd accounts unshare [LABEL] [--all] [--provider codex\|claude\|agy] [--user USER] [--with USER\|ORG/TEAM[,...]]` | Revoke shared access for users, organization teams, or @ORG targets across LABEL or all owned accounts. |
-| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account. |
-| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete LABEL from PDD Cloud and revoke active leases. |
+| `pdd accounts leave LABEL [--provider codex\|claude\|agy]` | Leave a shared Cloud account (direct or org/team share) without affecting the owner. |
+| `pdd accounts remove LABEL [--provider codex\|claude\|agy]` | Delete an owned seat from PDD Cloud and revoke active leases (use leave for shared seats). |
 | `pdd accounts log LABEL [--provider codex\|claude\|agy] [--json]` | Show the lease and sharing audit log for LABEL. |
 <!-- END GENERATED: cli-commands:accounts -->
 

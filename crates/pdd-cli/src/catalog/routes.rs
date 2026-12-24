@@ -912,7 +912,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
-        forms: &[HelpForm { form: "pdd accounts leave LABEL [--provider codex|claude|agy]", description: "Leave a shared Cloud account." }],
+        forms: &[HelpForm { form: "pdd accounts leave LABEL [--provider codex|claude|agy]", description: "Leave a shared Cloud account (direct or org/team share) without affecting the owner." }],
         hidden_forms: &[],
     },
     RouteSpec {
@@ -926,7 +926,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "label", ty: OperandType::Text, optional: false, repeat: false }],
         options: &[OptionSpec::value("--provider", ACCOUNT_ENROLL_PROVIDERS)],
-        forms: &[HelpForm { form: "pdd accounts remove LABEL [--provider codex|claude|agy]", description: "Delete LABEL from PDD Cloud and revoke active leases." }],
+        forms: &[HelpForm { form: "pdd accounts remove LABEL [--provider codex|claude|agy]", description: "Delete an owned seat from PDD Cloud and revoke active leases (use leave for shared seats)." }],
         hidden_forms: &[],
     },
     RouteSpec {

@@ -387,6 +387,116 @@ pub fn sweep_live_pids(
     live
 }
 
+pub(crate) fn has_live_pids_readonly(
+    pids_dir: &Path,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> io::Result<bool> {
+    match fs::symlink_metadata(pids_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing symlink pids directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    for ent in fs::read_dir(pids_dir)? {
+        let ent = ent?;
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(pid) = name.parse::<u32>() {
+                if pid > 0 && is_pid_alive(pid) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn purge_idle_lease_dirs_under(
+    root: &Path,
+    account_id: &str,
+) -> Result<(), CloudAccountsError> {
+    let entries =
+        fs::read_dir(root).map_err(|err| CloudAccountsError::new(err.to_string(), "io_error"))?;
+    let uid = Some(current_uid());
+    let mut first_err: Option<CloudAccountsError> = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                first_err
+                    .get_or_insert_with(|| CloudAccountsError::new(err.to_string(), "io_error"));
+                continue;
+            }
+        };
+        if !entry.file_name().to_string_lossy().starts_with("lease-") {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        if Some(metadata_uid(&dir_meta)) != uid {
+            continue;
+        }
+        if !is_safe_readable_dir(&dir, uid) {
+            first_err.get_or_insert_with(|| {
+                CloudAccountsError::new("unreadable Antigravity lease dir", "io_error")
+            });
+            continue;
+        }
+        let lease_path = dir.join("lease.json");
+        let meta = match read_safe_json_regular_file(&lease_path, uid) {
+            Some(meta) => meta,
+            None => {
+                if let Ok(m) = fs::symlink_metadata(&lease_path) {
+                    if !m.file_type().is_symlink() && m.file_type().is_file() {
+                        first_err.get_or_insert_with(|| {
+                            CloudAccountsError::new("unreadable Antigravity lease", "io_error")
+                        });
+                    }
+                }
+                continue;
+            }
+        };
+        if meta
+            .get("account_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some(account_id)
+        {
+            continue;
+        }
+        match has_live_pids_readonly(&dir.join("pids"), &default_is_pid_alive) {
+            Ok(false) => {
+                if let Err(err) = fs::remove_dir_all(&dir) {
+                    if err.kind() != io::ErrorKind::NotFound {
+                        first_err.get_or_insert_with(|| {
+                            CloudAccountsError::new(err.to_string(), "io_error")
+                        });
+                    }
+                }
+            }
+            Ok(true) => {}
+            Err(err) => {
+                first_err
+                    .get_or_insert_with(|| CloudAccountsError::new(err.to_string(), "io_error"));
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 pub fn strip_pdd_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
         .filter(|(k, _)| !k.starts_with("PDD_"))
