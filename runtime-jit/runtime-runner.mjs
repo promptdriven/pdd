@@ -48,6 +48,42 @@ const LOCK_STALE_MS = 10 * 60 * 1000;
 // SemVer parsing and comparison (handles X.Y.Z and prerelease identifiers)
 // ---------------------------------------------------------------------------
 
+/**
+ * The interpreter checks `pdd test --target both` compares, one row per scenario.
+ * Each check keeps only what the interpreter reported: `actual` is left out when the
+ * check carried none, so a missing measurement is never mistaken for `null`.
+ * `authoredIds` holds, per test file, the authored criterion ID for each uploaded one.
+ */
+export function measuredChecks(rows, criterionNames = {}, authoredIds = {}) {
+  const own = (value, key) => value != null && Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined;
+  return (Array.isArray(rows) ? rows : []).filter(row => typeof row?.test === 'string').map(row => ({
+    test: row.test,
+    all_checks: (Array.isArray(row.all_checks) ? row.all_checks : []).map(check => ({
+      step_id: check?.step_id ?? null,
+      criterion_id: authoredIds?.[row.test]?.[check?.criterion_id] ?? criterionNames?.[check?.criterion_id] ?? check?.criterion_id ?? null,
+      target: check?.target ?? null,
+      path: check?.path ?? null,
+      ...(typeof check?.json_path === 'string' ? { json_path: check.json_path } : {}),
+      ...(typeof check?.op === 'string' ? { op: check.op } : {}),
+      ...(own(check, 'expected') ? { expected: check.expected } : {}),
+      ...(own(check, 'actual') ? { actual: check.actual } : {}),
+      passed: check?.passed === true,
+    })),
+  }));
+}
+
+/** JSON text that writes BigInt values as exact integer digits. */
+export function stringifyExact(value) {
+  const marks = [];
+  const tag = `bigint-${randomUUID()}-`;
+  const text = JSON.stringify(value, (_key, item) => {
+    if (typeof item !== 'bigint') return item;
+    marks.push(item.toString());
+    return `${tag}${marks.length - 1}`;
+  });
+  return marks.length ? text.replace(new RegExp(`"${tag}(\\d+)"`, 'g'), (_match, index) => marks[Number(index)]) : text;
+}
+
 export function parseSemver(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/^v/i, '');
@@ -2705,10 +2741,12 @@ async function main() {
       ports.stdout = filteredStdout;
     }
     let storyRows;
-    if (payload.report_story_results) {
+    let measuredRows;
+    if (payload.report_story_results || payload.report_measured_checks) {
       const exitFor = ports.exitCodeFor;
       ports.exitCodeFor = (rows, ...args) => {
-        storyRows = rows.map(row => ({
+        if (payload.report_measured_checks) measuredRows = measuredChecks(rows, payload.criterion_names, payload.authored_ids);
+        if (payload.report_story_results) storyRows = rows.map(row => ({
           test: row.test,
           state: row.state,
           checks: row.checks,
@@ -2776,6 +2814,7 @@ async function main() {
       }
     }
     if (storyRows) process.stderr.write(`pdd: internal Story results ${JSON.stringify(storyRows)}\n`);
+    if (measuredRows) process.stderr.write(`pdd: internal measured checks ${stringifyExact(measuredRows)}\n`);
     return typeof code === 'number' ? code : 0;
   }
 

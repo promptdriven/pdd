@@ -9,6 +9,7 @@
 
 mod arch_graph;
 mod call;
+mod comparison;
 pub(crate) mod metadata;
 mod scope;
 pub(crate) mod verification;
@@ -33,6 +34,8 @@ use crate::runners::{
     collect_scenario_overlay_for_root, materialize_embedded_runner, ScenarioOverlay,
     RUNNER_RUNTIME_RUNNER,
 };
+use comparison::capture_story_results;
+pub(crate) use comparison::run_check_for_comparison;
 use pdd_core::discovery::discover_project_with_runtime_policy;
 use pdd_core::discovery::story_plan::{summarize, ReportingPlan, RunResults, Verdict};
 use pdd_core::runtime_scope::load_runtime_upload_policy;
@@ -306,6 +309,8 @@ struct BridgeEnv {
     runner: PathBuf,
     child_env: BTreeMap<String, String>,
     check_output: Option<CheckOutput>,
+    /// Set only for `--target both`: receives the runner's measured checks line.
+    measured_output: Option<CheckOutput>,
     report_plan: Option<ReportingPlan>,
 }
 
@@ -405,6 +410,7 @@ fn prepare_bridge(
         runner,
         child_env,
         check_output: None,
+        measured_output: None,
         report_plan: None,
     })
 }
@@ -839,7 +845,9 @@ fn spawn_runner(
 
     let stderr = child.stderr.take().expect("piped stderr");
     let capture_story_rows = bridge.report_plan.is_some();
-    let stderr_thread = thread::spawn(move || capture_story_results(stderr, capture_story_rows));
+    let capture_measured = bridge.measured_output.is_some();
+    let stderr_thread =
+        thread::spawn(move || capture_story_results(stderr, capture_story_rows, capture_measured));
     let stdout = child.stdout.take().expect("piped stdout");
     let capture_check_output = bridge.check_output.is_some();
     let stdout_thread = thread::spawn(move || {
@@ -864,7 +872,12 @@ fn spawn_runner(
         .and_then(|status| status.code())
         .unwrap_or(1);
     let stdout = stdout_thread.join().unwrap_or_default();
-    let receipt = stderr_thread.join().ok().flatten();
+    let (receipt, measured) = stderr_thread.join().unwrap_or((None, None));
+    if let (Some(slot), Some(raw)) = (bridge.measured_output.as_ref(), measured) {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(raw);
+        }
+    }
     let mut output = stdout;
     if json_stdout {
         if let (Some(plan), Some(rows)) = (bridge.report_plan.as_ref(), receipt) {
@@ -886,24 +899,6 @@ fn spawn_runner(
         let _ = writer.flush();
     }
     code
-}
-
-const STORY_RESULTS_PREFIX: &str = "pdd: internal Story results ";
-
-fn capture_story_results<R: Read>(reader: R, capture: bool) -> Option<Vec<Value>> {
-    if !capture {
-        forward_lines(reader, io::stderr());
-        return None;
-    }
-    let mut results = None;
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        if let Some(value) = line.strip_prefix(STORY_RESULTS_PREFIX) {
-            results = serde_json::from_str(value).ok();
-        } else {
-            write_err(&format!("{}\n", redact_secrets(&line, &[])));
-        }
-    }
-    results
 }
 
 fn report_story_results(plan: &ReportingPlan, rows: &[Value], output: Vec<u8>) -> Vec<u8> {
@@ -1042,29 +1037,13 @@ pub fn run_check_ext(
     code
 }
 
-pub(crate) fn run_check_for_comparison(
-    cwd: &Path,
-    words: &[String],
-    ext: &CheckOptionsExt,
-    env: &BTreeMap<String, String>,
-) -> (i32, Option<String>) {
-    let output = CheckOutput::default();
-    let code = run_check_command(cwd, words, ext, env, None, Some(output.clone()));
-    (
-        code,
-        Arc::into_inner(output)
-            .and_then(|slot| slot.into_inner().ok())
-            .flatten(),
-    )
-}
-
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
-    check_output: Option<CheckOutput>,
+    check_output: Option<(CheckOutput, CheckOutput)>,
 ) -> i32 {
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
@@ -1160,7 +1139,10 @@ fn run_check_command(
             return code;
         }
     };
-    bridge.check_output = check_output;
+    if let Some((summary, measured)) = check_output {
+        bridge.check_output = Some(summary);
+        bridge.measured_output = Some(measured);
+    }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
     if let Some(w) = extra_word {
@@ -1168,11 +1150,16 @@ fn run_check_command(
             final_words.push(w);
         }
     }
-    let cache = !ext.base.scenario_only && !ext.base.fresh && ext.base.steps.is_empty();
+    // A saved pass has no measured values, so a comparison always asks the service.
+    let cache = !ext.base.scenario_only
+        && !ext.base.fresh
+        && ext.base.steps.is_empty()
+        && bridge.measured_output.is_none();
     let mut partial_tests = BTreeSet::new();
     let mut compiled_scenarios = Map::new();
     let mut authored_line_counts = Map::new();
     let mut criterion_names = BTreeMap::new();
+    let mut authored_ids = BTreeMap::new();
     if let Some(root) = git_root(cwd) {
         use pdd_core::discovery::scenario_cmds::normalize_selection_words;
         use pdd_core::discovery::select_tests;
@@ -1349,6 +1336,8 @@ fn run_check_command(
                 authored_line_counts.insert(path.clone(), Value::from(lines));
                 if !file.legacy() {
                     criterion_names.extend(file.names_by_id.clone());
+                } else if bridge.measured_output.is_some() {
+                    authored_ids.insert(path.clone(), file.authored_ids());
                 }
                 if let Some(compiled) = file.hosted_document() {
                     compiled_scenarios.insert(
@@ -1377,6 +1366,8 @@ fn run_check_command(
         "verification_receipt": receipt.map(|receipt| &receipt.0),
         "criterion_names": criterion_names,
         "report_story_results": bridge.report_plan.is_some(),
+        "report_measured_checks": bridge.measured_output.is_some(),
+        "authored_ids": authored_ids,
         "runtime_scope": runtime_policy.to_json(),
         "repo_metadata": repo_metadata,
         "terminal_output": io::IsTerminal::is_terminal(&io::stdout()) && io::IsTerminal::is_terminal(&io::stderr()),
