@@ -138,7 +138,7 @@ Writer: prompts/cli/login-pool.prompt.md. Rate-limit cooldown excluding an exhau
 | account_id | text | yes | References [AccountSeat](#accountseat) `account_id`. |
 | reason | text | yes | `five_hour_limit`, `weekly_limit`, `rate_limited`, or `manual_skip`. |
 | cooling_until | text | yes | RFC 3339 UTC timestamp when seat re-enters the ready pool. |
-| reset_credits_available | integer | yes | Available usage-reset credits; PDD never spends credits automatically (only explicit `pdd accounts reset --yes`). |
+| reset_credits_available | integer | yes | Available usage-reset credits. The CLI spends one only for an explicit `pdd accounts reset --yes`. PDD Cloud may use one by itself, as the reset mode of the seat allows. |
 | reported_at | text | yes | RFC 3339 UTC timestamp when exhaustion was reported. |
 
 ### AgentWrapperConfig
