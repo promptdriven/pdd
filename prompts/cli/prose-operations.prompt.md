@@ -19,6 +19,8 @@ If offline lint misses a peer prompt's operations or treats casual prose mention
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `parse_plain_markdown_operations` | `{ prompt_text: text, parsed_interface? }` | `{ operations: text[] }` | — | — |
+| `extract_interface_operations` | `{ prompt_text: text }` | `{ operations: text[] }` | — | — |
+| `unfenced_prose` | `{ source: text }` | `{ prose: text }` | — | — |
 
 ## Dependencies
 
@@ -52,4 +54,16 @@ For example: if a prompt with no structured interface lists `` ### `create_ticke
 
 **Returns the distinct, case-preserved, lexicographically sorted list of public operation names declared by one prompt, or an empty list when none exist.**
 
-Downstream `Calls` validation treats an empty list as fail-closed, refusing any cross-prompt call whose target operation is missing from that set.
+Downstream `Calls` validation treats an empty list as fail-closed, refusing any cross-prompt call whose target operation is missing from that set. Its scanning behavior remains unchanged; strict BOM/fence and interface-only rules apply only when invoked via `extract_interface_operations` or `unfenced_prose`.
+
+### `extract_interface_operations`
+
+**Scans only ATX level-two `## Interface` or `## Public Interface` headings (after stripping leading UTF-8 BOM, frontmatter, embedded interface blocks, and CommonMark fenced code blocks) and returns declared entries for referenced-contract-cap classification.**
+
+- Closes any active `## Interface` section on the next H1 or H2 heading or `</details>` and skips ignored metadata subheadings, while descending into container subheadings (`### Operations`, `### Commands`, `### Controls`, `### Routes`, `### Triggers`) without counting an empty container subheading itself as an operation.
+- Requires a Markdown table separator row (`| --- |`) immediately below the header row; skips metadata tables (`Field`, `Parameter`, `Argument`, `Input`, `Output`, `Error`, `Code`, `Exit code`, `Port`, `Resource`, `Call`, `Status`, `Flag`, `Option`, `Key`, `Property`, `Environment`, `Variable`, `Type`, `Return`, `Result`, `State`, `Header`, `Column`, `Example`, `Case`, `Scenario`, `Rule`, `Check`, `Constraint`, `Target`).
+- Collects valid single-token operation cells from `Operation` (and other operation) tables; valid operation, non-placeholder backticked (including single-character root route `` `/` `` on `Route` tables, while rejecting punctuation placeholders like `-` or `?`), or short (1–4 word) alphanumeric non-header entries from `Command`, `Control`, `Route`, and `Trigger` tables; operation bullets (`` - `render` ``, `` - `render()` ``, or `- render()` with zero whitespace before `(` and a matching closing `)` followed by a declaration boundary); and operation subheadings (`` ### `render` `` or `### render()`). Ignores incidental prose mentions and prose parenthetical bullets such as `- retention (30 days) applies` or unclosed `- render(` inside `## Interface`.
+
+### `unfenced_prose`
+
+**Strips a leading UTF-8 BOM, leading YAML frontmatter, and CommonMark backtick or tilde fenced code blocks (ignoring backtick lines whose info string contains another backtick), returning the remaining prose lines joined by `\n`.**

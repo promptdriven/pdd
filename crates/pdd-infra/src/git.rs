@@ -584,10 +584,8 @@ fn audit_literal_diff_disables_external_converters_and_monitors() {
     assert!(git_exec(root, &["add", "demo"]).ok());
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let monitor = root.join("monitor");
-        std::fs::write(&monitor, "#!/bin/sh\ntouch monitor-ran\n").unwrap();
-        std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_executable::write_executable(&monitor, "#!/bin/sh\ntouch monitor-ran\n", 0o755);
         assert!(git_exec(root, &["config", "core.fsmonitor", "./monitor"]).ok());
     }
     std::fs::write(root.join("demo"), "after\n").unwrap();

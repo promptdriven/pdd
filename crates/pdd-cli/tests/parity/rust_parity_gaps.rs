@@ -45,11 +45,7 @@ fn commit_all(dir: &Path) {
 
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    crate::test_executable::write_executable(path, body, 0o755);
 }
 
 struct MockReq {

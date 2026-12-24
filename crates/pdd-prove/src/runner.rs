@@ -19,6 +19,10 @@ pub use crate::types::{
 };
 use crate::worktree::{execution_env, ProofWorktrees};
 use pdd_core::cli_version::{check_repo_cli_version, current_cli_version};
+use pdd_core::live_local::{
+    build_live_report, parse_live_local_declarations, raw_live_local_fingerprint,
+    LiveLocalDeclarations, LiveLocalReport,
+};
 use pdd_core::test_runner::is_test_runner_input;
 use pdd_core::verify_paths::{
     classify_verify_path_tier, detect_host_capabilities, load_verify_config, summarize_proof_tiers,
@@ -47,6 +51,70 @@ use std::path::Path;
 
 const PROMPT_ONLY_SUMMARY: &str = "Lint clean · no code files changed";
 const LIVE_RUNBOOK: &str = ".pdd/live-test.md";
+
+/// Returns `true` when a `verify.checks[]` entry belongs to the sandboxed live-local
+/// stage and MUST NEVER execute unsandboxed on the host during Phase 4a.
+fn delegated_check_outcome(
+    chk: &VerifyPathRecipe,
+    decl: &LiveLocalDeclarations,
+    live_local_report: Option<&LiveLocalReport>,
+    live_local_exit: Option<i32>,
+) -> (&'static str, Option<i32>) {
+    if let Some(report) = live_local_report {
+        let mut matched_clauses: Vec<&str> = Vec::new();
+        for (cid, clause) in decl.proof_clauses() {
+            if clause.level() != pdd_core::live_local::ProofLevel::LiveLocal {
+                continue;
+            }
+            let direct_match = chk.id() == cid
+                || clause.parts().iter().any(|p| {
+                    chk.id() == format!("{cid}:{p}")
+                        || chk.id() == format!("{cid}-{p}")
+                        || chk.id() == format!("{cid}_{p}")
+                        || chk.scope() == Some(p.as_str())
+                });
+            if direct_match {
+                matched_clauses.push(cid.as_str());
+            }
+        }
+        if !matched_clauses.is_empty() {
+            if report.all_clauses_proved_live(&matched_clauses) {
+                return ("proved", Some(EXIT_PROVED));
+            }
+            if live_local_exit == Some(EXIT_FAILED) {
+                return ("failed", Some(EXIT_FAILED));
+            }
+            return ("not-proved", live_local_exit.or(Some(EXIT_NOT_PROVED)));
+        }
+    }
+    match live_local_exit {
+        Some(EXIT_PROVED) => ("proved", Some(EXIT_PROVED)),
+        Some(EXIT_FAILED) => ("failed", Some(EXIT_FAILED)),
+        other => ("not-proved", other),
+    }
+}
+
+fn is_live_local_verify_check(chk: &VerifyPathRecipe, decl: &LiveLocalDeclarations) -> bool {
+    if chk.tier() == Some("local-live") {
+        return true;
+    }
+    if !decl.is_declared() {
+        return false;
+    }
+    if chk.needs().iter().any(|n| decl.needs().contains_key(n)) {
+        return true;
+    }
+    decl.proof_clauses().iter().any(|(cid, clause)| {
+        clause.level() == pdd_core::live_local::ProofLevel::LiveLocal
+            && (chk.id() == cid
+                || clause.parts().iter().any(|p| {
+                    chk.id() == format!("{cid}:{p}")
+                        || chk.id() == format!("{cid}-{p}")
+                        || chk.id() == format!("{cid}_{p}")
+                        || chk.scope() == Some(p.as_str())
+                }))
+    })
+}
 
 fn is_prompt_space_file(root: &Path, base_sha: &str, path: &str, deleted: bool) -> bool {
     if path.ends_with(".md")
@@ -698,6 +766,34 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     let wt_raw = read_pdd_json_raw(&root, None);
     let base_fp = raw_verify_fingerprint(base_raw.as_deref());
     let wt_fp = raw_verify_fingerprint(wt_raw.as_deref());
+    let base_ll_fp = raw_live_local_fingerprint(base_raw.as_deref());
+    let wt_ll_fp = raw_live_local_fingerprint(wt_raw.as_deref());
+    let active_live_decl = match if trust_base {
+        base_raw.as_deref()
+    } else {
+        wt_raw.as_deref()
+    } {
+        Some(raw) => parse_live_local_declarations(raw),
+        None => LiveLocalDeclarations::default(),
+    };
+    let pdd_json_syntax_ok = !matches!(
+        if trust_base {
+            base_verify.load_status()
+        } else {
+            wt_verify.load_status()
+        },
+        VerifyLoadStatus::Invalid | VerifyLoadStatus::Unreadable
+    );
+    if pdd_json_syntax_ok && active_live_decl.is_declared() && !active_live_decl.is_valid() {
+        for err in active_live_decl.errors() {
+            write_stderr_safe(&format!("{}\n", err.message()));
+        }
+        return ProveOutput {
+            exit_code: EXIT_USAGE,
+            outcome: OUTCOME_FAILED.to_string(),
+            receipt: None,
+        };
+    }
     let mut untrusted_files = Vec::new();
     let mut protected_candidates = collected.touched_files.clone();
     let active_verify = if trust_base {
@@ -732,6 +828,11 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 "[trust-base-files] Edits to protected files ({}) require human review; commands withheld.",
                 untrusted_files.join(", ")
             ));
+        }
+        if base_ll_fp != wt_ll_fp {
+            not_proved_reasons.push(
+                "[trust-base-live-local] Live-local declarations in pdd.json differ from merge-base; live-local stage withheld until --trust-worktree is passed.".to_string(),
+            );
         }
         if opts.focused_command.is_some() {
             not_proved_reasons.push(
@@ -882,7 +983,16 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         write_stderr_safe("Move verify.formal_command into verify.checks[]\n");
     }
 
+    let mut delegated_live_checks: Vec<(&VerifyPathRecipe, Vec<String>)> = Vec::new();
     if !commands_blocked {
+        let mut host_checks: Vec<(&VerifyPathRecipe, Vec<String>)> = Vec::new();
+        for (chk, matched_files) in &matched_checks {
+            if is_live_local_verify_check(chk, &active_live_decl) {
+                delegated_live_checks.push((*chk, matched_files.clone()));
+            } else {
+                host_checks.push((*chk, matched_files.clone()));
+            }
+        }
         let mut cap_env_hash: HashMap<String, String> = command_env
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -890,13 +1000,13 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         if let Some(overrides) = req.env.get("PDD_CAPABILITIES") {
             cap_env_hash.insert("PDD_CAPABILITIES".to_string(), overrides.clone());
         }
-        let all_needs: Vec<String> = matched_checks
+        let all_needs: Vec<String> = host_checks
             .iter()
             .flat_map(|(check, _)| check.needs().iter().cloned())
             .collect();
         let cap_state = detect_host_capabilities(&all_needs, Some(&cap_env_hash));
-        // 4a. Run matched `verify.checks[]` / `verify.paths[]`.
-        for (chk, matched_files) in &matched_checks {
+        // 4a. Run matched pure-host `verify.checks[]` / `verify.paths[]` (NEVER live-local checks!).
+        for (chk, matched_files) in &host_checks {
             let tier = classify_verify_path_tier(chk.tier(), chk.scope()).to_string();
             let missing = cap_state.missing_for(chk.needs());
             if !missing.is_empty() {
@@ -1061,7 +1171,10 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
             );
             test_result = Some(command_result_json(tc, &r, false));
             test_tier_meta = Some((tc.clone(), r.ok, test_np));
-        } else if matched_checks.is_empty() && active_verify.formal_command().is_none() {
+        } else if matched_checks.is_empty()
+            && active_verify.formal_command().is_none()
+            && !active_live_decl.has_live_clauses()
+        {
             not_proved_reasons.push(
                 "No verify.test command configured in pdd.json and no standard test runner detected."
                     .to_string(),
@@ -1080,6 +1193,73 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
                 &mut completed_phases,
             );
             formal_result = Some(command_result_json(formal_cmd, &r, false));
+        }
+    }
+
+    // 4c. Live-local proof stage when project declares live-local proof clauses.
+    let mut live_local_report: Option<LiveLocalReport> = None;
+    let mut live_local_exit: Option<i32> = None;
+    if active_live_decl.is_declared() && !active_live_decl.is_valid() {
+        for err in active_live_decl.errors() {
+            config_errors.push(err.message().to_string());
+        }
+    } else if active_live_decl.has_live_clauses() {
+        if commands_blocked {
+            let blocked: BTreeSet<String> =
+                active_live_decl.proof_clauses().keys().cloned().collect();
+            let (rep, code) = build_live_report(&active_live_decl, &[], &[], &blocked, true);
+            live_local_report = Some(rep);
+            live_local_exit = Some(code);
+            completed_phases.push(json!({ "phase": "live_local", "status": "withheld" }));
+        } else if let Some(ref hook) = opts.live_local_hook {
+            let ll_ref = trust_base.then_some(base_sha.as_str());
+            let ll_out = hook.run(&root, ll_ref, req.env);
+            let status_str = match ll_out.exit_code {
+                0 => "ok",
+                1 => "failed",
+                2 => "usage-error",
+                _ => "not-proved",
+            };
+            completed_phases.push(json!({ "phase": "live_local", "status": status_str }));
+            if ll_out.exit_code == 1 {
+                config_errors.push("Live-local proof check failed.".to_string());
+            } else if ll_out.exit_code == 3 {
+                not_proved_reasons.push(
+                    "[live-local-incomplete] One or more required live-local clauses are Not proved."
+                        .to_string(),
+                );
+            }
+            live_local_report = Some(ll_out.report);
+            live_local_exit = Some(ll_out.exit_code);
+        }
+        for (chk, matched_files) in &delegated_live_checks {
+            let (row_status, row_exit) = delegated_check_outcome(
+                chk,
+                &active_live_decl,
+                live_local_report.as_ref(),
+                live_local_exit,
+            );
+            check_results.push(CheckRunResult {
+                id: chk.id().to_string(),
+                name: chk.name().to_string(),
+                scope: chk.scope().map(String::from),
+                tier: "local-live".to_string(),
+                run: chk.run().to_string(),
+                matched_files: matched_files.clone(),
+                needs: chk.needs().to_vec(),
+                status: row_status.to_string(),
+                missing_capabilities: None,
+                interrupted: None,
+                signal: None,
+                timed_out: None,
+                missing_runner: None,
+                setup_error: None,
+                exit_code: row_exit,
+                duration_ms: None,
+                ok: row_status == "proved",
+                summary: Some("Delegated to sandboxed live-local proof stage.".to_string()),
+                tail_lines: None,
+            });
         }
     }
 
@@ -1139,7 +1319,9 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
     }
     let (outcome, exit_code) = if !failed_errors.is_empty() {
         (OUTCOME_FAILED, EXIT_FAILED)
-    } else if !not_proved_reasons.is_empty() {
+    } else if live_local_exit == Some(EXIT_USAGE) {
+        (OUTCOME_FAILED, EXIT_USAGE)
+    } else if !not_proved_reasons.is_empty() || live_local_exit == Some(EXIT_NOT_PROVED) {
         (OUTCOME_NOT_PROVED, EXIT_NOT_PROVED)
     } else {
         (OUTCOME_PROVED, EXIT_PROVED)
@@ -1231,6 +1413,12 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         "proofTiers".into(),
         serde_json::to_value(&proof_tiers).unwrap_or(Value::Null),
     );
+    if let Some(ref ll_rep) = live_local_report {
+        rec.insert(
+            "live_local".into(),
+            serde_json::to_value(ll_rep).unwrap_or(Value::Null),
+        );
+    }
     rec.insert("notProvedReasons".into(), json!(not_proved_reasons));
     let receipt = Value::Object(rec);
 
@@ -1339,6 +1527,11 @@ pub fn run_prove_with_options(req: &ProveRequest<'_>, opts: &ProveOptions) -> Pr
         step_lines.push("  – Formal withheld".to_string());
     }
 
+    if let Some(ref ll_rep) = live_local_report {
+        for line in ll_rep.format_plain().lines() {
+            step_lines.push(format!("  {line}"));
+        }
+    }
     emit_verify_outcome_text(
         &mut step_lines,
         outcome,

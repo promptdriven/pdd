@@ -1,0 +1,319 @@
+{
+  "entry_path": "prompts/cli/test-selection.prompt.md",
+  "steps": [
+    {
+      "id": "mapped",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "story_path": "user_stories/title.md",
+          "criteria": [
+            {
+              "id": "ac-sha256-27fe50717bfb06a8dd288fc52d34971e4b96758905787706",
+              "text": "Show Home without changing the world."
+            }
+          ],
+          "initial_world": {},
+          "simulation": {},
+          "app_maps": [
+            "map.json"
+          ],
+          "steps": [
+            {
+              "step_id": "open",
+              "entry_path": "prompts/title.prompt.md",
+              "operation": "title",
+              "input": {},
+              "checks": [
+                {
+                  "criterion_id": "ac-sha256-27fe50717bfb06a8dd288fc52d34971e4b96758905787706",
+                  "target": "result",
+                  "path": "/title",
+                  "op": "equals",
+                  "value": "Home"
+                },
+                {
+                  "criterion_id": "ac-sha256-27fe50717bfb06a8dd288fc52d34971e4b96758905787706",
+                  "target": "world",
+                  "path": "",
+                  "op": "equals",
+                  "value": {}
+                }
+              ]
+            }
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "keep-map": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [
+                "map.json"
+              ],
+              "finding": null
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "absent",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1"
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "no-map": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": null
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "empty",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "app_maps": []
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "no-map": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": null
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "scalar",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "app_maps": "map.json"
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "bad-list": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "invalid-app-maps"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "duplicate",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "app_maps": [
+            "map.json",
+            "map.json"
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "bad-list": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "invalid-app-maps"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "escape",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "app_maps": [
+            "missing.json",
+            "../map.json"
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "bad-list": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "invalid-app-maps"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "missing",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "app_maps": [
+            "missing.json"
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "missing-map": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "source-unavailable"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "grouped",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "app_maps": [
+            "map.json"
+          ],
+          "entry_path": "prompts/title.prompt.md",
+          "steps": [
+            {
+              "id": "open",
+              "op": "title",
+              "input": {},
+              "checks": {
+                "show-title": [
+                  [
+                    "result",
+                    "/title",
+                    "=",
+                    "Home"
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "grouped-test": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "invalid-document"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "grouped-empty",
+      "op": "preflight_app_maps",
+      "input": {
+        "doc": {
+          "app_maps": [],
+          "entry_path": "prompts/title.prompt.md",
+          "steps": [
+            {
+              "id": "open",
+              "op": "title",
+              "input": {},
+              "checks": {
+                "show-title": [
+                  [
+                    "result",
+                    "/title",
+                    "=",
+                    "Home"
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        "visible": [
+          "map.json"
+        ]
+      },
+      "checks": {
+        "grouped-test": [
+          [
+            "result",
+            "",
+            "=",
+            {
+              "maps": [],
+              "finding": "invalid-document"
+            }
+          ]
+        ]
+      }
+    }
+  ]
+}

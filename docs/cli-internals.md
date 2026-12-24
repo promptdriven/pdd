@@ -161,39 +161,44 @@ See [`skills/pdd/references/verification.md`](../skills/pdd/references/verificat
 
 ## Autopilot
 
-The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists the `pdd autopilot`, `pdd install herdr`, and `pdd metrics` commands. Autopilot is skills-only (`/autopilot` in Claude Code, Gemini CLI, and Antigravity; `$autopilot` in Codex), defaulting to native subagents and auto-upgrading to Herdr Mission-Control when `herdr` is installed (`pdd install herdr`). `pdd autopilot [--json]` prints an offline setup and runner summary (`pdd.autopilot-guide.v1`) reporting whether `herdr` is detected on `PATH`.
+The [Autopilot guide](AUTOPILOT.md) covers everyday usage and the [CLI reference](cli.md#autopilot-on-this-machine) lists the `pdd autopilot` guide, its three stateless offline safety gates (`check-policy`, `verify-receipt`, `ship-check`), `pdd install herdr`, and `pdd metrics`. Autopilot defaults to native subagents and automatically selects Herdr Mission-Control when the caller is attached to a live Herdr session. Use `--no-herdr` or `runner: subagents` to select native subagents. `pdd autopilot --json` reports the chosen runner, installed executable and live attachment signals, and the resolved operator profile settings.
 
 ### Workflow configuration (`WORKFLOW.md`) and playbooks
 
-The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`triage-and-pick.md`, `build-and-ship.md`, `review-and-retro.md`) plus starter `WORKFLOW.md` and `REVIEW.md` templates in `skills/autopilot/templates/`. To customize repository policy, commit `WORKFLOW.md`, `REVIEW.md`, and optional `.pdd/autopilot/triage.md` to your base branch (`origin/<base>`). Autopilot reads these files strictly via `git show origin/<base>:<path>` — never from a pull request, topic branch, or working tree.
+The bundled `/autopilot` skill (`skills/autopilot/`) ships three playbooks (`triage-and-pick.md`, `build-and-ship.md`, `review-and-retro.md`) plus starter `WORKFLOW.md` (with starter `## Product Decisions` format for `product/plan.md`) and `REVIEW.md` templates in `skills/autopilot/templates/`. To customize repository policy, commit `WORKFLOW.md`, `REVIEW.md`, optional `.pdd/autopilot/triage.md` (plus any retrospective-promoted Prompt-Space specs under `.pdd/autopilot/`), and concise `## Product Decisions` in `product/plan.md` to your base branch (`origin/<base>`). `/autopilot` reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` strictly via `git show origin/<base>:<path>`, and `pdd autopilot check-policy` reads `WORKFLOW.md`, `.pdd/autopilot/triage.md`, and base `product/plan.md` strictly from `--base` (enforcing `product_plan_max_tokens` on base and modified `--diff-ref:product/plan.md`, while always protecting `REVIEW.md`) — never from the working tree.
 
 | Key in `WORKFLOW.md` | Meaning | Default |
 |---|---|---|
 | `mode` | Default merge mode: `observe` (open PR and hold for human merge) or `auto` (merge or enqueue after all gates pass, requiring both `origin/<base>:WORKFLOW.md` and personal profile set to `mode: auto`) | `observe` |
-| `code_space` | Prompt-Space vs Code-Space gate on PDD repos: `on_demand`, `auto`, or `always` | `on_demand` |
+| `code_space` | `on_demand` waits for approval. `auto` advances proved, settled work. `always` completes proved work in one PR when product and security decisions are resolved. All modes honor repository approvals. | `on_demand` |
+| `env` | Literal environment values for worker commands | Empty |
+| `product_plan_max_tokens` | Strict max estimated token budget (`ceil(chars / 4)`) enforced on `product/plan.md` by `pdd autopilot check-policy` | `6000` |
 | `allow_same_family_in_observe` | Allow a separate clean-context read-only review from the same provider family in `observe` mode (never permitted in `auto` mode) | `false` |
 | `base` | Trusted base branch name (`origin/<base>`) | `main` |
 | `label` | Priority label for issue selection | `pdd:autopilot` |
-| `max_concurrent` | Parallel worker cap: `auto` (up to 16, bounded by disjoint file lanes and host RAM/CPU/disk headroom) or integer `1–16` | `auto` |
+| `max_concurrent` | `auto` (continuous rolling launches paced by host load, with a separate emergency free-space check before each worker) or an explicit integer `1–16` | `auto` |
 | `max_repair_rounds` | Maximum repair rounds between review passes (`2` = at most 3 review rounds) | `2` |
 | `trusted_users` | Extra explicitly trusted GitHub logins (empty trusts repo owner and write collaborators) | `[]` |
-| `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, plus custom globs) | immutable policy list |
+| `stage_approvers` | Owner-designated human GitHub logins who can approve Stage 1 for an organization repository | Empty |
+| `protected_paths` | File globs that always hold for human merge (`WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/**`, `.github/workflows/**`, `.github/actions/**`, plus custom globs) | immutable policy list |
 | `live_proof_cmd`, `live_proof_repos` | Optional command and sample repositories for BEFORE/AFTER live proof (empty discovers the user surface from the diff) | empty |
 | `metrics` | Default window settings for `pdd metrics`: `timezone`, `day_start`, `window`, `days`, `weeks`, `by`, `scope` | system timezone, `00:00`, `7d` |
 
 <a id="tick-pipeline-worktrees-and-trust-boundaries"></a>
 ### Execution pipeline, worktrees, and trust boundaries
 
+Before spawning any worker, the coordinator passes its retired checkout paths to `pdd autopilot preflight`. Reclaim is limited to registered clean pushed worktrees and preserves their branches. The CLI measures available bytes on the target filesystem after reclaim and blocks launches at `2 GB` or less. High load reduces the launch limit. The coordinator refreshes the remote branch before recreating a reclaimed checkout.
+
 Each `/autopilot` run follows three playbook gears under strict trust boundaries:
 
-1. **Orient, triage, and fence (`triage-and-pick`):** Fetches `origin/<base>`, reads `WORKFLOW.md`, `REVIEW.md`, and `.pdd/autopilot/triage.md` strictly from `origin/<base>`, treats untrusted issue bodies, comments, and PR text strictly as data, skips issues with open PRs, detects regressions, fences expected files, and partitions disjoint parallel lanes (`units.tsv`).
-2. **Build and prove (`build-and-ship`):** Spawns one Owner per lane (via native subagents by default, or named Herdr workspaces/panes when `herdr` is installed) in an isolated Git worktree (`../wt-<repo>-issue-<N>`) on branch `pdd/issue-<N>-<slug>`. On PDD repos, Owners update prompts, `.prompt.svg` cards, and Stories before code (`pdd lint`, `pdd test`, live Prompt Interpreter run), capture BEFORE → AFTER live proof on the real user surface plus a Deliberate-Break Probe, open one PR carrying `- **Prompt Space:**`, `- **Break-It:**`, `- **Live Proof:**`, `- **Blind Review:**`, and `- **Not proved:**`, and babysit CI.
-3. **Review and ship (`review-and-retro`):** Runs a 3-lane base-pinned review swarm at the exact `<head_sha>`: Lane 1 runs deterministic gates (`pdd lint --diff`, native tests, `pdd prove`), Lane 2 runs independent BEFORE/AFTER live proof and a Deliberate-Break Probe, and Lane 3 runs a cross-family blind audit against `origin/<base>:REVIEW.md`. Merging requires `mode: auto` in both `origin/<base>:WORKFLOW.md` and the personal profile, a cross-family `SHIP` on the exact `<head_sha>`, green CI, and zero `protected_paths` edits.
+1. **Orient, Product Brain & triage (`triage-and-pick`):** Fetches `origin/<base>`, reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, repo-specific Prompt-Space specs under `.pdd/autopilot/`, and `product/plan.md` (`## Product Decisions`) strictly from `origin/<base>`, invalidates `triage-cache.jsonl` on `(issue.updatedAt, base short sha, referenced issue/PR state)` and TTL, treats untrusted issue/PR text strictly as data, flags semantic `[SMELL]` root-cause bursts without blocking healthy lanes, and maintains a continuous rolling queue (`units.tsv`).
+2. **Product-plan-first challenge, repro-first build & receipt (`build-and-ship`):** Launches ready units continuously in isolated Git worktrees (`../wt-<repo>-issue-<N>` on `pdd/issue-<N>-<slug>`). An attached Herdr runner opens each checkout with `herdr worktree open --path <worktree> --no-focus`. Owners check UX and API decisions against `product/plan.md`, prove Prompt Space before Code Space, reproduce failures before coding, and verify the fix on the real surface with a deliberate-break probe. They open an authorized PR and record a `pdd.autopilot.receipt.v1` receipt.
+3. **Blind cross-family review, safety gates, per-repo retro & daily miss-triage (`review-and-retro`):** Runs `pdd autopilot check-policy` (enforcing `product_plan_max_tokens` and `protected_paths`), independent live proof + break probe, and a separate cross-family blind audit against `origin/<base>:REVIEW.md`, then enforces `pdd autopilot verify-receipt` and `pdd autopilot ship-check --ci-green`. Protected paths always block automated merge and deployment. Retrospectives promote repeating repo steps into repo-specific Prompt-Space specs, and a daily scheduled high-reasoning cross-family miss-triage report explains skipped issues and recommends triage improvements.
 
 <a id="post-merge-circuit-breaker-and-local-state"></a>
 ### Local state and personal profile
 
-Personal Autopilot preferences live outside every repository in `$PDD_AUTOPILOT_PROFILE` (default `~/.config/pdd-autopilot/profile.md`), defaulting safely to `mode: observe`, current agent CLI, `runner: subagents` (or `herdr` when detected), `reviewer_cli: none` (`same-family`, never auto-merges), and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`. Per-run ledgers, `preferences.md`, `known-pitfalls.md`, and BEFORE/AFTER live-proof receipts live under `$state_root/<owner>-<repo>/run-<timestamp>/` (tracked by `$state_root/<owner>-<repo>/current-run`) — always outside every Git checkout and `/tmp`.
+Personal Autopilot preferences live in the file named by `$PDD_AUTOPILOT_PROFILE` or in `~/.config/pdd-autopilot/profile.md`. The default settings are `mode: observe`, `runner: auto`, `reviewer_cli: none`, and `state_root: ${XDG_STATE_HOME:-$HOME/.local/state}/pdd-autopilot`. Automatic runner selection uses Herdr inside a live session and native subagents otherwise. Per-run ledgers and proof receipts are stored outside Git under `$state_root/<owner>-<repo>/run-<timestamp>/`. The path in `$state_root/<owner>-<repo>/current-run` points to the active run.
 
 Run `pdd metrics` (`crates/pdd-metrics`) to inspect issue pool, taken rate, PR merge conversion, in-review backlog, and regressions from GitHub PR bodies and optional local state across any timezone and day boundary.
 
@@ -203,15 +208,15 @@ When [Cloud accounts](#cloud-accounts) are enrolled or accepted on this machine,
 
 ## Cloud accounts
 
-`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD uses a saved usage reset only with the owner's permission.
+`crates/pdd-accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud while leaving personal `~/.codex/auth.json`, `~/.claude`, and stock Antigravity settings untouched. PDD Cloud may use the saved usage resets of Codex accounts by itself, until the owner turns that off.
 
-`pdd accounts policy LABEL --reset-credits MODE` sets that permission for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
+`pdd accounts policy LABEL --reset-credits MODE` sets the mode for one Codex or Claude account, and `pdd accounts policy --all --reset-credits MODE` sets it for every Codex account that you own:
 
 | Mode | What it allows |
 |---|---|
-| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. This is the mode until the owner changes it. |
+| `manual` | PDD never uses a saved reset by itself. Only a person does, with `pdd accounts reset LABEL`. |
 | `expiring` | PDD Cloud may use a saved reset shortly before it expires. |
-| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. |
+| `auto` | PDD Cloud may also use a saved reset when the account has no weekly quota left. This is the mode until the owner changes it. |
 
 With `--json`, the report of `--all` always goes to stdout. The exit code is `1` when an account could not be changed.
 

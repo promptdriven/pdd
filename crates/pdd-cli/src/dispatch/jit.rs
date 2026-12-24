@@ -102,6 +102,11 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
             return 2;
         }
     };
+    if matches!(request.command, JitCommand::Test) {
+        if let Err(code) = check_fixture_indices(opts.cwd, &plan.operands, request.json) {
+            return code;
+        }
+    }
     let run_opts = JitRunOptions {
         cwd: opts.cwd,
         env: opts.env,
@@ -109,4 +114,96 @@ pub(crate) fn dispatch_jit(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         current_exe: opts.current_bin,
     };
     run_jit(&request, &run_opts)
+}
+
+fn emit_jit_preflight_error(
+    json: bool,
+    exit_code: i32,
+    path: &str,
+    code: &str,
+    section: &str,
+    message: &str,
+) -> i32 {
+    use pdd_infra::subprocess::write_stdout_epipe_safe;
+
+    if json {
+        let payload = serde_json::json!({
+            "exit_code": exit_code,
+            "ok": false,
+            "rows": [],
+            "problems": [{
+                "path": path,
+                "code": code,
+                "section": section,
+                "message": message,
+            }],
+        });
+        let _ = write_stdout_epipe_safe(&format!("{payload}\n"));
+    } else {
+        write_stderr_safe(&format!("{message}\n"));
+    }
+    exit_code
+}
+
+fn check_fixture_indices(cwd: &std::path::Path, words: &[String], json: bool) -> Result<(), i32> {
+    use pdd_core::discovery::{
+        discover_project_with_files_and_runtime_policy, discover_project_with_runtime_policy,
+        scenario_cmds::normalize_selection_words, select_tests,
+    };
+
+    let root = pdd_runtime::jit::workspace_root(cwd);
+    let policy = pdd_core::runtime_scope::load_runtime_upload_policy(&root).map_err(|err| {
+        emit_jit_preflight_error(
+            json,
+            err.exit_code(),
+            "pdd.json",
+            err.code(),
+            "runtime",
+            err.message(),
+        )
+    })?;
+    let found = match discover_project_with_runtime_policy(&root, words.is_empty(), &policy) {
+        Ok(found) => found,
+        Err(err)
+            if err.code() == "git-files-unavailable" && pdd_infra::git::git_root(cwd).is_none() =>
+        {
+            let files = pdd_infra::git::walk_workspace_files(&root).map_err(|msg| {
+                emit_jit_preflight_error(json, 4, ".", "discovery-unavailable", "workspace", &msg)
+            })?;
+            discover_project_with_files_and_runtime_policy(
+                &root,
+                Some(&files),
+                words.is_empty(),
+                &policy,
+            )
+            .map_err(|err| {
+                emit_jit_preflight_error(
+                    json,
+                    err.exit_code(),
+                    "pdd-workspace.json",
+                    err.code(),
+                    "workspace",
+                    err.message(),
+                )
+            })?
+        }
+        Err(err) => {
+            return Err(emit_jit_preflight_error(
+                json,
+                err.exit_code(),
+                "pdd-workspace.json",
+                err.code(),
+                "workspace",
+                err.message(),
+            ));
+        }
+    };
+    let words = normalize_selection_words(words, cwd, &root, &found);
+    let selection = select_tests(&found, &words);
+    if let Some(code) =
+        super::affected_test::refuse_missing_index(selection.selected(), json, |_| true)
+    {
+        return Err(code);
+    }
+    Ok(())
 }

@@ -20,6 +20,9 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn git(root: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
@@ -876,12 +879,7 @@ fn bug_contrast_require_clean_and_setup_failure() {
 fn focused_runs_declared_cargo_commands_without_inferring_test_coverage() {
     let fake_bin = TempDir::new().unwrap();
     let fake_cargo = fake_bin.path().join("cargo");
-    fs::write(&fake_cargo, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_executable::write_executable(&fake_cargo, "#!/bin/sh\nexit 0\n", 0o755);
     let mut env = host_env();
     let orig_path = env.get("PATH").cloned().unwrap_or_default();
     env.insert(
@@ -1523,12 +1521,7 @@ fn prove_resolves_cli_tool_needs_on_path_and_bug_contrast_cleans_linked_dep_dir_
     // 1. `verify.paths[].needs` listing a CLI tool on PATH (e.g. `cargo` / mock tool) resolves cleanly.
     let tool_dir = TempDir::new().unwrap();
     let mock_cargo = tool_dir.path().join("mock-cargo-tool");
-    fs::write(&mock_cargo, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    test_executable::write_executable(&mock_cargo, "#!/bin/sh\nexit 0\n", 0o755);
 
     let repo = make_repo(&[
         (
@@ -1710,23 +1703,17 @@ fn audit_untracked_runner_inputs_block_discovery_without_expanding_scope() {
 #[cfg(unix)]
 #[test]
 fn audit_local_python_works_in_all_trust_and_isolation_modes() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = make_repo(&[
         ("pytest.ini", "[pytest]"),
         ("app.py", "before"),
         (".gitignore", ".venv/"),
     ]);
     write_file(repo.path(), "app.py", "after");
-    write_file(
-        repo.path(),
-        ".venv/bin/pytest",
+    test_executable::write_executable(
+        &repo.path().join(".venv/bin/pytest"),
         "#!/bin/sh\ngrep after app.py && echo local-python\n",
+        0o755,
     );
-    fs::set_permissions(
-        repo.path().join(".venv/bin/pytest"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
     for isolated in [false, true] {
         for trust_worktree in [false, true] {
             let out = prove(

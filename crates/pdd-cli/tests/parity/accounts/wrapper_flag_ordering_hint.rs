@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -175,8 +174,7 @@ fn handle_http(mut socket: TcpStream, origin: &str) {
 fn write_fake_tool(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     let script = "#!/bin/sh\ncode=\"${FAKE_EXIT_CODE:-1}\"\nif [ \"$code\" -ne 0 ]; then\n  echo \"error: unexpected argument\" >&2\nfi\nexit \"$code\"\n";
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&path, script, 0o755);
     path
 }
 
