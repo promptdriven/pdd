@@ -260,24 +260,27 @@ impl<'a> RepoIndex<'a> {
     /// `127.0.0.1:8080/../src/Provider.py`), while preserving legitimate `..`
     /// traversals through indexed punctuated directories (`src/R&D/../Provider.py`).
     fn resolve_own_span_path(&self, raw: &str) -> Option<String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('/') || has_uri_scheme(trimmed) {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.len() > 1000
+            || trimmed.starts_with('/')
+            || has_uri_scheme(trimmed)
+        {
             return None;
         }
         let mut stack: Vec<&str> = Vec::new();
-        for seg in trimmed.trim_end_matches('/').split('/') {
+        for seg in trimmed.split('/') {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    let prefix = stack.join("/");
-                    let popped = stack.pop()?;
-                    if popped
+                    let needs_dir_check = stack
+                        .last()?
                         .chars()
-                        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
-                        && !self.ci_has_dir(&prefix)
-                    {
+                        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c));
+                    if needs_dir_check && !self.ci_has_dir(&stack.join("/")) {
                         return None;
                     }
+                    stack.pop();
                 }
                 other => stack.push(other),
             }
@@ -796,5 +799,7 @@ Own `src/R&D/../Provider.py`.
             index.resolve_own_span_path("src/r&d/../Provider.py"),
             Some("src/Provider.py".to_string())
         );
+        let oversized = format!("{}/Provider.py", "a/..".repeat(300));
+        assert_eq!(index.resolve_own_span_path(&oversized), None);
     }
 }
