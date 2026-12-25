@@ -32,11 +32,13 @@ pub(crate) const NATIVE_ONLY_STALE_PATH: &str = "native-only-stale-path";
 const CATEGORY: &str = "prompt artifact";
 const SEVERITY: &str = "warn";
 
-/// Shell, URL, and glob punctuation that rejects non-indexed `Own`-line
-/// path candidates (indexed visible artifacts are checked before this filter).
+/// All ASCII shell, glob, and RFC 3986 reserved URL punctuation (every ASCII
+/// punctuation character except `-`, `.`, `_`, `/`, and stripped `#`) that
+/// rejects non-indexed `Own`-line path candidates (indexed visible artifacts
+/// are checked before this filter).
 const NON_PATH_CHARS: &[char] = &[
     '*', '?', '!', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=',
-    '&', ';', '^', '(', ')', ':',
+    '&', ';', '^', '(', ')', ':', '@', ',', '+',
 ];
 
 /// Inline code spans of one Markdown line as content byte ranges, using
@@ -650,8 +652,10 @@ mod tests {
     fn own_prose_checks_repository_references_and_keeps_frontmatter_strict() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("src/R&D")).unwrap();
+        std::fs::create_dir_all(root.path().join("app/@modal")).unwrap();
         std::fs::write(root.path().join("src/provider.py"), "").unwrap();
         std::fs::write(root.path().join("src/R&D/README.md"), "").unwrap();
+        std::fs::write(root.path().join("app/@modal/page.tsx"), "").unwrap();
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
@@ -662,6 +666,7 @@ mod tests {
             prompt.clone(),
             "src/provider.py".into(),
             "src/R&D/README.md".into(),
+            "app/@modal/page.tsx".into(),
             "Manifest.custom".into(),
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
@@ -674,11 +679,11 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
-Own `src/R&D/../Provider.py`.
+Own `src/R&D/../Provider.py` and `app/@modal/Page.tsx`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -691,7 +696,7 @@ Own `src/R&D/../Provider.py`.
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
         assert_eq!(
             lines,
-            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11]
+            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11]
         );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
@@ -714,6 +719,7 @@ Own `src/R&D/../Provider.py`.
             "R&D.custom",
             "src/provider.py",
             "src/provider.py",
+            "app/@modal/page.tsx",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
@@ -784,6 +790,10 @@ Own `src/R&D/../Provider.py`.
             None
         );
         assert_eq!(index.resolve_own_span_path("!src/../src/Provider.py"), None);
+        assert_eq!(
+            index.resolve_own_span_path("@scope/../src/Provider.py"),
+            None
+        );
         assert_eq!(
             index.resolve_own_span_path("docs/../r&d.custom"),
             Some("r&d.custom".to_string())

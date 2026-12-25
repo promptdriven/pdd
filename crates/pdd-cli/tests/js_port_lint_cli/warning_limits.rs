@@ -136,6 +136,10 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     let s = Sandbox::new();
     s.write("src/provider.py", "# provider\n");
     s.write("src/R&D/README.md", "# R&D\n");
+    s.write(
+        "app/@modal/page.tsx",
+        "export default function Modal() {}\n",
+    );
     s.write("Manifest.custom", "x=1\n");
     s.write("Makefile", "all:\n");
     s.write(".eslintrc.json", "{}\n");
@@ -144,7 +148,7 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     s.write("R&D.custom", "x=1\n");
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.\n",
     );
     s.init("main");
     s.commit("clean native adapter");
@@ -187,12 +191,12 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     // Recognized bare filenames, manifests, assets, and case mismatches are caught via built CLI.
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\nOwn `./r&d.custom` and `docs/../src/Provider.py`.\nOwn `src/R&D/../Provider.py`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\nOwn `./r&d.custom` and `docs/../src/Provider.py`.\nOwn `src/R&D/../Provider.py` and `app/@modal/Page.tsx`.\n",
     );
     let bad = s.run(&["lint", "--max-warnings", "0", "--json"]);
     assert_eq!(bad.code, 1, "{bad:?}");
     let bad_findings = bad.json()["findings"].as_array().unwrap().clone();
-    assert_eq!(bad_findings.len(), 21, "{bad:?}");
+    assert_eq!(bad_findings.len(), 22, "{bad:?}");
     let messages: Vec<&str> = bad_findings
         .iter()
         .map(|f| f["message"].as_str().unwrap())
@@ -240,6 +244,10 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     assert!(
         bad_findings.iter().any(|f| f["line"] == json!(9) && f["message"].as_str().unwrap().contains("src/provider.py")),
         "missing normalized src/R&D/../Provider.py -> src/provider.py case finding on line 9: {bad_findings:#?}"
+    );
+    assert!(
+        bad_findings.iter().any(|f| f["line"] == json!(9) && f["message"].as_str().unwrap().contains("app/@modal/page.tsx")),
+        "missing indexed app/@modal/Page.tsx -> app/@modal/page.tsx case finding on line 9: {bad_findings:#?}"
     );
 
     // Criterion 3 (explicit-ownership): frontmatter owns: stays strict for escaping/absolute paths.
