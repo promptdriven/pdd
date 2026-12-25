@@ -7,7 +7,8 @@ As a developer or automation script invoking `pdd install herdr`, I want non-int
 1. **dry-run-previews-mktemp-command** Running `run_install_tool` for `herdr` with `dry_run: true`, `json: true`, and `herdr` absent exits `0` with `ok: true`, `installed: false`, `executed: false`, and the safe `mktemp` command without invoking `process.spawn`.
 2. **non-tty-without-yes-fails-closed** Running `run_install_tool` for `herdr` with `dry_run: false`, `json: false`, `yes: false`, and `interactive: false` when `herdr` is absent fails closed with `exit_code: 2`, `ok: false`, `installed: false`, `executed: false`, zero `process.spawn` calls, and an error naming `--yes` and `--dry-run`.
 3. **json-without-yes-fails-closed** Running `run_install_tool` for `herdr` with `dry_run: false`, `json: true`, `yes: false`, and `interactive: true` when `herdr` is absent fails closed with `exit_code: 2`, `ok: false`, `installed: false`, `executed: false`, zero `process.spawn` calls, and an error naming `--yes` and `--dry-run`.
-4. **unsupported-tool-exits-2** Running `run_install_tool` for an unsupported tool exits `2` with `ok: false` and `executed: false` without invoking `process.spawn`.
+4. **ci-without-yes-fails-closed** Running `run_install_tool` for `herdr` with `dry_run: false`, `json: false`, `yes: false`, `interactive: true`, and any non-empty `CI` env var (including whitespace `" "`) when `herdr` is absent fails closed with `exit_code: 2`, `ok: false`, `installed: false`, `executed: false`, zero `process.spawn` calls, and an error naming `--yes` and `--dry-run`.
+5. **unsupported-tool-exits-2** Running `run_install_tool` for an unsupported tool exits `2` with `ok: false` and `executed: false` without invoking `process.spawn`.
 
 ## Rules to check
 

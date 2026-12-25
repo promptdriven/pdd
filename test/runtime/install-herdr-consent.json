@@ -242,7 +242,7 @@
         }
       },
       "checks": {
-        "non-tty-without-yes-fails-closed": [
+        "ci-without-yes-fails-closed": [
           [
             "result",
             "/exit_code",
