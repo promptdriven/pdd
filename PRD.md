@@ -4,8 +4,6 @@
 
 **Prompt-Driven Development (PDD)** makes software lean toward the human. Before AI, people leaned toward the machine — writing syntax, boilerplate, and wiring before they could try anything. With PDD, you describe behavior in plain English, run and test the live product in **Prompt Space** before code exists, fix wrong ideas while they are one sentence, and verify **Code Space** against the exact same Stories.
 
-> **How to use this document:** Scan the diagrams and tables in two minutes to verify our product direction. **PDD Autopilot** reads this file strictly from `origin/main` as its primary product authority — outranking vague, noisy, or conflicting GitHub issue prose.
-
 ## 1. Vision and North Star
 
 PDD runs *inside* **Claude Code, Codex, Antigravity, and Gemini CLI** — it does not compete with editors or coding agents. Our real competitors are **programming languages: Python, TypeScript, and Rust**.
