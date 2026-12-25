@@ -1113,7 +1113,7 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
     rt.block_on(async {
         use tokio::io::AsyncReadExt;
         let (local_open, state_open) =
-            crate::wrappers::agy_proxy::TrackLocalIo::new(tokio::io::duplex(64).0);
+            crate::proxy_http::TrackLocalIo::new(tokio::io::duplex(64).0);
         let up_eof = io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "tls close without close_notify",
@@ -1125,7 +1125,7 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
         drop(local_open);
 
         let (mut local_closing, state_eof) =
-            crate::wrappers::agy_proxy::TrackLocalIo::new(tokio::io::empty());
+            crate::proxy_http::TrackLocalIo::new(tokio::io::empty());
         let mut buf = [0u8; 8];
         let n = local_closing.read(&mut buf).await.unwrap();
         assert_eq!(n, 0);

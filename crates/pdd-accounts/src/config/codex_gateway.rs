@@ -1006,7 +1006,7 @@ pub fn stop_codex_app_server_daemon(
         })
         .unwrap_or("codex");
     let mut child_env = env.clone();
-    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
+    crate::core::types::remove_herdr_pdd_wrapper(&mut child_env);
     child_env.insert(
         "CODEX_HOME".to_string(),
         codex_home.to_string_lossy().into_owned(),

@@ -483,19 +483,28 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             && !token.contains('=')
         {
             let cluster = &token[1..];
-            // Combined short boolean flag cluster (e.g. `-pc`, `-cp`, `-pv`), stopping before
-            // value-taking short options (`-r`, `-d`, `-w`, `-n`) so attached values aren't misread.
+            // Only recognize clusters composed exclusively of Claude top-level short flags
+            // (`-p`, `-c`, `-v`, `-h`, optionally terminated by a value-taking short option
+            // `-r`, `-d`, `-w`, `-n`) so subcommand attached values like `mcp add -sproject`
+            // or `-thttp` are never misclassified as `--print`.
+            let mut saw_p = false;
+            let mut valid_cluster = true;
             for ch in cluster.chars() {
-                if matches!(ch, 'r' | 'd' | 'w' | 'n') {
-                    break;
-                }
-                if ch == 'p' {
-                    has_print_flag = true;
-                    has_any_session_only = true;
-                    if subcommand.is_none() {
-                        has_session_only_before_subcmd = true;
+                match ch {
+                    'p' => saw_p = true,
+                    'c' | 'v' | 'h' => {}
+                    'r' | 'd' | 'w' | 'n' => break,
+                    _ => {
+                        valid_cluster = false;
+                        break;
                     }
-                    break;
+                }
+            }
+            if valid_cluster && saw_p {
+                has_print_flag = true;
+                has_any_session_only = true;
+                if subcommand.is_none() {
+                    has_session_only_before_subcmd = true;
                 }
             }
             i += 1;
@@ -800,6 +809,38 @@ mod tests {
         ]));
         assert_eq!(inv_double_dash_after_flag.output_format(), Some("json"));
         assert_eq!(inv_double_dash_after_flag.effort(), None);
+    }
+
+    #[test]
+    fn offline_subcommand_attached_short_values_stay_pass_through() {
+        for argv in [
+            vec![
+                "mcp".to_string(),
+                "add".to_string(),
+                "-sproject".to_string(),
+                "demo".to_string(),
+                "npx".to_string(),
+                "pkg".to_string(),
+            ],
+            vec![
+                "mcp".to_string(),
+                "add".to_string(),
+                "-thttp".to_string(),
+                "demo".to_string(),
+                "https://example.com".to_string(),
+            ],
+        ] {
+            let insp = inspect_claude_invocation(&argv);
+            assert!(
+                !insp.has_print_flag,
+                "attached subcommand short value must not trigger has_print_flag for {argv:?}"
+            );
+            assert_eq!(
+                insp.mode(),
+                "pass_through",
+                "offline mcp command must remain pass_through for {argv:?}"
+            );
+        }
     }
 
     #[test]

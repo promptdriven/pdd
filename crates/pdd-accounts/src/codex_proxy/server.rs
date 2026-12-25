@@ -4,7 +4,7 @@
 
 use super::cache::*;
 use super::*;
-use crate::wrappers::agy_proxy::{
+use crate::proxy_http::{
     buffer_unknown_len_body, classify_upstream_error, format_redacted_reqwest_error,
     is_idempotent_method, sanitize_single_line_detail, should_retry_upstream_send,
     StderrRateLimiter, TrackLocalIo, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES,

@@ -11,17 +11,14 @@ use super::agy_proxy::{
     SessionProxy, UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::session::{
-    assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
-    parse_wrapper_leading_args, purge_idle_lease_dirs_under, read_safe_json_regular_file,
-    spawn_session_binary, strip_pdd_env, sweep_live_pids, write_misplaced_wrapper_flag_hint,
-    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, parse_wrapper_leading_args,
+    purge_idle_lease_dirs_under, spawn_session_binary, strip_pdd_env, sweep_live_pids,
+    write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
+    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
-use crate::cloud::state::{
-    read_cloud_accounts_state, resolve_home_dir_opt, AgySessionMetadata, AGY_SESSION_METADATA_FILE,
-};
+use crate::cloud::state::{read_cloud_accounts_state, resolve_home_dir_opt};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -33,8 +30,8 @@ use crate::leases::{
 };
 use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
-    create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
-    resolve_pdd_state_base, unlink_quiet, write_atomic_private,
+    create_private_dir_atomic, read_json_object_quiet, resolve_absolute, resolve_pdd_state_base,
+    unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
 use serde::{Deserialize, Serialize};
@@ -43,15 +40,23 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
 mod launch_policy;
+mod lifecycle;
 mod selection;
+
 use self::launch_policy::*;
+#[cfg(test)]
+use self::lifecycle::sweep_orphaned_session_dir_at;
+use self::lifecycle::{
+    agy_pid_record, allocate_short_session_dir, changed_workspace_conversation,
+    lookup_workspace_conversation, parse_direct_upstream_override, remove_session_dir,
+    sweep_orphaned_runtime_dirs, workspace_resume_keys, CleanupProcess, LauncherWatch,
+};
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
 const LOCK_LABEL: &str = "pdd-agy runtime";
@@ -239,7 +244,7 @@ struct Lease {
 }
 
 impl Lease {
-    fn from_reply(reply: &Value) -> Result<Self, CloudAccountsError> {
+    fn from_reply(reply: &Value, auto_rotate: bool) -> Result<Self, CloudAccountsError> {
         let invalid = || {
             CloudAccountsError::new(
                 "PDD Cloud returned an invalid agy gateway lease.",
@@ -316,7 +321,7 @@ impl Lease {
                 .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
             owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
-            auto_rotate: None,
+            auto_rotate: Some(auto_rotate),
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
             cached_pool_state: None,
@@ -381,6 +386,46 @@ impl Lease {
         !self.invalidated
             && parse_iso_to_epoch_ms(&self.expires_at)
                 .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
+    }
+
+    fn is_loopback_route(&self) -> bool {
+        is_loopback_url(&self.route)
+    }
+
+    fn shares_route(&self, other: &Self) -> bool {
+        self.route == other.route
+    }
+
+    fn into_lease_route(self) -> LeaseRoute {
+        LeaseRoute {
+            lease_id: self.id,
+            route: self.route,
+            grant: self.grant,
+        }
+    }
+
+    fn to_lease_route(&self) -> LeaseRoute {
+        LeaseRoute {
+            lease_id: self.id.clone(),
+            route: self.route.clone(),
+            grant: self.grant.clone(),
+        }
+    }
+
+    fn update_quota_flags_from_summary(&mut self, acc: &Value) {
+        let existing_pool = self.cached_pool_state.as_ref().and_then(|s| s.pool.clone());
+        let existing_fallback = self
+            .cached_pool_state
+            .as_ref()
+            .is_some_and(|s| s.used_gemini_fallback);
+        self.cached_pool_state = Some(CachedPoolState {
+            pool: existing_pool,
+            gemini_depleted: Some(extract_group_quota(acc, AgyModelGroup::Gemini).is_depleted()),
+            claude_gpt_depleted: Some(
+                extract_group_quota(acc, AgyModelGroup::ClaudeGpt).is_depleted(),
+            ),
+            used_gemini_fallback: existing_fallback,
+        });
     }
 
     fn compatible_replacement(
@@ -671,45 +716,6 @@ fn normalize_route(url: &str, id: &str) -> Option<Url> {
     Some(url)
 }
 
-fn parse_direct_upstream_override(
-    env: &BTreeMap<String, String>,
-) -> Result<Option<Url>, CloudAccountsError> {
-    let Some(raw) = env
-        .get("PDD_AGY_DIRECT_UPSTREAM_URL")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let invalid = || {
-        CloudAccountsError::new(
-            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin with a loopback Cloud Accounts endpoint.",
-            "invalid_direct_upstream",
-        )
-    };
-    let accounts_raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_CLOUD_URL"))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(invalid)?;
-    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
-    if !is_loopback_url(&accounts_url) {
-        return Err(invalid());
-    }
-    let url = Url::parse(raw).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !is_loopback_url(&url)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid());
-    }
-    Ok(Some(url))
-}
-
 #[derive(Serialize, Deserialize)]
 struct Membership {
     group: Uuid,
@@ -834,24 +840,7 @@ fn find_shared_lease(
             // Persist any heartbeat rebind updates and refreshed quota flags on the
             // preserved shared lease so other windows see up-to-date identity and metadata.
             if let Some(acc) = accounts.as_deref().and_then(|list| lease.summary(list)) {
-                let existing_pool = lease
-                    .cached_pool_state
-                    .as_ref()
-                    .and_then(|s| s.pool.clone());
-                let existing_fallback = lease
-                    .cached_pool_state
-                    .as_ref()
-                    .is_some_and(|s| s.used_gemini_fallback);
-                lease.cached_pool_state = Some(CachedPoolState {
-                    pool: existing_pool,
-                    gemini_depleted: Some(
-                        extract_group_quota(acc, AgyModelGroup::Gemini).is_depleted(),
-                    ),
-                    claude_gpt_depleted: Some(
-                        extract_group_quota(acc, AgyModelGroup::ClaudeGpt).is_depleted(),
-                    ),
-                    used_gemini_fallback: existing_fallback,
-                });
+                lease.update_quota_flags_from_summary(acc);
             }
             let _ = write_json(&lease_path, &lease);
             Ok(SharedLookup {
@@ -985,11 +974,7 @@ fn lease_reacquirer(
                                     lease_id: lease.id.clone(),
                                     pid: current_member.pid,
                                 },
-                                LeaseRoute {
-                                    lease_id: lease.id,
-                                    route: lease.route,
-                                    grant: lease.grant,
-                                },
+                                lease.into_lease_route(),
                             )),
                             None,
                         ));
@@ -1014,17 +999,7 @@ fn lease_reacquirer(
                         if write_json(&session.join("membership.json"), &reconciled_member).is_ok()
                         {
                             remember_secret(&lease.grant);
-                            return Ok((
-                                Some((
-                                    reconciled_member,
-                                    LeaseRoute {
-                                        lease_id: lease.id.clone(),
-                                        route: lease.route.clone(),
-                                        grant: lease.grant.clone(),
-                                    },
-                                )),
-                                None,
-                            ));
+                            return Ok((Some((reconciled_member, lease.to_lease_route())), None));
                         }
                     }
                     return Ok((None, None));
@@ -1065,8 +1040,8 @@ fn lease_reacquirer(
                 } else if old_group != Some(group)
                     && old_lease
                         .as_ref()
-                        .is_none_or(|old| lease.route != old.route)
-                    && (!require_loopback_route || is_loopback_url(&lease.route))
+                        .is_none_or(|old| !lease.shares_route(old))
+                    && (!require_loopback_route || lease.is_loopback_route())
                 {
                     remember_secret(&lease.grant);
                     joined_existing = Some((group, lease));
@@ -1159,7 +1134,7 @@ fn lease_reacquirer(
                         }
                     }
                 }
-                let mut lease = match Lease::from_reply(&reply) {
+                let mut lease = match Lease::from_reply(&reply, true) {
                     Ok(lease) => lease,
                     Err(_) => {
                         if let Some(id) = reply
@@ -1172,11 +1147,10 @@ fn lease_reacquirer(
                         return Ok((None, None));
                     }
                 };
-                if require_loopback_route && !is_loopback_url(&lease.route) {
+                if require_loopback_route && !lease.is_loopback_route() {
                     let _ = release_cloud_lease(&lease.id, &cwd, &env, 2500);
                     return Ok((None, None));
                 }
-                lease.auto_rotate = Some(true);
                 let effective_pool = requested_group
                     .unwrap_or(AgyModelGroup::Gemini)
                     .requested_pool();
@@ -1252,14 +1226,7 @@ fn lease_reacquirer(
             }
 
             Ok((
-                Some((
-                    new_member,
-                    LeaseRoute {
-                        lease_id: new_lease.id,
-                        route: new_lease.route,
-                        grant: new_lease.grant,
-                    },
-                )),
+                Some((new_member, new_lease.into_lease_route())),
                 release_old,
             ))
         })
@@ -1381,7 +1348,7 @@ fn join(
                 }
                 (reply, used_fallback)
             };
-            let mut lease = match Lease::from_reply(&reply) {
+            let mut lease = match Lease::from_reply(&reply, preferred.is_none()) {
                 Ok(lease) => lease,
                 Err(error) => {
                     if let Some(id) = reply
@@ -1399,7 +1366,6 @@ fn join(
                 .and_then(|list| lease.summary(list))
                 .or_else(|| reply.get("account").filter(|a| a.is_object()))
                 .cloned();
-            lease.auto_rotate = Some(preferred.is_none());
             if preferred.is_none() {
                 let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
                 lease.record_pool_state(effective_pool, summary.as_ref(), used_gemini_fallback);
@@ -1462,81 +1428,6 @@ fn join(
         }
         Ok((membership, lease, notices))
     })
-}
-
-fn agy_pid_record(pid: u32, env: &BTreeMap<String, String>, record_herdr_pane: bool) -> Value {
-    let mut rec = json!({ "pid": pid });
-    if record_herdr_pane {
-        if let Some(pane_id) = env
-            .get("HERDR_PANE_ID")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            rec["herdr_pane_id"] = Value::String(pane_id.to_string());
-        }
-    }
-    rec
-}
-
-fn workspace_resume_keys(cwd: &Path, env: &BTreeMap<String, String>) -> Vec<String> {
-    let mut keys = Vec::with_capacity(3);
-    let canonical_cwd = fs::canonicalize(cwd).ok();
-    if let Some(ref canon) = canonical_cwd {
-        if let Some(canon_str) = canon.to_str() {
-            keys.push(canon_str.to_string());
-        }
-    }
-    if let Some(raw_str) = cwd.to_str() {
-        if !keys.iter().any(|existing| existing == raw_str) {
-            keys.push(raw_str.to_string());
-        }
-    }
-    if let Some(ref canon) = canonical_cwd {
-        if let Some(pwd) = env.get("PWD").map(String::as_str).filter(|s| !s.is_empty()) {
-            let pwd_path = Path::new(pwd);
-            if pwd_path.is_absolute() && fs::canonicalize(pwd_path).ok().as_ref() == Some(canon) {
-                let normalized = pwd.trim_end_matches('/');
-                let candidate = if normalized.is_empty() {
-                    "/"
-                } else {
-                    normalized
-                };
-                if !keys.iter().any(|existing| existing == candidate) {
-                    keys.push(candidate.to_string());
-                }
-            }
-        }
-    }
-    keys
-}
-
-fn lookup_workspace_conversation<'a>(
-    index: &'a BTreeMap<String, String>,
-    workspace_keys: &[String],
-) -> Option<&'a str> {
-    workspace_keys
-        .iter()
-        .find_map(|key| index.get(key).map(String::as_str))
-}
-
-fn changed_workspace_conversation<'a>(
-    previous: &BTreeMap<String, String>,
-    latest: &'a BTreeMap<String, String>,
-    workspace_keys: &[String],
-) -> Option<&'a str> {
-    workspace_keys.iter().find_map(|key| {
-        let new_id = latest.get(key).map(String::as_str)?;
-        let old_id = previous.get(key).map(String::as_str);
-        (old_id != Some(new_id)).then_some(new_id)
-    })
-}
-
-fn remove_session_dir(session: &Path) -> Result<(), CloudAccountsError> {
-    match fs::remove_dir_all(session) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(e)),
-    }
 }
 
 fn clean(
@@ -1653,273 +1544,6 @@ fn heartbeat(
             }
         },
     )
-}
-
-struct CleanupProcess<'a> {
-    child: Child,
-    root: &'a Path,
-    session: &'a Path,
-    cwd: &'a Path,
-    env: &'a BTreeMap<String, String>,
-}
-
-impl<'a> CleanupProcess<'a> {
-    fn start(
-        session_id: &str,
-        root: &'a Path,
-        session: &'a Path,
-        cwd: &'a Path,
-        env: &'a BTreeMap<String, String>,
-        invocation: WrapperInvocation,
-    ) -> io::Result<Self> {
-        let mut command = Command::new(std::env::current_exe()?);
-        if invocation == WrapperInvocation::Subcommand {
-            command.arg("agy");
-        }
-        command
-            .args([CLEANUP_FLAG, session_id])
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .env("PDD_AGY_CLEANUP_PROCESS", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        Ok(Self {
-            child: command.spawn()?,
-            root,
-            session,
-            cwd,
-            env,
-        })
-    }
-}
-
-impl Drop for CleanupProcess<'_> {
-    fn drop(&mut self) {
-        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        drop(self.child.stdin.take());
-        if already_exited || !self.child.wait().is_ok_and(|status| status.success()) {
-            let _ = clean(self.root, self.session, self.cwd, self.env);
-        }
-    }
-}
-
-#[cfg(unix)]
-struct LauncherWatch {
-    cancel: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl LauncherWatch {
-    fn start(env: &BTreeMap<String, String>) -> io::Result<Option<Self>> {
-        let Some(pid) = env
-            .get("PDD_AGY_LAUNCHER_PID")
-            .and_then(|value| value.parse::<libc::pid_t>().ok())
-        else {
-            return Ok(None);
-        };
-        if unsafe { libc::getppid() } != pid {
-            return Err(io::Error::other("The pdd-agy launcher already exited."));
-        }
-        let (cancel, wake) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("pdd-agy-launcher-watch".into())
-            .spawn(move || {
-                while wake.recv_timeout(std::time::Duration::from_millis(100))
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    if unsafe { libc::getppid() } != pid {
-                        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-                        break;
-                    }
-                }
-            })?;
-        Ok(Some(Self {
-            cancel: Some(cancel),
-            thread: Some(thread),
-        }))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for LauncherWatch {
-    fn drop(&mut self) {
-        drop(self.cancel.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn extract_pid_from_json_file(path: &Path, expected_uid: Option<u32>) -> Option<u32> {
-    let obj = read_safe_json_regular_file(path, expected_uid)?;
-    let pid = obj.get("pid").and_then(Value::as_u64)?;
-    (pid > 0 && pid <= u64::from(u32::MAX)).then_some(pid as u32)
-}
-
-fn sweep_orphaned_session_dir(
-    dir: &Path,
-    current_session_name: Option<&str>,
-    expected_uid: Option<u32>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-) {
-    sweep_orphaned_session_dir_at(
-        dir,
-        current_session_name,
-        expected_uid,
-        is_pid_alive,
-        std::time::SystemTime::now(),
-        ORPHAN_METADATA_LESS_GRACE_MS,
-    );
-}
-
-fn sweep_orphaned_session_dir_at(
-    dir: &Path,
-    current_session_name: Option<&str>,
-    expected_uid: Option<u32>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-    now: std::time::SystemTime,
-    grace_window_ms: u64,
-) {
-    if !is_safe_readable_dir(dir, expected_uid) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let valid_name = is_valid_session_name(&name);
-        let is_current = current_session_name == Some(name.as_str());
-        if !valid_name || is_current {
-            continue;
-        }
-        let path = dir.join(&name);
-        let safe_dir = is_safe_readable_dir(&path, expected_uid);
-        if !safe_dir {
-            continue;
-        }
-        let mut pids = Vec::with_capacity(2);
-        if let Some(pid) =
-            extract_pid_from_json_file(&path.join(AGY_SESSION_METADATA_FILE), expected_uid)
-        {
-            pids.push(pid);
-        }
-        if let Some(pid) = extract_pid_from_json_file(&path.join("membership.json"), expected_uid) {
-            pids.push(pid);
-        }
-        let any_alive = pids.iter().any(|&pid| is_pid_alive(pid));
-        let dir_age_ms = if pids.is_empty() {
-            fs::symlink_metadata(&path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .map(|dur| dur.as_millis().min(u128::from(u64::MAX)) as u64)
-        } else {
-            None
-        };
-        if should_sweep_session_dir(
-            valid_name,
-            is_current,
-            safe_dir,
-            pids.len(),
-            any_alive,
-            dir_age_ms,
-            grace_window_ms,
-        )
-        .sweep
-        {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-/// Caller must hold the runtime lock on `root`.
-fn sweep_orphaned_runtime_dirs(
-    root: &Path,
-    sessions_dir: Option<&Path>,
-    current_session_name: Option<&str>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-) {
-    let expected_uid = Some(current_uid());
-    if let Some(sessions_dir) = sessions_dir {
-        sweep_orphaned_session_dir(
-            sessions_dir,
-            current_session_name,
-            expected_uid,
-            is_pid_alive,
-        );
-    }
-    if !is_safe_readable_dir(root, expected_uid) {
-        return;
-    }
-    sweep_orphaned_session_dir(root, current_session_name, expected_uid, is_pid_alive);
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = root.join(&name);
-        if let Some(suffix) = name.strip_prefix("lease-") {
-            let Ok(group) = Uuid::parse_str(suffix) else {
-                continue;
-            };
-            if !is_safe_readable_dir(&path, expected_uid) {
-                continue;
-            }
-            let pids_dir = path.join("pids");
-            match fs::symlink_metadata(&pids_dir) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink()
-                        || !meta.file_type().is_dir()
-                        || expected_uid.is_some_and(|u| metadata_uid(&meta) != u)
-                    {
-                        continue;
-                    }
-                    if !sweep_live_pids(&pids_dir, false, is_pid_alive).is_empty() {
-                        continue;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => continue,
-            }
-            clear_shared_group(root, group);
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-fn allocate_short_session_dir(
-    sessions_dir: &Path,
-    canonical_personal: &Path,
-) -> Result<(String, PathBuf), CloudAccountsError> {
-    for _ in 0..16 {
-        let hex = Uuid::new_v4().simple().to_string();
-        let name = format!("s-{}", &hex[..8]);
-        let path = sessions_dir.join(&name);
-        match create_private_dir_atomic(&path, false) {
-            Ok(()) => {
-                let meta = AgySessionMetadata::new(canonical_personal, std::process::id());
-                if let Err(error) = write_json(&path.join(AGY_SESSION_METADATA_FILE), &meta) {
-                    let _ = fs::remove_dir_all(&path);
-                    return Err(error);
-                }
-                return Ok((name, path));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(io_error(err)),
-        }
-    }
-    Err(io_error(
-        "Could not allocate a unique Antigravity session directory.",
-    ))
 }
 
 fn run_session(
@@ -2329,697 +1953,5 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
 mod startup_gc_tests;
 
 #[cfg(test)]
-mod round2_unit_tests {
-    use super::*;
-
-    #[test]
-    fn changed_workspace_conversation_detects_raw_fallback_update_when_canonical_unchanged() {
-        let keys = vec!["/private/var/work".to_string(), "/var/work".to_string()];
-        let prev = BTreeMap::from([
-            ("/private/var/work".to_string(), "old-canon".to_string()),
-            ("/var/work".to_string(), "old-raw".to_string()),
-        ]);
-        let latest = BTreeMap::from([
-            ("/private/var/work".to_string(), "old-canon".to_string()),
-            ("/var/work".to_string(), "new-raw-42".to_string()),
-        ]);
-        assert_eq!(
-            changed_workspace_conversation(&prev, &latest, &keys),
-            Some("new-raw-42")
-        );
-        // When both unchanged -> None
-        assert_eq!(changed_workspace_conversation(&prev, &prev, &keys), None);
-    }
-
-    #[test]
-    fn lease_invalidator_ignores_late_invalidation_for_already_rotated_lease() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("agy-runtime");
-        let session = tmp.path().join("s-1");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&session).unwrap();
-        let group_b = Uuid::new_v4();
-        let dir_b = group_dir(&root, group_b);
-        fs::create_dir_all(&dir_b).unwrap();
-        let lease_b = json!({
-            "lease_id": "lse_new_b",
-            "route": "http://127.0.0.1:9/v1/agy-gateway/lse_new_b",
-            "grant": "grant_b",
-            "email": "b@example.test",
-            "invalidated": false,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "last_heartbeat_at": "2099-01-01T00:00:00Z"
-        });
-        write_json(&dir_b.join("lease.json"), &lease_b).unwrap();
-        write_json(
-            &session.join("membership.json"),
-            &Membership {
-                group: group_b,
-                lease_id: "lse_new_b".to_string(),
-                pid: std::process::id(),
-            },
-        )
-        .unwrap();
-
-        let inv = lease_invalidator(root.clone(), session.clone(), group_b);
-        // Late invalidation for old lease A must NOT invalidate new lease B!
-        inv("lse_old_a");
-        let after_old: Value =
-            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
-        assert_eq!(after_old["invalidated"], false);
-
-        // Matching invalidation for lease B MUST invalidate lease B.
-        inv("lse_new_b");
-        let after_new: Value =
-            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
-        assert_eq!(after_new["invalidated"], true);
-
-        // If session cleanup already deleted membership.json, a late invalidator call with a
-        // non-empty failed_lease_id MUST NOT fall back to initial_group and invalidate it.
-        let dir_init = group_dir(&root, group_b);
-        fs::create_dir_all(&dir_init).unwrap();
-        write_json(
-            &dir_init.join("lease.json"),
-            &json!({
-                "lease_id": "lse_live_other",
-                "route": "http://127.0.0.1:9/v1/agy-gateway/lse_live_other",
-                "grant": "grant_other",
-                "email": "o@example.test",
-                "invalidated": false,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "last_heartbeat_at": "2099-01-01T00:00:00Z"
-            }),
-        )
-        .unwrap();
-        write_json(&root.join("shared.json"), &SharedGroup { group: group_b }).unwrap();
-        let _ = fs::remove_file(session.join("membership.json"));
-        inv("lse_old_a");
-        let after_missing: Value =
-            serde_json::from_str(&fs::read_to_string(dir_init.join("lease.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            after_missing["invalidated"], false,
-            "missing membership.json must not fall back to initial_group and invalidate another live lease"
-        );
-    }
-    #[test]
-    fn lease_reacquirer_checks_failed_lease_id_and_reconciles_replacement_without_invalidating_it()
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("agy-rt");
-        let session = tmp.path().join("s-1");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&session).unwrap();
-        let group_b = Uuid::new_v4();
-        let dir_b = group_dir(&root, group_b);
-        fs::create_dir_all(&dir_b).unwrap();
-        let lease_b = json!({
-            "lease_id": "lse_replacement_b",
-            "route": "http://127.0.0.1:9/v1/agy-gateway/lse_replacement_b",
-            "grant": "grant_replacement_b",
-            "email": "b@example.test",
-            "account_id": "acc_replacement_b",
-            "invalidated": false,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "last_heartbeat_at": "2099-01-01T00:00:00Z",
-            "cached_pool_state": {
-                "pool": "gemini",
-                "gemini_depleted": false,
-                "claude_gpt_depleted": false,
-                "used_gemini_fallback": false
-            }
-        });
-        write_json(&dir_b.join("lease.json"), &lease_b).unwrap();
-        write_json(&root.join("shared.json"), &SharedGroup { group: group_b }).unwrap();
-        write_json(
-            &session.join("membership.json"),
-            &Membership {
-                group: group_b,
-                lease_id: "lse_replacement_b".to_string(),
-                pid: std::process::id(),
-            },
-        )
-        .unwrap();
-
-        let active_beat: ActiveHeartbeatSlot = Arc::new(std::sync::Mutex::new(None));
-        let dedupe = Arc::new(DedupeCache::new());
-        let reacq = lease_reacquirer(
-            root.clone(),
-            session.clone(),
-            Some(AgyModelGroup::Gemini),
-            Some("gemini".to_string()),
-            None,
-            false,
-            tmp.path().to_path_buf(),
-            BTreeMap::new(),
-            active_beat,
-            dedupe,
-            false,
-        );
-
-        // Calling reacquire with STALE lease A when membership.json already holds lease B
-        // MUST NOT invalidate lease B or clear shared.json — it must reconcile and return B!
-        let reconciled = reacq("lse_stale_a").expect("should reconcile to replacement lease B");
-        assert_eq!(reconciled.lease_id, "lse_replacement_b");
-        assert_eq!(reconciled.grant, "grant_replacement_b");
-        let after_b: Value =
-            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
-        assert_eq!(
-            after_b["invalidated"], false,
-            "replacement lease B must NOT be invalidated by stale lease A reacquire"
-        );
-        assert!(
-            root.join("shared.json").exists(),
-            "shared.json pointing to replacement lease B must stay intact"
-        );
-
-        // When direct-upstream override requires loopback routes, a non-loopback replacement
-        // route MUST be rejected rather than silently adopted during mid-session rotation.
-        let lease_remote = json!({
-            "lease_id": "lse_replacement_b",
-            "route": "https://gw.example.test/v1/agy-gateway/lse_replacement_b",
-            "grant": "grant_replacement_b",
-            "email": "b@example.test",
-            "invalidated": false,
-            "expires_at": "2099-01-01T00:00:00Z",
-            "last_heartbeat_at": "2099-01-01T00:00:00Z"
-        });
-        write_json(&dir_b.join("lease.json"), &lease_remote).unwrap();
-        let reacq_loopback = lease_reacquirer(
-            root.clone(),
-            session.clone(),
-            Some(AgyModelGroup::Gemini),
-            Some("gemini".to_string()),
-            None,
-            true,
-            tmp.path().to_path_buf(),
-            BTreeMap::new(),
-            Arc::new(std::sync::Mutex::new(None)),
-            Arc::new(DedupeCache::new()),
-            false,
-        );
-        assert!(
-            reacq_loopback("lse_stale_a").is_none(),
-            "require_loopback_route=true must refuse non-loopback replacement routes"
-        );
-    }
-
-    #[test]
-    fn claude_window_reacquisition_excludes_failed_seat_before_selection_and_recovers_while_gemini_window_holds_shared_seat(
-    ) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_skips = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
-        let seen_skips_c = Arc::clone(&seen_skips);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-        listener.set_nonblocking(true).unwrap();
-
-        let srv = std::thread::spawn(move || {
-            while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        let first = req.lines().next().unwrap_or("");
-                        let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                        let (status, resp_body) = if first.starts_with("GET /v1/accounts") {
-                            (
-                                "200 OK",
-                                json!({
-                                    "accounts": [
-                                        {
-                                            "account_id": "acc_seat_a",
-                                            "label": "seat-a",
-                                            "provider": "agy",
-                                            "state": "ready",
-                                            "is_owner": true,
-                                            "agy_quota_groups": [
-                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 90}]},
-                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 85}]}
-                                            ]
-                                        },
-                                        {
-                                            "account_id": "acc_seat_b",
-                                            "label": "seat-b",
-                                            "provider": "agy",
-                                            "state": "ready",
-                                            "is_owner": true,
-                                            "agy_quota_groups": [
-                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 0}]},
-                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 80}]}
-                                            ]
-                                        }
-                                    ]
-                                })
-                                .to_string(),
-                            )
-                        } else if first.contains("/heartbeat") {
-                            (
-                                "200 OK",
-                                json!({"ok": true, "expires_at": "2099-01-01T00:00:00Z"})
-                                    .to_string(),
-                            )
-                        } else if first.starts_with("POST /v1/accounts/lease") {
-                            let parsed: Value =
-                                serde_json::from_str(body_text).unwrap_or_else(|_| json!({}));
-                            let skips: Vec<String> = parsed["skip_account_ids"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_string)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            seen_skips_c.lock().unwrap().push(skips.clone());
-                            if skips.iter().any(|s| s == "acc_seat_a")
-                                && skips.iter().any(|s| s == "acc_seat_b")
-                            {
-                                ("200 OK", json!({"state": "no_ready_account"}).to_string())
-                            } else {
-                                (
-                                    "200 OK",
-                                    json!({
-                                        "state": "leased",
-                                        "account": {
-                                            "account_id": "acc_seat_a",
-                                            "label": "seat-a",
-                                            "email": "a@example.test",
-                                            "agy_quota_groups": [
-                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 90}]},
-                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 85}]}
-                                            ]
-                                        },
-                                        "lease": {
-                                            "lease_id": "lse_rotated_a",
-                                            "delivery_mode": "gateway_grant",
-                                            "agy_gateway_url": format!("http://{addr}/v1/agy-gateway/lse_rotated_a"),
-                                            "gateway_bearer_token": "pddg_rotated_seat_a",
-                                            "expires_at": "2099-01-01T00:00:00Z"
-                                        }
-                                    })
-                                    .to_string(),
-                                )
-                            }
-                        } else {
-                            ("200 OK", json!({"ok": true}).to_string())
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                            resp_body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("agy-rt");
-        let session_w2 = tmp.path().join("s-w2");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&session_w2).unwrap();
-
-        // Window 1 holds live shared seat A (healthy Gemini + Claude).
-        let group_a = Uuid::new_v4();
-        let dir_a = group_dir(&root, group_a);
-        fs::create_dir_all(dir_a.join("pids")).unwrap();
-        write_json(
-            &dir_a.join("lease.json"),
-            &json!({
-                "lease_id": "lse_win1_a",
-                "account_id": "acc_seat_a",
-                "label": "seat-a",
-                "route": format!("http://{addr}/v1/agy-gateway/lse_win1_a"),
-                "grant": "pddg_win1_a",
-                "email": "a@example.test",
-                "invalidated": false,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "last_heartbeat_at": "2000-01-01T00:00:00Z"
-            }),
-        )
-        .unwrap();
-        write_json(
-            &dir_a.join("pids").join(std::process::id().to_string()),
-            &json!({"pid": std::process::id()}),
-        )
-        .unwrap();
-        write_json(&root.join("shared.json"), &SharedGroup { group: group_a }).unwrap();
-
-        // Window 2 (`--model claude-*`) holds seat B (0% Gemini, healthy Claude), which just failed.
-        let group_b = Uuid::new_v4();
-        let dir_b = group_dir(&root, group_b);
-        fs::create_dir_all(dir_b.join("pids")).unwrap();
-        write_json(
-            &dir_b.join("lease.json"),
-            &json!({
-                "lease_id": "lse_win2_b",
-                "account_id": "acc_seat_b",
-                "label": "seat-b",
-                "route": format!("http://{addr}/v1/agy-gateway/lse_win2_b"),
-                "grant": "pddg_win2_b",
-                "email": "b@example.test",
-                "invalidated": false,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "last_heartbeat_at": "2099-01-01T00:00:00Z"
-            }),
-        )
-        .unwrap();
-        write_json(
-            &session_w2.join("membership.json"),
-            &Membership {
-                group: group_b,
-                lease_id: "lse_win2_b".to_string(),
-                pid: std::process::id(),
-            },
-        )
-        .unwrap();
-
-        let mut env = BTreeMap::new();
-        env.insert("PDD_ACCOUNTS_URL".to_string(), format!("http://{addr}"));
-        env.insert("PDD_TOKEN".to_string(), "tok_test_rotate".to_string());
-        env.insert(
-            "HOME".to_string(),
-            tmp.path().to_string_lossy().into_owned(),
-        );
-
-        let reacq = lease_reacquirer(
-            root.clone(),
-            session_w2.clone(),
-            Some(AgyModelGroup::ClaudeGpt),
-            Some("claude_gpt".to_string()),
-            None,
-            true,
-            tmp.path().to_path_buf(),
-            env,
-            Arc::new(std::sync::Mutex::new(None)),
-            Arc::new(DedupeCache::new()),
-            false,
-        );
-        let rotated = reacq("lse_win2_b")
-            .expect("Window 2 rotating off failed seat B must recover onto seat A instead of skipping all seats");
-        assert_eq!(rotated.lease_id, "lse_rotated_a");
-        {
-            let skips = seen_skips.lock().unwrap();
-            assert!(!skips.is_empty());
-            assert!(
-                skips.iter().any(|s| s == &vec!["acc_seat_b".to_string()]),
-                "reacquire must skip only failed seat B, never both seats: {skips:?}"
-            );
-        }
-        let shared_after: SharedGroup = read_json(&root.join("shared.json")).unwrap();
-        assert_eq!(
-            shared_after.group, group_a,
-            "Window 1's shared.json pointer to seat A must be preserved"
-        );
-
-        // Same-account shared.json lease must NOT be rejoined when rotating off that account,
-        // AND single-window rotation (with shared.json cleared) must still fetch `/v1/accounts`
-        // so quota-aware selection picks healthy seat A over depleted-Gemini seat B.
-        let group_b2 = Uuid::new_v4();
-        let dir_b2 = group_dir(&root, group_b2);
-        fs::create_dir_all(dir_b2.join("pids")).unwrap();
-        write_json(
-            &dir_b2.join("lease.json"),
-            &json!({
-                "lease_id": "lse_other_win_b2",
-                "account_id": "acc_seat_b",
-                "label": "seat-b",
-                "route": format!("http://{addr}/v1/agy-gateway/lse_other_win_b2"),
-                "grant": "pddg_win_b2",
-                "email": "b@example.test",
-                "invalidated": false,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "last_heartbeat_at": "2099-01-01T00:00:00Z"
-            }),
-        )
-        .unwrap();
-        write_json(
-            &dir_b2.join("pids").join(std::process::id().to_string()),
-            &json!({"pid": std::process::id()}),
-        )
-        .unwrap();
-        write_json(&root.join("shared.json"), &SharedGroup { group: group_b2 }).unwrap();
-
-        let group_b3 = Uuid::new_v4();
-        let dir_b3 = group_dir(&root, group_b3);
-        fs::create_dir_all(dir_b3.join("pids")).unwrap();
-        write_json(
-            &dir_b3.join("lease.json"),
-            &json!({
-                "lease_id": "lse_failed_b3",
-                "account_id": "acc_seat_b",
-                "label": "seat-b",
-                "route": format!("http://{addr}/v1/agy-gateway/lse_failed_b3"),
-                "grant": "pddg_b3",
-                "email": "b@example.test",
-                "invalidated": false,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "last_heartbeat_at": "2099-01-01T00:00:00Z"
-            }),
-        )
-        .unwrap();
-        let session_w3 = tmp.path().join("s-w3");
-        fs::create_dir_all(&session_w3).unwrap();
-        write_json(
-            &session_w3.join("membership.json"),
-            &Membership {
-                group: group_b3,
-                lease_id: "lse_failed_b3".to_string(),
-                pid: std::process::id(),
-            },
-        )
-        .unwrap();
-        let mut env_w3 = BTreeMap::new();
-        env_w3.insert("PDD_ACCOUNTS_URL".to_string(), format!("http://{addr}"));
-        env_w3.insert("PDD_TOKEN".to_string(), "tok_test_rotate".to_string());
-        env_w3.insert(
-            "HOME".to_string(),
-            tmp.path().to_string_lossy().into_owned(),
-        );
-        let reacq_w3 = lease_reacquirer(
-            root.clone(),
-            session_w3,
-            Some(AgyModelGroup::ClaudeGpt),
-            Some("claude_gpt".to_string()),
-            None,
-            true,
-            tmp.path().to_path_buf(),
-            env_w3,
-            Arc::new(std::sync::Mutex::new(None)),
-            Arc::new(DedupeCache::new()),
-            false,
-        );
-        let rotated_w3 = reacq_w3("lse_failed_b3")
-            .expect("must rotate off failed acc_seat_b rather than rejoining another acc_seat_b shared lease");
-        assert_eq!(
-            rotated_w3.lease_id, "lse_rotated_a",
-            "must NOT rejoin same-account shared lease lse_other_win_b2"
-        );
-        let shared_preserved: SharedGroup = read_json(&root.join("shared.json")).unwrap();
-        assert_eq!(
-            shared_preserved.group, group_b2,
-            "rejected same-account shared.json held by another window must be preserved"
-        );
-
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = srv.join();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_resume_keys_includes_validated_pwd_and_reconciles_aliases_on_merge() {
-        let tmp = tempfile::tempdir().unwrap();
-        let personal = tmp.path().join("personal");
-        let isolated = tmp.path().join("isolated");
-        let real_ws = tmp.path().join("real-ws");
-        let link_ws = tmp.path().join("link-ws");
-        fs::create_dir_all(&personal).unwrap();
-        fs::create_dir_all(&real_ws).unwrap();
-        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
-
-        let canon_str = fs::canonicalize(&real_ws)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let link_str = link_ws.to_string_lossy().into_owned();
-
-        // Seed personal index with BOTH canonical (old-canon) and symlink (old-link) entries.
-        let personal_idx_path =
-            personal.join(".gemini/antigravity-cli/cache/last_conversations.json");
-        fs::create_dir_all(personal_idx_path.parent().unwrap()).unwrap();
-        fs::write(
-            &personal_idx_path,
-            serde_json::to_vec(&json!({
-                &canon_str: "old-canon",
-                &link_str: "old-link",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let profile = Profile::stage(&personal, &isolated).unwrap();
-        let mut env = BTreeMap::new();
-        env.insert("PWD".to_string(), link_str.clone());
-        let keys = workspace_resume_keys(&real_ws, &env);
-        assert!(keys.contains(&canon_str));
-        assert!(keys.contains(&link_str));
-
-        // Simulate agy updating ONLY the symlink key to new-raw-42 while canonical stays old-canon.
-        let previous = profile.resume_index().unwrap().unwrap();
-        let mut latest = previous.clone();
-        latest.insert(link_str.clone(), "new-raw-42".to_string());
-        assert_eq!(
-            changed_workspace_conversation(&previous, &latest, &keys),
-            Some("new-raw-42")
-        );
-        let mut expected_personal: BTreeMap<String, Option<String>> = keys
-            .iter()
-            .map(|k| (k.clone(), previous.get(k).cloned()))
-            .collect();
-        profile
-            .merge_resume_index_with_aliases(&previous, &latest, &keys, &mut expected_personal)
-            .unwrap();
-
-        let merged: BTreeMap<String, String> =
-            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
-        assert_eq!(
-            merged.get(&link_str).map(String::as_str),
-            Some("new-raw-42")
-        );
-        assert_eq!(
-            merged.get(&canon_str).map(String::as_str),
-            Some("new-raw-42")
-        );
-        assert_eq!(
-            lookup_workspace_conversation(&merged, &keys),
-            Some("new-raw-42")
-        );
-
-        let previous2 = latest;
-        let mut latest2 = previous2.clone();
-        latest2.insert(link_str.clone(), "new-raw-99".to_string());
-        profile
-            .merge_resume_index_with_aliases(&previous2, &latest2, &keys, &mut expected_personal)
-            .unwrap();
-        let merged2: BTreeMap<String, String> =
-            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
-        assert_eq!(
-            merged2.get(&link_str).map(String::as_str),
-            Some("new-raw-99")
-        );
-        assert_eq!(
-            merged2.get(&canon_str).map(String::as_str),
-            Some("new-raw-99")
-        );
-
-        let mut ext = merged2.clone();
-        ext.insert(canon_str.clone(), "external-X".to_string());
-        fs::write(&personal_idx_path, serde_json::to_vec(&ext).unwrap()).unwrap();
-        let previous3 = latest2;
-        let mut latest3 = previous3.clone();
-        latest3.insert(link_str.clone(), "new-raw-100".to_string());
-        profile
-            .merge_resume_index_with_aliases(&previous3, &latest3, &keys, &mut expected_personal)
-            .unwrap();
-        let merged3: BTreeMap<String, String> =
-            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
-        assert_eq!(
-            merged3.get(&canon_str).map(String::as_str),
-            Some("external-X"),
-            "concurrent external edit on personal canonical entry must be preserved"
-        );
-        assert_eq!(
-            merged3.get(&link_str).map(String::as_str),
-            Some("new-raw-100")
-        );
-    }
-
-    #[test]
-    fn lease_reacquirer_reconciles_inplace_replaced_lease_without_invalidating_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("agy-root");
-        let group = Uuid::new_v4();
-        let session = root.join("sessions").join(Uuid::new_v4().to_string());
-        fs::create_dir_all(group_dir(&root, group)).unwrap();
-        fs::create_dir_all(&session).unwrap();
-
-        // membership.json still points to the old failed lease_id, while groups/<group>/lease.json
-        // has already been replaced in-place by a fresh reusable lease.
-        write_json(
-            &session.join("membership.json"),
-            &Membership {
-                group,
-                lease_id: "lse_stale_old".into(),
-                pid: std::process::id(),
-            },
-        )
-        .unwrap();
-        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
-        let fresh_route =
-            Url::parse("http://[::1]:45123/v1/agy-gateway/lse_inplace_fresh").unwrap();
-        let now_ms = now_epoch_ms();
-        write_json(
-            &group_dir(&root, group).join("lease.json"),
-            &Lease {
-                id: "lse_inplace_fresh".into(),
-                route: fresh_route.clone(),
-                grant: "pddg_inplace_fresh".into(),
-                email: "fresh@example.com".into(),
-                account_id: "acc_fresh".into(),
-                label: "fresh".into(),
-                is_owner: Some(true),
-                owner_login: Some("fresh".into()),
-                invalidated: false,
-                auto_rotate: Some(true),
-                expires_at: iso_from_epoch_ms(now_ms + 600_000),
-                last_heartbeat_at: iso_from_epoch_ms(now_ms),
-                cached_pool_state: None,
-            },
-        )
-        .unwrap();
-
-        let reacq = lease_reacquirer(
-            root.clone(),
-            session.clone(),
-            None,
-            None,
-            None,
-            true, // require_loopback_route also validates IPv6 [::1] via shared typed is_loopback_url!
-            dir.path().to_path_buf(),
-            BTreeMap::new(),
-            Arc::new(std::sync::Mutex::new(None)),
-            Arc::new(DedupeCache::new()),
-            false,
-        );
-        let route = reacq("lse_stale_old")
-            .expect("reacquirer must reconcile to the in-place replacement lease");
-        assert_eq!(route.lease_id, "lse_inplace_fresh");
-        assert_eq!(route.route, fresh_route);
-        assert_eq!(route.grant, "pddg_inplace_fresh");
-
-        let persisted_lease =
-            read_json::<Lease>(&group_dir(&root, group).join("lease.json")).unwrap();
-        assert!(
-            !persisted_lease.invalidated,
-            "in-place replacement lease must NOT be invalidated"
-        );
-        assert!(
-            read_json::<SharedGroup>(&root.join("shared.json")).is_some(),
-            "shared.json pointing to in-place replacement group must be preserved"
-        );
-        let persisted_member = read_json::<Membership>(&session.join("membership.json")).unwrap();
-        assert_eq!(persisted_member.lease_id, "lse_inplace_fresh");
-    }
-}
+#[path = "agy/round2_tests.rs"]
+mod round2_unit_tests;

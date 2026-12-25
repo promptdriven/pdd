@@ -373,7 +373,7 @@ fn exchange_codex_rate_limits(
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
 
     let mut child_env = env.clone();
-    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
+    crate::core::types::remove_herdr_pdd_wrapper(&mut child_env);
     let mut cmd = Command::new(command);
     cmd.args(["app-server", "--listen", "stdio://"])
         .current_dir(cwd)

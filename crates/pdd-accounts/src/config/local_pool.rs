@@ -723,7 +723,7 @@ fn default_probe_login(
         return (false, "expired");
     }
     let mut probe_env = env.clone();
-    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut probe_env);
+    crate::core::types::remove_herdr_pdd_wrapper(&mut probe_env);
     if login.kind() == "codex" || login.kind() == "claude" {
         let args: Vec<String> = if login.kind() == "codex" {
             vec!["login".to_string(), "status".to_string()]
