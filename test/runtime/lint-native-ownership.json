@@ -4,9 +4,9 @@
     "peer_calls": [],
     "files": {
       "/clean/src/provider.py": {"kind":"file","content":""},
-      "/clean/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`) calling `api.openai.com` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pkg.provider_bridge`.\n"},
+      "/clean/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.\n"},
       "/missing/src/provider.py": {"kind":"file","content":""},
-      "/missing/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py` and `src/gone.rs`) calling `api.openai.com` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pkg.provider_bridge`.\n"},
+      "/missing/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py` and `src/gone.rs`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.\n"},
       "/explicit/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\nowns: ../outside.rs\n---\n# Provider adapter\n"}
     }
   },
