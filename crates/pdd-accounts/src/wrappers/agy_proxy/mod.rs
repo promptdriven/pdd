@@ -764,6 +764,8 @@ impl StderrRateLimiter {
 
 #[cfg(test)]
 static TEST_CAPTURED_STDERR: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_STDERR_CAPTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn emit_proxy_stderr(limiter: &StderrRateLimiter, line: &str) {
     if !limiter.allow_now() {
@@ -813,6 +815,22 @@ fn format_upstream_error_log_line(
     let safe_detail = sanitize_single_line_detail(detail, extra_secrets, 240);
     format!(
         "pdd-agy: proxy upstream {route_kind} error ({}) for {method} {safe_host}{safe_path}: {safe_detail}",
+        kind.as_str()
+    )
+}
+
+fn format_upstream_stream_error_log_line(
+    route_kind: &str,
+    method: &Method,
+    safe_host: &str,
+    safe_path: &str,
+    kind: UpstreamErrorKind,
+    detail: &str,
+    extra_secrets: &[&str],
+) -> String {
+    let safe_detail = sanitize_single_line_detail(detail, extra_secrets, 240);
+    format!(
+        "pdd-agy: proxy upstream {route_kind} stream error ({}) for {method} {safe_host}{safe_path}: {safe_detail}",
         kind.as_str()
     )
 }
@@ -891,6 +909,19 @@ fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
     Ok((TlsAcceptor::from(Arc::new(config)), cert_path))
 }
 
+struct RotationGuard {
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for RotationGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.notify_waiters();
+        }
+    }
+}
+
 struct Router {
     upstream: reqwest::Client,
     lease_route: Arc<RwLock<LeaseRoute>>,
@@ -902,6 +933,8 @@ struct Router {
     invalidate_lease: Option<LeaseInvalidator>,
     reacquire_lease: Option<LeaseReacquirer>,
     reacquire_lock: Arc<TokioMutex<()>>,
+    rotation_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    rotation_done: Arc<tokio::sync::Notify>,
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
     dedupe: Arc<DedupeCache>,
@@ -1033,6 +1066,8 @@ impl SessionProxy {
             invalidate_lease,
             reacquire_lease,
             reacquire_lock: Arc::new(TokioMutex::new(())),
+            rotation_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            rotation_done: Arc::new(tokio::sync::Notify::new()),
             direct_upstream,
             upstream_proxy,
             dedupe: Arc::clone(&dedupe),
@@ -1404,6 +1439,21 @@ impl Router {
         self.forward_to_gateway(host, &suffix, parts, body).await
     }
 
+    async fn wait_for_pending_rotation(&self) {
+        loop {
+            if self.rotation_in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let notified = self.rotation_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.rotation_in_flight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     async fn forward_to_gateway(
         &self,
         host: &str,
@@ -1411,6 +1461,7 @@ impl Router {
         parts: RequestParts,
         body: Incoming,
     ) -> Response<ProxyBody> {
+        self.wait_for_pending_rotation().await;
         let current = self
             .lease_route
             .read()
@@ -1675,8 +1726,7 @@ impl Router {
                 false,
                 false,
             );
-            self.commit_lease_invalidation(current, response_decision)
-                .await;
+            self.commit_lease_invalidation(current, response_decision);
             return self.stream_gateway_response(
                 upstream,
                 status,
@@ -1684,6 +1734,10 @@ impl Router {
                 true,
                 start_gen,
                 current.lease_id.clone(),
+                current.grant.clone(),
+                &method,
+                host,
+                suffix,
             );
         }
 
@@ -1696,6 +1750,10 @@ impl Router {
                 false,
                 start_gen,
                 current.lease_id.clone(),
+                current.grant.clone(),
+                &method,
+                host,
+                suffix,
             );
         }
 
@@ -1709,6 +1767,10 @@ impl Router {
                 false,
                 start_gen,
                 current.lease_id.clone(),
+                current.grant.clone(),
+                &method,
+                host,
+                suffix,
             );
         }
 
@@ -1726,6 +1788,10 @@ impl Router {
                 false,
                 start_gen,
                 current.lease_id.clone(),
+                current.grant.clone(),
+                &method,
+                host,
+                suffix,
             );
         }
 
@@ -1757,7 +1823,9 @@ impl Router {
                 leader_guard.finish_without_storing(200, false, true, false);
                 if let Some(invalidate) = self.invalidate_lease.clone() {
                     let failed_lease_id = current.lease_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
+                    drop(tokio::task::spawn_blocking(move || {
+                        invalidate(&failed_lease_id)
+                    }));
                 }
                 return self.spill_buffered_and_stream(
                     status,
@@ -1769,6 +1837,10 @@ impl Router {
                     true,
                     start_gen,
                     current.lease_id.clone(),
+                    current.grant.clone(),
+                    &method,
+                    host,
+                    suffix,
                 );
             }
             if scanner.is_scan_unsafe() {
@@ -1783,6 +1855,10 @@ impl Router {
                     false,
                     start_gen,
                     current.lease_id.clone(),
+                    current.grant.clone(),
+                    &method,
+                    host,
+                    suffix,
                 );
             }
             if buf.len().saturating_add(chunk.len()) > max_body_bytes {
@@ -1797,6 +1873,10 @@ impl Router {
                     false,
                     start_gen,
                     current.lease_id.clone(),
+                    current.grant.clone(),
+                    &method,
+                    host,
+                    suffix,
                 );
             }
             buf.extend_from_slice(&chunk);
@@ -1815,7 +1895,9 @@ impl Router {
             leader_guard.finish_without_storing(200, false, true, false);
             if let Some(invalidate) = self.invalidate_lease.clone() {
                 let failed_lease_id = current.lease_id.clone();
-                let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
+                drop(tokio::task::spawn_blocking(move || {
+                    invalidate(&failed_lease_id)
+                }));
             }
         } else if scanner.is_scan_unsafe() {
             leader_guard.finish_without_storing(200, false, false, true);
@@ -1941,9 +2023,14 @@ impl Router {
                         );
                     }
                 };
-                return self
-                    .finish_gateway_streaming_response(current, start_generation, upstream)
-                    .await;
+                return self.finish_gateway_streaming_response(
+                    current,
+                    start_generation,
+                    &method,
+                    host,
+                    suffix,
+                    upstream,
+                );
             }
         };
 
@@ -1983,14 +2070,23 @@ impl Router {
                 }
             }
         };
-        self.finish_gateway_streaming_response(current, start_generation, upstream)
-            .await
+        self.finish_gateway_streaming_response(
+            current,
+            start_generation,
+            &method,
+            host,
+            suffix,
+            upstream,
+        )
     }
 
-    async fn finish_gateway_streaming_response(
+    fn finish_gateway_streaming_response(
         &self,
         current: &LeaseRoute,
         start_generation: u64,
+        method: &Method,
+        host: &str,
+        suffix: &str,
         upstream: reqwest::Response,
     ) -> Response<ProxyBody> {
         let status = upstream.status();
@@ -2006,8 +2102,7 @@ impl Router {
                     PurgeReason::LeaseInvalidated
                 },
             );
-            self.commit_lease_invalidation(current, response_decision)
-                .await;
+            self.commit_lease_invalidation(current, response_decision);
             true
         } else {
             false
@@ -2019,27 +2114,43 @@ impl Router {
             already_invalidated,
             start_generation,
             current.lease_id.clone(),
+            current.grant.clone(),
+            method,
+            host,
+            suffix,
         )
     }
 
-    async fn commit_lease_invalidation(
+    fn commit_lease_invalidation(
         &self,
         current: &LeaseRoute,
         response_decision: self::stream::GatewayResponseDecision,
     ) {
-        // Detach the entire invalidation + reacquisition sequence BEFORE the first `.await`
-        // so downstream stream cancellation during invalidation cannot drop reacquisition.
+        // Truly detach invalidation + reacquisition off the response path so the
+        // already-received 401/429/403 response is delivered immediately, while
+        // `rotation_in_flight` coordinates subsequent gateway requests cleanly.
         let invalidate = self.invalidate_lease.clone();
         let reacquire = response_decision
             .reacquire_lease
             .then(|| self.reacquire_lease.clone())
             .flatten();
+        if invalidate.is_none() && reacquire.is_none() {
+            return;
+        }
+        let rotation_guard = reacquire.as_ref().map(|_| {
+            self.rotation_in_flight.fetch_add(1, Ordering::AcqRel);
+            RotationGuard {
+                in_flight: Arc::clone(&self.rotation_in_flight),
+                done: Arc::clone(&self.rotation_done),
+            }
+        });
         let lock = Arc::clone(&self.reacquire_lock);
         let lease_route = Arc::clone(&self.lease_route);
         let dedupe = Arc::clone(&self.dedupe);
         let require_loopback_route = self.direct_upstream.is_some();
         let failed = current.clone();
-        let _ = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
+            let _rotation_guard = rotation_guard;
             if let Some(invalidate) = invalidate {
                 let failed_lease_id = failed.lease_id.clone();
                 let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
@@ -2068,10 +2179,10 @@ impl Router {
                     dedupe.purge(PurgeReason::LeaseRotated);
                 }
             }
-        })
-        .await;
+        }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_gateway_response(
         &self,
         upstream: reqwest::Response,
@@ -2080,6 +2191,10 @@ impl Router {
         initial_invalidated: bool,
         start_generation: u64,
         lease_id: String,
+        grant: String,
+        method: &Method,
+        host: &str,
+        suffix: &str,
     ) -> Response<ProxyBody> {
         let mut headers = filtered_headers(upstream.headers());
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
@@ -2091,6 +2206,10 @@ impl Router {
         let mut scanner = LowCreditStreamScanner::for_mode(scan_mode);
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let initial_secrets = [grant.as_str(), proxy_pass.as_str(), userinfo_token.as_str()];
+        let safe_host = safe_host_for_diagnostic(host, &initial_secrets);
+        let safe_path = safe_path_for_diagnostic(suffix, &initial_secrets);
+        let method = method.clone();
         let limiter = Arc::clone(&self.error_log_limiter);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             match &chunk {
@@ -2103,19 +2222,20 @@ impl Router {
                         if let Some(invalidate) = stream_invalidator.as_ref() {
                             let invalidate = Arc::clone(invalidate);
                             let failed_lease_id = lease_id.clone();
-                            tokio::task::spawn_blocking(move || invalidate(&failed_lease_id));
+                            drop(tokio::task::spawn_blocking(move || {
+                                invalidate(&failed_lease_id)
+                            }));
                         }
                     }
                 }
                 Err(err) => {
                     let (kind, _, _) = classify_upstream_error(err);
-                    let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
+                    let secrets = [grant.as_str(), proxy_pass.as_str(), userinfo_token.as_str()];
                     let detail = format_redacted_reqwest_error(err, &secrets);
                     emit_proxy_stderr(
                         &limiter,
-                        &format!(
-                            "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
-                            kind.as_str()
+                        &format_upstream_stream_error_log_line(
+                            "gateway", &method, &safe_host, &safe_path, kind, &detail, &secrets,
                         ),
                     );
                 }
@@ -2140,6 +2260,10 @@ impl Router {
         initial_invalidated: bool,
         start_generation: u64,
         lease_id: String,
+        grant: String,
+        method: &Method,
+        host: &str,
+        suffix: &str,
     ) -> Response<ProxyBody>
     where
         S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -2149,6 +2273,10 @@ impl Router {
         let dedupe = Arc::clone(&self.dedupe);
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let initial_secrets = [grant.as_str(), proxy_pass.as_str(), userinfo_token.as_str()];
+        let safe_host = safe_host_for_diagnostic(host, &initial_secrets);
+        let safe_path = safe_path_for_diagnostic(suffix, &initial_secrets);
+        let method = method.clone();
         let limiter = Arc::clone(&self.error_log_limiter);
         let tail = rest.map(move |chunk| {
             match &chunk {
@@ -2161,19 +2289,20 @@ impl Router {
                         if let Some(invalidate) = stream_invalidator.as_ref() {
                             let invalidate = Arc::clone(invalidate);
                             let failed_lease_id = lease_id.clone();
-                            tokio::task::spawn_blocking(move || invalidate(&failed_lease_id));
+                            drop(tokio::task::spawn_blocking(move || {
+                                invalidate(&failed_lease_id)
+                            }));
                         }
                     }
                 }
                 Err(err) => {
                     let (kind, _, _) = classify_upstream_error(err);
-                    let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
+                    let secrets = [grant.as_str(), proxy_pass.as_str(), userinfo_token.as_str()];
                     let detail = format_redacted_reqwest_error(err, &secrets);
                     emit_proxy_stderr(
                         &limiter,
-                        &format!(
-                            "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
-                            kind.as_str()
+                        &format_upstream_stream_error_log_line(
+                            "gateway", &method, &safe_host, &safe_path, kind, &detail, &secrets,
                         ),
                     );
                 }
@@ -2304,6 +2433,8 @@ impl Router {
         headers.remove("alt-svc");
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let safe_host = safe_host_for_diagnostic(host, &secrets);
+        let safe_path = safe_path_for_diagnostic(suffix, &secrets);
         let limiter = Arc::clone(&self.error_log_limiter);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             if let Err(err) = &chunk {
@@ -2312,9 +2443,8 @@ impl Router {
                 let detail = format_redacted_reqwest_error(err, &secrets);
                 emit_proxy_stderr(
                     &limiter,
-                    &format!(
-                        "pdd-agy: proxy upstream direct stream error ({}): {detail}",
-                        kind.as_str()
+                    &format_upstream_stream_error_log_line(
+                        "direct", &method, &safe_host, &safe_path, kind, &detail, &secrets,
                     ),
                 );
             }
@@ -2423,14 +2553,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.trim_matches(['[', ']']).to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    let trimmed = host.trim_matches(['[', ']']);
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_loopback_url(url: &Url) -> bool {
-    url.host_str().is_some_and(is_loopback_host)
+pub(super) fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 fn has_placeholder_bearer_auth(headers: &HeaderMap) -> bool {
@@ -3372,6 +3510,9 @@ mod tests {
             .build()
             .unwrap();
 
+        let _capture_lock = TEST_STDERR_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = TEST_CAPTURED_STDERR.lock().unwrap();
             *guard = Some(Vec::new());
@@ -3900,5 +4041,273 @@ mod tests {
             captured.contains("agy-chunked-get-body"),
             "upstream gateway must receive full chunked GET body on spilled allowlisted URL, got: {captured:?}"
         );
+    }
+
+    #[test]
+    fn is_loopback_url_uses_typed_url_host_for_ipv4_ipv6_and_localhost() {
+        for ok in [
+            "http://localhost:8080/v1",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1:443/v1",
+            "http://127.0.0.2:443/v1",
+            "http://[::1]:8443/v1",
+            "http://[0:0:0:0:0:0:0:1]:8443/v1",
+        ] {
+            let parsed = Url::parse(ok).unwrap();
+            assert!(is_loopback_url(&parsed), "expected loopback for {ok}");
+        }
+        for bad in [
+            "https://localhost.evil.test/v1",
+            "https://127.0.0.1.evil.test/v1",
+            "http://[::2]:8443/v1",
+            "http://169.254.169.254/latest",
+            "https://cloud.promptdriven.ai/v1",
+        ] {
+            let parsed = Url::parse(bad).unwrap();
+            assert!(!is_loopback_url(&parsed), "expected non-loopback for {bad}");
+        }
+    }
+
+    #[test]
+    fn commit_lease_invalidation_returns_401_immediately_while_reacquire_blocks_and_next_request_uses_rotated_route(
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (gw_addr, hit_paths) = rt.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hit_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hit_paths_srv = Arc::clone(&hit_paths);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hit_paths_conn = Arc::clone(&hit_paths_srv);
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let hit_paths_req = Arc::clone(&hit_paths_conn);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                hit_paths_req.lock().unwrap().push(path.clone());
+                                if path.starts_with("/v1/agy-gateway/lse_old/") {
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(b"{\"error\":\"expired\"}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+                                    resp.headers_mut().insert(
+                                        LEASE_INVALID_HEADER,
+                                        hyper::header::HeaderValue::from_static("1"),
+                                    );
+                                    Ok::<_, Infallible>(resp)
+                                } else {
+                                    Ok::<_, Infallible>(Response::new(
+                                        Full::new(Bytes::from_static(b"{\"rotated\":true}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    ))
+                                }
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            (addr, hit_paths)
+        });
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let route_old = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_old")).unwrap();
+        let route_new = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_new")).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route_old,
+            "grant_old_secret".into(),
+            None,
+            Some(Arc::new(move |failed_lease_id: &str| {
+                assert_eq!(failed_lease_id, "lse_old");
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Some(LeaseRoute {
+                    lease_id: "lse_new".into(),
+                    route: route_new.clone(),
+                    grant: "grant_new_secret".into(),
+                })
+            })),
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+
+        let ca_cert = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca_cert)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Request #1 gets 401 IMMEDIATELY even while reacquire_lease is still blocked!
+            let r1 = tokio::time::timeout(
+                Duration::from_secs(2),
+                client
+                    .post("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .body("{}")
+                    .send(),
+            )
+            .await
+            .expect("401 response must be delivered immediately without awaiting reacquire_lease")
+            .unwrap();
+            assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(r1.text().await.unwrap(), "{\"error\":\"expired\"}");
+
+            // Confirm reacquire_lease is running and blocked right now.
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("detached reacquire_lease must start in background");
+
+            // Launch Request #2 while rotation is in flight, then unblock rotation.
+            let c2 = client.clone();
+            let req2 = tokio::spawn(async move {
+                c2.post("https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = release_tx.send(());
+
+            let r2 = tokio::time::timeout(Duration::from_secs(3), req2)
+                .await
+                .expect("request 2 must resume once rotation completes")
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+            assert_eq!(r2.text().await.unwrap(), "{\"rotated\":true}");
+        });
+
+        let paths = hit_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/agy-gateway/lse_old/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+                "/v1/agy-gateway/lse_new/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+            ]
+        );
+        drop(proxy);
+    }
+
+    #[test]
+    fn post_header_stream_error_logs_include_sanitized_host_and_path_without_leaking_secrets() {
+        let _capture_lock = TEST_STDERR_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let gw = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                // Write HTTP 200 headers promising 512 bytes, then truncate mid-body to trigger post-header stream error!
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 512\r\nConnection: close\r\n\r\npartial-chunk",
+                );
+                let _ = stream.flush();
+                drop(stream);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let route = Url::parse(&format!(
+            "http://{upstream_addr}/v1/agy-gateway/lse_stream_diag"
+        ))
+        .unwrap();
+        let direct = Url::parse(&format!("http://{upstream_addr}/direct")).unwrap();
+        let secret_grant = "pddg_stream_secret_grant_xyz";
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            secret_grant.to_string(),
+            None,
+            None,
+            Some(direct),
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let ca_cert = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca_cert)
+            .no_gzip()
+            .build()
+            .unwrap();
+
+        {
+            let mut guard = TEST_CAPTURED_STDERR.lock().unwrap();
+            *guard = Some(Vec::new());
+        }
+
+        // Gateway post-header stream truncation (query secret must be stripped; host+path included).
+        let gw_resp = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?key=secret_q_param")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .unwrap();
+        assert_eq!(gw_resp.status(), StatusCode::OK);
+        let _ = gw_resp.bytes();
+
+        let captured = {
+            let mut guard = TEST_CAPTURED_STDERR.lock().unwrap();
+            guard.take().unwrap_or_default()
+        };
+        assert!(
+            captured.iter().any(|line| line.contains("proxy upstream gateway stream error")
+                && line.contains("for POST daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent:")),
+            "gateway post-header stream error must log method, host, and sanitized path, got: {captured:?}"
+        );
+        for line in &captured {
+            assert!(
+                !line.contains("secret_q_param"),
+                "query secret leaked: {line}"
+            );
+            assert!(!line.contains(secret_grant), "grant leaked: {line}");
+        }
+
+        // Also directly test direct-stream formatting helper to avoid the 5s stderr rate-limiter wait.
+        let direct_line = format_upstream_stream_error_log_line(
+            "direct",
+            &Method::GET,
+            &safe_host_for_diagnostic("aicode.googleapis.com", &[secret_grant]),
+            &safe_path_for_diagnostic("/v1alpha:fetchConfig?key=secret_q_param", &[secret_grant]),
+            UpstreamErrorKind::Body,
+            "unexpected EOF while reading body with pddg_stream_secret_grant_xyz",
+            &[secret_grant],
+        );
+        assert!(direct_line.contains("proxy upstream direct stream error (body) for GET aicode.googleapis.com/v1alpha:fetchConfig:"));
+        assert!(!direct_line.contains("secret_q_param"));
+        assert!(!direct_line.contains(secret_grant));
+
+        drop(proxy);
+        // Unblock second accept if server is still waiting.
+        let _ = std::net::TcpStream::connect(upstream_addr);
+        let _ = gw.join();
     }
 }

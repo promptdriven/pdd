@@ -1038,6 +1038,12 @@ mod tests {
                     .and_then(|v| v.to_str().ok()),
                 Some("1")
             );
+            for _ in 0..40 {
+                if invalidations.load(Ordering::SeqCst) > before_inv {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             assert_eq!(invalidations.load(Ordering::SeqCst), before_inv + 1);
             assert_eq!(
                 reacquires.load(Ordering::SeqCst),

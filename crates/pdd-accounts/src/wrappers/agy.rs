@@ -7,8 +7,8 @@ use self::selection::{
 };
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{
-    DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason, SessionProxy,
-    UpstreamProxyConfig, PLACEHOLDER,
+    is_loopback_url, DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason,
+    SessionProxy, UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
@@ -602,15 +602,6 @@ fn valid_lease_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn is_loopback_url(url: &Url) -> bool {
-    url.host_str().is_some_and(|h| {
-        matches!(
-            h.to_ascii_lowercase().as_str(),
-            "localhost" | "127.0.0.1" | "[::1]"
-        )
-    })
-}
-
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
     let mut url = Url::parse(url).ok()?;
     let loopback = is_loopback_url(&url);
@@ -939,9 +930,45 @@ fn lease_reacquirer(
             let old_lease =
                 old_group.and_then(|g| read_json::<Lease>(&group_dir(&root, g).join("lease.json")));
 
+            if let (Some(group), Some(ref lease)) = (old_group, &old_lease) {
+                if !failed_lease_id.is_empty() && lease.id != failed_lease_id {
+                    // Another process replaced `groups/<group>/lease.json` in place with a
+                    // newer lease; never clear `shared.json` or invalidate that replacement.
+                    if lease.reusable()
+                        && (!require_loopback_route || is_loopback_url(&lease.route))
+                    {
+                        remember_secret(&lease.grant);
+                        let reconciled_member = Membership {
+                            group,
+                            lease_id: lease.id.clone(),
+                            pid,
+                        };
+                        let _ = write_json(&session.join("membership.json"), &reconciled_member);
+                        return Ok((
+                            Some((
+                                reconciled_member,
+                                LeaseRoute {
+                                    lease_id: lease.id.clone(),
+                                    route: lease.route.clone(),
+                                    grant: lease.grant.clone(),
+                                },
+                            )),
+                            None,
+                        ));
+                    }
+                    return Ok((None, None));
+                }
+            }
+
+            let old_lease_matches_failed = failed_lease_id.is_empty()
+                || old_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == failed_lease_id);
             if let Some(group) = old_group {
-                clear_shared_group(&root, group);
-                let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
+                if old_lease_matches_failed {
+                    clear_shared_group(&root, group);
+                    let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
+                }
             }
 
             let failed_acc_id = old_lease
@@ -2839,5 +2866,82 @@ mod round2_unit_tests {
             merged3.get(&link_str).map(String::as_str),
             Some("new-raw-100")
         );
+    }
+
+    #[test]
+    fn lease_reacquirer_reconciles_inplace_replaced_lease_without_invalidating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("agy-root");
+        let group = Uuid::new_v4();
+        let session = root.join("sessions").join(Uuid::new_v4().to_string());
+        fs::create_dir_all(group_dir(&root, group)).unwrap();
+        fs::create_dir_all(&session).unwrap();
+
+        // membership.json still points to the old failed lease_id, while groups/<group>/lease.json
+        // has already been replaced in-place by a fresh reusable lease.
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "lse_stale_old".into(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
+        let fresh_route =
+            Url::parse("http://[::1]:45123/v1/agy-gateway/lse_inplace_fresh").unwrap();
+        let now_ms = now_epoch_ms();
+        write_json(
+            &group_dir(&root, group).join("lease.json"),
+            &Lease {
+                id: "lse_inplace_fresh".into(),
+                route: fresh_route.clone(),
+                grant: "pddg_inplace_fresh".into(),
+                email: "fresh@example.com".into(),
+                account_id: "acc_fresh".into(),
+                label: "fresh".into(),
+                is_owner: Some(true),
+                owner_login: Some("fresh".into()),
+                invalidated: false,
+                auto_rotate: Some(true),
+                expires_at: iso_from_epoch_ms(now_ms + 600_000),
+                last_heartbeat_at: iso_from_epoch_ms(now_ms),
+                cached_pool_state: None,
+            },
+        )
+        .unwrap();
+
+        let reacq = lease_reacquirer(
+            root.clone(),
+            session.clone(),
+            None,
+            None,
+            None,
+            true, // require_loopback_route also validates IPv6 [::1] via shared typed is_loopback_url!
+            dir.path().to_path_buf(),
+            BTreeMap::new(),
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(DedupeCache::new()),
+            false,
+        );
+        let route = reacq("lse_stale_old")
+            .expect("reacquirer must reconcile to the in-place replacement lease");
+        assert_eq!(route.lease_id, "lse_inplace_fresh");
+        assert_eq!(route.route, fresh_route);
+        assert_eq!(route.grant, "pddg_inplace_fresh");
+
+        let persisted_lease =
+            read_json::<Lease>(&group_dir(&root, group).join("lease.json")).unwrap();
+        assert!(
+            !persisted_lease.invalidated,
+            "in-place replacement lease must NOT be invalidated"
+        );
+        assert!(
+            read_json::<SharedGroup>(&root.join("shared.json")).is_some(),
+            "shared.json pointing to in-place replacement group must be preserved"
+        );
+        let persisted_member = read_json::<Membership>(&session.join("membership.json")).unwrap();
+        assert_eq!(persisted_member.lease_id, "lse_inplace_fresh");
     }
 }
