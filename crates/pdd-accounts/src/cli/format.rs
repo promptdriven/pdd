@@ -738,9 +738,11 @@ pub fn extract_reauth_reason(account: &Value) -> Option<String> {
     sanitize_reauth_field(account.get("reauth_reason").and_then(Value::as_str))
 }
 
-/// Extract sanitized `reauth_at` from an account payload verbatim (`None` when absent, null, or blank).
+/// Extract sanitized RFC 3339 `reauth_at` from an account payload verbatim
+/// (`None` when absent, null, blank, or not a valid RFC 3339 timestamp).
 pub fn extract_reauth_at(account: &Value) -> Option<String> {
-    sanitize_reauth_field(account.get("reauth_at").and_then(Value::as_str))
+    let safe = sanitize_reauth_field(account.get("reauth_at").and_then(Value::as_str))?;
+    parse_iso_to_epoch_ms(&safe).map(|_| safe)
 }
 
 /// Extract the effective re-auth reason for human display: `reauth_reason` first,
@@ -1298,14 +1300,14 @@ mod tests {
             assert!(!humanized.contains("SYNTHETIC_FIXTURE"));
             assert!(humanized.chars().count() <= 80);
 
-            // Oversized reauth_reason / reauth_at strings are bounded to 256 chars in JSON.
+            // Oversized reauth_reason is bounded to 256 chars and invalid reauth_at is dropped.
             let huge = json!({
                 "state": "reauth_required",
                 "reauth_reason": "x".repeat(500),
-                "reauth_at": "2026-12-14T10:30:00Z".to_string() + &"a".repeat(400),
+                "reauth_at": "not-a-timestamp",
             });
             assert_eq!(extract_reauth_reason(&huge).unwrap().chars().count(), 256);
-            assert_eq!(extract_reauth_at(&huge).unwrap().chars().count(), 256);
+            assert_eq!(extract_reauth_at(&huge), None);
 
             // Owner-only fallback to last_refresh_error when reauth_reason is null/absent.
             let legacy = json!({

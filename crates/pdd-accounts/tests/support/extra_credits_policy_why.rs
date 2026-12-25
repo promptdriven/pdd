@@ -1041,6 +1041,21 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
                             "verify_error_message": "Provider rejected sign-in. Sign in again.",
                             "reauth_reason": null,
                             "reauth_at": null
+                        },
+                        {
+                            "account_id": "acc-refused-raw-ready",
+                            "label": "maya-refused-ready",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "quota_checked_at": "2026-12-14T11:57:00Z",
+                            "signin_verified_at": "2026-12-14T11:57:00Z",
+                            "stale": false,
+                            "verify_status": "refused",
+                            "verify_error_code": "codex_invalid_grant",
+                            "verify_error_message": "Provider rejected sign-in. Sign in again.",
+                            "reauth_reason": "token_revoked",
+                            "reauth_at": "2026-12-14T11:55:00Z"
                         }
                     ]
                 }),
@@ -1308,4 +1323,7 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert_eq!(vp["accounts"][0]["reauth_at"], "2026-12-14T10:30:00Z");
     assert_eq!(vp["accounts"][1]["reauth_reason"], Value::Null);
     assert_eq!(vp["accounts"][1]["reauth_at"], Value::Null);
+    // Refused outcome keeps reauth_reason/reauth_at even if raw state was not yet "reauth_required".
+    assert_eq!(vp["accounts"][2]["reauth_reason"], "token_revoked");
+    assert_eq!(vp["accounts"][2]["reauth_at"], "2026-12-14T11:55:00Z");
 }

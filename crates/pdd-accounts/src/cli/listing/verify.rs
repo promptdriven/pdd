@@ -136,12 +136,15 @@ impl<'a> VerifiedSeat<'a> {
         } else if let Some(email) = account_email_metadata(self.account) {
             fields.insert("provider_email".into(), email);
         }
-        let state = self
-            .account
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        insert_reauth_json_fields(&mut fields, self.account, state, owned);
+        let effective_state = if self.outcome == "sign in" {
+            "reauth_required"
+        } else {
+            self.account
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        insert_reauth_json_fields(&mut fields, self.account, effective_state, owned);
         fields.insert("verify_error_message".into(), json!(self.diagnostic));
         self.ages.insert_json_fields(&mut fields);
         fields.insert("stale".into(), json!(self.stale));
