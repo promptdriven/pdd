@@ -696,21 +696,49 @@ impl Profile {
         read_resume_index(&self.isolated)
     }
 
+    #[allow(dead_code)]
     pub(super) fn merge_resume_index(
         &self,
         previous: &ResumeIndex,
         latest: &ResumeIndex,
     ) -> io::Result<()> {
+        self.merge_resume_index_with_aliases(previous, latest, &[])
+    }
+
+    pub(super) fn merge_resume_index_with_aliases(
+        &self,
+        previous: &ResumeIndex,
+        latest: &ResumeIndex,
+        workspace_aliases: &[String],
+    ) -> io::Result<()> {
         let Some(mut personal) = read_resume_index(&self.personal)? else {
             return Ok(());
         };
         let mut changed = false;
+        let mut changed_alias_conversation: Option<String> = None;
         for (workspace, conversation) in latest {
             if previous.get(workspace) != Some(conversation)
                 && personal.get(workspace) == previous.get(workspace)
             {
                 personal.insert(workspace.clone(), conversation.clone());
                 changed = true;
+                if workspace_aliases.iter().any(|alias| alias == workspace) {
+                    changed_alias_conversation = Some(conversation.clone());
+                }
+            }
+        }
+        // Reconcile equivalent workspace keys (canonical, raw, validated logical $PWD) that
+        // already exist in personal `last_conversations.json` and were not concurrently modified,
+        // so a subsequent `--continue` / `-c` never resumes an obsolete alias entry.
+        if let Some(new_conv) = changed_alias_conversation {
+            for alias in workspace_aliases {
+                if personal.contains_key(alias)
+                    && personal.get(alias) == previous.get(alias)
+                    && personal.get(alias).map(String::as_str) != Some(new_conv.as_str())
+                {
+                    personal.insert(alias.clone(), new_conv.clone());
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -731,7 +759,7 @@ impl Profile {
         is_windows: bool,
     ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
-        child.remove("HERDR_PDD_WRAPPER");
+        super::session::remove_env_key_for_platform(&mut child, "HERDR_PDD_WRAPPER", is_windows);
         for (key, folder) in XDG_HOME_DIRS {
             let value = if is_windows {
                 lookup_env_ci(&child, key)

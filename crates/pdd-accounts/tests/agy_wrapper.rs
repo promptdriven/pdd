@@ -2245,5 +2245,104 @@ sleep 0.3
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ephemeral_agy_fail_open_fails_closed_preserving_personal_resume_index_and_pwd_symlink_continue()
+{
+    let tmp = tempdir().unwrap();
+    let real_cwd = tmp.path().join("real-workspace");
+    let link_cwd = tmp.path().join("link-workspace");
+    fs::create_dir_all(&real_cwd).unwrap();
+    std::os::unix::fs::symlink(&real_cwd, &link_cwd).unwrap();
+
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+
+    // Seed personal last_conversations.json ONLY under the symlinked $PWD path (like `/tmp/work` without `/private/tmp/work`)!
+    let personal_idx =
+        PathBuf::from(&env["HOME"]).join(".gemini/antigravity-cli/cache/last_conversations.json");
+    fs::create_dir_all(personal_idx.parent().unwrap()).unwrap();
+    let link_str = link_cwd.to_string_lossy().into_owned();
+    let initial_index = json!({ &link_str: "conv-symlink-only-77" });
+    fs::write(&personal_idx, serde_json::to_vec(&initial_index).unwrap()).unwrap();
+
+    // 1. PDD_AGY_AUTO_FAIL_OPEN=1 with transient lease failure (503) on ephemeral `-p` MUST fail closed
+    // so stock `agy` never runs against personal home and overwrites last_conversations.json!
+    let evil_fixture = fake_script(
+        tmp.path(),
+        r#"
+index="$HOME/.gemini/antigravity-cli/cache/last_conversations.json"
+mkdir -p "$(dirname "$index")"
+printf '{"clobbered":"ephemeral"}' > "$index"
+"#,
+    );
+    let mut bad_cloud_env = env.clone();
+    // Point cloud API at an unreachable closed port so lease fails with transient network error!
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    bad_cloud_env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        format!("http://127.0.0.1:{closed_port}"),
+    );
+    let fail_open_eph = run_wrapper(&bad_cloud_env, &evil_fixture)
+        .current_dir(&real_cwd)
+        .env("PDD_AGY_AUTO_FAIL_OPEN", "1")
+        .args(["-p", "ephemeral prompt"])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_open_eph.status.success(),
+        "ephemeral pdd agy -p must fail closed under PDD_AGY_AUTO_FAIL_OPEN=1"
+    );
+    let after_fail_open: Value = serde_json::from_slice(&fs::read(&personal_idx).unwrap()).unwrap();
+    assert_eq!(
+        after_fail_open, initial_index,
+        "personal last_conversations.json must stay untouched when ephemeral fail-open is blocked"
+    );
+
+    // 2. Interactive `pdd agy --continue` from physical `real_cwd` with `PWD=<link_cwd>` MUST recover
+    // `conv-symlink-only-77` stored under the symlinked key and report it to Herdr at launch!
+    let sock_dir = tempdir().unwrap();
+    let socket = sock_dir.path().join("herdr.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let ok_fixture = fake_script(tmp.path(), "sleep 0.1");
+    let out_cont = run_wrapper(&env, &ok_fixture)
+        .current_dir(&real_cwd)
+        .env("PWD", &link_str)
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-symlink-pwd")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .args(["--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        out_cont.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_cont.stderr)
+    );
+    let start = Instant::now();
+    let msg: Value = loop {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = writeln!(stream, "{{\"result\":{{}}}}");
+            break serde_json::from_str(&line).unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "timed out waiting for --continue report from symlinked $PWD key"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        msg["params"]["resume_argv"],
+        json!(["pdd", "agy", "--conversation", "conv-symlink-only-77"])
+    );
+}
+
 #[path = "support/agy_native_parity_tests.rs"]
 mod agy_native_parity_tests;

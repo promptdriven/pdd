@@ -625,23 +625,35 @@ pub fn run_whoami_command(
     let env_pane = clean_opt_str(env.get("HERDR_PANE_ID").map(String::as_str));
     let env_wrapper = clean_opt_str(env.get("HERDR_PDD_WRAPPER").map(String::as_str));
 
-    let pane_matched_session = env_pane
-        .as_deref()
-        .and_then(|pane| {
-            live_sessions
-                .iter()
-                .find(|s| s.herdr_pane.as_deref() == Some(pane))
-        })
-        .cloned();
+    // Take every field of `current_pane` from ONE matched live session in strict priority order:
+    // (1) same pane AND same seat label, (2) same seat label, (3) same pane.
+    // Never splice an unrelated child's `PDD_ACTIVE_SEAT`/`PDD_ACTIVE_ACCOUNT_OWNER` onto another seat's session.
+    let matched_session = match (env_pane.as_deref(), env_seat.as_deref()) {
+        (Some(pane), Some(seat)) => live_sessions
+            .iter()
+            .find(|s| s.herdr_pane.as_deref() == Some(pane) && s.label == seat)
+            .or_else(|| live_sessions.iter().find(|s| s.label == seat))
+            .or_else(|| {
+                live_sessions
+                    .iter()
+                    .find(|s| s.herdr_pane.as_deref() == Some(pane))
+            }),
+        (None, Some(seat)) => live_sessions.iter().find(|s| s.label == seat),
+        (Some(pane), None) => live_sessions
+            .iter()
+            .find(|s| s.herdr_pane.as_deref() == Some(pane)),
+        (None, None) => None,
+    }
+    .cloned();
 
-    let current_pane: Option<Value> = if let Some(ref s) = pane_matched_session {
+    let current_pane: Option<Value> = if let Some(ref s) = matched_session {
         Some(json!({
             "provider": s.provider,
-            "seat": env_seat.as_deref().unwrap_or(&s.label),
+            "seat": s.label,
             "account_id": s.account_id,
-            "owner_login": env_owner.as_deref().or(s.owner_login.as_deref()),
+            "owner_login": s.owner_login,
             "pid": s.pid,
-            "herdr_pane": env_pane.as_deref().or(s.herdr_pane.as_deref()),
+            "herdr_pane": s.herdr_pane,
             "mode": s.mode,
         }))
     } else if let Some(ref seat) = env_seat {
@@ -752,4 +764,72 @@ pub fn run_whoami_command(
     }
 
     AccountsCliResult::new(0, redact_secrets(&lines.join("\n"), &[]))
+}
+
+#[cfg(test)]
+mod whoami_identity_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn whoami_does_not_mix_ephemeral_child_seat_env_onto_parent_pane_session() {
+        let tmp = tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let agy_lease_dir = state_dir.join("agy-runtime").join("lease-1111");
+        let agy_pids = agy_lease_dir.join("pids");
+        fs::create_dir_all(&agy_pids).unwrap();
+
+        let my_pid = std::process::id();
+        fs::write(
+            agy_lease_dir.join("lease.json"),
+            serde_json::to_vec(&json!({
+                "lease_id": "lse_agy_parent",
+                "account_id": "acc_agy_A",
+                "label": "seat-A",
+                "owner_login": "alice",
+                "auto_rotate": false,
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            agy_pids.join(my_pid.to_string()),
+            serde_json::to_vec(&json!({
+                "pid": my_pid,
+                "herdr_pane_id": "pane-shared-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Simulate a nested ephemeral Claude child on seat-B (owner bob) inheriting HERDR_PANE_ID=pane-shared-1.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PDD_STATE_DIR".to_string(),
+            state_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        env.insert("HERDR_PANE_ID".to_string(), "pane-shared-1".to_string());
+        env.insert("PDD_ACTIVE_SEAT".to_string(), "seat-B".to_string());
+        env.insert("PDD_ACTIVE_ACCOUNT_OWNER".to_string(), "bob".to_string());
+
+        let res = run_whoami_command(None, true, &env, crate::core::types::now_epoch_ms());
+        assert_eq!(res.exit_code, 0);
+        let parsed: Value = serde_json::from_str(&res.message).unwrap();
+        let cp = &parsed["current_pane"];
+        // Every field of current_pane MUST come from the single matched live session (seat-A / alice / agy),
+        // NEVER mixing seat-B/bob onto agy's acc_agy_A/pid!
+        assert_eq!(cp["provider"], "agy");
+        assert_eq!(cp["seat"], "seat-A");
+        assert_eq!(cp["account_id"], "acc_agy_A");
+        assert_eq!(cp["owner_login"], "alice");
+        assert_eq!(cp["pid"], my_pid);
+        assert_eq!(cp["mode"], "pinned");
+        assert_eq!(cp["herdr_pane"], "pane-shared-1");
+    }
 }

@@ -70,6 +70,10 @@ const NON_INTERACTIVE_SUBCOMMANDS: &[&str] = &[
 
 pub use crate::core::types::sanitize_inline_text;
 
+pub(crate) fn is_non_interactive_codex_subcommand(subcommand: &str) -> bool {
+    !subcommand.is_empty() && NON_INTERACTIVE_SUBCOMMANDS.contains(&subcommand)
+}
+
 fn trimmed_or_none(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)

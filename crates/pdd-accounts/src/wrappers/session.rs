@@ -497,11 +497,41 @@ pub(crate) fn purge_idle_lease_dirs_under(
     }
 }
 
-pub fn strip_pdd_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub fn remove_env_key_for_platform(
+    env: &mut BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) {
+    if is_windows {
+        env.retain(|name, _| !name.eq_ignore_ascii_case(key));
+    } else {
+        env.remove(key);
+    }
+}
+
+pub fn remove_herdr_pdd_wrapper(env: &mut BTreeMap<String, String>) {
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER", cfg!(windows));
+}
+
+pub fn strip_pdd_env_for_platform(
+    env: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> BTreeMap<String, String> {
     env.iter()
-        .filter(|(k, _)| !k.starts_with("PDD_") && k.as_str() != "HERDR_PDD_WRAPPER")
+        .filter(|(k, _)| {
+            if is_windows {
+                !k.to_ascii_uppercase().starts_with("PDD_")
+                    && !k.eq_ignore_ascii_case("HERDR_PDD_WRAPPER")
+            } else {
+                !k.starts_with("PDD_") && k.as_str() != "HERDR_PDD_WRAPPER"
+            }
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+pub fn strip_pdd_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    strip_pdd_env_for_platform(env, cfg!(windows))
 }
 
 pub fn is_auto_fail_open_lease_error(err: &CloudAccountsError) -> bool {
@@ -1980,5 +2010,22 @@ mod heartbeat_tests {
         assert_eq!(split_updates["label"], "seat-owner");
         assert_eq!(split_updates["is_owner"], true);
         assert_eq!(split_updates["owner_login"], Value::Null);
+    }
+
+    #[test]
+    fn strip_pdd_env_and_herdr_wrapper_are_case_insensitive_on_windows() {
+        let mut env = BTreeMap::from([
+            ("Herdr_Pdd_Wrapper".to_string(), "agy".to_string()),
+            ("pdd_token".to_string(), "secret".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ]);
+        let stripped = crate::wrappers::session::strip_pdd_env_for_platform(&env, true);
+        assert_eq!(
+            stripped,
+            BTreeMap::from([("PATH".to_string(), "/usr/bin".to_string())])
+        );
+        crate::wrappers::session::remove_env_key_for_platform(&mut env, "HERDR_PDD_WRAPPER", true);
+        assert!(!env.contains_key("Herdr_Pdd_Wrapper"));
+        assert!(env.contains_key("PATH"));
     }
 }

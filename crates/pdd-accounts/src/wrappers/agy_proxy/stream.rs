@@ -910,7 +910,7 @@ mod tests {
             Some(Arc::new(move |_lease_id: &str| {
                 invalidations_cb.fetch_add(1, Ordering::SeqCst);
             })),
-            Some(Arc::new(move || {
+            Some(Arc::new(move |_failed_lease_id: &str| {
                 reacquires_cb.fetch_add(1, Ordering::SeqCst);
                 None
             })),

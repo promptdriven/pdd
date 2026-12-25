@@ -256,6 +256,11 @@ pub fn login_environment(
     ] {
         out.remove(key);
     }
+    if cfg!(windows) {
+        out.retain(|name, _| !name.eq_ignore_ascii_case("HERDR_PDD_WRAPPER"));
+    } else {
+        out.remove("HERDR_PDD_WRAPPER");
+    }
     if out
         .get("ANTHROPIC_BASE_URL")
         .is_some_and(|v| is_managed_claude_gateway_url(v))

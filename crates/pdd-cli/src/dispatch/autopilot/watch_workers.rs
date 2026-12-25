@@ -555,7 +555,9 @@ pub(super) fn run_readonly_triage_agent(
         ]);
         c
     };
-    cmd.current_dir(root).envs(opts.env);
+    let mut child_env = opts.env.clone();
+    pdd_accounts::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
+    cmd.current_dir(root).env_clear().envs(&child_env);
 
     let (code, stdout) = wait_cmd_capture_files(
         cmd,

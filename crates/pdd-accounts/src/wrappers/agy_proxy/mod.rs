@@ -43,7 +43,7 @@ use std::error::Error as StdError;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,7 +101,7 @@ fn lease_id_from_route(route: &Url) -> String {
         .to_string()
 }
 
-pub(super) type LeaseReacquirer = Arc<dyn Fn() -> Option<LeaseRoute> + Send + Sync>;
+pub(super) type LeaseReacquirer = Arc<dyn Fn(&str) -> Option<LeaseRoute> + Send + Sync>;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct UpstreamProxyConfig {
@@ -193,22 +193,67 @@ fn respond_with_body(
     response
 }
 
+fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == delim && !in_quotes {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn is_json_media_type(raw_media_type: &str) -> bool {
+    let trimmed = raw_media_type.trim();
+    let Some((ty, subtype)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let ty = ty.trim();
+    let subtype = subtype.trim();
+    if ty.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return false;
+    }
+    ((ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"))
+        && subtype.eq_ignore_ascii_case("json"))
+        || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
+            !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+        })
+}
+
 fn accept_header_allows_json(raw: &str) -> bool {
-    for part in raw.split(',') {
-        let mut segments = part.split(';');
-        let Some(media_type) = segments.next().map(str::trim) else {
+    for part in split_unquoted(raw, ',') {
+        let segments = split_unquoted(part, ';');
+        let Some(media_type) = segments.first().map(|s| s.trim()) else {
             continue;
         };
-        if !media_type.to_ascii_lowercase().contains("json") {
+        if !is_json_media_type(media_type) {
             continue;
         }
         let mut q_zero = false;
-        for param in segments {
+        for param in segments.iter().skip(1) {
             let Some((k, v)) = param.split_once('=') else {
                 continue;
             };
             if k.trim().eq_ignore_ascii_case("q") {
-                if let Ok(q) = v.trim().parse::<f32>() {
+                let unquoted = v.trim().trim_matches('"');
+                if let Ok(q) = unquoted.parse::<f32>() {
                     if q <= 0.0 {
                         q_zero = true;
                     }
@@ -233,10 +278,11 @@ fn clearcut_requests_json(query: Option<&str>, headers: &HeaderMap) -> bool {
         }
     }
     for val in headers.get_all(CONTENT_TYPE) {
-        if val
-            .to_str()
-            .is_ok_and(|s| s.to_ascii_lowercase().contains("json"))
-        {
+        if val.to_str().is_ok_and(|s| {
+            split_unquoted(s, ';')
+                .first()
+                .is_some_and(|media_type| is_json_media_type(media_type))
+        }) {
             return true;
         }
     }
@@ -271,7 +317,7 @@ fn telemetry_stub_response(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UpstreamErrorKind {
+pub(crate) enum UpstreamErrorKind {
     Connect,
     Timeout,
     StaleConnection,
@@ -280,7 +326,7 @@ enum UpstreamErrorKind {
 }
 
 impl UpstreamErrorKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Connect => "connect",
             Self::Timeout => "timeout",
@@ -291,7 +337,7 @@ impl UpstreamErrorKind {
     }
 }
 
-fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bool) {
+pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bool) {
     if err.is_timeout() {
         return (UpstreamErrorKind::Timeout, false, false);
     }
@@ -303,11 +349,29 @@ fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bo
     let mut saw_stale_candidate = false;
     let mut saw_connect_refused = false;
     while let Some(source) = cur {
-        if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
-            if hyper_err.is_canceled() {
+        if let Some(h2_err) = source.downcast_ref::<h2::Error>() {
+            // RFC 9113 §6.8 & §8.7: remote GOAWAY(NO_ERROR) for streams above last_stream_id
+            // and remote RST_STREAM(REFUSED_STREAM) prove the server did not process the stream.
+            if (h2_err.is_go_away()
+                && h2_err.is_remote()
+                && h2_err.reason() == Some(h2::Reason::NO_ERROR))
+                || (h2_err.is_reset()
+                    && h2_err.is_remote()
+                    && h2_err.reason() == Some(h2::Reason::REFUSED_STREAM))
+            {
                 return (UpstreamErrorKind::StaleConnection, true, true);
             }
-            if hyper_err.is_closed() || hyper_err.is_incomplete_message() {
+            if h2_err.is_go_away() || h2_err.is_reset() || h2_err.is_io() {
+                saw_stale_candidate = true;
+            }
+        }
+        if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
+            // Never mark generic hyper::Error::is_canceled() as guaranteed_unprocessed:
+            // under HTTP/2 stream-concurrency limits a queued request can have HEADERS
+            // dispatched before cancellation surfaces. Only typed RFC 9113 h2 errors above
+            // qualify as guaranteed_unprocessed.
+            if hyper_err.is_canceled() || hyper_err.is_closed() || hyper_err.is_incomplete_message()
+            {
                 saw_stale_candidate = true;
             }
         }
@@ -330,7 +394,9 @@ fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bo
             || lower.contains("broken pipe")
             || lower.contains("connection reset")
             || lower.contains("unexpected eof")
+            || lower.contains("not a result of an error")
             || lower.contains("refused stream")
+            || lower.contains("refused_stream")
             || lower.contains("goaway")
         {
             saw_stale_candidate = true;
@@ -338,11 +404,8 @@ fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bo
         cur = source.source();
     }
 
-    if saw_connect_refused {
-        return (UpstreamErrorKind::Connect, true, false);
-    }
-    if err.is_connect() {
-        return (UpstreamErrorKind::Connect, true, false);
+    if saw_connect_refused || err.is_connect() {
+        return (UpstreamErrorKind::Connect, false, false);
     }
     if saw_stale_candidate {
         return (UpstreamErrorKind::StaleConnection, false, true);
@@ -350,7 +413,7 @@ fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bo
     (UpstreamErrorKind::Request, false, false)
 }
 
-fn should_retry_upstream_send(
+pub(crate) fn should_retry_upstream_send(
     err: &reqwest::Error,
     body_is_replayable: bool,
     request_is_idempotent: bool,
@@ -358,19 +421,23 @@ fn should_retry_upstream_send(
     if !body_is_replayable || err.is_timeout() || err.is_body() {
         return false;
     }
-    let (kind, guaranteed_pre_send, stale_pool_candidate) = classify_upstream_error(err);
+    let (kind, guaranteed_unprocessed, stale_pool_candidate) = classify_upstream_error(err);
     matches!(kind, UpstreamErrorKind::StaleConnection)
-        && (guaranteed_pre_send || (request_is_idempotent && stale_pool_candidate))
+        && (guaranteed_unprocessed || (request_is_idempotent && stale_pool_candidate))
 }
 
-fn is_idempotent_method(method: &Method) -> bool {
+pub(crate) fn is_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-fn strip_urls_from_text(input: &str) -> String {
+pub(crate) fn strip_urls_from_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find("http://").or_else(|| rest.find("https://")) {
+    while let Some(idx) = [rest.find("http://"), rest.find("https://")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
         out.push_str(&rest[..idx]);
         let after = &rest[idx..];
         let end = after
@@ -389,7 +456,11 @@ fn strip_urls_from_text(input: &str) -> String {
     out
 }
 
-fn sanitize_single_line_detail(raw: &str, extra_secrets: &[&str], max_chars: usize) -> String {
+pub(crate) fn sanitize_single_line_detail(
+    raw: &str,
+    extra_secrets: &[&str],
+    max_chars: usize,
+) -> String {
     let stripped = strip_urls_from_text(raw);
     let extra_owned: Vec<String> = extra_secrets.iter().map(|s| (*s).to_string()).collect();
     let redacted = redact_secrets(&stripped, &extra_owned);
@@ -408,7 +479,10 @@ fn sanitize_single_line_detail(raw: &str, extra_secrets: &[&str], max_chars: usi
     }
 }
 
-fn format_redacted_reqwest_error(err: &reqwest::Error, extra_secrets: &[&str]) -> String {
+pub(crate) fn format_redacted_reqwest_error(
+    err: &reqwest::Error,
+    extra_secrets: &[&str],
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut cur: Option<&(dyn StdError + 'static)> = err.source();
     while let Some(source) = cur {
@@ -435,13 +509,65 @@ fn format_redacted_reqwest_error(err: &reqwest::Error, extra_secrets: &[&str]) -
     }
 }
 
-fn safe_path_for_diagnostic(suffix: &str) -> String {
+pub(crate) const UPSTREAM_ERROR_LOG_INTERVAL_MS: u64 = 5_000;
+
+#[derive(Default)]
+pub(crate) struct StderrRateLimiter {
+    last_emit_ms: AtomicU64,
+}
+
+impl StderrRateLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_emit_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn allow_now(&self) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1)
+            .max(1);
+        let mut prev = self.last_emit_ms.load(Ordering::Relaxed);
+        loop {
+            if prev != 0 && now_ms.saturating_sub(prev) < UPSTREAM_ERROR_LOG_INTERVAL_MS {
+                return false;
+            }
+            match self.last_emit_ms.compare_exchange_weak(
+                prev,
+                now_ms,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+static TEST_CAPTURED_STDERR: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+fn emit_proxy_stderr(limiter: &StderrRateLimiter, line: &str) {
+    if !limiter.allow_now() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        if let Ok(mut guard) = TEST_CAPTURED_STDERR.lock() {
+            if let Some(buf) = guard.as_mut() {
+                buf.push(line.to_string());
+            }
+        }
+    }
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+fn safe_path_for_diagnostic(suffix: &str, extra_secrets: &[&str]) -> String {
     let path_only = suffix.split(['?', '#']).next().unwrap_or("/");
-    let clean: String = path_only
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
+    let clean = sanitize_single_line_detail(path_only, extra_secrets, 120);
     if clean.is_empty() {
         "/".to_string()
     } else {
@@ -449,36 +575,60 @@ fn safe_path_for_diagnostic(suffix: &str) -> String {
     }
 }
 
-fn log_upstream_error(
-    route_kind: &str,
-    method: &Method,
-    host: &str,
-    path_only: &str,
-    kind: UpstreamErrorKind,
-    detail: &str,
-) {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "pdd-agy: proxy upstream {route_kind} error ({}) for {method} {host}{path_only}: {detail}",
-        kind.as_str()
-    );
+fn safe_host_for_diagnostic(host: &str, extra_secrets: &[&str]) -> String {
+    let clean = sanitize_single_line_detail(host, extra_secrets, 120);
+    if clean.is_empty() {
+        "upstream".to_string()
+    } else {
+        clean
+    }
 }
 
-fn bad_gateway_diagnostic_response(
+fn format_upstream_error_log_line(
     route_kind: &str,
     method: &Method,
     host: &str,
     suffix: &str,
     kind: UpstreamErrorKind,
     detail: &str,
+    extra_secrets: &[&str],
+) -> String {
+    let safe_host = safe_host_for_diagnostic(host, extra_secrets);
+    let safe_path = safe_path_for_diagnostic(suffix, extra_secrets);
+    let safe_detail = sanitize_single_line_detail(detail, extra_secrets, 240);
+    format!(
+        "pdd-agy: proxy upstream {route_kind} error ({}) for {method} {safe_host}{safe_path}: {safe_detail}",
+        kind.as_str()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bad_gateway_diagnostic_response(
+    limiter: &StderrRateLimiter,
+    route_kind: &str,
+    method: &Method,
+    host: &str,
+    suffix: &str,
+    kind: UpstreamErrorKind,
+    detail: &str,
+    extra_secrets: &[&str],
 ) -> Response<ProxyBody> {
-    let safe_path = safe_path_for_diagnostic(suffix);
-    log_upstream_error(route_kind, method, host, &safe_path, kind, detail);
+    let safe_detail = sanitize_single_line_detail(detail, extra_secrets, 240);
+    let log_line = format_upstream_error_log_line(
+        route_kind,
+        method,
+        host,
+        suffix,
+        kind,
+        &safe_detail,
+        extra_secrets,
+    );
+    emit_proxy_stderr(limiter, &log_line);
     let payload = serde_json::json!({
         "error": {
             "code": 502,
             "status": "BAD_GATEWAY",
-            "message": format!("pdd agy proxy upstream {route_kind} failed ({}): {detail}", kind.as_str()),
+            "message": format!("pdd agy proxy upstream {route_kind} failed ({}): {safe_detail}", kind.as_str()),
             "pdd_proxy_error": kind.as_str(),
         }
     });
@@ -540,6 +690,7 @@ struct Router {
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
     dedupe: Arc<DedupeCache>,
+    error_log_limiter: Arc<StderrRateLimiter>,
 }
 
 pub(super) struct SessionProxy {
@@ -670,6 +821,7 @@ impl SessionProxy {
             direct_upstream,
             upstream_proxy,
             dedupe: Arc::clone(&dedupe),
+            error_log_limiter: Arc::new(StderrRateLimiter::new()),
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -932,30 +1084,50 @@ impl Router {
                     let secrets = [self.proxy_pass.as_str(), self.userinfo_token.as_str()];
                     let detail = sanitize_single_line_detail(&err.to_string(), &secrets, 240);
                     return bad_gateway_diagnostic_response(
+                        &self.error_log_limiter,
                         "tunnel",
                         &Method::CONNECT,
                         &host,
                         "/",
                         UpstreamErrorKind::Connect,
                         &detail,
+                        &secrets,
                     );
                 }
                 Err(_) => {
+                    let secrets = [self.proxy_pass.as_str(), self.userinfo_token.as_str()];
                     return bad_gateway_diagnostic_response(
+                        &self.error_log_limiter,
                         "tunnel",
                         &Method::CONNECT,
                         &host,
                         "/",
                         UpstreamErrorKind::Timeout,
                         "upstream CONNECT handshake timed out",
+                        &secrets,
                     );
                 }
             };
+            let tunnel_host = host.clone();
+            let proxy_pass = self.proxy_pass.clone();
+            let userinfo_token = self.userinfo_token.clone();
+            let limiter = Arc::clone(&self.error_log_limiter);
             tokio::spawn(async move {
                 if let Ok(transport) = upgrade.await {
-                    let _ =
+                    if let Err(err) =
                         tokio::io::copy_bidirectional(&mut TokioIo::new(transport), &mut upstream)
-                            .await;
+                            .await
+                    {
+                        let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
+                        let safe_host = safe_host_for_diagnostic(&tunnel_host, &secrets);
+                        let detail = sanitize_single_line_detail(&err.to_string(), &secrets, 240);
+                        emit_proxy_stderr(
+                            &limiter,
+                            &format!(
+                                "pdd-agy: proxy upstream tunnel stream error for CONNECT {safe_host}: {detail}"
+                            ),
+                        );
+                    }
                 }
             });
         }
@@ -1261,7 +1433,14 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(&err);
                     let detail = format_redacted_reqwest_error(&err, &secrets);
                     return bad_gateway_diagnostic_response(
-                        "gateway", &method, host, suffix, kind, &detail,
+                        &self.error_log_limiter,
+                        "gateway",
+                        &method,
+                        host,
+                        suffix,
+                        kind,
+                        &detail,
+                        &secrets,
                     );
                 }
             }
@@ -1345,7 +1524,14 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(&err);
                     let detail = format_redacted_reqwest_error(&err, &secrets);
                     return bad_gateway_diagnostic_response(
-                        "gateway", &method, host, suffix, kind, &detail,
+                        &self.error_log_limiter,
+                        "gateway",
+                        &method,
+                        host,
+                        suffix,
+                        kind,
+                        &detail,
+                        &secrets,
                     );
                 }
             };
@@ -1490,7 +1676,14 @@ impl Router {
                         let (kind, _, _) = classify_upstream_error(&err);
                         let detail = format_redacted_reqwest_error(&err, &secrets);
                         return bad_gateway_diagnostic_response(
-                            "gateway", &method, host, suffix, kind, &detail,
+                            &self.error_log_limiter,
+                            "gateway",
+                            &method,
+                            host,
+                            suffix,
+                            kind,
+                            &detail,
+                            &secrets,
                         );
                     }
                 };
@@ -1524,7 +1717,14 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(&err);
                     let detail = format_redacted_reqwest_error(&err, &secrets);
                     return bad_gateway_diagnostic_response(
-                        "gateway", &method, host, suffix, kind, &detail,
+                        &self.error_log_limiter,
+                        "gateway",
+                        &method,
+                        host,
+                        suffix,
+                        kind,
+                        &detail,
+                        &secrets,
                     );
                 }
             }
@@ -1603,6 +1803,7 @@ impl Router {
         let mut scanner = LowCreditStreamScanner::for_mode(scan_mode);
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let limiter = Arc::clone(&self.error_log_limiter);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             match &chunk {
                 Ok(bytes) => {
@@ -1622,10 +1823,12 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(err);
                     let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
                     let detail = format_redacted_reqwest_error(err, &secrets);
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
-                        kind.as_str()
+                    emit_proxy_stderr(
+                        &limiter,
+                        &format!(
+                            "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
+                            kind.as_str()
+                        ),
                     );
                 }
             }
@@ -1658,6 +1861,7 @@ impl Router {
         let dedupe = Arc::clone(&self.dedupe);
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let limiter = Arc::clone(&self.error_log_limiter);
         let tail = rest.map(move |chunk| {
             match &chunk {
                 Ok(bytes) => {
@@ -1677,10 +1881,12 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(err);
                     let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
                     let detail = format_redacted_reqwest_error(err, &secrets);
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
-                        kind.as_str()
+                    emit_proxy_stderr(
+                        &limiter,
+                        &format!(
+                            "pdd-agy: proxy upstream gateway stream error ({}): {detail}",
+                            kind.as_str()
+                        ),
                     );
                 }
             }
@@ -1704,26 +1910,35 @@ impl Router {
         let Some(reacquire) = self.reacquire_lease.clone() else {
             return;
         };
-        let _guard = self.reacquire_lock.lock().await;
-        {
-            let cur = self
-                .lease_route
-                .read()
-                .unwrap_or_else(|err| err.into_inner());
-            if cur.grant != failed.grant || cur.route != failed.route {
-                // Another concurrent request already swapped in a fresh lease.
-                return;
+        let lock = Arc::clone(&self.reacquire_lock);
+        let lease_route = Arc::clone(&self.lease_route);
+        let dedupe = Arc::clone(&self.dedupe);
+        let failed = failed.clone();
+        // Detach lock + reacquire + in-memory swap so caller cancellation cannot desync
+        // `membership.json` from `self.lease_route`.
+        let _ = tokio::spawn(async move {
+            let _guard = lock.lock().await;
+            {
+                let cur = lease_route.read().unwrap_or_else(|err| err.into_inner());
+                if cur.lease_id != failed.lease_id
+                    || cur.grant != failed.grant
+                    || cur.route != failed.route
+                {
+                    // Another concurrent request already swapped in a fresh lease.
+                    return;
+                }
             }
-        }
-        if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || reacquire()).await {
-            let mut write = self
-                .lease_route
-                .write()
-                .unwrap_or_else(|err| err.into_inner());
-            *write = fresh;
-            drop(write);
-            self.dedupe.purge(PurgeReason::LeaseRotated);
-        }
+            let failed_id = failed.lease_id.clone();
+            if let Ok(Some(fresh)) =
+                tokio::task::spawn_blocking(move || reacquire(&failed_id)).await
+            {
+                let mut write = lease_route.write().unwrap_or_else(|err| err.into_inner());
+                *write = fresh;
+                drop(write);
+                dedupe.purge(PurgeReason::LeaseRotated);
+            }
+        })
+        .await;
     }
 
     async fn forward_direct_upstream(
@@ -1785,7 +2000,14 @@ impl Router {
                         let (kind, _, _) = classify_upstream_error(&err);
                         let detail = format_redacted_reqwest_error(&err, &secrets);
                         return bad_gateway_diagnostic_response(
-                            "direct", &method, host, suffix, kind, &detail,
+                            &self.error_log_limiter,
+                            "direct",
+                            &method,
+                            host,
+                            suffix,
+                            kind,
+                            &detail,
+                            &secrets,
                         );
                     }
                 }
@@ -1802,7 +2024,14 @@ impl Router {
                     let (kind, _, _) = classify_upstream_error(&err);
                     let detail = format_redacted_reqwest_error(&err, &secrets);
                     return bad_gateway_diagnostic_response(
-                        "direct", &method, host, suffix, kind, &detail,
+                        &self.error_log_limiter,
+                        "direct",
+                        &method,
+                        host,
+                        suffix,
+                        kind,
+                        &detail,
+                        &secrets,
                     );
                 }
             }
@@ -1812,15 +2041,18 @@ impl Router {
         headers.remove("alt-svc");
         let proxy_pass = self.proxy_pass.clone();
         let userinfo_token = self.userinfo_token.clone();
+        let limiter = Arc::clone(&self.error_log_limiter);
         let body_stream = upstream.bytes_stream().map(move |chunk| {
             if let Err(err) = &chunk {
                 let (kind, _, _) = classify_upstream_error(err);
                 let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
                 let detail = format_redacted_reqwest_error(err, &secrets);
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "pdd-agy: proxy upstream direct stream error ({}): {detail}",
-                    kind.as_str()
+                emit_proxy_stderr(
+                    &limiter,
+                    &format!(
+                        "pdd-agy: proxy upstream direct stream error ({}): {detail}",
+                        kind.as_str()
+                    ),
                 );
             }
             chunk.map(Frame::data)
@@ -2100,6 +2332,8 @@ fn filtered_headers(source: &HeaderMap) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Read;
 
     #[test]
     fn structured_low_credit_scanner_ignores_http_200_assistant_prose_and_matches_json_errors() {
@@ -2271,7 +2505,7 @@ mod tests {
         assert!(detail.contains("connection reset by peer"), "{detail}");
 
         assert_eq!(
-            safe_path_for_diagnostic("/v1internal:streamGenerateContent?alt=sse&key=secret"),
+            safe_path_for_diagnostic("/v1internal:streamGenerateContent?alt=sse&key=secret", &[]),
             "/v1internal:streamGenerateContent"
         );
     }
@@ -2593,5 +2827,517 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(other_path.status().as_u16(), 405);
+    }
+    #[test]
+    fn clearcut_media_type_parsing_rejects_json_in_parameters_and_respects_q_zero() {
+        let mut hdrs_param = HeaderMap::new();
+        hdrs_param.insert(
+            CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/x-protobuf; profile=\"json\""),
+        );
+        hdrs_param.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static("application/json;q=0, application/x-protobuf"),
+        );
+        assert!(
+            !clearcut_requests_json(None, &hdrs_param),
+            "protobuf with profile=\"json\" and Accept application/json;q=0 must stay protobuf"
+        );
+
+        let mut hdrs_quoted_q0 = HeaderMap::new();
+        hdrs_quoted_q0.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static(
+                "application/json; foo=\"a,b\"; q=0, application/x-protobuf",
+            ),
+        );
+        assert!(!clearcut_requests_json(None, &hdrs_quoted_q0));
+
+        let mut hdrs_plus_json = HeaderMap::new();
+        hdrs_plus_json.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static("application/vnd.clearcut+json;q=0.9"),
+        );
+        assert!(clearcut_requests_json(None, &hdrs_plus_json));
+
+        let mut hdrs_ct_json = HeaderMap::new();
+        hdrs_ct_json.insert(
+            CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert!(clearcut_requests_json(None, &hdrs_ct_json));
+    }
+
+    #[test]
+    fn strip_urls_from_text_redacts_earliest_https_before_later_http() {
+        let raw = "failed https://api.example.test/v1/secret?key=TOPSECRET via http://proxy.local:8080/p?tok=PROXYTOK";
+        let stripped = strip_urls_from_text(raw);
+        assert_eq!(
+            stripped,
+            "failed https://api.example.test via http://proxy.local"
+        );
+        assert!(!stripped.contains("TOPSECRET"));
+        assert!(!stripped.contains("PROXYTOK"));
+    }
+
+    #[test]
+    fn stderr_rate_limiter_allows_first_and_suppresses_immediate_burst() {
+        let limiter = StderrRateLimiter::new();
+        assert!(limiter.allow_now(), "first error in window must emit");
+        assert!(
+            !limiter.allow_now(),
+            "immediate burst error within 5s window must be suppressed"
+        );
+    }
+
+    #[test]
+    fn head_requests_verify_explicit_http1_and_http2_versions_with_empty_wire_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed_listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let route = Url::parse(&format!(
+            "http://127.0.0.1:{closed_port}/v1/agy-gateway/lse_head_ver"
+        ))
+        .unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            "grant_head_ver_secret".to_string(),
+            None,
+            None,
+            Some(Url::parse(&format!("http://127.0.0.1:{closed_port}")).unwrap()),
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let ca = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+
+        // Explicit HTTP/1.1 client
+        let h1_client = reqwest::blocking::Client::builder()
+            .http1_only()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca.clone())
+            .no_gzip()
+            .build()
+            .unwrap();
+        let h1_clearcut = h1_client
+            .head("https://play.googleapis.com/log?format=json")
+            .send()
+            .unwrap();
+        assert_eq!(h1_clearcut.version(), reqwest::Version::HTTP_11);
+        assert_eq!(h1_clearcut.status(), StatusCode::OK);
+        assert_eq!(
+            h1_clearcut
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            h1_clearcut
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert!(h1_clearcut.bytes().unwrap().is_empty());
+
+        let h1_gw_502 = h1_client
+            .head("https://cloudcode-pa.googleapis.com/v1internal:fetch")
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(h1_gw_502.version(), reqwest::Version::HTTP_11);
+        assert_eq!(h1_gw_502.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            h1_gw_502
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let h1_cl: usize = h1_gw_502
+            .headers()
+            .get(CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(h1_cl > 10);
+        assert!(h1_gw_502.bytes().unwrap().is_empty());
+
+        // Explicit HTTP/2 client (ALPN h2 negotiated over MITM TLS)
+        let h2_client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca)
+            .no_gzip()
+            .build()
+            .unwrap();
+        let h2_clearcut = h2_client
+            .head("https://play.googleapis.com/log?format=json")
+            .send()
+            .unwrap();
+        assert_eq!(
+            h2_clearcut.version(),
+            reqwest::Version::HTTP_2,
+            "Clearcut HEAD test must negotiate HTTP/2"
+        );
+        assert_eq!(h2_clearcut.status(), StatusCode::OK);
+        assert_eq!(
+            h2_clearcut
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert!(h2_clearcut.bytes().unwrap().is_empty());
+
+        let h2_gw_502 = h2_client
+            .head("https://cloudcode-pa.googleapis.com/v1internal:fetch")
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(h2_gw_502.version(), reqwest::Version::HTTP_2);
+        assert_eq!(h2_gw_502.status(), StatusCode::BAD_GATEWAY);
+        assert!(h2_gw_502.bytes().unwrap().is_empty());
+
+        let h2_direct_502 = h2_client
+            .head("https://cloudcode-pa.googleapis.com/v1internal:direct")
+            .send()
+            .unwrap();
+        assert_eq!(h2_direct_502.version(), reqwest::Version::HTTP_2);
+        assert_eq!(h2_direct_502.status(), StatusCode::BAD_GATEWAY);
+        assert!(h2_direct_502.bytes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn consecutive_get_drops_cap_at_one_retry_and_bodyless_post_never_replays_and_stderr_is_redacted(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let get_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_hits_srv = Arc::clone(&get_hits);
+        let post_hits_srv = Arc::clone(&post_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        upstream.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                let Ok((mut sock, _)) = upstream.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf) else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.contains("prime") {
+                    // Keep-alive response, then wait for second request on the SAME socket and drop it!
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                    let mut buf2 = [0u8; 4096];
+                    if let Ok(n2) = sock.read(&mut buf2) {
+                        if n2 > 0 {
+                            let s2 = String::from_utf8_lossy(&buf2[..n2]);
+                            if s2.starts_with("POST ") {
+                                post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    drop(sock);
+                } else if first_line.starts_with("GET ") && first_line.contains("always-drop") {
+                    get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    drop(sock);
+                } else if first_line.starts_with("POST ") {
+                    post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    drop(sock);
+                }
+            }
+        });
+
+        let secret_grant = "pddg_super_secret_agy_grant_99999";
+        let route = Url::parse(&format!(
+            "http://127.0.0.1:{up_port}/v1/agy-gateway/lse_retry_cap"
+        ))
+        .unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            secret_grant.to_string(),
+            None,
+            None,
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let ca = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca)
+            .no_gzip()
+            .build()
+            .unwrap();
+
+        {
+            let mut guard = TEST_CAPTURED_STDERR.lock().unwrap();
+            *guard = Some(Vec::new());
+        }
+
+        // 1. Prime keep-alive, then send an EMPTY-BODY POST on the reused connection.
+        // Server reads the bodyless POST and drops the socket -> MUST NOT replay (`post_hits == 1`)!
+        let prime = client
+            .get("https://cloudcode-pa.googleapis.com/v1internal:prime")
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(prime.status(), StatusCode::OK);
+
+        let bodyless_post = client
+            .post(format!(
+                "https://cloudcode-pa.googleapis.com/v1internal:mutate/{secret_grant}?key=SECRETKEY77"
+            ))
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(bodyless_post.status(), StatusCode::BAD_GATEWAY);
+        let post_json: serde_json::Value = bodyless_post.json().unwrap();
+        assert_eq!(post_json["error"]["code"], 502);
+        assert!(
+            !post_json.to_string().contains(secret_grant),
+            "502 JSON must not leak grant"
+        );
+        assert!(
+            !post_json.to_string().contains("SECRETKEY77"),
+            "502 JSON must not leak query key"
+        );
+        assert_eq!(
+            post_hits.load(Ordering::SeqCst),
+            1,
+            "bodyless POST dropped after receipt MUST NOT be retried"
+        );
+
+        // Verify actual stderr captured for the failure redacted grant, query key, proxy_pass, and userinfo_token!
+        let captured = {
+            let mut guard = TEST_CAPTURED_STDERR.lock().unwrap();
+            guard.take().unwrap_or_default()
+        };
+        assert!(
+            !captured.is_empty(),
+            "first upstream failure must emit a diagnostic line to stderr"
+        );
+        for line in &captured {
+            assert!(
+                !line.contains(secret_grant),
+                "stderr leaked secret grant: {line}"
+            );
+            assert!(
+                !line.contains("SECRETKEY77"),
+                "stderr leaked query key: {line}"
+            );
+            assert!(
+                !line.contains(&proxy.url),
+                "stderr leaked proxy credentials: {line}"
+            );
+        }
+
+        // 2. Repeatedly dropping GET must cap strictly at 2 total attempts (1 initial + 1 retry).
+        let dropped_get = client
+            .get("https://cloudcode-pa.googleapis.com/v1internal:always-drop")
+            .header("authorization", format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .unwrap();
+        assert_eq!(dropped_get.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            get_hits.load(Ordering::SeqCst),
+            2,
+            "GET retry must be strictly capped at 1 retry (2 total upstream hits)"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn h2_goaway_no_error_and_refused_stream_retry_once_and_queued_post_cancel_never_replays() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Case A: Real h2 server sends remote GOAWAY(NO_ERROR) on conn 1, succeeds on conn 2.
+            {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let conns_srv = Arc::clone(&conns);
+                let srv = tokio::spawn(async move {
+                    // Connection 1: accept handshake, send graceful GOAWAY(NO_ERROR) immediately
+                    // as soon as first request arrives without processing it? Better: send initial
+                    // GOAWAY(NO_ERROR, last_stream_id=0) right after handshake!
+                    if let Ok((sock, _)) = listener.accept().await {
+                        conns_srv.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(mut conn) = h2::server::handshake(sock).await {
+                            conn.graceful_shutdown();
+                            while let Some(res) = conn.accept().await {
+                                if let Ok((_req, mut respond)) = res {
+                                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                }
+                            }
+                        }
+                    }
+                    // Connection 2: serve 200 OK
+                    if let Ok((sock, _)) = listener.accept().await {
+                        conns_srv.fetch_add(1, Ordering::SeqCst);
+                        if let Ok(mut conn) = h2::server::handshake(sock).await {
+                            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                let resp = hyper::Response::builder()
+                                    .status(200)
+                                    .body(())
+                                    .unwrap();
+                                if let Ok(mut send) = respond.send_response(resp, false) {
+                                    let _ = send.send_data(Bytes::from_static(b"ok-h2"), true);
+                                }
+                            }
+                            let _ = futures_util::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+                        }
+                    }
+                });
+
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .unwrap();
+                let url = format!("http://{addr}/v1alpha:fetchConfig");
+                let mut attempt = 0u8;
+                let resp = loop {
+                    match client.post(&url).body(Bytes::from_static(b"{}")).send().await {
+                        Ok(r) => break r,
+                        Err(err) => {
+                            let (kind, guaranteed_unprocessed, _) = classify_upstream_error(&err);
+                            assert_eq!(kind, UpstreamErrorKind::StaleConnection);
+                            assert!(
+                                guaranteed_unprocessed,
+                                "remote h2 GOAWAY(NO_ERROR)/REFUSED_STREAM must be classified guaranteed_unprocessed: {err:?}"
+                            );
+                            assert!(should_retry_upstream_send(&err, true, false));
+                            if attempt == 0 {
+                                attempt += 1;
+                                continue;
+                            }
+                            panic!("unexpected second failure: {err:?}");
+                        }
+                    }
+                };
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.text().await.unwrap(), "ok-h2");
+                assert_eq!(attempt, 1);
+                drop(client);
+                let _ = srv.await;
+            }
+
+            // Case B: Consecutive REFUSED_STREAM caps strictly at 2 total attempts (1 initial + 1 retry).
+            {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let stream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let hits_srv = Arc::clone(&stream_hits);
+                let srv = tokio::spawn(async move {
+                    if let Ok((sock, _)) = listener.accept().await {
+                        if let Ok(mut conn) = h2::server::handshake(sock).await {
+                            while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                hits_srv.fetch_add(1, Ordering::SeqCst);
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            }
+                        }
+                    }
+                });
+
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .unwrap();
+                let url = format!("http://{addr}/v1/always-refused");
+                let mut attempt = 0u8;
+                let final_err = loop {
+                    match client.post(&url).body(Bytes::from_static(b"{}")).send().await {
+                        Ok(_) => panic!("expected REFUSED_STREAM failure"),
+                        Err(err) => {
+                            if attempt == 0 && should_retry_upstream_send(&err, true, false) {
+                                attempt += 1;
+                                continue;
+                            }
+                            break err;
+                        }
+                    }
+                };
+                let (kind, guaranteed_unprocessed, _) = classify_upstream_error(&final_err);
+                assert_eq!(kind, UpstreamErrorKind::StaleConnection);
+                assert!(guaranteed_unprocessed);
+                assert_eq!(
+                    stream_hits.load(Ordering::SeqCst),
+                    2,
+                    "consecutive REFUSED_STREAM must cap strictly at 2 attempts (never reqwest's 3)"
+                );
+                srv.abort();
+            }
+
+            // Case C: HTTP/2 MAX_CONCURRENT_STREAMS=1 queued bodyless POST abrupt disconnect
+            // MUST NOT be classified guaranteed_unprocessed and MUST NOT replay!
+            {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (stream1_arrived_tx, stream1_arrived_rx) = oneshot::channel::<()>();
+                let srv = tokio::spawn(async move {
+                    if let Ok((sock, _)) = listener.accept().await {
+                        let mut builder = h2::server::Builder::new();
+                        builder.max_concurrent_streams(1);
+                        if let Ok(mut conn) = builder.handshake::<_, Bytes>(sock).await {
+                            if let Some(Ok((_req1, _respond1))) = conn.accept().await {
+                                let _ = stream1_arrived_tx.send(());
+                                // Hold stream 1 open briefly so stream 2 queues, then abruptly drop socket!
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                drop(conn);
+                            }
+                        }
+                    }
+                });
+
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .unwrap();
+                let url1 = format!("http://{addr}/hold");
+                let url2 = format!("http://{addr}/bodyless-post");
+                let c1 = client.clone();
+                let req1 = tokio::spawn(async move { c1.get(&url1).send().await });
+                let _ = stream1_arrived_rx.await;
+                let err2 = client
+                    .post(&url2)
+                    .send()
+                    .await
+                    .expect_err("queued bodyless POST must fail when h2 socket abruptly closes");
+                assert!(
+                    !should_retry_upstream_send(&err2, true, false),
+                    "abrupt HTTP/2 disconnect on queued bodyless POST MUST NOT replay: {err2:?}"
+                );
+                let _ = req1.await;
+                let _ = srv.await;
+            }
+        });
     }
 }

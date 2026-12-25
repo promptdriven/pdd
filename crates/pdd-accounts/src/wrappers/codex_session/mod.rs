@@ -1612,7 +1612,7 @@ pub fn build_clean_codex_child_env(
             next.remove(*key);
         }
     }
-    next.remove("HERDR_PDD_WRAPPER");
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut next);
     next.insert(
         "CODEX_HOME".to_string(),
         runtime_dir.to_string_lossy().into_owned(),

@@ -104,7 +104,9 @@ pub(crate) fn parse_requested_model_group(rest_args: &[String]) -> Option<AgyMod
             .or_else(|| token.strip_prefix("-m="))
         {
             last_model = Some(val);
-        } else if super::launch_policy::AGY_VALUE_TAKING_FLAGS.contains(&token) {
+        } else if super::launch_policy::AGY_VALUE_TAKING_FLAGS.contains(&token)
+            || super::launch_policy::AGY_PRINT_VALUE_FLAGS.contains(&token)
+        {
             if let Some(next) = rest_args.get(idx + 1).map(String::as_str) {
                 if next == "--" {
                     break;
@@ -741,6 +743,31 @@ mod tests {
         assert_eq!(
             shared_lease_decision("", &seats, None, None),
             SharedLeaseDisposition::Invalidate
+        );
+    }
+
+    #[test]
+    fn parse_requested_model_group_ignores_model_flag_inside_print_prompt_value() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--print", "--model=claude-sonnet"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["-p", "--model=claude-sonnet"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--prompt", "--model=gpt-5"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["-p", "summarize", "--model=claude-sonnet"])),
+            Some(AgyModelGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--model", "claude-sonnet", "--print", "hi"])),
+            Some(AgyModelGroup::ClaudeGpt)
         );
     }
 }

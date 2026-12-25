@@ -290,6 +290,8 @@ pub(super) const AGY_VALUE_TAKING_FLAGS: [&str; 19] = [
     "-r",
 ];
 
+pub(super) const AGY_PRINT_VALUE_FLAGS: [&str; 3] = ["-p", "--print", "--prompt"];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AgyHerdrResumeMode {
     DisabledEphemeral,
@@ -336,7 +338,6 @@ fn token_is_ephemeral_or_non_interactive_agy(token: &str) -> bool {
 }
 
 pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecision<'_> {
-    let mut explicit_id: Option<&str> = None;
     let mut saw_continue = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -350,30 +351,6 @@ pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecisi
                 conversation_id: None,
                 continue_latest: false,
             };
-        }
-        if matches!(token, "--conversation" | "--resume" | "-r") {
-            if let Some(next) = args.get(i + 1).map(String::as_str) {
-                if next == "--" {
-                    break;
-                }
-                if !next.is_empty() && explicit_id.is_none() {
-                    explicit_id = Some(next);
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((name, id)) = token.split_once('=') {
-            if matches!(name, "--conversation" | "--resume" | "-r")
-                && !id.is_empty()
-                && explicit_id.is_none()
-            {
-                explicit_id = Some(id);
-            }
-            i += 1;
-            continue;
         }
         if matches!(token, "--continue" | "-c") {
             saw_continue = true;
@@ -392,7 +369,7 @@ pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecisi
         i += 1;
     }
 
-    if let Some(id) = explicit_id {
+    if let Some(id) = conversation_id(args) {
         return AgyHerdrResumeDecision {
             mode: AgyHerdrResumeMode::ExplicitId,
             conversation_id: Some(id),
@@ -413,7 +390,6 @@ pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecisi
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn conversation_id(args: &[String]) -> Option<&str> {
     let mut i = 0usize;
     while i < args.len() {
@@ -442,7 +418,7 @@ pub(super) fn conversation_id(args: &[String]) -> Option<&str> {
             i += 1;
             continue;
         }
-        if AGY_VALUE_TAKING_FLAGS.contains(&arg) {
+        if AGY_VALUE_TAKING_FLAGS.contains(&arg) || AGY_PRINT_VALUE_FLAGS.contains(&arg) {
             if let Some(next) = args.get(i + 1).map(String::as_str) {
                 if next == "--" {
                     break;

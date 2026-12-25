@@ -895,10 +895,7 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
 
 pub(crate) fn dispatch_install(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let home = resolve_home(opts.env);
-    let is_ci = opts
-        .env
-        .get("CI")
-        .is_some_and(|value| !value.trim().is_empty());
+    let is_ci = pdd_setup::install::tool::is_ci_env(opts.env);
     let install_opts = InstallToolOptions {
         tool: plan.operands.first().map(String::as_str),
         dry_run: has_flag(&plan.options, "--dry-run"),

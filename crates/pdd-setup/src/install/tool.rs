@@ -131,6 +131,8 @@ struct InstallToolJsonFailure<'a> {
 struct InstallToolJsonUsageError<'a> {
     ok: bool,
     tool: Option<&'a str>,
+    installed: bool,
+    executed: bool,
     supported_tools: &'static [&'static str],
     platform: &'static str,
     error: &'a str,
@@ -330,6 +332,8 @@ fn usage_error(
         let payload = InstallToolJsonUsageError {
             ok: false,
             tool: sanitized_tool.as_deref(),
+            installed: false,
+            executed: false,
             supported_tools: SUPPORTED_TOOLS,
             platform: platform.as_str(),
             error: &message,
@@ -356,13 +360,19 @@ fn usage_error(
     }
 }
 
+/// Returns true when the `CI` environment variable is present and non-empty
+/// (including whitespace-only strings).
+pub fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
+    env_get_ci(env, "CI").is_some_and(|v| !v.is_empty())
+}
+
 /// Run `pdd install <tool> [--yes] [--dry-run] [--json]`.
 pub fn run_install_tool(
     opts: &InstallToolOptions<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> InstallToolOutcome {
-    let is_ci = env_get_ci(opts.env, "CI").is_some_and(|v| !v.trim().is_empty());
+    let is_ci = is_ci_env(opts.env);
     if opts.interactive && !is_ci && !opts.yes && !opts.dry_run && !opts.json {
         let stdin = io::stdin();
         let locked = stdin.lock();
@@ -489,7 +499,7 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
         };
     }
 
-    let is_ci = env_get_ci(opts.env, "CI").is_some_and(|v| !v.trim().is_empty());
+    let is_ci = is_ci_env(opts.env);
     if !opts.yes {
         if opts.interactive && !is_ci && !opts.json {
             let _ = writeln!(stdout, "This will download and run the herdr installer:");
@@ -1498,6 +1508,36 @@ mod tests {
         );
         assert_eq!(c_res.exit_code, 2);
         assert!(!c_res.executed);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 4. Whitespace-only CI=" " is still non-empty -> must fail closed with exit 2 and 0 spawns!
+        let mut ws_ci_env = env.clone();
+        ws_ci_env.insert("CI".to_string(), " ".to_string());
+        let mut ws_out = Vec::new();
+        let mut ws_err = Vec::new();
+        let ws_res = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &ws_ci_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            io::Cursor::new(
+                b"y
+"
+                .to_vec(),
+            ),
+            &mut ws_out,
+            &mut ws_err,
+        );
+        assert_eq!(ws_res.exit_code, 2);
+        assert!(!ws_res.executed);
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
     }
 }

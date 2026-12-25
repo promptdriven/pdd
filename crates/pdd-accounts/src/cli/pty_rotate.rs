@@ -858,6 +858,7 @@ fn build_codex_execution_env(
     managed_home: &Path,
 ) -> BTreeMap<String, String> {
     let mut out = base_env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut out);
     if !managed_home.as_os_str().is_empty() {
         out.insert(
             "CODEX_HOME".to_string(),
@@ -1080,6 +1081,7 @@ pub fn run_interactive_codex_with_auto_rotate(
 
     if managed_home.as_os_str().is_empty() {
         let mut fallback_env = env.clone();
+        crate::wrappers::session::remove_herdr_pdd_wrapper(&mut fallback_env);
         if let Some(ch) = fallback_env.get("CODEX_HOME") {
             if resolve_absolute(Path::new(ch)) == resolve_absolute(&expected_managed) {
                 fallback_env.remove("CODEX_HOME");

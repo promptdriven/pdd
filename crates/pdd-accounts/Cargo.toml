@@ -25,6 +25,7 @@ base64.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+h2 = "0.4"
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

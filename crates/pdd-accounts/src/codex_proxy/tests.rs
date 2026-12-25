@@ -544,3 +544,301 @@ fn live_tls_loopback_proxy_serves_https_preserves_existing_ca_and_cleans_up_pem(
         ca_path.display()
     );
 }
+
+#[test]
+fn codex_proxy_502_diagnostics_redact_nonce_preserve_head_and_handle_ws_and_401_truncation() {
+    let dir = tempdir().unwrap();
+    let rt_dir = dir.path().join("rt");
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    // Start a raw TCP server that simulates:
+    // 1. /backend-api/codex/models (stale idle drop on 1st conn, 200 on 2nd; or always-drop on /always-drop)
+    // 2. /backend-api/responses (reads POST and drops socket -> 502, post_hits == 1)
+    // 3. /backend-api/codex/models?trunc401=1 -> sends 401 headers with Content-Length: 500 then drops after 5 bytes!
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits_srv = Arc::clone(&post_hits);
+    let drop_get_hits = Arc::new(AtomicUsize::new(0));
+    let drop_get_hits_srv = Arc::clone(&drop_get_hits);
+    let models_hits = Arc::new(AtomicUsize::new(0));
+    let models_hits_srv = Arc::clone(&models_hits);
+
+    let srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            let Ok((mut sock, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let first = text.lines().next().unwrap_or("");
+            if first.contains("/prime-stale") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}";
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                // Close immediately after brief idle to leave a half-closed socket in the pool.
+                thread::sleep(Duration::from_millis(20));
+                drop(sock);
+            } else if first.starts_with("GET ") && first.contains("/always-drop") {
+                drop_get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            } else if first.starts_with("GET ") && first.contains("client_version=0.99.9") {
+                // Truncated 401 body: header declares 500 bytes, only 5 bytes written before EOF.
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"err";
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                drop(sock);
+            } else if first.starts_with("GET ") && first.contains("/codex/models") {
+                let n_hit = models_hits_srv.fetch_add(1, Ordering::SeqCst);
+                if n_hit == 0 {
+                    // First attempt drops abruptly; single retry must succeed!
+                    drop(sock);
+                } else {
+                    let body = r#"{"models":[{"slug":"gpt-5"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                }
+            } else if first.starts_with("POST ") && first.contains("/responses") {
+                post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            } else if first.starts_with("HEAD ") || first.contains("/ws-fail") {
+                drop(sock);
+            } else if first.contains("/stream-drop") {
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\nConnection: close\r\n\r\ndata: hi\n\n";
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                drop(sock);
+            }
+        }
+    });
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        dir.path().join("state").to_string_lossy().into_owned(),
+    );
+    let mut stderr = Vec::new();
+    let grant = "pddg_codex_secret_grant_abc123";
+    let lease_id = "lse_codex_diag_secret_99";
+    let proxy = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://127.0.0.1:{up_port}/backend-api"),
+            lease_id: Some(lease_id.to_string()),
+            account_id: Some("acc_codex_diag".to_string()),
+            plan_type: Some("team".to_string()),
+            owner_solo_mode: false,
+            grant_token: grant.to_string(),
+            runtime_dir: None,
+            env,
+        },
+        &mut stderr,
+    )
+    .unwrap();
+
+    let base = proxy.local_backend_api_url().to_string();
+    let nonce = proxy.state.nonce.clone();
+    assert!(!nonce.is_empty());
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .build()
+        .unwrap();
+
+    // Capture actual stderr emitted by codex proxy
+    {
+        let mut guard = server::TEST_CODEX_PROXY_STDERR.lock().unwrap();
+        *guard = Some(Vec::new());
+    }
+
+    // 1. Passthrough POST /responses failure -> structured JSON 502, post_hits == 1, stderr has ZERO nonce/grant/lease_id!
+    let post_resp = client
+        .post(format!("{base}/responses"))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(post_resp.status(), 502);
+    assert_eq!(
+        post_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let post_json: Value = post_resp.json().unwrap();
+    assert_eq!(post_json["error"]["code"], 502);
+    assert_eq!(post_json["error"]["status"], "BAD_GATEWAY");
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "bodyless POST /responses MUST NOT retry on upstream drop"
+    );
+
+    let stderr_lines = {
+        let mut guard = server::TEST_CODEX_PROXY_STDERR.lock().unwrap();
+        guard.take().unwrap_or_default()
+    };
+    assert!(
+        !stderr_lines.is_empty(),
+        "first codex proxy error must log to stderr"
+    );
+    for line in &stderr_lines {
+        assert!(
+            !line.contains(&nonce),
+            "codex proxy stderr leaked nonce: {line}"
+        );
+        assert!(
+            !line.contains(grant),
+            "codex proxy stderr leaked grant: {line}"
+        );
+        assert!(
+            !line.contains(lease_id),
+            "codex proxy stderr leaked lease_id: {line}"
+        );
+        assert!(
+            line.contains("/responses"),
+            "stderr should log nonce-stripped rel_path: {line}"
+        );
+    }
+
+    // 2. HEAD failure -> 502 with application/json, non-zero Content-Length, empty wire body.
+    let head_resp = client
+        .head(format!("{base}/responses"))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(head_resp.status(), 502);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let cl: usize = head_resp
+        .headers()
+        .get("content-length")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cl > 10);
+    assert!(head_resp.bytes().unwrap().is_empty());
+
+    // 3. Stale GET /codex/models recovers transparently on 1 retry!
+    let models_resp = client
+        .get(format!("{base}/codex/models"))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(models_resp.status(), 200);
+    assert_eq!(models_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Consecutive GET drops cap strictly at 2 total attempts (1 initial + 1 retry).
+    let always_drop = client
+        .get(format!("{base}/always-drop"))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(always_drop.status(), 502);
+    assert_eq!(
+        drop_get_hits.load(Ordering::SeqCst),
+        2,
+        "codex proxy GET retry must cap strictly at 2 total hits"
+    );
+
+    // 5. WebSocket upgrade pre-handshake failure returns structured JSON 502 (not empty 502).
+    let ws_resp = client
+        .get(format!("{base}/ws-fail"))
+        .header("authorization", format!("Bearer {grant}"))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .unwrap();
+    assert_eq!(ws_resp.status(), 502);
+    assert_eq!(
+        ws_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let ws_json: Value = ws_resp.json().unwrap();
+    assert_eq!(ws_json["error"]["code"], 502);
+
+    // 6. Catalog buffered 401 with truncated body preserves invalidation AND returns structured 502 (not empty 401).
+    let trunc_401 = client
+        .get(format!("{base}/codex/models?client_version=0.99.9"))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(
+        trunc_401.status(),
+        502,
+        "truncated 401 body read must return structured 502, not silent empty 401"
+    );
+    let trunc_json: Value = trunc_401.json().unwrap();
+    assert_eq!(trunc_json["error"]["code"], 502);
+    assert!(
+        !proxy.state.lease_valid.load(Ordering::SeqCst),
+        "401 invalidation must still be preserved when body read fails"
+    );
+
+    // 7. Unreachable closed port yields multi-level diagnostic cause (not just generic client error).
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let mut stderr2 = Vec::new();
+    let proxy2 = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://127.0.0.1:{closed_port}/backend-api"),
+            lease_id: Some("lse_closed".to_string()),
+            account_id: Some("acc_closed".to_string()),
+            plan_type: Some("team".to_string()),
+            owner_solo_mode: false,
+            grant_token: grant.to_string(),
+            runtime_dir: None,
+            env: BTreeMap::new(),
+        },
+        &mut stderr2,
+    )
+    .unwrap();
+    let conn_err = client
+        .get(format!("{}/responses", proxy2.local_backend_api_url()))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(conn_err.status(), 502);
+    let conn_json: Value = conn_err.json().unwrap();
+    let msg = conn_json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        msg.contains("refused") || msg.contains("connect"),
+        "expected multi-level connect cause in diagnostic message, got: {msg}"
+    );
+
+    drop(proxy2);
+    drop(proxy);
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+}

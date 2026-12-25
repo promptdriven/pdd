@@ -143,6 +143,8 @@ fn install_missing_or_unknown_tool_exits_2_plain_and_json() {
     assert_eq!(unknown_json.stderr, "");
     let parsed_unknown: Value = serde_json::from_str(&unknown_json.stdout).unwrap();
     assert_eq!(parsed_unknown["ok"], false);
+    assert_eq!(parsed_unknown["installed"], false);
+    assert_eq!(parsed_unknown["executed"], false);
     assert_eq!(parsed_unknown["tool"], "not-a-tool");
     assert_eq!(
         parsed_unknown["supported_tools"],

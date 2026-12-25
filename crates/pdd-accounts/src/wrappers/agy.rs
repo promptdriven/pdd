@@ -865,10 +865,39 @@ fn lease_reacquirer(
     dedupe: Arc<DedupeCache>,
     record_herdr_pane: bool,
 ) -> LeaseReacquirer {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let (swapped, release_old_lease_id) = locked(&root, || {
             let pid = std::process::id();
             let old_member = read_json::<Membership>(&session.join("membership.json"));
+            if let Some(ref current_member) = old_member {
+                if !failed_lease_id.is_empty() && current_member.lease_id != failed_lease_id {
+                    // Another rotation already replaced `failed_lease_id` in `membership.json`.
+                    // Never invalidate the replacement lease; reconcile the caller's in-memory route if reusable.
+                    let replacement_lease = read_json::<Lease>(
+                        &group_dir(&root, current_member.group).join("lease.json"),
+                    )
+                    .filter(|l| l.reusable());
+                    if let Some(lease) = replacement_lease {
+                        remember_secret(&lease.grant);
+                        return Ok((
+                            Some((
+                                Membership {
+                                    group: current_member.group,
+                                    lease_id: current_member.lease_id.clone(),
+                                    pid: current_member.pid,
+                                },
+                                LeaseRoute {
+                                    lease_id: lease.id,
+                                    route: lease.route,
+                                    grant: lease.grant,
+                                },
+                            )),
+                            None,
+                        ));
+                    }
+                    return Ok((None, None));
+                }
+            }
             let old_group = old_member.as_ref().map(|m| m.group);
             let old_lease =
                 old_group.and_then(|g| read_json::<Lease>(&group_dir(&root, g).join("lease.json")));
@@ -962,10 +991,10 @@ fn lease_reacquirer(
                 lease_id: new_lease.id.clone(),
                 pid,
             };
-            write_json(&session.join("membership.json"), &new_member)?;
             if created {
                 write_json(&shared_path, &SharedGroup { group: new_group })?;
             }
+            write_json(&session.join("membership.json"), &new_member)?;
 
             let mut release_old = None;
             if let Some(member) = old_member {
@@ -1206,9 +1235,10 @@ fn agy_pid_record(pid: u32, env: &BTreeMap<String, String>, record_herdr_pane: b
     rec
 }
 
-fn workspace_resume_keys(cwd: &Path) -> Vec<String> {
-    let mut keys = Vec::with_capacity(2);
-    if let Ok(canon) = fs::canonicalize(cwd) {
+fn workspace_resume_keys(cwd: &Path, env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut keys = Vec::with_capacity(3);
+    let canonical_cwd = fs::canonicalize(cwd).ok();
+    if let Some(ref canon) = canonical_cwd {
         if let Some(canon_str) = canon.to_str() {
             keys.push(canon_str.to_string());
         }
@@ -1216,6 +1246,22 @@ fn workspace_resume_keys(cwd: &Path) -> Vec<String> {
     if let Some(raw_str) = cwd.to_str() {
         if !keys.iter().any(|existing| existing == raw_str) {
             keys.push(raw_str.to_string());
+        }
+    }
+    if let Some(ref canon) = canonical_cwd {
+        if let Some(pwd) = env.get("PWD").map(String::as_str).filter(|s| !s.is_empty()) {
+            let pwd_path = Path::new(pwd);
+            if pwd_path.is_absolute() && fs::canonicalize(pwd_path).ok().as_ref() == Some(canon) {
+                let normalized = pwd.trim_end_matches('/');
+                let candidate = if normalized.is_empty() {
+                    "/"
+                } else {
+                    normalized
+                };
+                if !keys.iter().any(|existing| existing == candidate) {
+                    keys.push(candidate.to_string());
+                }
+            }
         }
     }
     keys
@@ -1671,8 +1717,6 @@ fn run_session(
     let requested_group = parse_requested_model_group(rest_args)
         .or_else(|| read_settings_default_model_group(&canonical_personal));
     let pinned_label = super::session::resolve_launch_pin("agy", parsed.preferred_account(), env);
-    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
-        && pinned_label.is_none();
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
@@ -1680,6 +1724,11 @@ fn run_session(
         .unwrap_or("agy");
     let herdr_resume = classify_agy_herdr_resume(rest_args);
     let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
+    // Ephemeral/non-interactive invocations must never fall back directly to the personal home,
+    // because stock `agy` would overwrite personal `last_conversations.json`.
+    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
+        && pinned_label.is_none()
+        && report_herdr_resume;
     let (member, lease, notices) = match join(
         &root,
         &session,
@@ -1778,7 +1827,7 @@ fn run_session(
             .map_err(io_error)?
             .unwrap_or_default();
         let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
-        let workspace_keys = workspace_resume_keys(cwd);
+        let workspace_keys = workspace_resume_keys(cwd, env);
         match herdr_resume.mode {
             AgyHerdrResumeMode::DisabledEphemeral => {}
             AgyHerdrResumeMode::ExplicitId => {
@@ -1818,7 +1867,11 @@ fn run_session(
                             }
                             locked(root, || {
                                 profile
-                                    .merge_resume_index(&previous, &latest)
+                                    .merge_resume_index_with_aliases(
+                                        &previous,
+                                        &latest,
+                                        workspace_keys,
+                                    )
                                     .map_err(io_error)
                             })?;
                             previous = latest;
@@ -2085,5 +2138,135 @@ mod round2_unit_tests {
         let after_new: Value =
             serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
         assert_eq!(after_new["invalidated"], true);
+    }
+    #[test]
+    fn lease_reacquirer_checks_failed_lease_id_and_reconciles_replacement_without_invalidating_it()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agy-rt");
+        let session = tmp.path().join("s-1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        let group_b = Uuid::new_v4();
+        let dir_b = group_dir(&root, group_b);
+        fs::create_dir_all(&dir_b).unwrap();
+        let lease_b = json!({
+            "lease_id": "lse_replacement_b",
+            "route": "http://127.0.0.1:9/v1/agy-gateway/lse_replacement_b",
+            "grant": "grant_replacement_b",
+            "email": "b@example.test",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2099-01-01T00:00:00Z"
+        });
+        write_json(&dir_b.join("lease.json"), &lease_b).unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group: group_b }).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group: group_b,
+                lease_id: "lse_replacement_b".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+
+        let active_beat: ActiveHeartbeatSlot = Arc::new(std::sync::Mutex::new(None));
+        let dedupe = Arc::new(DedupeCache::new());
+        let reacq = lease_reacquirer(
+            root.clone(),
+            session.clone(),
+            Some("gemini".to_string()),
+            None,
+            tmp.path().to_path_buf(),
+            BTreeMap::new(),
+            active_beat,
+            dedupe,
+            false,
+        );
+
+        // Calling reacquire with STALE lease A when membership.json already holds lease B
+        // MUST NOT invalidate lease B or clear shared.json — it must reconcile and return B!
+        let reconciled = reacq("lse_stale_a").expect("should reconcile to replacement lease B");
+        assert_eq!(reconciled.lease_id, "lse_replacement_b");
+        assert_eq!(reconciled.grant, "grant_replacement_b");
+        let after_b: Value =
+            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
+        assert_eq!(
+            after_b["invalidated"], false,
+            "replacement lease B must NOT be invalidated by stale lease A reacquire"
+        );
+        assert!(
+            root.join("shared.json").exists(),
+            "shared.json pointing to replacement lease B must stay intact"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_resume_keys_includes_validated_pwd_and_reconciles_aliases_on_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let personal = tmp.path().join("personal");
+        let isolated = tmp.path().join("isolated");
+        let real_ws = tmp.path().join("real-ws");
+        let link_ws = tmp.path().join("link-ws");
+        fs::create_dir_all(&personal).unwrap();
+        fs::create_dir_all(&real_ws).unwrap();
+        std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+
+        let canon_str = fs::canonicalize(&real_ws)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let link_str = link_ws.to_string_lossy().into_owned();
+
+        // Seed personal index with BOTH canonical (old-canon) and symlink (old-link) entries.
+        let personal_idx_path =
+            personal.join(".gemini/antigravity-cli/cache/last_conversations.json");
+        fs::create_dir_all(personal_idx_path.parent().unwrap()).unwrap();
+        fs::write(
+            &personal_idx_path,
+            serde_json::to_vec(&json!({
+                &canon_str: "old-canon",
+                &link_str: "old-link",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("PWD".to_string(), link_str.clone());
+        let keys = workspace_resume_keys(&real_ws, &env);
+        assert!(keys.contains(&canon_str));
+        assert!(keys.contains(&link_str));
+
+        // Simulate agy updating ONLY the symlink key to new-raw-42 while canonical stays old-canon.
+        let previous = profile.resume_index().unwrap().unwrap();
+        let mut latest = previous.clone();
+        latest.insert(link_str.clone(), "new-raw-42".to_string());
+        assert_eq!(
+            changed_workspace_conversation(&previous, &latest, &keys),
+            Some("new-raw-42")
+        );
+        profile
+            .merge_resume_index_with_aliases(&previous, &latest, &keys)
+            .unwrap();
+
+        // Next --continue lookup (which checks canonical first!) MUST see new-raw-42, NOT old-canon!
+        let merged: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
+        assert_eq!(
+            merged.get(&link_str).map(String::as_str),
+            Some("new-raw-42")
+        );
+        assert_eq!(
+            merged.get(&canon_str).map(String::as_str),
+            Some("new-raw-42")
+        );
+        assert_eq!(
+            lookup_workspace_conversation(&merged, &keys),
+            Some("new-raw-42")
+        );
     }
 }

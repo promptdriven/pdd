@@ -93,7 +93,7 @@ pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeM
     }
     out.remove("CLAUDE_CODE_GB_BASE_URL");
     out.remove("CLAUDE_CODE_RATE_LIMIT_TIER");
-    out.remove("HERDR_PDD_WRAPPER");
+    super::session::remove_herdr_pdd_wrapper(&mut out);
     out
 }
 
