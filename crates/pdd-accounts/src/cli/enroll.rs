@@ -529,6 +529,7 @@ fn probe_initial_codex_usage_if_unpopulated(
     }
 
     let mut probe_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut probe_env);
     probe_env.insert(
         "CODEX_HOME".to_string(),
         temp_dir.to_string_lossy().into_owned(),

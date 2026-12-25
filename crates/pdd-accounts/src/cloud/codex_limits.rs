@@ -372,11 +372,13 @@ fn exchange_codex_rate_limits(
     let limit_ms = if timeout_ms > 0 { timeout_ms } else { 10_000 };
     let deadline = Instant::now() + Duration::from_millis(limit_ms);
 
+    let mut child_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
     let mut cmd = Command::new(command);
     cmd.args(["app-server", "--listen", "stdio://"])
         .current_dir(cwd)
         .env_clear()
-        .envs(env)
+        .envs(&child_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

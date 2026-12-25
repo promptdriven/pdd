@@ -471,20 +471,35 @@ pub(crate) fn is_idempotent_method(method: &Method) -> bool {
 /// Wraps a local client socket in bidirectional tunnels so local disconnects
 /// (e.g., `BrokenPipe` / `ConnectionReset` when a child exits mid-transfer) are
 /// never misreported as upstream errors or allowed to consume the stderr log slot.
+pub(crate) struct LocalIoState {
+    failed: std::sync::atomic::AtomicBool,
+    eof: std::sync::atomic::AtomicBool,
+}
+
+impl LocalIoState {
+    pub(crate) fn should_suppress_tunnel_error(&self, err: &io::Error) -> bool {
+        self.failed.load(Ordering::Relaxed)
+            || (self.eof.load(Ordering::Relaxed) && err.kind() == io::ErrorKind::UnexpectedEof)
+    }
+}
+
 pub(crate) struct TrackLocalIo<T> {
     inner: T,
-    local_failed: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<LocalIoState>,
 }
 
 impl<T> TrackLocalIo<T> {
-    pub(crate) fn new(inner: T) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    pub(crate) fn new(inner: T) -> (Self, Arc<LocalIoState>) {
+        let state = Arc::new(LocalIoState {
+            failed: std::sync::atomic::AtomicBool::new(false),
+            eof: std::sync::atomic::AtomicBool::new(false),
+        });
         (
             Self {
                 inner,
-                local_failed: Arc::clone(&flag),
+                state: Arc::clone(&state),
             },
-            flag,
+            state,
         )
     }
 }
@@ -495,9 +510,17 @@ impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackLocalIo<T> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        let had_capacity = buf.remaining() > 0;
+        let before = buf.filled().len();
         let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(res, std::task::Poll::Ready(Err(_))) {
-            self.local_failed.store(true, Ordering::Relaxed);
+        match &res {
+            std::task::Poll::Ready(Err(_)) => {
+                self.state.failed.store(true, Ordering::Relaxed);
+            }
+            std::task::Poll::Ready(Ok(())) if had_capacity && buf.filled().len() == before => {
+                self.state.eof.store(true, Ordering::Relaxed);
+            }
+            _ => {}
         }
         res
     }
@@ -511,7 +534,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackLocalIo<T>
     ) -> std::task::Poll<io::Result<usize>> {
         let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(res, std::task::Poll::Ready(Err(_))) {
-            self.local_failed.store(true, Ordering::Relaxed);
+            self.state.failed.store(true, Ordering::Relaxed);
         }
         res
     }
@@ -522,7 +545,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackLocalIo<T>
     ) -> std::task::Poll<io::Result<()>> {
         let res = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
         if matches!(res, std::task::Poll::Ready(Err(_))) {
-            self.local_failed.store(true, Ordering::Relaxed);
+            self.state.failed.store(true, Ordering::Relaxed);
         }
         res
     }
@@ -533,10 +556,32 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackLocalIo<T>
     ) -> std::task::Poll<io::Result<()>> {
         let res = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
         if matches!(res, std::task::Poll::Ready(Err(_))) {
-            self.local_failed.store(true, Ordering::Relaxed);
+            self.state.failed.store(true, Ordering::Relaxed);
         }
         res
     }
+}
+
+pub(crate) const MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hyper's HTTP/1.1 client encodes unknown-length GET/HEAD bodies as Content-Length: 0
+/// once hop-by-hop `Transfer-Encoding` is stripped. Buffer them up to a bounded cap so
+/// `reqwest::Body::from(bytes)` carries a known Content-Length across both HTTP/1.1 and HTTP/2.
+pub(crate) async fn buffer_unknown_len_body(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Bytes, StatusCode> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
 }
 
 pub(crate) fn strip_urls_from_text(input: &str) -> String {
@@ -1274,13 +1319,11 @@ impl Router {
             let limiter = Arc::clone(&self.error_log_limiter);
             tokio::spawn(async move {
                 if let Ok(transport) = upgrade.await {
-                    let (mut local_io, local_failed) = TrackLocalIo::new(TokioIo::new(transport));
+                    let (mut local_io, local_state) = TrackLocalIo::new(TokioIo::new(transport));
                     if let Err(err) =
                         tokio::io::copy_bidirectional(&mut local_io, &mut upstream).await
                     {
-                        if local_failed.load(Ordering::Relaxed)
-                            || err.kind() == io::ErrorKind::UnexpectedEof
-                        {
+                        if local_state.should_suppress_tunnel_error(&err) {
                             return;
                         }
                         let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
@@ -1812,14 +1855,19 @@ impl Router {
             GatewayRequestBody::Buffered(bytes) => Some(Some(bytes)),
             streaming_body => {
                 // Streaming request body: single attempt only (never double-send after body starts streaming).
-                let request = self
-                    .upstream
-                    .request(method.clone(), url)
-                    .headers(headers)
-                    .bearer_auth(&current.grant);
-                let request = match streaming_body {
+                let needs_known_len = matches!(method, Method::GET | Method::HEAD)
+                    && !headers.contains_key(CONTENT_LENGTH);
+                let req_body = match streaming_body {
+                    GatewayRequestBody::Incoming(incoming) if needs_known_len => {
+                        match buffer_unknown_len_body(incoming, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES)
+                            .await
+                        {
+                            Ok(bytes) => reqwest::Body::from(bytes),
+                            Err(status) => return respond(status),
+                        }
+                    }
                     GatewayRequestBody::Incoming(incoming) => {
-                        request.body(reqwest::Body::wrap_stream(BodyDataStream::new(incoming)))
+                        reqwest::Body::wrap_stream(BodyDataStream::new(incoming))
                     }
                     GatewayRequestBody::Spilled {
                         prefix,
@@ -1831,10 +1879,16 @@ impl Router {
                             Ok::<Bytes, hyper::Error>(overflow_chunk),
                         ]);
                         let combined = head.chain(BodyDataStream::new(rest));
-                        request.body(reqwest::Body::wrap_stream(combined))
+                        reqwest::Body::wrap_stream(combined)
                     }
                     GatewayRequestBody::Buffered(_) => unreachable!(),
                 };
+                let request = self
+                    .upstream
+                    .request(method.clone(), url)
+                    .headers(headers)
+                    .bearer_auth(&current.grant)
+                    .body(req_body);
                 let upstream = match request.send().await {
                     Ok(resp) => resp,
                     Err(err) => {
@@ -2177,11 +2231,21 @@ impl Router {
                 }
             }
         } else {
+            let req_body = if matches!(method, Method::GET | Method::HEAD)
+                && !headers.contains_key(CONTENT_LENGTH)
+            {
+                match buffer_unknown_len_body(body, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES).await {
+                    Ok(bytes) => reqwest::Body::from(bytes),
+                    Err(status) => return respond(status),
+                }
+            } else {
+                reqwest::Body::wrap_stream(BodyDataStream::new(body))
+            };
             let request = self
                 .upstream
                 .request(method.clone(), url)
                 .headers(headers)
-                .body(reqwest::Body::wrap_stream(BodyDataStream::new(body)));
+                .body(req_body);
             match request.send().await {
                 Ok(resp) => resp,
                 Err(err) => {

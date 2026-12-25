@@ -439,7 +439,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                     stdout,
                     "Dry run: herdr is already installed at {path_str}{ver_suffix}."
                 );
-                let _ = writeln!(stdout, "Command: {command}");
+                if platform.is_windows() {
+                    let _ = writeln!(
+                        stdout,
+                        "Command (run from Command Prompt / cmd.exe): {command}"
+                    );
+                } else {
+                    let _ = writeln!(stdout, "Command: {command}");
+                }
                 let _ = writeln!(stdout, "To upgrade, run: herdr update");
             } else {
                 let _ = writeln!(
@@ -588,7 +595,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
     }
 
     if !opts.json {
-        let _ = writeln!(stdout, "Installing herdr using: {command}");
+        if platform.is_windows() {
+            let _ = writeln!(
+                stdout,
+                "Installing herdr using (Command Prompt / cmd.exe): {command}"
+            );
+        } else {
+            let _ = writeln!(stdout, "Installing herdr using: {command}");
+        }
     }
     let (program, args) = platform.herdr_exec_invocation();
     let res = spawn(program, &args, opts.cwd, opts.env, INSTALL_TIMEOUT_MS);
@@ -1599,6 +1613,94 @@ mod tests {
         assert!(
             win_stdout.contains("Command Prompt / cmd.exe"),
             "Windows dry-run must state cmd.exe: {win_stdout}"
+        );
+
+        // Windows already-installed dry-run and successful --yes install also label cmd.exe.
+        let win_bin = tmp.path().join("win-bin");
+        fs::create_dir_all(&win_bin).unwrap();
+        fs::write(win_bin.join("herdr.exe"), b"stub").unwrap();
+        let mut win_installed_env = env.clone();
+        win_installed_env.insert("PATH".to_string(), win_bin.to_string_lossy().into_owned());
+        let mut win_inst_dry_out = Vec::new();
+        let mut win_inst_dry_err = Vec::new();
+        let win_inst_dry = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &win_installed_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&spawn),
+            },
+            &mut win_inst_dry_out,
+            &mut win_inst_dry_err,
+        );
+        assert_eq!(win_inst_dry.exit_code, 0);
+        let win_inst_dry_str = String::from_utf8(win_inst_dry_out).unwrap();
+        assert!(
+            win_inst_dry_str.contains("Command Prompt / cmd.exe"),
+            "Windows installed dry-run must state cmd.exe: {win_inst_dry_str}"
+        );
+
+        let win_install_home = tmp.path().join("win-home");
+        fs::create_dir_all(&win_install_home).unwrap();
+        let win_spawn = move |_prog: &str,
+                              _args: &[String],
+                              _cwd: &Path,
+                              _env: &BTreeMap<String, String>,
+                              _timeout: u64| {
+            let local_bin = win_install_home.join(".local").join("bin");
+            let _ = fs::create_dir_all(&local_bin);
+            let _ = fs::write(local_bin.join("herdr.exe"), b"stub");
+            let host_env = pdd_infra::subprocess::current_env_map();
+            #[cfg(windows)]
+            {
+                run_direct_command(
+                    "cmd",
+                    &["/C".to_string(), "echo herdr 1.0.0".to_string()],
+                    _cwd,
+                    &host_env,
+                    _timeout,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                run_direct_command(
+                    "sh",
+                    &["-c".to_string(), "echo herdr 1.0.0".to_string()],
+                    _cwd,
+                    &host_env,
+                    _timeout,
+                )
+            }
+        };
+        let mut win_yes_out = Vec::new();
+        let mut win_yes_err = Vec::new();
+        let win_yes = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: true,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(&tmp.path().join("win-home")),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&win_spawn),
+            },
+            &mut win_yes_out,
+            &mut win_yes_err,
+        );
+        assert_eq!(win_yes.exit_code, 0);
+        let win_yes_str = String::from_utf8(win_yes_out).unwrap();
+        assert!(
+            win_yes_str.contains("Command Prompt / cmd.exe"),
+            "Windows --yes install output must state cmd.exe: {win_yes_str}"
         );
     }
 }

@@ -5,8 +5,9 @@
 use super::cache::*;
 use super::*;
 use crate::wrappers::agy_proxy::{
-    classify_upstream_error, format_redacted_reqwest_error, is_idempotent_method,
-    sanitize_single_line_detail, should_retry_upstream_send, StderrRateLimiter, TrackLocalIo,
+    buffer_unknown_len_body, classify_upstream_error, format_redacted_reqwest_error,
+    is_idempotent_method, sanitize_single_line_detail, should_retry_upstream_send,
+    StderrRateLimiter, TrackLocalIo, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -1815,11 +1816,21 @@ impl ProxyState {
                 }
             }
         } else {
+            let req_body = if matches!(parts.method, Method::GET | Method::HEAD)
+                && !headers.contains_key(CONTENT_LENGTH)
+            {
+                match buffer_unknown_len_body(body, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES).await {
+                    Ok(bytes) => reqwest::Body::from(bytes),
+                    Err(status) => return empty_response(status),
+                }
+            } else {
+                reqwest::Body::wrap_stream(BodyDataStream::new(body))
+            };
             let request = self
                 .upstream
                 .request(parts.method.clone(), url)
                 .headers(headers)
-                .body(reqwest::Body::wrap_stream(BodyDataStream::new(body)));
+                .body(req_body);
             match request.send().await {
                 Ok(resp) => resp,
                 Err(err) => return self.bad_gateway_json_response(&parts.method, rel_path, &err),
@@ -1886,15 +1897,14 @@ impl ProxyState {
             let Ok(client_upgraded) = client_res else {
                 return;
             };
-            let (mut client_io, local_failed) = TrackLocalIo::new(TokioIo::new(client_upgraded));
+            let (mut client_io, local_state) = TrackLocalIo::new(TokioIo::new(client_upgraded));
             if let Err(err) =
                 tokio::io::copy_bidirectional(&mut client_io, &mut upstream_upgraded).await
             {
-                // Local client disconnects (BrokenPipe/ConnectionReset/UnexpectedEof) must
-                // never blame upstream or consume the 5-second stderr rate-limit slot.
-                if !local_failed.load(Ordering::Relaxed)
-                    && err.kind() != io::ErrorKind::UnexpectedEof
-                {
+                // Suppress local client errors and normal post-local-EOF TLS close without
+                // close_notify, while still logging genuine upstream WSS UnexpectedEof drops
+                // that occur while the local client is still open.
+                if !local_state.should_suppress_tunnel_error(&err) {
                     state.log_stream_error("websocket", &rel, &err.to_string());
                 }
             }

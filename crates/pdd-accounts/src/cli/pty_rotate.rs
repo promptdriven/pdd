@@ -898,7 +898,9 @@ fn run_plain_codex_once(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> (i32, String) {
-    let bin = env
+    let mut child_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
+    let bin = child_env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -907,7 +909,7 @@ fn run_plain_codex_once(
         .args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(env)
+        .envs(&child_env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

@@ -1003,8 +1003,8 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
     drop_stop.store(true, Ordering::SeqCst);
     let _ = drop_srv.join();
 
-    // Live check 2: bodied GET (`Content-Length`) and chunked POST with `Connection: Upgrade`
-    // forward their full request bodies intact through passthrough on a single attempt.
+    // Live check 2: chunked GET, Content-Length GET, and chunked POST with `Connection: Upgrade`
+    // ALL forward their full request bodies intact through passthrough on a single attempt.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let up_addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -1012,7 +1012,7 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
     let hits_c = Arc::clone(&hits);
     let seen_bodies_c = Arc::clone(&seen_bodies);
     let srv = thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             if let Ok((mut stream, _)) = listener.accept() {
                 hits_c.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -1054,6 +1054,12 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
     let raw_url = Url::parse(&format!("{}/responses", proxy.local_backend_api_url())).unwrap();
     for req_raw in [
         format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {grant}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+            raw_url.path(),
+            raw_url.port().unwrap(),
+            payload.len()
+        ),
+        format!(
             "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {grant}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: {}\r\n\r\n{payload}",
             raw_url.path(),
             raw_url.port().unwrap(),
@@ -1079,9 +1085,9 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
             "expected 200 passthrough response, got: {resp_buf:?}"
         );
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
     let captured = seen_bodies.lock().unwrap();
-    assert_eq!(captured.len(), 2);
+    assert_eq!(captured.len(), 3);
     for (idx, body) in captured.iter().enumerate() {
         assert!(
             body.contains("keep-this-body"),
@@ -1090,4 +1096,40 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
     }
     drop(proxy);
     let _ = srv.join();
+
+    // P2-1 regression: TrackLocalIo suppresses UnexpectedEof after clean local EOF or local
+    // error, while preserving genuine upstream UnexpectedEof drops while local is still open.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use tokio::io::AsyncReadExt;
+        let (local_open, state_open) =
+            crate::wrappers::agy_proxy::TrackLocalIo::new(tokio::io::duplex(64).0);
+        let up_eof = io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "tls close without close_notify",
+        );
+        assert!(
+            !state_open.should_suppress_tunnel_error(&up_eof),
+            "upstream WSS UnexpectedEof while local is still open must be logged"
+        );
+        drop(local_open);
+
+        let (mut local_closing, state_eof) =
+            crate::wrappers::agy_proxy::TrackLocalIo::new(tokio::io::empty());
+        let mut buf = [0u8; 8];
+        let n = local_closing.read(&mut buf).await.unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            state_eof.should_suppress_tunnel_error(&up_eof),
+            "UnexpectedEof after clean local EOF must be suppressed"
+        );
+        let up_reset = io::Error::new(io::ErrorKind::ConnectionReset, "upstream reset");
+        assert!(
+            !state_eof.should_suppress_tunnel_error(&up_reset),
+            "upstream ConnectionReset after clean local half-close must still be logged"
+        );
+    });
 }

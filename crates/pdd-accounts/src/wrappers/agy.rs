@@ -551,24 +551,40 @@ impl Lease {
         if self.account_id.is_empty() {
             return (SharedLeaseDisposition::Invalidate, None);
         }
+        let fail_open_disposition = || -> SharedLeaseDisposition {
+            if !heartbeat_ok {
+                return SharedLeaseDisposition::Invalidate;
+            }
+            // When an explicit target model group is requested and cached pool metadata
+            // cannot confirm it is compatible (or knows it is depleted), decline reuse and
+            // preserve the shared lease rather than blindingly reusing a mismatched seat.
+            if let Some(group) = requested {
+                let target_pool = group.requested_pool();
+                let compatible = self.cached_pool_state.as_ref().is_some_and(|state| {
+                    let depleted = match group {
+                        AgyModelGroup::Gemini => state.gemini_depleted,
+                        AgyModelGroup::ClaudeGpt => state.claude_gpt_depleted,
+                    };
+                    depleted == Some(false)
+                        || (depleted.is_none() && state.pool.as_deref() == Some(target_pool))
+                });
+                if !compatible {
+                    return SharedLeaseDisposition::SkipPreserveShared;
+                }
+            }
+            SharedLeaseDisposition::Reuse
+        };
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
             Ok(listed) => match listed["accounts"].as_array() {
                 Some(accounts) => (
                     shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
                     Some(accounts.clone()),
                 ),
-                None => (
-                    if heartbeat_ok {
-                        SharedLeaseDisposition::Reuse
-                    } else {
-                        SharedLeaseDisposition::Invalidate
-                    },
-                    None,
-                ),
+                None => (fail_open_disposition(), None),
             },
             Err(err) => (
-                if heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599) {
-                    SharedLeaseDisposition::Reuse
+                if matches!(err.status(), 0 | 408 | 429 | 500..=599) {
+                    fail_open_disposition()
                 } else {
                     SharedLeaseDisposition::Invalidate
                 },
@@ -758,16 +774,20 @@ fn find_shared_lease(
                     accounts,
                 });
             }
-            let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
-            let used_fallback = accounts.as_deref().is_some_and(|list| {
-                requested.is_none()
-                    && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
-            });
             let summary = accounts
                 .as_deref()
                 .and_then(|list| lease.summary(list))
                 .cloned();
-            lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+            // Only overwrite cached pool metadata when `/v1/accounts` actually confirmed the
+            // seat's quota; fail-open reuse without an account summary preserves prior metadata.
+            if summary.is_some() {
+                let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
+                let used_fallback = accounts.as_deref().is_some_and(|list| {
+                    requested.is_none()
+                        && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
+                });
+                lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+            }
             write_json(&lease_path, &lease)?;
             Ok(SharedLookup {
                 reusable: Some((current.group, lease)),
@@ -936,40 +956,89 @@ fn lease_reacquirer(
             } else {
                 let new_group = Uuid::new_v4();
                 let holder = format!("pdd-agy-{new_group}");
-                let mut skip_ids = Vec::new();
-                if let Some(acc_id) = old_lease
+                let failed_acc_id = old_lease
                     .as_ref()
                     .map(|l| l.account_id.as_str())
                     .filter(|s| !s.is_empty())
-                {
-                    skip_ids.push(acc_id.to_string());
+                    .map(str::to_string);
+                let mut skip_ids = Vec::new();
+                if let Some(ref acc_id) = failed_acc_id {
+                    skip_ids.push(acc_id.clone());
                 }
-                if let Some(accounts) = lookup.accounts.as_deref() {
-                    let plan = select_agy_candidate(accounts, requested_group, None);
-                    for skip in plan.skip_account_ids {
-                        if !skip_ids.iter().any(|existing| existing == &skip) {
-                            skip_ids.push(skip);
+                // Exclude the just-failed seat BEFORE running pool selection so the selector
+                // does not prefer the failed seat and skip every remaining healthy seat.
+                let plan = lookup.accounts.as_deref().map(|accounts| {
+                    let remaining: Vec<Value> = accounts
+                        .iter()
+                        .filter(|acc| {
+                            failed_acc_id.as_deref().is_none_or(|failed| {
+                                acc.get("account_id").and_then(Value::as_str) != Some(failed)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    select_agy_candidate(&remaining, requested_group, None)
+                });
+                if let Some(ref p) = plan {
+                    for skip in &p.skip_account_ids {
+                        if !skip_ids.iter().any(|existing| existing == skip) {
+                            skip_ids.push(skip.clone());
                         }
                     }
                 }
-                let mut request = LeaseRequest::for_provider("agy");
-                request.holder_id = &holder;
-                request.auto_rotate = Some(true);
-                request.preferred_label = None;
-                request.skip_account_ids = &skip_ids;
-                request.allow_cooling = false;
-                request.allow_paid_credits = allow_paid_credits;
-                request.requested_pool = requested_pool.clone();
-                request.previous_lease_id = old_member
+                let prev_lease_id = old_member
                     .as_ref()
                     .map(|m| m.lease_id.clone())
                     .or_else(|| old_lease.as_ref().map(|l| l.id.clone()))
                     .filter(|s| !s.trim().is_empty());
+                let mut request = LeaseRequest::for_provider("agy");
+                request.holder_id = &holder;
+                request.auto_rotate = Some(true);
+                request.preferred_label = None;
+                if let Some(ref p) = plan {
+                    if p.preferred_account_id.is_some() {
+                        request.current_account_id = Some(p.preferred_account_id.as_deref());
+                    }
+                }
+                request.skip_account_ids = &skip_ids;
+                request.allow_cooling = false;
+                request.allow_paid_credits = allow_paid_credits;
+                request.requested_pool = requested_pool.clone();
+                request.previous_lease_id = prev_lease_id.clone();
                 request.update_state = false;
-                let reply = match lease_cloud_account(&request, &cwd, &env) {
+                let mut reply = match lease_cloud_account(&request, &cwd, &env) {
                     Ok(reply) => reply,
                     Err(_) => return Ok((None, None)),
                 };
+                let mut used_fallback = plan.as_ref().is_some_and(|p| p.used_gemini_fallback);
+                if reply["state"] != "leased" {
+                    if let Some(ref p) = plan {
+                        if let Some(ref fallback_skips) = p.fallback_skip_account_ids {
+                            let mut fb_skips = fallback_skips.clone();
+                            if let Some(ref acc_id) = failed_acc_id {
+                                if !fb_skips.iter().any(|existing| existing == acc_id) {
+                                    fb_skips.push(acc_id.clone());
+                                }
+                            }
+                            let mut fb_req = LeaseRequest::for_provider("agy");
+                            fb_req.holder_id = &holder;
+                            fb_req.auto_rotate = Some(true);
+                            fb_req.current_account_id = Some(None);
+                            fb_req.skip_account_ids = &fb_skips;
+                            fb_req.allow_cooling = false;
+                            fb_req.allow_paid_credits = allow_paid_credits;
+                            fb_req.requested_pool = requested_pool.clone();
+                            fb_req.previous_lease_id = prev_lease_id;
+                            fb_req.update_state = false;
+                            if let Ok(fb_reply) = lease_cloud_account(&fb_req, &cwd, &env) {
+                                if fb_reply["state"] == "leased" {
+                                    reply = fb_reply;
+                                    used_fallback = p.fallback_is_gemini_exhausted;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut lease = match Lease::from_reply(&reply) {
                     Ok(lease) => lease,
                     Err(_) => {
@@ -995,8 +1064,11 @@ fn lease_reacquirer(
                     .accounts
                     .as_deref()
                     .and_then(|list| lease.summary(list))
+                    .or_else(|| reply.get("account").filter(|a| a.is_object()))
                     .cloned();
-                lease.record_pool_state(effective_pool, summary.as_ref(), false);
+                if summary.is_some() {
+                    lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+                }
                 (new_group, lease, true)
             };
 
@@ -2291,6 +2363,228 @@ mod round2_unit_tests {
             reacq_loopback("lse_stale_a").is_none(),
             "require_loopback_route=true must refuse non-loopback replacement routes"
         );
+    }
+
+    #[test]
+    fn claude_window_reacquisition_excludes_failed_seat_before_selection_and_recovers_while_gemini_window_holds_shared_seat(
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_skips = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_skips_c = Arc::clone(&seen_skips);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let first = req.lines().next().unwrap_or("");
+                        let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let (status, resp_body) = if first.starts_with("GET /v1/accounts") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "accounts": [
+                                        {
+                                            "account_id": "acc_seat_a",
+                                            "label": "seat-a",
+                                            "provider": "agy",
+                                            "state": "ready",
+                                            "is_owner": true,
+                                            "agy_quota_groups": [
+                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 90}]},
+                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 85}]}
+                                            ]
+                                        },
+                                        {
+                                            "account_id": "acc_seat_b",
+                                            "label": "seat-b",
+                                            "provider": "agy",
+                                            "state": "ready",
+                                            "is_owner": true,
+                                            "agy_quota_groups": [
+                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 0}]},
+                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 80}]}
+                                            ]
+                                        }
+                                    ]
+                                })
+                                .to_string(),
+                            )
+                        } else if first.contains("/heartbeat") {
+                            (
+                                "200 OK",
+                                json!({"ok": true, "expires_at": "2099-01-01T00:00:00Z"})
+                                    .to_string(),
+                            )
+                        } else if first.starts_with("POST /v1/accounts/lease") {
+                            let parsed: Value =
+                                serde_json::from_str(body_text).unwrap_or_else(|_| json!({}));
+                            let skips: Vec<String> = parsed["skip_account_ids"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            seen_skips_c.lock().unwrap().push(skips.clone());
+                            if skips.iter().any(|s| s == "acc_seat_a")
+                                && skips.iter().any(|s| s == "acc_seat_b")
+                            {
+                                ("200 OK", json!({"state": "no_ready_account"}).to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "state": "leased",
+                                        "account": {
+                                            "account_id": "acc_seat_a",
+                                            "label": "seat-a",
+                                            "email": "a@example.test",
+                                            "agy_quota_groups": [
+                                                {"name": "gemini", "buckets": [{"window": "5h", "remaining_percent": 90}]},
+                                                {"name": "claude_gpt", "buckets": [{"window": "5h", "remaining_percent": 85}]}
+                                            ]
+                                        },
+                                        "lease": {
+                                            "lease_id": "lse_rotated_a",
+                                            "delivery_mode": "gateway_grant",
+                                            "agy_gateway_url": format!("http://{addr}/v1/agy-gateway/lse_rotated_a"),
+                                            "gateway_bearer_token": "pddg_rotated_seat_a",
+                                            "expires_at": "2099-01-01T00:00:00Z"
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else {
+                            ("200 OK", json!({"ok": true}).to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agy-rt");
+        let session_w2 = tmp.path().join("s-w2");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session_w2).unwrap();
+
+        // Window 1 holds live shared seat A (healthy Gemini + Claude).
+        let group_a = Uuid::new_v4();
+        let dir_a = group_dir(&root, group_a);
+        fs::create_dir_all(dir_a.join("pids")).unwrap();
+        write_json(
+            &dir_a.join("lease.json"),
+            &json!({
+                "lease_id": "lse_win1_a",
+                "account_id": "acc_seat_a",
+                "label": "seat-a",
+                "route": format!("http://{addr}/v1/agy-gateway/lse_win1_a"),
+                "grant": "pddg_win1_a",
+                "email": "a@example.test",
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "last_heartbeat_at": "2000-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            &dir_a.join("pids").join(std::process::id().to_string()),
+            &json!({"pid": std::process::id()}),
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group: group_a }).unwrap();
+
+        // Window 2 (`--model claude-*`) holds seat B (0% Gemini, healthy Claude), which just failed.
+        let group_b = Uuid::new_v4();
+        let dir_b = group_dir(&root, group_b);
+        fs::create_dir_all(dir_b.join("pids")).unwrap();
+        write_json(
+            &dir_b.join("lease.json"),
+            &json!({
+                "lease_id": "lse_win2_b",
+                "account_id": "acc_seat_b",
+                "label": "seat-b",
+                "route": format!("http://{addr}/v1/agy-gateway/lse_win2_b"),
+                "grant": "pddg_win2_b",
+                "email": "b@example.test",
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "last_heartbeat_at": "2099-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            &session_w2.join("membership.json"),
+            &Membership {
+                group: group_b,
+                lease_id: "lse_win2_b".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert("PDD_ACCOUNTS_URL".to_string(), format!("http://{addr}"));
+        env.insert("PDD_TOKEN".to_string(), "tok_test_rotate".to_string());
+        env.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+
+        let reacq = lease_reacquirer(
+            root.clone(),
+            session_w2.clone(),
+            Some(AgyModelGroup::ClaudeGpt),
+            Some("claude_gpt".to_string()),
+            None,
+            true,
+            tmp.path().to_path_buf(),
+            env,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(DedupeCache::new()),
+            false,
+        );
+        let rotated = reacq("lse_win2_b")
+            .expect("Window 2 rotating off failed seat B must recover onto seat A instead of skipping all seats");
+        assert_eq!(rotated.lease_id, "lse_rotated_a");
+        let skips = seen_skips.lock().unwrap();
+        assert!(!skips.is_empty());
+        assert!(
+            skips.iter().any(|s| s == &vec!["acc_seat_b".to_string()]),
+            "reacquire must skip only failed seat B, never both seats: {skips:?}"
+        );
+        let shared_after: SharedGroup = read_json(&root.join("shared.json")).unwrap();
+        assert_eq!(
+            shared_after.group, group_a,
+            "Window 1's shared.json pointer to seat A must be preserved"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = srv.join();
     }
 
     #[cfg(unix)]

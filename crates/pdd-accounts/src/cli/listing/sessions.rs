@@ -695,7 +695,7 @@ pub fn run_whoami_command(
                 .filter(|s| s.herdr_pane.as_deref() == Some(pane) && s.label == seat)
                 .collect(),
             seat_tier_provider,
-            explicit_env_provider.is_some(),
+            true,
             true,
         )
         .or_else(|| {
