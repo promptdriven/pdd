@@ -94,6 +94,15 @@ fn is_own_declaration_line(trimmed: &str) -> bool {
     subject.starts_with("Own ") || subject.starts_with("Own:")
 }
 
+fn has_uri_scheme(raw: &str) -> bool {
+    let Some((scheme, _rest)) = raw.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 fn resolve_repo_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > 1000 || trimmed.starts_with('/') {
@@ -108,6 +117,35 @@ fn resolve_repo_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(resolved)
+}
+
+/// Resolve an `Own`-line inline-code span to a canonical repo-relative path,
+/// skipping RFC 3986 URI schemes (`https://...`, `file:/...`, `mailto:...`) and
+/// `..` traversals that would cancel a segment containing whitespace or
+/// shell/URL/glob punctuation (`date;tools/../src/Provider.py`,
+/// `127.0.0.1:8080/../src/Provider.py`).
+fn resolve_own_span_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || has_uri_scheme(trimmed) {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.trim_end_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let popped = stack.pop()?;
+                if popped
+                    .chars()
+                    .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+                {
+                    return None;
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    resolve_repo_path(trimmed)
 }
 
 fn is_link_owned_by_prompt_rules(
@@ -507,10 +545,7 @@ where
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
                 let path = span.split('#').next().unwrap_or(span).trim();
-                if path.contains("://") {
-                    continue;
-                }
-                let Some(resolved) = resolve_repo_path(path) else {
+                let Some(resolved) = resolve_own_span_path(path) else {
                     continue;
                 };
                 if !index.is_own_span_path_candidate(path, &resolved) {
@@ -627,10 +662,10 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `date;tools/../run.sh` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
-Own `./r&d.custom`.
+Own `./r&d.custom` and `docs/../src/Provider.py`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -643,7 +678,7 @@ Own `./r&d.custom`.
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
         assert_eq!(
             lines,
-            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10]
+            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10]
         );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
@@ -664,6 +699,7 @@ Own `./r&d.custom`.
             "favicon.ico",
             "Dockerfile.prod",
             "R&D.custom",
+            "src/provider.py",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
@@ -707,5 +743,28 @@ Own `./r&d.custom`.
         assert_eq!(resolve_repo_path("test/../../etc/passwd"), None);
         assert_eq!(resolve_repo_path("/etc/passwd"), None);
         assert_eq!(resolve_repo_path(".git/config"), None);
+        assert_eq!(
+            resolve_own_span_path("https://docs.rs/../../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            resolve_own_span_path("file:/tmp/../../src/Provider.py"),
+            None
+        );
+        assert_eq!(resolve_own_span_path("mailto:ops@example.com"), None);
+        assert_eq!(resolve_own_span_path("date;tools/../src/Provider.py"), None);
+        assert_eq!(
+            resolve_own_span_path("127.0.0.1:8080/../src/Provider.py"),
+            None
+        );
+        assert_eq!(resolve_own_span_path("echo x/../src/Provider.py"), None);
+        assert_eq!(
+            resolve_own_span_path("docs/../r&d.custom"),
+            Some("r&d.custom".to_string())
+        );
+        assert_eq!(
+            resolve_own_span_path("docs/../src/Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
     }
 }
