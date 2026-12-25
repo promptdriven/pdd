@@ -300,29 +300,31 @@ impl<'a> RepoIndex<'a> {
     /// True when every segment of `resolved` is clean, except directory
     /// segments whose prefix matches an indexed visible directory (so deleted
     /// ordinary files inside `app/@modal/` or `src/R&D/` still warn) or
-    /// segments whose only extra punctuation is `+`/`@` directly beneath an
-    /// indexed visible directory (preserving deleted files such as
-    /// `src/routes/+page.svelte`, `assets/logo@2x.png`, and
+    /// segments whose only extra punctuation is `+`/`@` beneath any existing
+    /// indexed ancestor directory (preserving deleted files and removed
+    /// subfolders such as `src/routes/about/+page.svelte`,
+    /// `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, and
     /// `src/@types/global.d.ts` while keeping unindexed `@scope/provider`,
     /// `image/svg+xml`, and `app/@modal/foo?bar=1` skipped).
     fn has_valid_own_path_segments(&self, resolved: &str) -> bool {
         let mut prefix = String::with_capacity(resolved.len());
+        let mut has_indexed_ancestor = false;
         let mut parts = resolved.split('/').peekable();
         while let Some(seg) = parts.next() {
-            let parent_len = prefix.len();
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(seg);
+            let is_dir = parts.peek().is_some();
+            let indexed_dir = is_dir && self.ci_has_dir(&prefix);
             if !is_clean_path_segment(seg) {
-                let is_dir = parts.peek().is_some();
-                let indexed_dir = is_dir && self.ci_has_dir(&prefix);
-                let indexed_parent_child = parent_len > 0
-                    && is_indexed_child_path_segment(seg)
-                    && self.ci_has_dir(&prefix[..parent_len]);
-                if !indexed_dir && !indexed_parent_child {
+                let indexed_descendant = has_indexed_ancestor && is_indexed_child_path_segment(seg);
+                if !indexed_dir && !indexed_descendant {
                     return false;
                 }
+            }
+            if indexed_dir {
+                has_indexed_ancestor = true;
             }
         }
         true
@@ -735,7 +737,7 @@ Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, 
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
-Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `src/R&D/gone.rs`, `src/routes/+page.svelte`, `assets/logo@2x.png`, and `src/@types/global.d.ts`.
+Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `src/R&D/gone.rs`, `src/routes/about/+page.svelte`, `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, and `src/@types/global.d.ts`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -750,7 +752,7 @@ Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `
             lines,
             [
                 4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11,
-                11
+                11, 11
             ]
         );
         for (finding, expected) in findings.iter().zip([
@@ -777,8 +779,9 @@ Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `
             "app/@modal/page.tsx",
             "app/@modal/deleted.tsx",
             "src/R&D/gone.rs",
-            "src/routes/+page.svelte",
-            "assets/logo@2x.png",
+            "src/routes/about/+page.svelte",
+            "app/dashboard/@team/page.tsx",
+            "assets/icons/logo@2x.png",
             "src/@types/global.d.ts",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);

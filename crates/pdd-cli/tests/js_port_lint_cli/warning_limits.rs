@@ -146,9 +146,13 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     );
     s.write("server/app.rs", "fn main() {}\n");
     s.write("src/routes/+layout.svelte", "<slot />\n");
-    s.write("src/routes/+page.svelte", "<p>hi</p>\n");
+    s.write("src/routes/about/+page.svelte", "<p>about</p>\n");
+    s.write(
+        "app/dashboard/@team/page.tsx",
+        "export default function Team() {}\n",
+    );
     s.write("assets/logo.png", "png\n");
-    s.write("assets/logo@2x.png", "png2x\n");
+    s.write("assets/icons/logo@2x.png", "png2x\n");
     s.write("src/@types/global.d.ts", "export {};\n");
     s.write("Manifest.custom", "x=1\n");
     s.write("Makefile", "all:\n");
@@ -264,17 +268,19 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         "missing deleted-file finding under indexed punctuated dir src/R&D/ on line 9: {bad_findings:#?}"
     );
 
-    // Criterion 4 (indexed-punctuated-dir): committed removals beneath indexed directories
-    // still warn in both Git and --no-git modes while unindexed @scope/provider and Server#start() stay skipped.
+    // Criterion 4 (indexed-punctuated-dir): committed removals of files and whole subfolders
+    // beneath indexed ancestor directories still warn in both Git and --no-git modes while
+    // unindexed @scope/provider, image/svg+xml, and Server#start() stay skipped.
     fs::remove_file(s.repo.join("app/@modal/page.tsx")).unwrap();
-    fs::remove_file(s.repo.join("src/routes/+page.svelte")).unwrap();
-    fs::remove_file(s.repo.join("assets/logo@2x.png")).unwrap();
-    fs::remove_file(s.repo.join("src/@types/global.d.ts")).unwrap();
+    fs::remove_dir_all(s.repo.join("src/routes/about")).unwrap();
+    fs::remove_dir_all(s.repo.join("app/dashboard")).unwrap();
+    fs::remove_dir_all(s.repo.join("assets/icons")).unwrap();
+    fs::remove_dir_all(s.repo.join("src/@types")).unwrap();
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/+page.svelte`, `assets/logo@2x.png`, `src/@types/global.d.ts`, `@scope/provider`, and `Server#start()`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/about/+page.svelte`, `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, `src/@types/global.d.ts`, `@scope/provider`, `image/svg+xml`, and `Server#start()`.\n",
     );
-    s.commit("delete punctuated indexed children");
+    s.commit("delete punctuated indexed subfolders and files");
     for args in [
         &["lint", "--fail-on-warning", "--json"][..],
         &["lint", "--no-git", "--fail-on-warning", "--json"][..],
@@ -282,15 +288,16 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         let deleted = s.run(args);
         assert_eq!(deleted.code, 1, "{args:?}: {deleted:?}");
         let del_findings = deleted.json()["findings"].as_array().unwrap().clone();
-        assert_eq!(del_findings.len(), 4, "{args:?}: {deleted:?}");
+        assert_eq!(del_findings.len(), 5, "{args:?}: {deleted:?}");
         let del_msgs: Vec<&str> = del_findings
             .iter()
             .map(|f| f["message"].as_str().unwrap())
             .collect();
         for expected in [
             "app/@modal/page.tsx",
-            "src/routes/+page.svelte",
-            "assets/logo@2x.png",
+            "src/routes/about/+page.svelte",
+            "app/dashboard/@team/page.tsx",
+            "assets/icons/logo@2x.png",
             "src/@types/global.d.ts",
         ] {
             assert!(

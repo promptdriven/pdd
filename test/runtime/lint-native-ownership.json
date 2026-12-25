@@ -11,7 +11,7 @@
       "/explicit/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\nowns: ../outside.rs\n---\n# Provider adapter\n"},
       "/indexed-dir/app/@modal/other.tsx": {"kind":"file","content":""},
       "/indexed-dir/src/routes/+layout.svelte": {"kind":"file","content":""},
-      "/indexed-dir/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/+page.svelte`, and `@scope/provider`.\n"}
+      "/indexed-dir/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/about/+page.svelte`, and `@scope/provider`.\n"}
     }
   },
   "simulation": {
@@ -56,7 +56,7 @@
         ["result","/findings/0/code","=","native-only-stale-path"],["result","/findings/0/severity","=","warn"],
         ["result","/findings/0/line","=",7],["result","/findings/0/message","contains","app/@modal/page.tsx"],
         ["result","/findings/1/code","=","native-only-stale-path"],["result","/findings/1/severity","=","warn"],
-        ["result","/findings/1/line","=",7],["result","/findings/1/message","contains","src/routes/+page.svelte"]
+        ["result","/findings/1/line","=",7],["result","/findings/1/message","contains","src/routes/about/+page.svelte"]
       ]}
     }
   ]
