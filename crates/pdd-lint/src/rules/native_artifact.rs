@@ -35,8 +35,8 @@ const SEVERITY: &str = "warn";
 /// Shell, URL, and glob punctuation that rejects non-indexed `Own`-line
 /// path candidates (indexed visible artifacts are checked before this filter).
 const NON_PATH_CHARS: &[char] = &[
-    '*', '?', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=', '&',
-    ';', '^', '(', ')', ':',
+    '*', '?', '!', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=',
+    '&', ';', '^', '(', ')', ':',
 ];
 
 /// Inline code spans of one Markdown line as content byte ranges, using
@@ -674,7 +674,7 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
@@ -783,6 +783,7 @@ Own `src/R&D/../Provider.py`.
             index.resolve_own_span_path("echo x/../src/Provider.py"),
             None
         );
+        assert_eq!(index.resolve_own_span_path("!src/../src/Provider.py"), None);
         assert_eq!(
             index.resolve_own_span_path("docs/../r&d.custom"),
             Some("r&d.custom".to_string())
