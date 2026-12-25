@@ -167,7 +167,7 @@ It says no when:
 
 ### `prepare_cloud_step_execution`
 
-Creates a disposable isolated overlay for one step and returns `{ env, extra_args, overlay_dir, cleanup }`. **Codex overlays live under `<stateDir>/codex-runtime` (never `/tmp`, avoiding `noexec` mounts), Claude uses a `0600` `--settings` JSON file, ambient vendor keys and gateway grants are stripped from child env, and `cleanup` deletes the overlay unconditionally on exit or signal.**
+Creates a disposable isolated overlay for one step and returns `{ env, extra_args, overlay_dir, cleanup }`. **Codex overlays live under `<stateDir>/codex-runtime` (never `/tmp`, avoiding `noexec` mounts), Claude uses a `0600` `--settings` JSON file, ambient vendor keys, gateway grants, and `HERDR_PDD_WRAPPER` (case-insensitively on Windows) are stripped from child env while unrelated environment values are preserved, and `cleanup` deletes the overlay unconditionally on exit or signal.**
 
 It says no when:
 

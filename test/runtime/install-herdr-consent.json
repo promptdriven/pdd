@@ -45,8 +45,8 @@
           [
             "result",
             "/command",
-            "contains",
-            "mktemp"
+            "=",
+            "(set -eu; tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; curl -fsSL https://herdr.dev/install.sh -o \"$tmp\"; sh \"$tmp\")"
           ],
           [
             "calls",

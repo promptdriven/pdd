@@ -447,21 +447,33 @@
       }
     },
     {
-      "id": "extract-conversation-id-ignores-value-of-i-flag",
-      "op": "extract_agy_conversation_id",
+      "id": "herdr-resume-skips-long-print-alone",
+      "op": "classify_agy_herdr_resume",
       "input": {
         "rest_args": [
-          "-i",
-          "--resume=fake"
+          "--print",
+          "review this"
         ]
       },
       "checks": {
-        "capture-resume-and-short-r-flags": [
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "disabled_ephemeral"
+          ],
           [
             "result",
             "/conversation_id",
             "=",
             null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
           ]
         ]
       }
