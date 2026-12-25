@@ -4,9 +4,12 @@
 //! account is ranked where it is in automatic rotation.
 
 use super::format::{
-    account_display_state, compute_left_percent, extract_extra_credits_display,
-    extract_reset_credits_mode, sanitize_status_text, ExtraCreditsIndicator,
+    account_display_state, account_provider_email, compute_left_percent,
+    extract_effective_reauth_reason, extract_extra_credits_display, extract_reauth_at,
+    extract_reauth_reason, extract_reset_credits_mode, humanize_reauth_reason,
+    reauth_reason_action_hint, sanitize_status_text, ExtraCreditsIndicator,
 };
+use super::share::is_owned_account;
 use crate::cloud::state::{read_cloud_accounts_state, CloudAccountsState};
 use crate::core::types::parse_iso_to_epoch_ms;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -111,6 +114,8 @@ struct RankedSeat {
     safe_to_reset_type: Option<String>,
     funding_mode: Option<String>,
     reset_credits_mode: Option<String>,
+    reauth_reason: Option<String>,
+    reauth_at: Option<String>,
     reasons: Vec<String>,
     locally_pinned: bool,
 }
@@ -311,12 +316,30 @@ fn build_ranked_seat(
             reasons.push(format!("reset-credits: {mode}"));
         }
     }
+    let owned = account_provider_email(account).is_some() || is_owned_account(account);
+    let (reauth_reason, reauth_at) = if state == "reauth_required" {
+        (extract_reauth_reason(account), extract_reauth_at(account))
+    } else {
+        (None, None)
+    };
     if state == "cooling" && extra_credits.is_none() && !safe_to_reset {
         reasons.push("cooling".to_string());
     } else if state == "paused" {
         reasons.push("paused".to_string());
     } else if state == "reauth_required" {
-        reasons.push("sign in required".to_string());
+        if let Some(raw_reason) = extract_effective_reauth_reason(account, owned) {
+            let human = humanize_reauth_reason(&raw_reason);
+            if human.is_empty() {
+                reasons.push("sign in required".to_string());
+            } else {
+                reasons.push(format!("sign in required ({human})"));
+            }
+            if let Some(hint) = reauth_reason_action_hint(&raw_reason, Some(&provider)) {
+                reasons.push(hint);
+            }
+        } else {
+            reasons.push("sign in required".to_string());
+        }
     } else if reasons.is_empty() && state == "ready" {
         reasons.push("free quota".to_string());
     }
@@ -340,6 +363,8 @@ fn build_ranked_seat(
         safe_to_reset_type,
         funding_mode,
         reset_credits_mode,
+        reauth_reason,
+        reauth_at,
         reasons,
         locally_pinned,
     }
@@ -452,6 +477,8 @@ pub fn render_accounts_why(
                     "safe_to_reset_type": seat.safe_to_reset_type,
                     "funding_mode": seat.funding_mode,
                     "reset_credits_mode": seat.reset_credits_mode,
+                    "reauth_reason": seat.reauth_reason,
+                    "reauth_at": seat.reauth_at,
                     "locally_pinned": seat.locally_pinned,
                     "reasons": seat.reasons,
                 }));
