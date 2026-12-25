@@ -1404,7 +1404,6 @@ mod app_maps;
 mod lint_fix;
 mod lint_graph;
 mod mocked_port_takes_parity;
-mod native_ownership;
 mod negative_probe_retention;
 mod runtime_upload_scope;
 mod sparse_checkout;

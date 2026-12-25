@@ -170,9 +170,10 @@ fn stale_path_finding(
     )
 }
 
-/// Full Unicode case-folding key (matching Unicode CaseFolding.txt C+F across all
-/// 1,114,112 code points, including `ß`/`ẞ` -> `ss`, `É` -> `é`, `Σ`/`σ`/`ς` -> `σ`,
-/// and preserving dotless `ı` U+0131) without external crates.
+/// Unicode case-equivalence key matching Unicode CaseFolding.txt C+F equivalence
+/// classes across all 1,114,112 code points (including `ß`/`ẞ`/`ss`, `É`/`é`,
+/// `Σ`/`σ`/`ς`, Cherokee, and keeping dotless `ı` U+0131 distinct from `i`)
+/// without external crates.
 fn case_fold_key(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for ch in path.chars() {
@@ -240,17 +241,23 @@ impl<'a> RepoIndex<'a> {
     }
 
     fn is_own_span_path_candidate(&self, span: &str) -> bool {
-        if span.is_empty()
-            || span.len() > 1000
-            || span
-                .chars()
-                .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+        if span.is_empty() || span.len() > 1000 {
+            return false;
+        }
+        // Check visible workspace artifacts first regardless of case or punctuation
+        // (such as `R&D.custom` cited as `r&d.custom`).
+        if self.ci_match(span).is_some() {
+            return true;
+        }
+        if span
+            .chars()
+            .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
         {
             return false;
         }
         // A bare dot also occurs in versions, hostnames and qualified names.
-        // Keep arbitrary suffixes for indexed names and explicit relative paths.
-        if span.contains('/') || self.ci_match(span).is_some() {
+        // Keep arbitrary suffixes for explicit relative paths.
+        if span.contains('/') {
             return true;
         }
         // Bare leading-dot tokens not in the workspace index (such as `.app`,
@@ -601,6 +608,7 @@ mod tests {
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
         std::fs::write(root.path().join("Straße.custom"), "").unwrap();
+        std::fs::write(root.path().join("R&D.custom"), "").unwrap();
         let prompt = "prompts/provider.prompt.md".to_string();
         let files = [
             prompt.clone(),
@@ -609,6 +617,7 @@ mod tests {
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
             "Straße.custom".into(),
+            "R&D.custom".into(),
         ];
         let text = r#"---
 kind: native-only
@@ -618,7 +627,7 @@ owns: ../outside.rs
 # Provider
 Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
-Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
+Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -629,7 +638,7 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
             "src/gone.rs",
@@ -638,6 +647,7 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE
             "Équipe.custom",
             "Straße.custom",
             "Straße.custom",
+            "R&D.custom",
             ".eslintrc.json",
             "gone.custom",
             "go.mod",
