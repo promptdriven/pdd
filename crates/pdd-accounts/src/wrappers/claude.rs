@@ -93,6 +93,7 @@ pub fn build_pdd_claude_child_env(base_env: &BTreeMap<String, String>) -> BTreeM
     }
     out.remove("CLAUDE_CODE_GB_BASE_URL");
     out.remove("CLAUDE_CODE_RATE_LIMIT_TIER");
+    out.remove("HERDR_PDD_WRAPPER");
     out
 }
 
@@ -377,6 +378,7 @@ fn write_session_settings_file(
     env: &BTreeMap<String, String>,
     user_settings: Option<&Map<String, Value>>,
     has_bare_flag: bool,
+    allow_herdr_resume: bool,
 ) -> Result<(PathBuf, BTreeMap<String, String>), CloudAccountsError> {
     assert_safe_runtime_dir(sessions_dir, false, None, "pdd-claude sessions")?;
     let built = build_claude_gateway_settings_overlay_with_options(
@@ -387,7 +389,7 @@ fn write_session_settings_file(
     )?;
     let unique = &Uuid::new_v4().simple().to_string()[..12];
     let mut settings = built.settings().clone();
-    if super::herdr::Pane::from_env(env).is_some() {
+    if allow_herdr_resume && super::herdr::Pane::from_env(env).is_some() {
         super::herdr_socket::append_hook(&mut settings, "claude");
     }
     let settings_path = sessions_dir.join(format!("settings-{pid}-{unique}.json"));
@@ -555,7 +557,7 @@ pub fn acquire_shared_claude_session(
     pid: u32,
     user_settings: Option<&Map<String, Value>>,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
-    acquire_shared_claude_session_with_options(cwd, env, pid, user_settings, None, false)
+    acquire_shared_claude_session_with_options(cwd, env, pid, user_settings, None, false, true)
 }
 
 fn acquire_shared_claude_session_with_options(
@@ -565,6 +567,7 @@ fn acquire_shared_claude_session_with_options(
     user_settings: Option<&Map<String, Value>>,
     allow_paid_credits: Option<bool>,
     has_bare_flag: bool,
+    allow_herdr_resume: bool,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
@@ -720,6 +723,7 @@ fn acquire_shared_claude_session_with_options(
             env,
             user_settings,
             has_bare_flag,
+            allow_herdr_resume,
         )?;
         let pid_path = pids_dir.join(pid.to_string());
         let lock_path = pid_path.with_extension("lock");
@@ -879,9 +883,11 @@ pub fn acquire_pinned_claude_session(
         user_settings,
         None,
         false,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquire_pinned_claude_session_with_options(
     preferred_account: &str,
     cwd: &Path,
@@ -890,6 +896,7 @@ fn acquire_pinned_claude_session_with_options(
     user_settings: Option<&Map<String, Value>>,
     allow_paid_credits: Option<bool>,
     has_bare_flag: bool,
+    allow_herdr_resume: bool,
 ) -> Result<ClaudeRuntimeSession, CloudAccountsError> {
     let now_ms = now_epoch_ms();
     let runtime_root = resolve_claude_runtime_root(env);
@@ -963,6 +970,7 @@ fn acquire_pinned_claude_session_with_options(
             env,
             user_settings,
             has_bare_flag,
+            allow_herdr_resume,
         )?;
         let lease_path = runtime_dir.join("lease.json");
         let meta_text = format!(
@@ -1505,6 +1513,7 @@ fn run_claude(
     let pid = std::process::id();
     let allow_paid_credits = parsed.allow_paid_credits();
     let has_bare_flag = inspection.has_bare_flag();
+    let allow_herdr_resume = inspection.allows_herdr_resume_reporting();
     let pinned_label =
         super::session::resolve_launch_pin("claude", parsed.preferred_account(), env);
     let session_res = match pinned_label.as_deref() {
@@ -1516,6 +1525,7 @@ fn run_claude(
             extracted.user_settings(),
             allow_paid_credits,
             has_bare_flag,
+            allow_herdr_resume,
         ),
         None => acquire_shared_claude_session_with_options(
             cwd,
@@ -1524,6 +1534,7 @@ fn run_claude(
             extracted.user_settings(),
             allow_paid_credits,
             has_bare_flag,
+            allow_herdr_resume,
         ),
     };
 
@@ -1575,7 +1586,7 @@ fn run_claude(
             }
             child_env.remove("CLAUDE_CODE_OAUTH_TOKEN");
         }
-        if super::herdr::Pane::from_env(env).is_some() {
+        if allow_herdr_resume && super::herdr::Pane::from_env(env).is_some() {
             child_env.insert("HERDR_PDD_WRAPPER".into(), "claude".into());
             if let Some(id) = inspection.resume_id.as_deref() {
                 super::herdr_socket::report_resume(env, "claude", id);
@@ -1722,6 +1733,7 @@ mod tests {
             &env,
             None,
             true,
+            false,
         )
         .unwrap();
         assert_eq!(

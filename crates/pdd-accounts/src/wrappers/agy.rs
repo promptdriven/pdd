@@ -943,7 +943,7 @@ fn lease_reacquirer(
             }
             write_json(
                 &new_dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
+                &agy_pid_record(pid, &env),
             )?;
             let new_member = Membership {
                 group: new_group,
@@ -1156,7 +1156,7 @@ fn join(
             }
             write_json(
                 &dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
+                &agy_pid_record(pid, env),
             )?;
             if created && preferred.is_none() && !lookup.preserve_shared {
                 write_json(&shared_path, &SharedGroup { group })?;
@@ -1175,6 +1175,42 @@ fn join(
         }
         Ok((membership, lease, notices))
     })
+}
+
+fn agy_pid_record(pid: u32, env: &BTreeMap<String, String>) -> Value {
+    let mut rec = json!({ "pid": pid });
+    if let Some(pane_id) = env
+        .get("HERDR_PANE_ID")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        rec["herdr_pane_id"] = Value::String(pane_id.to_string());
+    }
+    rec
+}
+
+fn workspace_resume_keys(cwd: &Path) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    if let Ok(canon) = fs::canonicalize(cwd) {
+        if let Some(canon_str) = canon.to_str() {
+            keys.push(canon_str.to_string());
+        }
+    }
+    if let Some(raw_str) = cwd.to_str() {
+        if !keys.iter().any(|existing| existing == raw_str) {
+            keys.push(raw_str.to_string());
+        }
+    }
+    keys
+}
+
+fn lookup_workspace_conversation<'a>(
+    index: &'a BTreeMap<String, String>,
+    workspace_keys: &[String],
+) -> Option<&'a str> {
+    workspace_keys
+        .iter()
+        .find_map(|key| index.get(key).map(String::as_str))
 }
 
 fn remove_session_dir(session: &Path) -> Result<(), CloudAccountsError> {
@@ -1703,13 +1739,28 @@ fn run_session(
         .map_err(io_error)?
         .unwrap_or_default();
     let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
-    if let Some(id) = conversation_id(rest_args) {
-        super::herdr_socket::report_resume(env, "agy", id);
+    let workspace_keys = workspace_resume_keys(cwd);
+    let herdr_resume = classify_agy_herdr_resume(rest_args);
+    let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
+    match herdr_resume.mode {
+        AgyHerdrResumeMode::DisabledEphemeral => {}
+        AgyHerdrResumeMode::ExplicitId => {
+            if let Some(id) = herdr_resume.conversation_id {
+                super::herdr_socket::report_resume(env, "agy", id);
+            }
+        }
+        AgyHerdrResumeMode::ContinueWorkspace => {
+            if let Some(id) = lookup_workspace_conversation(&previous, &workspace_keys) {
+                super::herdr_socket::report_resume(env, "agy", id);
+            }
+        }
+        AgyHerdrResumeMode::WatchIndex => {}
     }
     let (result, resume_result) = std::thread::scope(|scope| {
         let (stop, wake) = mpsc::channel();
         let profile = &profile;
         let root = &root;
+        let workspace_keys = &workspace_keys;
         let resume = scope.spawn(move || {
             let mut previous = previous;
             let mut last_fingerprint = initial_resume_fp;
@@ -1723,12 +1774,13 @@ fn run_session(
                     .map_err(io_error)?
                 {
                     if latest != previous {
-                        if let Some(workspace) = cwd.to_str() {
-                            if let Some(id) = latest
-                                .get(workspace)
-                                .filter(|id| previous.get(workspace) != Some(id))
+                        if report_herdr_resume {
+                            let old_id = lookup_workspace_conversation(&previous, workspace_keys);
+                            if let Some(new_id) =
+                                lookup_workspace_conversation(&latest, workspace_keys)
+                                    .filter(|id| old_id != Some(*id))
                             {
-                                super::herdr_socket::report_resume(env, "agy", id);
+                                super::herdr_socket::report_resume(env, "agy", new_id);
                             }
                         }
                         locked(root, || {

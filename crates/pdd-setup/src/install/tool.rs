@@ -362,7 +362,8 @@ pub fn run_install_tool(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> InstallToolOutcome {
-    if opts.interactive && !opts.yes && !opts.dry_run && !opts.json {
+    let is_ci = env_get_ci(opts.env, "CI").is_some_and(|v| !v.trim().is_empty());
+    if opts.interactive && !is_ci && !opts.yes && !opts.dry_run && !opts.json {
         let stdin = io::stdin();
         let locked = stdin.lock();
         run_install_tool_with_stdin(opts, locked, stdout, stderr)
@@ -488,20 +489,61 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
         };
     }
 
-    if !opts.yes && opts.interactive && !opts.json {
-        let _ = writeln!(stdout, "This will download and run the herdr installer:");
-        let _ = writeln!(stdout, "  {command}");
-        let _ = write!(stdout, "Run installer? [y/N] ");
-        let _ = stdout.flush();
-        let mut reply = String::new();
-        let consented = stdin.read_line(&mut reply).ok().is_some_and(|n| {
-            n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        });
-        if !consented {
-            let _ = writeln!(stdout, "Canceled. herdr was not installed.");
+    let is_ci = env_get_ci(opts.env, "CI").is_some_and(|v| !v.trim().is_empty());
+    if !opts.yes {
+        if opts.interactive && !is_ci && !opts.json {
+            let _ = writeln!(stdout, "This will download and run the herdr installer:");
+            let _ = writeln!(stdout, "  {command}");
+            let _ = write!(stdout, "Run installer? [y/N] ");
+            let _ = stdout.flush();
+            let mut reply = String::new();
+            let consented = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            });
+            if !consented {
+                let _ = writeln!(stdout, "Canceled. herdr was not installed.");
+                return InstallToolOutcome {
+                    exit_code: 0,
+                    ok: true,
+                    tool: Some("herdr".to_string()),
+                    installed: false,
+                    version: None,
+                    path: None,
+                    platform: platform.as_str(),
+                    command: Some(command.to_string()),
+                    executed: false,
+                    error: None,
+                };
+            }
+        } else {
+            let err_msg = "Confirmation required to download and run the herdr installer without an interactive prompt. Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command.".to_string();
+            if opts.json {
+                let payload = InstallToolJsonFailure {
+                    ok: false,
+                    tool: "herdr",
+                    installed: false,
+                    version: None,
+                    path: None,
+                    platform: platform.as_str(),
+                    command,
+                    executed: false,
+                    error: &err_msg,
+                };
+                write_json_line(stdout, &payload);
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "pdd install herdr: confirmation required to download and run the herdr installer in non-interactive mode."
+                );
+                let _ = writeln!(
+                    stderr,
+                    "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command:"
+                );
+                let _ = writeln!(stderr, "  {command}");
+            }
             return InstallToolOutcome {
-                exit_code: 0,
-                ok: true,
+                exit_code: 2,
+                ok: false,
                 tool: Some("herdr".to_string()),
                 installed: false,
                 version: None,
@@ -509,7 +551,7 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                 platform: platform.as_str(),
                 command: Some(command.to_string()),
                 executed: false,
-                error: None,
+                error: Some(err_msg),
             };
         }
     }
@@ -1348,5 +1390,114 @@ mod tests {
         assert_eq!(m_json["installed"], false);
         assert_eq!(m_json["executed"], true);
         assert!(m_json["error"].as_str().unwrap().contains("not found"));
+    }
+
+    #[test]
+    fn non_interactive_and_json_without_yes_fail_closed_with_zero_spawns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempdir().unwrap();
+        let empty_bin = tmp.path().join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let env = base_env(tmp.path(), &empty_bin);
+        let spawns = AtomicUsize::new(0);
+        let spawn = |_p: &str,
+                     _a: &[String],
+                     cwd: &Path,
+                     _e: &BTreeMap<String, String>,
+                     _t: u64|
+         -> ExecResult {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            fake_exec(0, "", "", cwd)
+        };
+
+        // 1. Non-interactive plain without --yes -> exit 2, stderr guidance, 0 spawns.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(res.exit_code, 2);
+        assert!(!res.ok);
+        assert!(!res.installed);
+        assert!(!res.executed);
+        assert!(out.is_empty(), "stdout={}", String::from_utf8_lossy(&out));
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(err_s.contains("--yes"), "stderr={err_s}");
+        assert!(err_s.contains("--dry-run"), "stderr={err_s}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 2. --json without --yes even on interactive TTY -> exit 2, structured JSON on stdout, empty stderr, 0 spawns.
+        let mut j_out = Vec::new();
+        let mut j_err = Vec::new();
+        let j_res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: true,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut j_out,
+            &mut j_err,
+        );
+        assert_eq!(j_res.exit_code, 2);
+        assert!(!j_res.ok);
+        assert!(!j_res.executed);
+        assert!(
+            j_err.is_empty(),
+            "stderr={}",
+            String::from_utf8_lossy(&j_err)
+        );
+        let parsed: Value = serde_json::from_slice(&j_out).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["installed"], false);
+        assert_eq!(parsed["executed"], false);
+        assert!(parsed["error"].as_str().unwrap().contains("--yes"));
+        assert!(parsed["error"].as_str().unwrap().contains("--dry-run"));
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 3. CI=1 with interactive: true and yes: false -> still fails closed with 0 spawns.
+        let mut ci_env = env.clone();
+        ci_env.insert("CI".to_string(), "1".to_string());
+        let mut c_out = Vec::new();
+        let mut c_err = Vec::new();
+        let c_res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &ci_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut c_out,
+            &mut c_err,
+        );
+        assert_eq!(c_res.exit_code, 2);
+        assert!(!c_res.executed);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
     }
 }

@@ -731,6 +731,7 @@ impl Profile {
         is_windows: bool,
     ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
+        child.remove("HERDR_PDD_WRAPPER");
         for (key, folder) in XDG_HOME_DIRS {
             let value = if is_windows {
                 lookup_env_ci(&child, key)

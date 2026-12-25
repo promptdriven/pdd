@@ -1134,3 +1134,47 @@ env:
         }
     }
 }
+
+#[test]
+fn install_herdr_non_tty_and_json_without_yes_fail_closed_with_zero_execution() {
+    let tmp = tempdir().unwrap();
+    let empty_bin = tmp.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let path_str = empty_bin.to_string_lossy().into_owned();
+
+    // 1. Non-TTY plain without --yes -> exit 2, empty stdout, actionable stderr.
+    let plain = run_pdd_isolated(tmp.path(), tmp.path(), &path_str, &["install", "herdr"]);
+    assert_eq!(
+        plain.code, 2,
+        "stdout={} stderr={}",
+        plain.stdout, plain.stderr
+    );
+    assert_eq!(plain.stdout, "");
+    assert!(plain.stderr.contains("--yes"), "stderr={}", plain.stderr);
+    assert!(
+        plain.stderr.contains("--dry-run"),
+        "stderr={}",
+        plain.stderr
+    );
+
+    // 2. --json without --yes -> exit 2, empty stderr, structured JSON with executed=false.
+    let as_json = run_pdd_isolated(
+        tmp.path(),
+        tmp.path(),
+        &path_str,
+        &["install", "herdr", "--json"],
+    );
+    assert_eq!(
+        as_json.code, 2,
+        "stdout={} stderr={}",
+        as_json.stdout, as_json.stderr
+    );
+    assert_eq!(as_json.stderr, "");
+    let parsed: Value = serde_json::from_str(&as_json.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["tool"], "herdr");
+    assert_eq!(parsed["installed"], false);
+    assert_eq!(parsed["executed"], false);
+    assert!(parsed["error"].as_str().unwrap().contains("--yes"));
+    assert!(parsed["error"].as_str().unwrap().contains("--dry-run"));
+}

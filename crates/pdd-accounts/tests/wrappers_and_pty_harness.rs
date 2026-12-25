@@ -1190,5 +1190,83 @@ esac
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn herdr_ephemeral_claude_runs_skip_hooks_strip_wrapper_env_and_never_report() {
+    use std::os::unix::net::UnixListener;
+
+    let server = MockWrapperServer::start(vec![
+        json!({"account_id":"fixture","label":"fixture","provider":"claude","state":"ready"}),
+    ]);
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    let fixture = write_script(
+        dir.path(),
+        "claude-ephemeral-check",
+        r#"#!/bin/sh
+set -eu
+test -z "${HERDR_PDD_WRAPPER:-}"
+settings=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--settings" ]; then
+    settings="$2"
+    break
+  fi
+  shift
+done
+test -n "$settings"
+! grep -q 'pdd-herdr-session-start' "$settings" || exit 42
+"#,
+    );
+    let socket = dir.path().join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    for args in [
+        &[
+            "-p",
+            "--no-session-persistence",
+            "--resume",
+            "claude-ephemeral-1",
+            "hi",
+        ][..],
+        &["--print", "hi"][..],
+        &["--no-session-persistence", "--resume", "claude-ephemeral-2"][..],
+        &["--bare", "--resume", "claude-ephemeral-3"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(base_wrapper_env(
+                &home,
+                &dir.path().join("state"),
+                &server.origin,
+            ))
+            .env("PDD_CLAUDE_BIN", &fixture)
+            .env("PDD_CLAUDE_RUNTIME_ROOT", dir.path().join("runtime"))
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-parent-claude")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("HERDR_PDD_WRAPPER", "claude")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: status={:?} stdout={} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            listener.accept().is_err(),
+            "ephemeral claude {args:?} must never send pane.report_agent_session"
+        );
+    }
+}
+
 #[path = "support/wrapper_native_parity_tests.rs"]
 mod wrapper_native_parity_tests;

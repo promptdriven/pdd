@@ -972,7 +972,16 @@ fn proxy_child() {
         .body("synthetic telemetry")
         .send()
         .unwrap();
-    assert_eq!(telemetry.status().as_u16(), 204);
+    assert_eq!(telemetry.status().as_u16(), 200);
+    assert_eq!(telemetry.text().unwrap(), "");
+    let telemetry_json = client
+        .post("https://play.googleapis.com/log?format=json")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(telemetry_json.status().as_u16(), 200);
+    assert_eq!(telemetry_json.text().unwrap(), "{}");
     let mut stream = client
         .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
         .bearer_auth("pdd-agy-placeholder")
@@ -1976,6 +1985,182 @@ exit 19
     assert_eq!(
         fs::read_to_string(hooks.join("fixture")).unwrap(),
         "untouched"
+    );
+}
+
+#[test]
+fn herdr_ephemeral_agy_runs_never_report_and_strip_herdr_wrapper() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let socket = tmp.path().join("pane.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let fixture = fake_script(
+        tmp.path(),
+        r#"
+test -z "${HERDR_PDD_WRAPPER:-}"
+index="$HOME/.gemini/antigravity-cli/cache/last_conversations.json"
+mkdir -p "$(dirname "$index")"
+printf '{"%s":"ephemeral-agy-99"}' "$(pwd -P)" > "$index"
+sleep 0.25
+"#,
+    );
+
+    for args in [
+        &["-p", "review this"][..],
+        &["--print", "review this"][..],
+        &["--prompt=review this"][..],
+        &["--no-session-persistence", "--conversation", "explicit-99"][..],
+    ] {
+        let output = run_wrapper(&env, &fixture)
+            .current_dir(&cwd)
+            .args(args)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-parent")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("HERDR_PDD_WRAPPER", "claude")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            listener.accept().is_err(),
+            "ephemeral agy {args:?} must never send pane.report_agent_session"
+        );
+    }
+}
+
+#[test]
+fn herdr_agy_canonicalizes_symlinked_cwd_recognizes_continue_and_records_pane_id() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    let home = Path::new(&env["HOME"]);
+    let real_cwd = tmp.path().join("real-work");
+    let link_cwd = tmp.path().join("link-work");
+    fs::create_dir_all(&real_cwd).unwrap();
+    std::os::unix::fs::symlink(&real_cwd, &link_cwd).unwrap();
+    let canon_cwd = fs::canonicalize(&real_cwd).unwrap();
+
+    // Seed personal last_conversations.json under canonical workspace path.
+    let cache_dir = home.join(".gemini/antigravity-cli/cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let index_path = cache_dir.join("last_conversations.json");
+    fs::write(
+        &index_path,
+        format!("{{\"{}\":\"agy-continue-77\"}}", canon_cwd.display()),
+    )
+    .unwrap();
+
+    let socket = tmp.path().join("pane.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    // 1. `--continue` from symlinked cwd reports existing canonical conversation at launch
+    //    AND writes herdr_pane_id into agy-runtime/lease-*/pids/<pid> while running!
+    let pid_dump = tmp.path().join("pid_record.json");
+    let state_dir = env["PDD_STATE_DIR"].clone();
+    let fixture_continue = fake_script(
+        tmp.path(),
+        r#"
+test -z "${HERDR_PDD_WRAPPER:-}"
+for f in "$TEST_STATE_DIR"/agy-runtime/lease-*/pids/*; do
+  if [ -f "$f" ]; then
+    cp "$f" "$TEST_PID_DUMP"
+  fi
+done
+sleep 0.25
+"#,
+    );
+    let out_cont = run_wrapper(&env, &fixture_continue)
+        .current_dir(&link_cwd)
+        .arg("--continue")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-agy-42")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .env("HERDR_PDD_WRAPPER", "codex")
+        .env("TEST_STATE_DIR", &state_dir)
+        .env("TEST_PID_DUMP", &pid_dump)
+        .output()
+        .unwrap();
+    assert!(
+        out_cont.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_cont.stderr)
+    );
+    let start = Instant::now();
+    let msg_cont: Value = loop {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = writeln!(stream, "{{\"result\":{{}}}}");
+            break serde_json::from_str(&line).unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "timed out waiting for --continue report"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        msg_cont["params"]["resume_argv"],
+        json!(["pdd", "agy", "--conversation", "agy-continue-77"])
+    );
+    let pid_rec: Value = serde_json::from_str(&fs::read_to_string(&pid_dump).unwrap()).unwrap();
+    assert_eq!(pid_rec["herdr_pane_id"], "pane-agy-42");
+
+    // 2. Interactive session from symlinked cwd writing a new canonical workspace ID reports it.
+    let fixture_canon = fake_script(
+        tmp.path(),
+        r#"
+index="$HOME/.gemini/antigravity-cli/cache/last_conversations.json"
+printf '{"%s":"agy-canon-88"}' "$(pwd -P)" > "$index"
+sleep 0.3
+"#,
+    );
+    let out_canon = run_wrapper(&env, &fixture_canon)
+        .current_dir(&link_cwd)
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-agy-42")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .output()
+        .unwrap();
+    assert!(
+        out_canon.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_canon.stderr)
+    );
+    let start2 = Instant::now();
+    let msg_canon: Value = loop {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = writeln!(stream, "{{\"result\":{{}}}}");
+            break serde_json::from_str(&line).unwrap();
+        }
+        assert!(
+            start2.elapsed() < Duration::from_secs(4),
+            "timed out waiting for canonical cwd report"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        msg_canon["params"]["resume_argv"],
+        json!(["pdd", "agy", "--conversation", "agy-canon-88"])
     );
 }
 
