@@ -874,3 +874,519 @@ fn accounts_why_ranks_with_scores_and_gracefully_handles_missing_rotation_score(
     assert_eq!(arr[1]["label"], "cx-low");
     assert_eq!(arr[2]["label"], "cx-cool-paid");
 }
+
+#[test]
+fn policy_omitted_reset_credits_mode_defaults_to_auto_and_preserves_explicit_values() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud(|method, path, body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-default",
+                            "label": "maya-default",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-null",
+                            "label": "maya-null",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": null
+                        },
+                        {
+                            "account_id": "acc-manual",
+                            "label": "maya-manual",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": "manual"
+                        },
+                        {
+                            "account_id": "acc-expiring",
+                            "label": "maya-expiring",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "reset_credits_mode": "expiring_only"
+                        }
+                    ]
+                }),
+            );
+        }
+        if method == "PATCH" && path == "/v1/accounts/acc-default/policy" {
+            return (
+                200,
+                json!({
+                    "account": {
+                        "account_id": "acc-default",
+                        "label": "maya-default",
+                        "provider": "codex",
+                        "paid_credits_policy": body.get("paid_credits_policy").cloned()
+                    }
+                }),
+            );
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+
+    let run_policy = |label: &str, opts: BTreeMap<String, AccountsOptionValue>| {
+        run_accounts_cli(&AccountsCliInput {
+            command_id: "accounts.policy",
+            operands: &[label.to_string()],
+            options: &opts,
+            cwd: &cwd,
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text: None,
+        })
+    };
+
+    // Omitted reset_credits_mode defaults to "auto" in text and JSON.
+    for label in ["maya-default", "maya-null"] {
+        let text_res = run_policy(label, BTreeMap::new());
+        assert_eq!(text_res.exit_code(), 0, "msg={}", text_res.message());
+        assert!(
+            text_res.message().contains("Reset credits mode:    auto"),
+            "expected default auto for {label}, got: {}",
+            text_res.message()
+        );
+        assert!(!text_res.message().contains("manual"));
+
+        let mut json_opts = BTreeMap::new();
+        json_opts.insert("--json".to_string(), AccountsOptionValue::Flag(true));
+        let json_res = run_policy(label, json_opts);
+        assert_eq!(json_res.exit_code(), 0);
+        let parsed: Value = serde_json::from_str(json_res.message()).expect("valid json");
+        assert_eq!(parsed["reset_credits_mode"], "auto");
+        assert_eq!(parsed["policy"]["reset_credits_mode"], "auto");
+    }
+
+    // Explicit "manual" and "expiring_only" are preserved verbatim.
+    for (label, expected) in [("maya-manual", "manual"), ("maya-expiring", "expiring_only")] {
+        let text_res = run_policy(label, BTreeMap::new());
+        assert_eq!(text_res.exit_code(), 0);
+        assert!(
+            text_res
+                .message()
+                .contains(&format!("Reset credits mode:    {expected}")),
+            "expected {expected} for {label}, got: {}",
+            text_res.message()
+        );
+
+        let mut json_opts = BTreeMap::new();
+        json_opts.insert("--json".to_string(), AccountsOptionValue::Flag(true));
+        let json_res = run_policy(label, json_opts);
+        assert_eq!(json_res.exit_code(), 0);
+        let parsed: Value = serde_json::from_str(json_res.message()).expect("valid json");
+        assert_eq!(parsed["reset_credits_mode"], expected);
+        assert_eq!(parsed["policy"]["reset_credits_mode"], expected);
+    }
+
+    // Updating another field when server omits reset_credits_mode still renders "auto".
+    let mut upd_opts = BTreeMap::new();
+    upd_opts.insert(
+        "--extra-credits".to_string(),
+        AccountsOptionValue::Text("on".to_string()),
+    );
+    let upd_res = run_policy("maya-default", upd_opts);
+    assert_eq!(upd_res.exit_code(), 0, "msg={}", upd_res.message());
+    assert!(
+        upd_res.message().contains("Reset credits mode:    auto"),
+        "msg={}",
+        upd_res.message()
+    );
+    assert!(!upd_res.message().contains("manual"));
+}
+
+#[test]
+fn enroll_and_refresh_show_sanitized_email_across_providers() {
+    use base64::Engine;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let (url, _recorded) = spawn_mock_cloud(|method, path, body| {
+        if method == "GET" && path.starts_with("/v1/accounts") {
+            return (
+                200,
+                json!({
+                    "accounts": [
+                        {
+                            "account_id": "acc-cx-email",
+                            "label": "maya-work",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "interpreter_enabled": true
+                        },
+                        {
+                            "account_id": "acc-cx-plain",
+                            "label": "maya-plain",
+                            "provider": "codex",
+                            "state": "ready",
+                            "is_owner": true,
+                            "interpreter_enabled": true
+                        },
+                        {
+                            "account_id": "acc-cl-work",
+                            "label": "maya-claude",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-cl-ansi",
+                            "label": "maya-ansi",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-cl-secret",
+                            "label": "maya-secret",
+                            "provider": "claude",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-agy-work",
+                            "label": "maya-agy",
+                            "provider": "agy",
+                            "state": "ready",
+                            "is_owner": true
+                        },
+                        {
+                            "account_id": "acc-agy-same",
+                            "label": "maya@example.com",
+                            "provider": "agy",
+                            "state": "ready",
+                            "is_owner": true
+                        }
+                    ]
+                }),
+            );
+        }
+        if method == "POST" && path == "/v1/accounts" {
+            let label = body["label"].as_str().unwrap_or("unnamed");
+            let provider = body["provider"].as_str().unwrap_or("codex");
+            let mut acc = json!({
+                "account_id": format!("acc-new-{label}"),
+                "label": label,
+                "provider": provider,
+                "state": "ready",
+                "is_owner": true
+            });
+            if label == "maya-srv" {
+                acc["provider_email"] = json!("maya-server@example.com");
+            } else if label == "maya-claude-new" {
+                acc["provider_email"] = json!("maya@example.com");
+            }
+            return (201, json!({ "account": acc }));
+        }
+        if method == "POST" && path.ends_with("/credentials") {
+            let id = path
+                .trim_start_matches("/v1/accounts/")
+                .trim_end_matches("/credentials");
+            let provider = body["provider"].as_str().unwrap_or("codex");
+            let (label, server_email) = match id {
+                "acc-cx-email" => ("maya-work", None),
+                "acc-cx-plain" => ("maya-plain", None),
+                "acc-cl-work" => ("maya-claude", Some("maya@example.com")),
+                "acc-cl-ansi" => ("maya-ansi", Some("\x1b[31mMaya@Example.com\x1b[0m")),
+                "acc-cl-secret" => ("maya-secret", Some("sk-ant-oat01-SECRET_TOKEN_99999")),
+                "acc-agy-work" => ("maya-agy", None),
+                "acc-agy-same" => ("maya@example.com", None),
+                _ => ("unknown", None),
+            };
+            let mut acc = json!({
+                "account_id": id,
+                "label": label,
+                "provider": provider,
+                "state": "ready",
+                "is_owner": true
+            });
+            if let Some(email) = server_email {
+                acc["provider_email"] = json!(email);
+            }
+            return (200, json!({ "account": acc, "replaced": true }));
+        }
+        (404, json!({ "error": "not_found" }))
+    });
+
+    let env = base_env(&home, &url);
+
+    let make_jwt = |email: Option<&str>| -> String {
+        let claims = match email {
+            Some(e) => json!({ "email": e, "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } }),
+            None => json!({ "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } }),
+        };
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        format!("eyJhbGciOiJub25lIn0.{payload}.sig")
+    };
+
+    let write_codex = |name: &str, email: Option<&str>| -> String {
+        let p = tmp.path().join(name);
+        let auth = json!({
+            "tokens": {
+                "access_token": "tok-access-synthetic",
+                "refresh_token": "rt-synthetic-secret-value",
+                "id_token": make_jwt(email),
+                "account_id": "sub_1"
+            }
+        });
+        fs::write(&p, serde_json::to_string_pretty(&auth).unwrap()).unwrap();
+        p.display().to_string()
+    };
+
+    let write_agy = |name: &str, email: Option<&str>| -> String {
+        let p = tmp.path().join(name);
+        let mut bundle = json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "agy-access-synthetic",
+                "refresh_token": "agy-refresh-synthetic-secret",
+                "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z"
+            }
+        });
+        if let Some(e) = email {
+            bundle["id_token_email"] = json!(e);
+        }
+        fs::write(&p, serde_json::to_string_pretty(&bundle).unwrap()).unwrap();
+        p.display().to_string()
+    };
+
+    let run_enroll =
+        |cmd: &str, opts: &[(&str, AccountsOptionValue)], stdin_text: Option<&str>| {
+            let map: BTreeMap<String, AccountsOptionValue> =
+                opts.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+            run_accounts_cli(&AccountsCliInput {
+                command_id: cmd,
+                operands: &[],
+                options: &map,
+                cwd: &cwd,
+                env: &env,
+                stdin_is_tty: false,
+                stdout_is_tty: false,
+                stdin_text,
+            })
+        };
+
+    // 1. Codex --replace WITH email shows (maya@example.com) and never leaks tokens.
+    let cx_with_email = write_codex("cx-email.json", Some("maya@example.com"));
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-work".into())),
+            ("--from", AccountsOptionValue::Text(cx_with_email)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-work (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("rt-synthetic-secret-value"));
+
+    // 2. Codex --replace WITHOUT email omits parens cleanly.
+    let cx_plain = write_codex("cx-plain.json", None);
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-plain".into())),
+            ("--from", AccountsOptionValue::Text(cx_plain)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-plain — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("()"));
+
+    // 3. Codex fresh enroll without local email falls back to server acc.provider_email.
+    let cx_srv = write_codex("cx-srv.json", None);
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("codex".into())),
+            ("--label", AccountsOptionValue::Text("maya-srv".into())),
+            ("--from", AccountsOptionValue::Text(cx_srv)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message()
+            .contains("Enrolled Codex account \"maya-srv\" in PDD Cloud (maya-server@example.com -> \"maya-srv\","),
+        "msg={}",
+        res.message()
+    );
+
+    // 4. Claude fresh & --replace show server provider_email and never print tokens.
+    let claude_stdin = Some("sk-ant-oat01-SYNTHETIC_CLAUDE_TOKEN_123456\n");
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-claude-new".into())),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message()
+            .contains("Enrolled Claude account \"maya-claude-new\" (maya@example.com) in PDD Cloud."),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("SYNTHETIC_CLAUDE_TOKEN_123456"));
+
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-claude".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-claude (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+
+    // 5. Claude ANSI sanitization & token rejection in email field.
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-ansi".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-ansi (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("\x1b["));
+
+    let res = run_enroll(
+        "accounts.add",
+        &[
+            ("--provider", AccountsOptionValue::Text("claude".into())),
+            ("--label", AccountsOptionValue::Text("maya-secret".into())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        claude_stdin,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-secret — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("SECRET_TOKEN_99999"));
+    assert!(!res.message().contains("()"));
+
+    // 6. Antigravity fresh, --replace, and same-label deduplication.
+    let agy_file = write_agy("agy-email.json", Some("maya@example.com"));
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--label", AccountsOptionValue::Text("maya-agy-new".into())),
+            ("--from", AccountsOptionValue::Text(agy_file.clone())),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message()
+            .contains("Enrolled agy account \"maya-agy-new\" (maya@example.com) in PDD Cloud."),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("agy-refresh-synthetic-secret"));
+
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--label", AccountsOptionValue::Text("maya-agy".into())),
+            ("--from", AccountsOptionValue::Text(agy_file.clone())),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya-agy (maya@example.com) — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+
+    // Without --label, agy derives the seat label from id_token_email ("maya@example.com")
+    // and must not duplicate "(maya@example.com)" next to an identical label.
+    let res = run_enroll(
+        "accounts.import",
+        &[
+            ("--provider", AccountsOptionValue::Text("agy".into())),
+            ("--from", AccountsOptionValue::Text(agy_file)),
+            ("--replace", AccountsOptionValue::Flag(true)),
+        ],
+        None,
+    );
+    assert_eq!(res.exit_code(), 0, "msg={}", res.message());
+    assert!(
+        res.message().contains(
+            "Already enrolled as maya@example.com — refreshed credentials. Existing shares remain active."
+        ),
+        "msg={}",
+        res.message()
+    );
+    assert!(!res.message().contains("(maya@example.com)"));
+}

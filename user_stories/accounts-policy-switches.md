@@ -4,7 +4,7 @@ As a developer with several Codex seats, I want one command for the saved-reset 
 
 ## Acceptance criteria
 
-1. **one-switch** Maya owns the Codex seats "maya-work" and "maya-home" and borrows "team-seat" from "owner-b". `pdd accounts policy --all --reset-credits auto` sets both owned seats to "auto", prints "Set 2 of 2 owned Codex accounts to auto. Skipped 1 shared account." and exits with code 0.
+1. **one-switch** Maya owns the Codex seats "maya-work" and "maya-home" and borrows "team-seat" from "owner-b". `pdd accounts policy --all --reset-credits auto` sets both owned seats to "auto", prints "Set 2 of 2 owned Codex accounts to auto. Skipped 1 shared account." and exits with code 0. Inspecting `pdd accounts policy` for a seat whose server reply omits `reset_credits_mode` displays "auto" in both text and `--json`, while explicit "manual" and "expiring_only" values stay unchanged.
 2. **borrowed-seat** The same report says "team-seat" is "skipped, owned by owner-b", and no request changes that seat.
 3. **partial-failure** Cloud answers with HTTP 500 for "maya-home". The report names "maya-home" as failed, says "Set 1 of 2 owned Codex accounts to auto. 1 failed.", and the command exits with code 1. "maya-work" stays set.
 4. **free-credits-end** On December 14, 2026 at 12:00 UTC, `pdd accounts policy maya-work --free-credits-until 18d` saves the end as January 1, 2027 at 12:00 UTC, prints "Free credits end:" with "2027-01-01 12:00 UTC" and exits with code 0. With "off", the end is removed and the line is gone.
