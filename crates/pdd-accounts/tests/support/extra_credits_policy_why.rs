@@ -1080,13 +1080,18 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert_eq!(list_text.exit_code(), 0, "{}", list_text.message());
     let out = list_text.message();
     assert!(out.contains("sign in"), "{out}");
-    assert!(!out.contains("sign in ("), "STATUS column stays clean: {out}");
+    assert!(
+        !out.contains("sign in ("),
+        "STATUS column stays clean: {out}"
+    );
     assert!(out.contains("refresh token reused"), "{out}");
     assert!(out.contains("org OAuth not allowed"), "{out}");
     assert!(out.contains("refresh token invalidated"), "{out}");
     assert!(out.contains("future policy block"), "{out}");
     assert!(
-        out.contains("Check for older pdd versions or stock codex logins on machines sharing this seat."),
+        out.contains(
+            "Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
         "{out}"
     );
     assert!(
@@ -1094,9 +1099,18 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
         "{out}"
     );
     assert!(!out.contains('\x1b'), "no ANSI escapes: {out}");
-    assert!(!out.contains("SYNTHETIC_FIXTURE"), "secrets redacted: {out}");
-    assert!(!out.contains("secret_owner_detail"), "borrowed last_refresh_error never leaks: {out}");
-    assert!(!out.contains("stale_should_clear"), "healthy seat never shows stale reason: {out}");
+    assert!(
+        !out.contains("SYNTHETIC_FIXTURE"),
+        "secrets redacted: {out}"
+    );
+    assert!(
+        !out.contains("secret_owner_detail"),
+        "borrowed last_refresh_error never leaks: {out}"
+    );
+    assert!(
+        !out.contains("stale_should_clear"),
+        "healthy seat never shows stale reason: {out}"
+    );
 
     // 2. `pdd accounts list --json`
     let list_json = run_accounts_cli(&AccountsCliInput {
@@ -1120,10 +1134,24 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert_eq!(accs[3]["reauth_reason"], Value::Null);
     assert_eq!(accs[3]["reauth_at"], Value::Null);
     assert!(!accs[4]["reauth_reason"].as_str().unwrap().contains('\x1b'));
-    assert!(!accs[4]["reauth_reason"].as_str().unwrap().contains("SYNTHETIC_FIXTURE"));
-    assert!(accs[5].get("last_refresh_error").is_none(), "non-owner strips last_refresh_error");
-    assert_eq!(accs[6]["reauth_reason"], Value::Null, "healthy seat clears reauth_reason");
-    assert_eq!(accs[6]["reauth_at"], Value::Null, "healthy seat clears reauth_at");
+    assert!(!accs[4]["reauth_reason"]
+        .as_str()
+        .unwrap()
+        .contains("SYNTHETIC_FIXTURE"));
+    assert!(
+        accs[5].get("last_refresh_error").is_none(),
+        "non-owner strips last_refresh_error"
+    );
+    assert_eq!(
+        accs[6]["reauth_reason"],
+        Value::Null,
+        "healthy seat clears reauth_reason"
+    );
+    assert_eq!(
+        accs[6]["reauth_at"],
+        Value::Null,
+        "healthy seat clears reauth_at"
+    );
 
     // 3. `pdd accounts why --provider codex` (text + --json)
     let why_text = run_accounts_cli(&AccountsCliInput {
@@ -1141,11 +1169,22 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     });
     assert_eq!(why_text.exit_code(), 0);
     let wout = why_text.message();
-    assert!(wout.contains("sign in required (refresh token reused)"), "{wout}");
-    assert!(wout.contains("sign in required (org OAuth not allowed)"), "{wout}");
-    assert!(wout.contains("sign in required (refresh token invalidated)"), "{wout}");
     assert!(
-        wout.contains("Check for older pdd versions or stock codex logins on machines sharing this seat."),
+        wout.contains("sign in required (refresh token reused)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains("sign in required (org OAuth not allowed)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains("sign in required (refresh token invalidated)"),
+        "{wout}"
+    );
+    assert!(
+        wout.contains(
+            "Check for older pdd versions or stock codex logins on machines sharing this seat."
+        ),
         "{wout}"
     );
     assert!(!wout.contains("secret_owner_detail"), "{wout}");
@@ -1173,7 +1212,10 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     let by_label = |lbl: &str| waccs.iter().find(|a| a["label"] == lbl).unwrap();
     assert_eq!(by_label("maya-ready")["reauth_reason"], Value::Null);
     assert_eq!(by_label("maya-ready")["reauth_at"], Value::Null);
-    assert_eq!(by_label("maya-work")["reauth_reason"], "refresh_token_reused");
+    assert_eq!(
+        by_label("maya-work")["reauth_reason"],
+        "refresh_token_reused"
+    );
     assert_eq!(by_label("maya-work")["reauth_at"], "2026-12-14T10:30:00Z");
     assert_eq!(
         by_label("maya-work")["reasons"][0],
@@ -1266,8 +1308,14 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     });
     assert_eq!(status_json.exit_code(), 0);
     let stp: Value = serde_json::from_str(status_json.message()).unwrap();
-    assert_eq!(stp["reauth_required"][0]["reauth_reason"], "refresh_token_reused");
-    assert_eq!(stp["reauth_required"][0]["reauth_at"], "2026-12-14T10:30:00Z");
+    assert_eq!(
+        stp["reauth_required"][0]["reauth_reason"],
+        "refresh_token_reused"
+    );
+    assert_eq!(
+        stp["reauth_required"][0]["reauth_at"],
+        "2026-12-14T10:30:00Z"
+    );
     assert!(!status_json.message().contains("secret_owner_detail"));
 
     // 6. `pdd accounts --verify` (text + --json)
@@ -1290,9 +1338,7 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
         verify_text.message()
     );
     assert!(
-        verify_text
-            .message()
-            .contains("maya-legacy: sign in"),
+        verify_text.message().contains("maya-legacy: sign in"),
         "{}",
         verify_text.message()
     );

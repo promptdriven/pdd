@@ -750,7 +750,9 @@ pub fn extract_reauth_at(account: &Value) -> Option<String> {
 pub fn extract_effective_reauth_reason(account: &Value, owned: bool) -> Option<String> {
     extract_reauth_reason(account).or_else(|| {
         owned
-            .then(|| sanitize_reauth_field(account.get("last_refresh_error").and_then(Value::as_str)))
+            .then(|| {
+                sanitize_reauth_field(account.get("last_refresh_error").and_then(Value::as_str))
+            })
             .flatten()
     })
 }
@@ -1264,7 +1266,10 @@ mod tests {
                 ("invalid_grant", "invalid grant"),
                 ("agy_oauth_invalid_grant", "invalid grant"),
                 ("codex_invalid_grant", "invalid grant"),
-                ("oauth_not_allowed_for_organization", "org OAuth not allowed"),
+                (
+                    "oauth_not_allowed_for_organization",
+                    "org OAuth not allowed",
+                ),
                 ("oauth_org_not_allowed", "org OAuth not allowed"),
                 ("refresh_outcome_uncertain", "refresh outcome uncertain"),
                 ("oauth_unauthorized", "OAuth unauthorized"),
@@ -1288,7 +1293,10 @@ mod tests {
                     .as_deref(),
                 Some("Check organization/workspace OAuth settings.")
             );
-            assert_eq!(reauth_reason_action_hint("token_revoked", Some("codex")), None);
+            assert_eq!(
+                reauth_reason_action_hint("token_revoked", Some("codex")),
+                None
+            );
             assert_eq!(reauth_reason_action_hint("unknown", Some("codex")), None);
 
             // ANSI CSI sequences, control chars, and bearer secrets are stripped/redacted.
@@ -1339,7 +1347,11 @@ mod tests {
                 "reauth_at": "2026-12-14T10:30:00Z"
             });
             let show_lines = format_reauth_show_lines(&with_reason, "reauth_required", true);
-            assert!(show_lines.contains("Re-auth:       refresh token reused (since 2026-12-14 10:30 UTC)"), "{show_lines}");
+            assert!(
+                show_lines
+                    .contains("Re-auth:       refresh token reused (since 2026-12-14 10:30 UTC)"),
+                "{show_lines}"
+            );
             assert!(show_lines.contains("Hint:          Check for older pdd versions or stock codex logins on machines sharing this seat."), "{show_lines}");
             assert_eq!(format_reauth_show_lines(&with_reason, "ready", true), "");
         }

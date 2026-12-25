@@ -316,7 +316,9 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
             }
         } else {
             match (seat.email.as_deref(), seat.reason_label.as_deref()) {
-                (Some(email), Some(reason)) => format!("{} ({email}; {reason})", seat.display_label),
+                (Some(email), Some(reason)) => {
+                    format!("{} ({email}; {reason})", seat.display_label)
+                }
                 (Some(email), None) => format!("{} ({email})", seat.display_label),
                 (None, Some(reason)) => format!("{} ({reason})", seat.display_label),
                 (None, None) => seat.display_label.clone(),
