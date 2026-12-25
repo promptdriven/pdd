@@ -170,6 +170,12 @@ fn stale_path_finding(
     )
 }
 
+/// Unicode-aware case-folding key (`ß` -> `ss`, `É` -> `é`, final sigma `ς` -> `σ`)
+/// so case-mismatch detection catches full Unicode case equivalents without external crates.
+fn case_fold_key(path: &str) -> String {
+    path.to_uppercase().to_lowercase()
+}
+
 struct RepoIndex<'a> {
     file_set: HashSet<&'a str>,
     lower_file_map: HashMap<String, String>,
@@ -185,14 +191,14 @@ impl<'a> RepoIndex<'a> {
         let mut lower_dir_map: HashMap<String, String> = HashMap::new();
         for file in all_visible_files {
             lower_file_map
-                .entry(file.to_lowercase())
+                .entry(case_fold_key(file))
                 .or_insert_with(|| file.clone());
             let mut index = file.find('/');
             while let Some(pos) = index {
                 let dir = &file[..pos];
                 if dir_set.insert(dir.to_string()) {
                     lower_dir_map
-                        .entry(dir.to_lowercase())
+                        .entry(case_fold_key(dir))
                         .or_insert_with(|| dir.to_string());
                 }
                 index = file[pos + 1..].find('/').map(|next| pos + 1 + next);
@@ -211,7 +217,7 @@ impl<'a> RepoIndex<'a> {
     }
 
     fn ci_match(&self, path: &str) -> Option<&str> {
-        let lower = path.to_lowercase();
+        let lower = case_fold_key(path);
         self.lower_file_map
             .get(&lower)
             .or_else(|| self.lower_dir_map.get(&lower))
@@ -332,7 +338,6 @@ impl<'a> RepoIndex<'a> {
             "service",
             "sh",
             "sln",
-            "socket",
             "sql",
             "sum",
             "svelte",
@@ -340,7 +345,6 @@ impl<'a> RepoIndex<'a> {
             "swift",
             "tex",
             "tf",
-            "tfvars",
             "timer",
             "toml",
             "ts",
@@ -581,6 +585,7 @@ mod tests {
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
+        std::fs::write(root.path().join("Straße.custom"), "").unwrap();
         let prompt = "prompts/provider.prompt.md".to_string();
         let files = [
             prompt.clone(),
@@ -588,6 +593,7 @@ mod tests {
             "Manifest.custom".into(),
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
+            "Straße.custom".into(),
         ];
         let text = r#"---
 kind: native-only
@@ -595,9 +601,9 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.
-- Own `src/gone.rs` with `transport.SignedEndpointRequest`.
-Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+- Own `src/gone.rs` with `transport.AdapterRequest`.
+Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -608,13 +614,14 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `.ESLINTRC.JSON`, `./gone.c
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
             "src/gone.rs",
             "gone.rs",
             "Manifest.custom",
             "Équipe.custom",
+            "Straße.custom",
             ".eslintrc.json",
             "gone.custom",
             "go.mod",

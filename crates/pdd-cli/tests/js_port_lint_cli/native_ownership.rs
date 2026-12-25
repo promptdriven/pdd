@@ -8,9 +8,10 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     s.write("Makefile", "all:\n");
     s.write(".eslintrc.json", "{}\n");
     s.write("Équipe.custom", "x=1\n");
+    s.write("Straße.custom", "x=1\n");
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.\n",
     );
     s.init("main");
     s.commit("clean native adapter");
@@ -53,12 +54,12 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     // Recognized bare filenames, manifests, assets, and case mismatches are caught via built CLI.
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\n",
     );
     let bad = s.run(&["lint", "--max-warnings", "0", "--json"]);
     assert_eq!(bad.code, 1, "{bad:?}");
     let bad_findings = bad.json()["findings"].as_array().unwrap().clone();
-    assert_eq!(bad_findings.len(), 15, "{bad:?}");
+    assert_eq!(bad_findings.len(), 16, "{bad:?}");
     let messages: Vec<&str> = bad_findings
         .iter()
         .map(|f| f["message"].as_str().unwrap())
@@ -67,6 +68,7 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         "gone.rs",
         "Manifest.custom",
         "Équipe.custom",
+        "Straße.custom",
         "Makefile",
         ".eslintrc.json",
         "gone.custom",
