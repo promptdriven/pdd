@@ -54,12 +54,12 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     // Recognized bare filenames, manifests, assets, and case mismatches are caught via built CLI.
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `makefile`, `.ESLINTRC.JSON`, `./gone.custom`, `./.gitlab-ci.yml`, `src/gone.py#Adapter::call()`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.\n",
     );
     let bad = s.run(&["lint", "--max-warnings", "0", "--json"]);
     assert_eq!(bad.code, 1, "{bad:?}");
     let bad_findings = bad.json()["findings"].as_array().unwrap().clone();
-    assert_eq!(bad_findings.len(), 16, "{bad:?}");
+    assert_eq!(bad_findings.len(), 17, "{bad:?}");
     let messages: Vec<&str> = bad_findings
         .iter()
         .map(|f| f["message"].as_str().unwrap())
@@ -85,6 +85,14 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         assert!(
             messages.iter().any(|m| m.contains(expected)),
             "missing expected finding for {expected}: {messages:#?}"
+        );
+    }
+    for variant in ["STRASSE.custom", "STRAẞE.custom"] {
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains(variant) && m.contains("Straße.custom")),
+            "missing {variant} -> Straße.custom case finding: {messages:#?}"
         );
     }
 

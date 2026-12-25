@@ -170,10 +170,25 @@ fn stale_path_finding(
     )
 }
 
-/// Unicode-aware case-folding key (`ß` -> `ss`, `É` -> `é`, final sigma `ς` -> `σ`)
-/// so case-mismatch detection catches full Unicode case equivalents without external crates.
+/// Full Unicode case-folding key (matching Unicode CaseFolding.txt C+F across all
+/// 1,114,112 code points, including `ß`/`ẞ` -> `ss`, `É` -> `é`, `Σ`/`σ`/`ς` -> `σ`,
+/// and preserving dotless `ı` U+0131) without external crates.
 fn case_fold_key(path: &str) -> String {
-    path.to_uppercase().to_lowercase()
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch == '\u{0131}' {
+            out.push('\u{0131}');
+        } else {
+            for lower in ch.to_lowercase() {
+                for upper in lower.to_uppercase() {
+                    for folded in upper.to_lowercase() {
+                        out.push(folded);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 struct RepoIndex<'a> {
@@ -603,7 +618,7 @@ owns: ../outside.rs
 # Provider
 Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
-Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
+Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -614,13 +629,14 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `.ESLINTR
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
             "src/gone.rs",
             "gone.rs",
             "Manifest.custom",
             "Équipe.custom",
+            "Straße.custom",
             "Straße.custom",
             ".eslintrc.json",
             "gone.custom",
@@ -634,6 +650,25 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `.ESLINTR
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
+    }
+
+    #[test]
+    fn case_fold_key_handles_full_unicode_equivalents() {
+        assert_eq!(
+            case_fold_key("Straße.custom"),
+            case_fold_key("STRASSE.custom")
+        );
+        assert_eq!(
+            case_fold_key("Straße.custom"),
+            case_fold_key("STRAẞE.custom")
+        );
+        assert_eq!(
+            case_fold_key("Équipe.custom"),
+            case_fold_key("équipe.custom")
+        );
+        assert_eq!(case_fold_key("ΟΔΌΣ.custom"), case_fold_key("οδός.custom"));
+        assert_eq!(case_fold_key("ΟΔΌΣ.custom"), case_fold_key("οδόσ.custom"));
+        assert_ne!(case_fold_key("ı.custom"), case_fold_key("i.custom"));
     }
 
     #[test]
