@@ -532,18 +532,6 @@
                 ]
               }
             ]
-          },
-          {
-            "path": "prompts/mail/staff.prompt.md",
-            "native_only": false,
-            "operations": [
-              {
-                "name": "send",
-                "takes_keys": [
-                  "recipient"
-                ]
-              }
-            ]
           }
         ]
       },

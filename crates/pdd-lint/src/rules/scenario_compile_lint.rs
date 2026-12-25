@@ -153,6 +153,7 @@ fn push_simulation_findings<F>(
             if compiled_world.get("$seed").is_some() {
                 let mut cloned = doc.clone();
                 cloned["initial_world"] = resolved.value.clone();
+                push_file_seed_findings(&cloned, rel_path, visible_set, read_file, findings);
                 resolved_doc = cloned;
                 (&resolved_doc, resolved)
             } else {

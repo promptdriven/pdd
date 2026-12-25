@@ -2,11 +2,11 @@
 
 //! Shared Markdown directive parser for `<!-- pdd-lint-disable <code> -->`.
 //!
-//! Tracks fenced code blocks (` ``` ` and `~~~`) — including fences nested under
-//! list markers (`- ``` `, `1. ``` `) and blockquotes (`> ``` `) — so documentation
-//! examples inside code fences never suppress real lint diagnostics, requires an
-//! explicit delimiter after `pdd-lint-disable`, ignores trailing prose comments, and
-//! respects explicit split-rule overrides configured in `pdd.json`.
+//! Tracks fenced code blocks (` ``` ` and `~~~`) — preserving blockquote depth so
+//! blockquoted fences inside an outer fence (`~~~markdown\n> ~~~\n...`) cannot prematurely
+//! close the outer fence — recognizes fences opened on list-marker lines, ignores directives
+//! inside blockquotes/lists, ignores trailing prose comments, and respects explicit
+//! split-rule overrides configured in `pdd.json`.
 
 use crate::rules::registry::legacy_umbrella_code;
 use std::collections::HashSet;
@@ -30,24 +30,29 @@ fn token_matches_code(
     false
 }
 
-/// Strip leading indentation, blockquote markers (`>`), and a single Markdown list
-/// marker (`- `, `* `, `+ `, `1. `, `1) `) so fenced code blocks opened on list or
-/// blockquote lines are recognized cleanly.
-fn strip_container_prefixes(mut line: &str) -> &str {
+/// Strip leading indentation and blockquote `>` markers, returning `(bq_depth, rest)`.
+fn strip_blockquotes(mut line: &str) -> (usize, &str) {
+    let mut bq_depth = 0usize;
     loop {
         line = line.trim_start_matches([' ', '\t']);
         if let Some(rest) = line.strip_prefix('>') {
+            bq_depth += 1;
             line = rest;
             continue;
         }
         break;
     }
+    (bq_depth, line)
+}
+
+/// Strip an optional single Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `).
+fn strip_optional_list_marker(line: &str) -> (bool, &str) {
     let bytes = line.as_bytes();
     if bytes.len() >= 2
         && matches!(bytes[0], b'-' | b'*' | b'+')
         && matches!(bytes[1], b' ' | b'\t')
     {
-        return line[2..].trim_start_matches([' ', '\t']);
+        return (true, line[2..].trim_start_matches([' ', '\t']));
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0
@@ -56,15 +61,16 @@ fn strip_container_prefixes(mut line: &str) -> &str {
         && matches!(bytes[digits], b'.' | b')')
         && matches!(bytes[digits + 1], b' ' | b'\t')
     {
-        return line[digits + 2..].trim_start_matches([' ', '\t']);
+        return (true, line[digits + 2..].trim_start_matches([' ', '\t']));
     }
-    line
+    (false, line)
 }
 
-/// Detect an opening or closing Markdown code fence (` ``` ` or `~~~`), including
-/// fences indented 4+ spaces or opened on list-marker / blockquote lines.
-fn fence_run(line: &str) -> Option<(char, usize, &str)> {
-    let rest = strip_container_prefixes(line);
+/// Detect an opening Markdown code fence (` ``` ` or `~~~`), returning
+/// `(fence_char, fence_len, bq_depth, info_tail)`.
+fn opening_fence_run(line: &str) -> Option<(char, usize, usize, &str)> {
+    let (bq_depth, after_bq) = strip_blockquotes(line);
+    let (_, rest) = strip_optional_list_marker(after_bq);
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -73,14 +79,33 @@ fn fence_run(line: &str) -> Option<(char, usize, &str)> {
     if len < 3 {
         return None;
     }
-    Some((first, len, &rest[len..]))
+    Some((first, len, bq_depth, &rest[len..]))
+}
+
+/// Detect a closing Markdown code fence matching the opening fence's blockquote depth.
+/// A nested `> ~~~` inside a top-level `~~~markdown` fence has `bq_depth == 1 != 0`
+/// and therefore does NOT close the outer fence!
+fn closes_open_fence(line: &str, fch: char, flen: usize, open_bq_depth: usize) -> bool {
+    let (bq_depth, after_bq) = strip_blockquotes(line);
+    if bq_depth != open_bq_depth {
+        return false;
+    }
+    let rest = after_bq.trim_start_matches([' ', '\t']);
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if first != fch {
+        return false;
+    }
+    let len = rest.chars().take_while(|&c| c == first).count();
+    len >= flen && rest[len..].trim().is_empty()
 }
 
 /// Extract valid rule-code tokens from a `pdd-lint-disable ...` payload, stopping before
-/// prose separators (`--`, `—`, `(`, `;`) and accepting `"all"` ONLY when it is the sole
-/// token so prose comments like `<!-- pdd-lint-disable foo-bar because all rows vary -->`
-/// can never accidentally activate `"all"`.
-fn extract_directive_tokens(after: &str) -> Vec<&str> {
+/// prose separators (`--`, `—`, `(`, `;`) or non-code prose words. Accepts `"all"` ONLY
+/// when it is the leading token (e.g., `all` or `all -- legacy reason`), never when `"all"`
+/// appears later inside prose (`foo-bar because all rows vary`).
+fn extract_directive_tokens(after: &str) -> (Vec<&str>, bool) {
     let head = after
         .split("--")
         .next()
@@ -92,8 +117,11 @@ fn extract_directive_tokens(after: &str) -> Vec<&str> {
         .split(|c: char| c.is_whitespace() || c == ',' || c == ':')
         .filter(|t| !t.is_empty())
         .collect();
-    if raw_tokens.len() == 1 && raw_tokens[0].eq_ignore_ascii_case("all") {
-        return raw_tokens;
+    if raw_tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("all"))
+    {
+        return (vec![raw_tokens[0]], true);
     }
     let mut out = Vec::new();
     for tok in raw_tokens {
@@ -107,11 +135,11 @@ fn extract_directive_tokens(after: &str) -> Vec<&str> {
             break;
         }
     }
-    out
+    (out, false)
 }
 
 /// True when `markdown_text` contains an inline HTML comment directive
-/// `<!-- pdd-lint-disable <code> -->` outside fenced code blocks.
+/// `<!-- pdd-lint-disable <code> -->` outside fenced code blocks (and not inside blockquotes/lists).
 pub(crate) fn markdown_suppresses_code(markdown_text: &str, code: &str) -> bool {
     markdown_suppresses_code_with_overrides(markdown_text, code, None)
 }
@@ -123,24 +151,22 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
     code: &str,
     explicit_rule_overrides: Option<&HashSet<String>>,
 ) -> bool {
-    let mut open_fence: Option<(char, usize)> = None;
+    let mut open_fence: Option<(char, usize, usize)> = None;
     for raw_line in markdown_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((fch, flen)) = open_fence {
-            if let Some((c, l, tail)) = fence_run(line) {
-                if c == fch && l >= flen && tail.trim().is_empty() {
-                    open_fence = None;
-                }
+        if let Some((fch, flen, open_bq_depth)) = open_fence {
+            if closes_open_fence(line, fch, flen, open_bq_depth) {
+                open_fence = None;
             }
             continue;
         }
-        if let Some((c, l, tail)) = fence_run(line) {
+        if let Some((c, l, bq_depth, tail)) = opening_fence_run(line) {
             if c == '~' || !tail.contains('`') {
-                open_fence = Some((c, l));
+                open_fence = Some((c, l, bq_depth));
                 continue;
             }
         }
-        let trimmed = strip_container_prefixes(line).trim();
+        let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("<!--") else {
             continue;
         };
@@ -154,8 +180,7 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
         if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || c == ':') {
             continue;
         }
-        let tokens = extract_directive_tokens(after);
-        let allow_all = tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("all");
+        let (tokens, allow_all) = extract_directive_tokens(after);
         if tokens
             .iter()
             .any(|tok| token_matches_code(tok, code, allow_all, explicit_rule_overrides))
@@ -194,6 +219,18 @@ mod tests {
             "unbacked-world-mutation"
         ));
 
+        let nested_bq_fence = "~~~markdown\n> ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";
+        assert!(!markdown_suppresses_code(
+            nested_bq_fence,
+            "mocked-port-owner-mismatch"
+        ));
+
+        let quoted_example = "> <!-- pdd-lint-disable all -->\n";
+        assert!(!markdown_suppresses_code(
+            quoted_example,
+            "mocked-port-owner-mismatch"
+        ));
+
         let bad_prefix = "<!-- pdd-lint-disable-next all -->\n";
         assert!(!markdown_suppresses_code(
             bad_prefix,
@@ -204,6 +241,12 @@ mod tests {
         assert!(markdown_suppresses_code(valid, "unbacked-world-mutation"));
         assert!(markdown_suppresses_code(valid, "self-bound-port-prompt"));
         assert!(!markdown_suppresses_code(valid, "undeclared-html-selector"));
+
+        let all_with_reason = "<!-- pdd-lint-disable all -- legacy fixture -->\n";
+        assert!(markdown_suppresses_code(
+            all_with_reason,
+            "unbacked-world-mutation"
+        ));
 
         let list_fenced =
             "1. Example:\n\n    ```html\n    <!-- pdd-lint-disable all -->\n    ```\n";

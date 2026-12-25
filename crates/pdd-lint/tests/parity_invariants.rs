@@ -243,6 +243,165 @@ fn suite1_differential_all_16_check_ops_never_false_positive_on_unchanged_world(
         muts.is_empty(),
         "expected 0 unbacked-world-mutation findings: {muts:#?}"
     );
+
+    // Negative control: every single one of the 16 canonical CheckOp variants MUST evaluate to
+    // runtime `failed` AND static `StaticVerdict::CannotHold` AND trigger `unbacked-world-mutation`
+    // when contradicted against the same initial world!
+    let failing_checks: Vec<(CheckOp, Value)> = vec![
+        (
+            CheckOp::Equals,
+            json!({"target": "world", "path": "/n", "op": "equals", "value": 999}),
+        ),
+        (
+            CheckOp::NotEquals,
+            json!({"target": "world", "path": "/n", "op": "not_equals", "value": 5}),
+        ),
+        (
+            CheckOp::OneOf,
+            json!({"target": "world", "path": "/n", "op": "one_of", "value": [1, 2, 3]}),
+        ),
+        (
+            CheckOp::AllIn,
+            json!({"target": "world", "path": "/arr", "op": "all_in", "value": [1, 99]}),
+        ),
+        (
+            CheckOp::Contains,
+            json!({"target": "world", "path": "/text", "op": "contains", "value": "missing"}),
+        ),
+        (
+            CheckOp::NotContains,
+            json!({"target": "world", "path": "/text", "op": "not_contains", "value": "café"}),
+        ),
+        (
+            CheckOp::EqualsIgnoreCase,
+            json!({"target": "world", "path": "/text", "op": "equals_ignore_case", "value": "DIFFERENT"}),
+        ),
+        (
+            CheckOp::Exists,
+            json!({"target": "world", "path": "/absent", "op": "exists", "value": true}),
+        ),
+        (
+            CheckOp::Count,
+            json!({"target": "world", "path": "/empty", "op": "count", "value": 99}),
+        ),
+        (
+            CheckOp::AtLeast,
+            json!({"target": "world", "path": "/arr", "op": "at_least", "measure": "length", "value": 99}),
+        ),
+        (
+            CheckOp::AtMost,
+            json!({"target": "world", "path": "/arr", "op": "at_most", "measure": "length", "value": 1}),
+        ),
+        (
+            CheckOp::Lt,
+            json!({"target": "world", "path": "/n", "op": "lt", "value": 1}),
+        ),
+        (
+            CheckOp::Lte,
+            json!({"target": "world", "path": "/n", "op": "lte", "value": 1}),
+        ),
+        (
+            CheckOp::Gt,
+            json!({"target": "world", "path": "/n", "op": "gt", "value": 99}),
+        ),
+        (
+            CheckOp::Gte,
+            json!({"target": "world", "path": "/n", "op": "gte", "value": 99}),
+        ),
+        (
+            CheckOp::IntegerRelation,
+            json!({
+                "target": "world",
+                "path": "/rel",
+                "op": "integer_relation",
+                "value": {
+                    "compare": "eq",
+                    "left": {"field": "/total"},
+                    "right": {"integer": "999"}
+                }
+            }),
+        ),
+    ];
+    for op in CheckOp::ALL {
+        assert!(
+            failing_checks.iter().any(|(c, _)| c == op),
+            "failing differential control missing operator {:?}",
+            op
+        );
+    }
+    let mut failing_compiled = Vec::new();
+    for (expected_op, mut chk) in failing_checks {
+        assert_eq!(chk["op"].as_str(), Some(expected_op.as_str()));
+        chk["criterion_id"] = json!(cid);
+        let exact_chk = parse_exact_json(&chk.to_string()).unwrap();
+        let obs = StepObservation {
+            result: None,
+            error: None,
+            has_error: false,
+            input: &empty_input,
+            world: Some(&world_exact),
+            calls: None,
+            world_available: true,
+            calls_available: false,
+        };
+        let eval_res = evaluate_code_check(&exact_chk, &obs);
+        assert_eq!(
+            eval_res.status, "failed",
+            "negative runtime eval should fail for {chk}"
+        );
+        assert!(
+            matches!(
+                evaluate_world_check_static(&exact_chk, &world_exact, Some(&empty_input)),
+                StaticVerdict::CannotHold { .. }
+            ),
+            "negative static verdict must be CannotHold for {chk}"
+        );
+        failing_compiled.push(chk);
+    }
+    let fail_steps: Vec<Value> = failing_compiled
+        .into_iter()
+        .enumerate()
+        .map(|(i, chk)| {
+            json!({
+                "step_id": format!("fail-op-{i}"),
+                "entry_path": "prompts/app.prompt.md",
+                "operation": "check",
+                "input": {},
+                "checks": [chk]
+            })
+        })
+        .collect();
+    let (fail_steps_a, fail_steps_b) = fail_steps.split_at(8);
+    for (name, chunk) in [
+        ("tests/all-ops-fail-a.json", fail_steps_a),
+        ("tests/all-ops-fail-b.json", fail_steps_b),
+    ] {
+        let v1_fail = json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "initial_world": {"$seed": "contracts/seed-world.json"},
+            "criteria": [{"id": cid, "text": story_text}],
+            "simulation": {"clock.now": {"action": "clock.now", "result_template": null, "result_value_pointer": ""}},
+            "steps": chunk
+        });
+        write(root, name, &v1_fail.to_string());
+    }
+    let (fail_status, fail_doc) = run_lint(root, Some(0));
+    assert_eq!(
+        fail_status, 0,
+        "preview findings must not break --fail-on-warning: {fail_doc:#}"
+    );
+    let fail_muts: Vec<&Value> = fail_doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "unbacked-world-mutation")
+        .collect();
+    assert_eq!(
+        fail_muts.len(),
+        16,
+        "every single one of the 16 contradicted CheckOp variants must emit unbacked-world-mutation: {fail_muts:#?}"
+    );
 }
 
 /// Suite 2: Docs, skills & `pdd vector export` output must lint cleanly with zero errors.
@@ -369,6 +528,46 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
     assert!(
         non_legacy.is_empty(),
         "expected 0 non-legacy findings on docs/skills/vector-export fixtures: {non_legacy:#?}"
+    );
+
+    // 2d. Parse real JSON scenario blocks straight out of `skills/pdd/references/story-harnesses.md`
+    //     so live documentation drifts cannot silently break scenario parsing/linting.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let harnesses_doc =
+        std::fs::read_to_string(repo_root.join("skills/pdd/references/story-harnesses.md"))
+            .expect("read story-harnesses.md");
+    let mut parsed_scenario_blocks = 0usize;
+    let mut in_json_fence = false;
+    let mut buf = String::new();
+    for line in harnesses_doc.lines() {
+        let trimmed = line.trim();
+        if !in_json_fence {
+            if trimmed == "```json" {
+                in_json_fence = true;
+                buf.clear();
+            }
+        } else if trimmed == "```" {
+            in_json_fence = false;
+            if let Ok(val) = serde_json::from_str::<Value>(&buf) {
+                if val.get("steps").and_then(Value::as_array).is_some()
+                    || val.get("schema_version").and_then(Value::as_str)
+                        == Some("prompt-runtime.program-scenario.v1")
+                {
+                    parsed_scenario_blocks += 1;
+                }
+            }
+        } else {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert!(
+        parsed_scenario_blocks >= 1,
+        "expected >= 1 real scenario JSON block parsed from skills/pdd/references/story-harnesses.md"
     );
 }
 

@@ -755,6 +755,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         explicit_story: Option<String>,
         prompt_refs: Vec<String>,
         seed_refs: Vec<String>,
+        seed_index_truncated: bool,
     }
 
     let mut scenario_index: Vec<ScenarioRec> = Vec::new();
@@ -811,21 +812,23 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             }
             out
         };
-        let mut seed_queue: Vec<(String, String)> = doc
+        let mut seed_index_truncated = false;
+        let mut seed_queue: Vec<String> = doc
             .as_ref()
             .map(pdd_core::graph::facts::scenario_seed_refs)
             .unwrap_or_default()
             .into_iter()
-            .flat_map(|raw| {
-                resolve_seed_candidates(&raw, sc_dir)
-                    .into_iter()
-                    .map(|p| (p, sc_dir.to_string()))
-            })
+            .flat_map(|raw| resolve_seed_candidates(&raw, sc_dir))
             .collect();
-        while let Some((seed_path, _parent_dir)) = seed_queue.pop() {
-            if !seen_seeds.insert(seed_path.clone()) || seen_seeds.len() > 1024 {
+        while let Some(seed_path) = seed_queue.pop() {
+            if seen_seeds.contains(&seed_path) {
                 continue;
             }
+            if seen_seeds.len() >= 1024 {
+                seed_index_truncated = true;
+                break;
+            }
+            seen_seeds.insert(seed_path.clone());
             seed_refs.push(seed_path.clone());
             if let Some(seed_raw) = caches.get_full(&real_root, &seed_path) {
                 if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_raw) {
@@ -840,7 +843,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                         )
                     {
                         for cand in resolve_seed_candidates(&next_raw, seed_dir) {
-                            seed_queue.push((cand, seed_dir.to_string()));
+                            seed_queue.push(cand);
                         }
                     }
                 }
@@ -853,6 +856,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             explicit_story,
             prompt_refs,
             seed_refs,
+            seed_index_truncated,
         });
         scenario_by_path.insert(sc.clone(), idx);
     }
@@ -1016,7 +1020,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             // Shared seed JSON files may also live under `tests/` (e.g. `tests/seed-world.json`):
             // select any scenario referencing this file via `$seed`.
             for rec in &scenario_index {
-                if rec.seed_refs.iter().any(|s| s == seed) {
+                if rec.seed_index_truncated || rec.seed_refs.iter().any(|s| s == seed) {
                     if scoped_set.contains(&rec.path) {
                         scenarios.insert(rec.path.clone());
                     }
@@ -1093,7 +1097,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         if seed.ends_with(".json") {
             let mut matched_seed = false;
             for rec in &scenario_index {
-                if rec.seed_refs.iter().any(|s| s == seed) {
+                if rec.seed_index_truncated || rec.seed_refs.iter().any(|s| s == seed) {
                     matched_seed = true;
                     if scoped_set.contains(&rec.path) {
                         scenarios.insert(rec.path.clone());

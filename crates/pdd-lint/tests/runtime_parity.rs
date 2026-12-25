@@ -2389,3 +2389,257 @@ fn round3_regressions_overflow_umbrella_precedence_scc_bom_wrappers_and_controls
         "linked wrapper declaring external mail.send must have 0 Guard 4a/4b/4c findings: {d_lw:#}"
     );
 }
+
+#[test]
+fn round4_svg_selector_error_exists_false_and_top_level_per_entry_suppression() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // 1. `svg#chart` is a valid HTML/SVG selector, NOT a file extension!
+    write(
+        root,
+        "prompts/chart.prompt.md",
+        "# Chart\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{}` | `{ html: text }` |\n\n## Controls\n\n| Control | Element |\n|---|---|\n| Chart canvas | `svg#chart` |\n",
+    );
+    write(
+        root,
+        "user_stories/chart.md",
+        "# Chart\n\n## Acceptance criteria\n\n1. **show** Renders chart.\n",
+    );
+    write(
+        root,
+        "tests/chart.json",
+        &json!({
+            "entry_path": "prompts/chart.prompt.md",
+            "steps": [{
+                "id": "s1",
+                "op": "render",
+                "input": {},
+                "checks": {"show": [["html_exists", "svg#chart", true]]}
+            }]
+        })
+        .to_string(),
+    );
+    let (s1, d1) = lint(root);
+    assert_eq!(s1, 0, "{d1:#}");
+    assert!(
+        d1["findings"].as_array().unwrap().is_empty(),
+        "svg#chart declared in ## Controls must not emit undeclared-html-selector: {d1:#}"
+    );
+
+    // 2. `error /code exists false` asserts error absence (so Guard 3 checks undeclared-screen-action);
+    //    `error /retryable = false` expects an error object (so Guard 3 skips undeclared-screen-action)!
+    let dir2 = tempfile::tempdir().unwrap();
+    let r2 = dir2.path();
+    write(
+        r2,
+        "prompts/err.prompt.md",
+        "# Err\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `handle_event` | `{ event: object }` | `{ html: text }` |\n\n## Controls\n\n| Control | Element |\n|---|---|\n| Save | `button#save` |\n",
+    );
+    write(
+        r2,
+        "user_stories/err.md",
+        "# Err\n\n## Acceptance criteria\n\n1. **ok** Succeeds.\n2. **fail** Fails.\n",
+    );
+    write(
+        r2,
+        "tests/err.json",
+        &json!({
+            "entry_path": "prompts/err.prompt.md",
+            "steps": [
+                {
+                    "id": "no-err",
+                    "op": "handle_event",
+                    "input": {"event": {"kind": "button", "target": "ghost-ok"}},
+                    "checks": {
+                        "ok": [
+                            ["error", "/code", "exists", false],
+                            ["result", "/html", "=", "<div></div>"]
+                        ]
+                    }
+                },
+                {
+                    "id": "has-err",
+                    "op": "handle_event",
+                    "input": {"event": {"kind": "button", "target": "ghost-err"}},
+                    "checks": {
+                        "fail": [
+                            ["error", "/retryable", "=", false]
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (s2, d2) = lint(r2);
+    assert_eq!(s2, 0, "{d2:#}");
+    let action_msgs: Vec<&str> = d2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "undeclared-screen-action")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    assert!(
+        action_msgs.iter().any(|m| m.contains("ghost-ok")),
+        "error /code exists false asserts no error and must run undeclared-screen-action: {d2:#}"
+    );
+    assert!(
+        !action_msgs.iter().any(|m| m.contains("ghost-err")),
+        "error /retryable = false expects an error and must skip undeclared-screen-action: {d2:#}"
+    );
+
+    // 3. Top-level simulation mock with mixed entries:
+    //    - step A calls `mail.send` through a prompt with `<!-- pdd-lint-disable self-bound-port-prompt -->`
+    //    - step B does NOT reach `mail.send` at all
+    //    Unrelated step B must NOT block step A's per-prompt suppression!
+    let dir3 = tempfile::tempdir().unwrap();
+    let r3 = dir3.path();
+    write(
+        r3,
+        "prompts/mail.prompt.md",
+        "<!-- pdd-lint-disable self-bound-port-prompt -->\n# Mail\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{}` | `{ ok: bool }` | `mail.send` |\n",
+    );
+    write(
+        r3,
+        "prompts/other.prompt.md",
+        "# Other\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` |\n",
+    );
+    write(
+        r3,
+        "user_stories/mail.md",
+        "# Mail\n\n## Acceptance criteria\n\n1. **ok** Works.\n",
+    );
+    write(
+        r3,
+        "tests/mail.json",
+        &json!({
+            "simulation": {"mail.send": {
+                "action": "port.prompt",
+                "target": "prompts/mail.prompt.md",
+                "operation": "send",
+                "max_calls": 4,
+                "request_template": {},
+                "request_mapping": [],
+                "response_template": {"ok": true},
+                "response_mapping": []
+            }},
+            "steps": [
+                {"id": "s1", "entry_path": "prompts/mail.prompt.md", "op": "send", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}},
+                {"id": "s2", "entry_path": "prompts/other.prompt.md", "op": "ping", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    );
+    let (s3, d3) = lint(r3);
+    assert_eq!(s3, 0, "{d3:#}");
+    assert!(
+        !d3["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "self-bound-port-prompt"),
+        "unrelated step must not block per-prompt suppression of top-level self-bound-port-prompt: {d3:#}"
+    );
+
+    // 4. Nested missing `$seed` inside an external seed file emits `seed-file-missing`
+    //    (and does NOT cascade into fake `unbacked-world-mutation`)!
+    let dir4 = tempfile::tempdir().unwrap();
+    let r4 = dir4.path();
+    write(
+        r4,
+        "prompts/app.prompt.md",
+        "# App\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ ok: bool }` |\n",
+    );
+    write(
+        r4,
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. **ok** Works.\n",
+    );
+    write(
+        r4,
+        "tests/outer-seed.json",
+        r#"{"nested": {"$seed": "missing-inner-seed.json"}}"#,
+    );
+    write(
+        r4,
+        "tests/app.json",
+        &json!({
+            "entry_path": "prompts/app.prompt.md",
+            "initial_world": {"$seed": "outer-seed.json"},
+            "simulation": {"clock.now": "clock.now"},
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {"ok": [["world", "/nested/v", "=", 1]]}
+            }]
+        })
+        .to_string(),
+    );
+    let (s4, d4) = lint(r4);
+    assert_eq!(s4, 1, "missing nested seed file must fail lint: {d4:#}");
+    assert!(
+        d4["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "seed-file-missing"),
+        "nested missing $seed inside external seed file must emit seed-file-missing: {d4:#}"
+    );
+    assert!(
+        !d4["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unbacked-world-mutation"),
+        "unavailable seed world must not cascade into unbacked-world-mutation: {d4:#}"
+    );
+
+    // 5. `scalar-input` refusal MUST remain an error (not silently downgraded to warn)!
+    let dir5 = tempfile::tempdir().unwrap();
+    let r5 = dir5.path();
+    write(
+        r5,
+        "prompts/scalar.prompt.md",
+        "# Scalar\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{ x: int }` | `{ ok: bool }` |\n",
+    );
+    write(
+        r5,
+        "user_stories/scalar.md",
+        "# Scalar\n\n## Acceptance criteria\n\n1. **ok** Works.\n",
+    );
+    write(
+        r5,
+        "tests/scalar.json",
+        &json!({
+            "entry_path": "prompts/scalar.prompt.md",
+            "steps": [
+                {
+                    "id": "s1",
+                    "op": "run",
+                    "input": {"x": 1},
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                },
+                {
+                    "id": "s2",
+                    "op": "run",
+                    "input": {"$step": "s1:/ok"},
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (s5, d5) = lint(r5);
+    assert_eq!(s5, 1, "scalar-input must fail lint as an error: {d5:#}");
+    assert!(
+        d5["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "scalar-input" && f["severity"] == "error"),
+        "scalar-input must have severity=error: {d5:#}"
+    );
+}

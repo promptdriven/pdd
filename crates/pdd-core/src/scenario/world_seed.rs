@@ -353,7 +353,13 @@ pub fn resolve_initial_world_exact(
     if !provenance.inherited_external && !provenance.inherited_local_macro {
         if let Some(entries) = world.as_object() {
             for (k, _) in entries {
-                provenance.explicit_inline_top_keys.insert(k.clone());
+                let nested_inherited = authored_world.and_then(|aw| aw.get(k)).is_some_and(|av| {
+                    authored_world_uses_local_macro(av, authored_local_seed_names)
+                        || av.get("$seed").is_some()
+                });
+                if !nested_inherited {
+                    provenance.explicit_inline_top_keys.insert(k.clone());
+                }
             }
         }
     }

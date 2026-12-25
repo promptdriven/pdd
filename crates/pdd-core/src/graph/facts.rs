@@ -113,10 +113,17 @@ pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
     if let Some(iw) = obj.get("initial_world") {
         visit(iw, &mut seen, &mut out);
     }
+    for top_key in ["patch", "set"] {
+        if let Some(v) = obj.get(top_key) {
+            visit(v, &mut seen, &mut out);
+        }
+    }
     if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
         for s in steps {
-            if let Some(inp) = s.get("input") {
-                visit(inp, &mut seen, &mut out);
+            for field in ["input", "patch", "set"] {
+                if let Some(v) = s.get(field) {
+                    visit(v, &mut seen, &mut out);
+                }
             }
         }
     }

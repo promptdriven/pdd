@@ -22,9 +22,44 @@ pub(crate) fn normalize_prompt_path(raw: &str) -> String {
     trimmed.strip_prefix("./").unwrap_or(trimmed).to_string()
 }
 
+/// Strip the enclosing prompt root (`prompts/` at repo root or `<pkg>/prompts/` in nested
+/// monorepo packages) so enclosing package names never masquerade as part directories or port prefixes.
+pub(crate) fn path_under_prompts_root(prompt_path: &str) -> &str {
+    let norm = prompt_path
+        .trim()
+        .strip_prefix("./")
+        .unwrap_or(prompt_path.trim());
+    if let Some(rest) = norm.strip_prefix("prompts/") {
+        return rest;
+    }
+    if let Some(idx) = norm.find("/prompts/") {
+        return &norm[idx + "/prompts/".len()..];
+    }
+    norm
+}
+
+/// Package-qualified part directory for same-part comparisons (e.g. `prompts/billing/a.prompt.md`
+/// -> `Some("prompts/billing")`, `packages/api/prompts/billing/a.prompt.md` ->
+/// `Some("packages/api/prompts/billing")`, `prompts/mail.prompt.md` -> `None`).
 pub(crate) fn prompt_part_dir(prompt_path: &str) -> Option<&str> {
-    let rest = prompt_path.strip_prefix("prompts/").unwrap_or(prompt_path);
-    rest.split_once('/').map(|(part, _)| part)
+    let norm = prompt_path
+        .trim()
+        .strip_prefix("./")
+        .unwrap_or(prompt_path.trim());
+    let (prefix_root, under) = if let Some(rest) = norm.strip_prefix("prompts/") {
+        ("prompts/", rest)
+    } else if let Some(idx) = norm.find("/prompts/") {
+        let split = idx + "/prompts/".len();
+        (&norm[..split], &norm[split..])
+    } else {
+        ("", norm)
+    };
+    let (part, _) = under.split_once('/')?;
+    if prefix_root.is_empty() {
+        Some(part)
+    } else {
+        Some(&norm[..prefix_root.len() + part.len()])
+    }
 }
 
 fn normalize_ident_token(raw: &str) -> String {
@@ -35,17 +70,16 @@ fn normalize_ident_token(raw: &str) -> String {
 }
 
 /// Canonical owner-prefix matcher shared by Guards 4a, 4b, and 4c.
-/// Normalizes `-`/`_` and ASCII case across every directory segment under `prompts/`,
-/// filename stem, and `<part>_<stem>`, without loose coincidental `-<prefix>` suffix matching.
+/// Resolves the prompt root (`prompts/` or `<pkg>/prompts/`) first, then normalizes `-`/`_`
+/// and ASCII case across every directory segment underneath that prompt root, filename stem,
+/// and `<part>_<stem>`, without loose coincidental `-<prefix>` suffix matching.
 pub(crate) fn prompt_matches_port_prefix(prompt_path: &str, prefix: &str) -> bool {
     let norm_prefix = normalize_ident_token(prefix);
     if norm_prefix.is_empty() {
         return false;
     }
     let norm = normalize_prompt_path(prompt_path).to_ascii_lowercase();
-    // Strip the repo-standard leading `prompts/` root so a port named `prompts.render`
-    // never spuriously matches every prompt in the repository.
-    let under_prompts = norm.strip_prefix("prompts/").unwrap_or(&norm);
+    let under_prompts = path_under_prompts_root(&norm);
     if let Some((dir_part, _)) = under_prompts.rsplit_once('/') {
         if dir_part
             .split('/')
@@ -63,7 +97,7 @@ pub(crate) fn prompt_matches_port_prefix(prompt_path: &str, prefix: &str) -> boo
     if normalize_ident_token(stem) == norm_prefix {
         return true;
     }
-    if let Some(part) = prompt_part_dir(&norm) {
+    if let Some((part, _)) = under_prompts.split_once('/') {
         if normalize_ident_token(&format!("{part}_{stem}")) == norm_prefix {
             return true;
         }
@@ -77,17 +111,10 @@ pub(crate) struct FixtureArgCheck {
     pub(crate) arg_objects: Vec<serde_json::Map<String, Value>>,
 }
 
-/// Parse a structured `Takes` or `Returns` cell into its declared top-level keys.
-/// When `include_optional` is `true`, both required and optional `?` keys are included (`Takes`).
-/// When `include_optional` is `false`, optional `?` keys are omitted (`Returns` required keys).
-/// Accepts only a single balanced `{ key1, key2?: Type }` object or an unbraced lowercase
-/// `key1: Type, key2: Type` list where every entry has an explicit `: Type`.
-/// Returns `None` for labeled prose (`Options: fast, safe`, `Body: email, password`),
-/// union object shapes (`{ a: text } | { b: text }`), contract links, empty `{}`, or
-/// open `...` / `…` objects (with or without a preceding comma).
-/// Validate that the RHS of an unbraced `key: Type` cell looks like a type expression
-/// rather than multi-word natural-language prose (such as `example: send the full name`).
-fn is_plausible_unbraced_type_expr(raw: &str) -> bool {
+/// Validate that the RHS of a `key: Type` field (braced or unbraced) looks like a type
+/// expression rather than multi-word natural-language prose or semicolon-separated fields
+/// (such as `{ id: text; name: text }` or `example: send the full name`).
+fn is_plausible_type_expr(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('`').trim();
     if trimmed.is_empty() {
         return false;
@@ -160,6 +187,13 @@ fn is_plausible_unbraced_type_expr(raw: &str) -> bool {
     })
 }
 
+/// Parse a structured `Takes` or `Returns` cell into its declared top-level keys.
+/// When `include_optional` is `true`, both required and optional `?` keys are included (`Takes`).
+/// When `include_optional` is `false`, optional `?` keys are omitted (`Returns` required keys).
+/// Accepts only a single balanced `{ key1, key2?: Type }` object or an unbraced lowercase
+/// `key1: Type, key2: Type` list where every entry has an explicit `: Type` and valid type
+/// expression. Rejects semicolon-separated schemas, labeled prose, union object shapes,
+/// contract links, empty `{}`, and open `...` / `…` objects.
 pub(crate) fn parse_structured_object_keys(
     cell: &str,
     include_optional: bool,
@@ -208,6 +242,7 @@ pub(crate) fn parse_structured_object_keys(
             }
             '…' if stack.is_empty() => return None,
             '.' if stack.is_empty() && bytes[i..].starts_with(b"...") => return None,
+            ';' if stack.is_empty() => return None,
             ',' if stack.is_empty() => {
                 parts.push(&body[start..i]);
                 start = i + 1;
@@ -229,7 +264,7 @@ pub(crate) fn parse_structured_object_keys(
         }
         let raw_key = if is_braced {
             if let Some((lhs, rhs)) = p.split_once(':') {
-                if rhs.trim().is_empty() {
+                if !is_plausible_type_expr(rhs) {
                     return None;
                 }
                 lhs.trim().trim_matches('`')
@@ -238,7 +273,7 @@ pub(crate) fn parse_structured_object_keys(
             }
         } else {
             let (lhs, rhs) = p.split_once(':')?;
-            if !is_plausible_unbraced_type_expr(rhs) {
+            if !is_plausible_type_expr(rhs) {
                 return None;
             }
             lhs.trim().trim_matches('`')
@@ -440,7 +475,6 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
     visible_set: &HashSet<String>,
     linked_prompts: &[String],
     entry_prompts: &HashSet<String>,
-    reported_shadow_ports: &HashSet<String>,
     read_file: &mut F,
     findings: &mut Vec<RawFinding>,
 ) where
@@ -476,7 +510,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
         arg_objects,
     } in fixture_arg_checks
     {
-        if reported_shadow_ports.contains(&port_name) || reported_takes_ports.contains(&port_name) {
+        if reported_takes_ports.contains(&port_name) {
             continue;
         }
         let Some((prefix, op)) = port_name.split_once('.') else {
@@ -488,6 +522,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
 
         let mut matching_owners: Vec<(String, String)> = Vec::new();
         let mut wrapper_exempts_port = false;
+        let mut incomplete_candidates = false;
         for cand in &all_prompt_paths {
             if !prompt_matches_port_prefix(cand, prefix) {
                 continue;
@@ -496,24 +531,30 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
                 .entry(cand.clone())
                 .or_insert_with(|| read_file(cand));
             let Some(text) = text_opt.as_deref() else {
-                continue;
+                // An unreadable matching candidate prevents establishing a unique owner.
+                incomplete_candidates = true;
+                break;
             };
             if is_native_only_prompt(text) {
                 continue;
+            }
+            // Any prompt matching `<prefix>` that declares `port_name` in `## External ports`
+            // (same-part caller, thin wrapper, or linked wrapper — regardless of its own
+            // operation name) marks `port_name` as an external boundary for this prefix.
+            if parse_plain_markdown_ports(text).contains(port_name.as_str()) {
+                wrapper_exempts_port = true;
+                break;
             }
             let ops = extract_prose_operations(text);
             if !ops.contains(op) && extract_interface_takes_keys(text, op).is_none() {
                 continue;
             }
-            // If a matching prompt declares `port_name` in `## External ports` (thin or linked
-            // wrapper) or is an entry prompt calling `port_name`, `port_name` represents an
-            // external boundary — exempt this port completely so dropping the wrapper cannot
-            // manufacture a spurious unique owner out of another unrelated prompt.
-            if parse_plain_markdown_ports(text).contains(port_name.as_str())
-                || (entry_prompts.contains(cand)
-                    && parse_plain_markdown_calls(text)
-                        .into_iter()
-                        .any(|c| c.valid && c.full == port_name))
+            // Any matching prompt (entry or linked) owning `<op>` that explicitly calls
+            // `port_name` wraps an external boundary of the same name — exempt `port_name`
+            // cleanly without dropping the wrapper to manufacture a bogus unique owner.
+            if parse_plain_markdown_calls(text)
+                .into_iter()
+                .any(|c| c.valid && c.full == port_name)
             {
                 wrapper_exempts_port = true;
                 break;
@@ -521,7 +562,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             matching_owners.push((cand.clone(), text.to_string()));
         }
 
-        if wrapper_exempts_port || matching_owners.len() != 1 {
+        if incomplete_candidates || wrapper_exempts_port || matching_owners.len() != 1 {
             continue;
         }
         let (owner_path, owner_text) = &matching_owners[0];
@@ -610,7 +651,6 @@ mod tests {
             &vis,
             &[],
             &HashSet::new(),
-            &HashSet::new(),
             &mut |p| match p {
                 "prompts/billing/invoices.prompt.md" => Some(invoices.to_string()),
                 "prompts/cli/prompt-draw.prompt.md" => Some(draw.to_string()),
@@ -665,7 +705,6 @@ mod tests {
             &vis,
             &[],
             &HashSet::new(),
-            &HashSet::new(),
             &mut |p| (p == "prompts/billing/invoices.prompt.md").then(|| invoices.to_string()),
             &mut findings,
         );
@@ -704,11 +743,6 @@ mod tests {
                 port_name: "clock.now".to_string(),
                 arg_objects: vec![as_map(json!({ "tz": "UTC" }))],
             },
-            FixtureArgCheck {
-                scope_label: "simulation.billing.closeInvoice".to_string(),
-                port_name: "billing.closeInvoice".to_string(),
-                arg_objects: vec![as_map(json!({ "invoiceId": "inv-1" }))],
-            },
         ];
         let vis: HashSet<String> = [
             "prompts/agents/email.prompt.md".to_string(),
@@ -717,7 +751,6 @@ mod tests {
             "prompts/billing/invoices.prompt.md".to_string(),
         ]
         .into();
-        let shadowed: HashSet<String> = ["billing.closeInvoice".to_string()].into();
         let mut findings = Vec::new();
         collect_mocked_port_takes_findings(
             "tests/checkout.json",
@@ -725,7 +758,6 @@ mod tests {
             &vis,
             &[],
             &HashSet::new(),
-            &shadowed,
             &mut |p| match p {
                 "prompts/agents/email.prompt.md" => Some(email.to_string()),
                 "prompts/agents/lead.prompt.md" => Some(lead.to_string()),
@@ -869,7 +901,6 @@ mod tests {
             &vis,
             &[],
             &HashSet::new(),
-            &HashSet::new(),
             &mut |p| (p == "prompts/svc/safety.prompt.md").then(|| prompt.to_string()),
             &mut findings,
         );
@@ -909,7 +940,6 @@ mod tests {
             &vis,
             &[],
             &entry,
-            &HashSet::new(),
             &mut |p| (p == "prompts/mail.prompt.md").then(|| wrapper.to_string()),
             &mut findings,
         );
@@ -957,7 +987,6 @@ mod tests {
             &vis,
             &[],
             &entry,
-            &HashSet::new(),
             &mut |p| match p {
                 "prompts/mail.prompt.md" => Some(wrapper.to_string()),
                 "prompts/mail/staff.prompt.md" => Some(unrelated.to_string()),
@@ -966,5 +995,110 @@ mod tests {
             &mut findings,
         );
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn braced_semicolon_nested_prompt_root_unreadable_and_linked_wrappers_are_sound() {
+        assert_eq!(
+            parse_structured_object_keys("{ id: text; name: text }", true),
+            None
+        );
+
+        assert!(!prompt_matches_port_prefix(
+            "shop/prompts/mail/gateway.prompt.md",
+            "shop"
+        ));
+        assert!(!prompt_matches_port_prefix(
+            "shop/prompts/mail/gateway.prompt.md",
+            "prompts"
+        ));
+        assert!(prompt_matches_port_prefix(
+            "shop/prompts/mail/gateway.prompt.md",
+            "mail"
+        ));
+        assert_eq!(
+            prompt_part_dir("packages/api/prompts/billing/invoices.prompt.md"),
+            Some("packages/api/prompts/billing")
+        );
+        assert_ne!(
+            prompt_part_dir("packages/api/prompts/billing/invoices.prompt.md"),
+            prompt_part_dir("packages/web/prompts/billing/checkout.prompt.md")
+        );
+
+        // Wrapper with different operation name (`notify_customer`) declaring `## External ports: mail.send`
+        // alongside unrelated `prompts/mail/staff.prompt.md#send` -> 0 findings!
+        let wrapper_diff_op = "# Mail\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `notify_customer` | `{ user: text }` | `{ ok: bool }` | `mail.send` |\n\n## External ports\n- `mail.send`\n";
+        let staff = "# Staff\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `send` | `{ recipient: text }` | `{ ok: bool }` |\n";
+        let mut f1 = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/mail.json",
+            vec![FixtureArgCheck {
+                scope_label: "simulation.mail.send".to_string(),
+                port_name: "mail.send".to_string(),
+                arg_objects: vec![as_map(json!({ "to": "a@b.com" }))],
+            }],
+            &[
+                "prompts/mail.prompt.md".to_string(),
+                "prompts/mail/staff.prompt.md".to_string(),
+            ]
+            .into(),
+            &[],
+            &["prompts/mail.prompt.md".to_string()].into(),
+            &mut |p| match p {
+                "prompts/mail.prompt.md" => Some(wrapper_diff_op.to_string()),
+                "prompts/mail/staff.prompt.md" => Some(staff.to_string()),
+                _ => None,
+            },
+            &mut f1,
+        );
+        assert!(
+            f1.is_empty(),
+            "wrapper with different op name must exempt port: {f1:?}"
+        );
+
+        // Linked wrapper calling `mail.send` (without `## External ports`) -> 0 findings!
+        let linked_wrapper = "# Gateway\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ recipient: text }` | `{ ok: bool }` | `mail.send` |\n";
+        let mut f2 = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/checkout.json",
+            vec![FixtureArgCheck {
+                scope_label: "simulation.mail.send".to_string(),
+                port_name: "mail.send".to_string(),
+                arg_objects: vec![as_map(json!({ "to": "a@b.com" }))],
+            }],
+            &["prompts/mail/gateway.prompt.md".to_string()].into(),
+            &["prompts/mail/gateway.prompt.md".to_string()],
+            &["prompts/checkout.prompt.md".to_string()].into(),
+            &mut |p| (p == "prompts/mail/gateway.prompt.md").then(|| linked_wrapper.to_string()),
+            &mut f2,
+        );
+        assert!(
+            f2.is_empty(),
+            "linked wrapper calling mail.send must exempt port: {f2:?}"
+        );
+
+        // Unreadable second matching candidate prevents manufacturing a unique owner!
+        let mut f3 = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/checkout.json",
+            vec![FixtureArgCheck {
+                scope_label: "simulation.mail.send".to_string(),
+                port_name: "mail.send".to_string(),
+                arg_objects: vec![as_map(json!({ "to": "a@b.com" }))],
+            }],
+            &[
+                "prompts/mail/staff.prompt.md".to_string(),
+                "prompts/mail/unreadable.prompt.md".to_string(),
+            ]
+            .into(),
+            &[],
+            &["prompts/checkout.prompt.md".to_string()].into(),
+            &mut |p| (p == "prompts/mail/staff.prompt.md").then(|| staff.to_string()),
+            &mut f3,
+        );
+        assert!(
+            f3.is_empty(),
+            "unreadable matching candidate must prevent uniqueness claim: {f3:?}"
+        );
     }
 }

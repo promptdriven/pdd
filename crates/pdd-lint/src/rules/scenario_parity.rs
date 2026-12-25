@@ -709,7 +709,7 @@ fn is_bare_control_ident(raw: &str) -> bool {
 fn is_file_extension_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
-        "md" | "json" | "svg" | "txt" | "rs" | "ts" | "js" | "py" | "css" | "yml" | "yaml" | "toml"
+        "md" | "json" | "txt" | "rs" | "ts" | "js" | "py" | "css" | "yml" | "yaml" | "toml"
     )
 }
 
@@ -993,15 +993,20 @@ fn is_negative_html_check(check: &Value, html_obj: &Map<String, Value>) -> bool 
 /// occurred. Non-root checks such as `["error", "/retryable", "=", false]` inspect fields
 /// of a present error object and therefore DO expect an error!
 fn is_error_absence_check(check: &Value) -> bool {
+    let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
+    let val = check.get("value");
+    // `exists: false` on `error` (root `""` OR non-root `/code`) passes when no error occurred.
+    if op == "exists" && val == Some(&Value::Bool(false)) {
+        return true;
+    }
+    // `equals null/false` or `count 0` indicates error absence ONLY at the error root `""`
+    // (non-root `["error", "/retryable", "=", false]` requires a present error object).
     let path = check.get("path").and_then(Value::as_str).unwrap_or("");
     if !path.is_empty() {
         return false;
     }
-    let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
-    let val = check.get("value");
     let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
-    (op == "exists" && val == Some(&Value::Bool(false)))
-        || (op == "equals" && matches!(val, Some(Value::Null | Value::Bool(false))))
+    (op == "equals" && matches!(val, Some(Value::Null | Value::Bool(false))))
         || (op == "count" && num == Some(0))
 }
 
@@ -1415,7 +1420,21 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 }
             }
         }
+        let simulation_omitted = doc.get("simulation").is_none();
+        let world_has_keys = input
+            .resolved_world
+            .exact
+            .as_object()
+            .is_some_and(|entries| !entries.is_empty());
+        let any_step_implicit_default_state = steps.iter().enumerate().any(|(idx, _)| {
+            let eff = EffectiveStepBindings {
+                top: &top_bindings,
+                overrides: &step_overrides[idx],
+            };
+            eff.is_empty() && (simulation_omitted || world_has_keys)
+        });
         let uses_default_state = any_truncated
+            || any_step_implicit_default_state
             || seed_relevant_prompts.iter().any(|ep| {
                 cache
                     .get(ep)
@@ -1688,49 +1707,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             })
             .unwrap_or_default();
 
-        let inheriting_entries_for_top = |port_name: &str| -> Vec<String> {
-            if steps.is_empty() {
-                return all_entries_vec.clone();
-            }
-            let mut set: BTreeSet<String> = BTreeSet::new();
-            for (idx, ovs) in step_overrides.iter().enumerate() {
-                let overridden = ovs.iter().any(|(p, _, _)| p == port_name);
-                if !overridden {
-                    if let Some(ep) = &step_entries[idx] {
-                        set.insert(ep.clone());
-                    }
-                }
-            }
-            if set.is_empty() {
-                all_entries_vec.clone()
-            } else {
-                set.into_iter().collect()
-            }
-        };
-
-        let mock_suppressed = |code: &str,
-                               origin: &MockOrigin,
-                               port_name: &str,
-                               cache: &mut PromptTextCache<'_, F>|
-         -> bool {
-            if scenario_list_suppresses_code_with_overrides(
-                input.lint_suppress,
-                code,
-                explicit_overrides,
-            ) {
-                return true;
-            }
-            match origin {
-                MockOrigin::Step { step_entry } => {
-                    step_suppressed(code, step_entry.as_deref(), cache)
-                }
-                MockOrigin::TopLevel => {
-                    let entries = inheriting_entries_for_top(port_name);
-                    entries_all_suppressed(code, &entries, cache)
-                }
-            }
-        };
-
         // Per-entry parsed port declarations & calls (never merged across unrelated steps).
         let mut declared_ports_by_entry: HashMap<String, HashSet<String>> = HashMap::new();
         for ep in &entry_prompts {
@@ -1746,15 +1722,21 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             declared_ports_by_entry.insert(ep.clone(), ports);
         }
 
-        // Preload non-`native-only` candidate owners along with their own declared external ports
-        // (so linked/thin wrappers declaring `port_name` in `## External ports` are never treated
-        // as internal owners of that external port in Guard 4a or Guard 4b!).
+        // Preload non-`native-only` candidate owners with their operations, declared external
+        // ports, and declared calls (so thin, linked, and same-part wrappers are handled
+        // uniformly across Guards 4a, 4b, and 4c).
         let mut shadow_candidates: BTreeSet<String> = linked_prompts.iter().cloned().collect();
         for ep in &entry_prompts {
             shadow_candidates.insert(ep.clone());
         }
-        let mut shadow_owner_info: Vec<(String, BTreeSet<String>, HashSet<String>, String)> =
-            Vec::new();
+        type OwnerRec = (
+            String,
+            BTreeSet<String>,
+            HashSet<String>,
+            HashSet<String>,
+            String,
+        );
+        let mut shadow_owner_info: Vec<OwnerRec> = Vec::new();
         for lp in &shadow_candidates {
             if let Some(text) = cache.get(lp) {
                 if is_native_only_prompt(&text) {
@@ -1762,135 +1744,249 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 }
                 let ops = extract_prose_operations(&text);
                 let ext_ports = parse_plain_markdown_ports(&text);
-                shadow_owner_info.push((lp.clone(), ops, ext_ports, text));
+                let called_ports: HashSet<String> = parse_plain_markdown_calls(&text)
+                    .into_iter()
+                    .filter(|c| c.valid && !c.full.is_empty())
+                    .map(|c| c.full)
+                    .collect();
+                shadow_owner_info.push((lp.clone(), ops, ext_ports, called_ports, text));
             }
         }
 
         let linked_set: HashSet<&str> = linked_prompts.iter().map(String::as_str).collect();
-        let linked_only_owners: Vec<&(String, BTreeSet<String>, HashSet<String>, String)> =
-            shadow_owner_info
-                .iter()
-                .filter(|(lp, _, _, _)| {
-                    linked_set.contains(lp.as_str()) && !entry_prompts.contains(lp)
-                })
-                .collect();
+        let linked_only_owners: Vec<&OwnerRec> = shadow_owner_info
+            .iter()
+            .filter(|(lp, _, _, _, _)| {
+                linked_set.contains(lp.as_str()) && !entry_prompts.contains(lp)
+            })
+            .collect();
 
-        // PASS 1 (Guard 4a): Complete structural shadow detection per mock entry index.
-        // Keeping shadow exclusion per-entry prevents a shadow in step 1 from silencing an
-        // unrelated cross-part override in step 2, and completing Pass 1 before Pass 2 makes
-        // Guard 4b and Guard 4c 100% independent of binding/step order.
-        let mut shadowed_entry_indices: HashSet<usize> = HashSet::new();
+        // Determine the relevant entry prompts for a mock binding:
+        // - Step override: strictly that step's entry prompt.
+        // - Top-level `simulation.<port>`: inheriting steps whose entry reaches or declares
+        //   `<port>` (so unrelated steps in a multi-entry journey do not block per-prompt
+        //   suppression or distort shadow checks!), falling back to all inheriting steps' entries
+        //   only when no step explicitly calls/declares `<port>`.
+        let mut scope_entries_per_mock: Vec<Vec<String>> = Vec::with_capacity(mock_entries.len());
+        for (_, port_name, _, _, origin) in &mock_entries {
+            let entries = match origin {
+                MockOrigin::Step { step_entry } => step_entry.iter().cloned().collect(),
+                MockOrigin::TopLevel => {
+                    if steps.is_empty() {
+                        all_entries_vec.clone()
+                    } else {
+                        let mut relevant: BTreeSet<String> = BTreeSet::new();
+                        let mut all_inheriting: BTreeSet<String> = BTreeSet::new();
+                        for (idx, ovs) in step_overrides.iter().enumerate() {
+                            if ovs.iter().any(|(p, _, _)| p == port_name) {
+                                continue;
+                            }
+                            let Some(ep) = step_entries[idx].as_deref() else {
+                                continue;
+                            };
+                            all_inheriting.insert(ep.to_string());
+                            let declared = declared_ports_by_entry
+                                .get(ep)
+                                .is_some_and(|s| s.contains(port_name.as_str()));
+                            let reaches = declared
+                                || step_op_of(&steps[idx]).as_deref().is_some_and(|op| {
+                                    let eff = EffectiveStepBindings {
+                                        top: &top_bindings,
+                                        overrides: &step_overrides[idx],
+                                    };
+                                    operation_reaches_port(
+                                        ep,
+                                        op,
+                                        port_name,
+                                        &eff,
+                                        visible_set,
+                                        &mut cache,
+                                        &mut preflight_cache,
+                                    )
+                                });
+                            if reaches {
+                                relevant.insert(ep.to_string());
+                            }
+                        }
+                        if !relevant.is_empty() {
+                            relevant.into_iter().collect()
+                        } else if !all_inheriting.is_empty() {
+                            all_inheriting.into_iter().collect()
+                        } else {
+                            all_entries_vec.clone()
+                        }
+                    }
+                }
+            };
+            scope_entries_per_mock.push(entries);
+        }
+
+        // PASS 1 (Guard 4a) + Per-Entry Eligibility:
+        // Evaluate shadow AND suppression independently for EACH entry `ep` in `scope_entries`
+        // so mixed-entry top-level mocks (e.g., Entry A shadowed + Entry B suppressing 4c)
+        // never cross-contaminate one another!
+        let mut eligible_for_4b: Vec<bool> = vec![false; mock_entries.len()];
+        let mut eligible_for_4c: Vec<bool> = vec![false; mock_entries.len()];
         let mut reported_shadow_ports: HashSet<String> = HashSet::new();
 
-        for (entry_idx, (scope_label, port_name, pb, _, origin)) in mock_entries.iter().enumerate()
-        {
+        for (entry_idx, (scope_label, port_name, pb, _, _)) in mock_entries.iter().enumerate() {
             let Some((prefix, op)) = port_name.split_once('.') else {
                 continue;
             };
-            let scope_entries: Vec<String> = match origin {
-                MockOrigin::Step { step_entry } => step_entry.iter().cloned().collect(),
-                MockOrigin::TopLevel => inheriting_entries_for_top(port_name),
-            };
-            let matching_shadow: Vec<&(String, BTreeSet<String>, HashSet<String>, String)> =
-                shadow_owner_info
-                    .iter()
-                    .filter(|(lp, ops, _, _)| {
-                        prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
-                    })
-                    .collect();
-            if matching_shadow.is_empty() {
-                continue;
-            }
-            // If any matching candidate itself declares `port_name` in `## External ports`,
-            // it is a thin or linked wrapper over an external boundary (never shadowed!).
-            if matching_shadow
+            let scope_entries = &scope_entries_per_mock[entry_idx];
+            let matching_prefix: Vec<&OwnerRec> = shadow_owner_info
                 .iter()
-                .any(|(_, _, ext_ports, _)| ext_ports.contains(port_name.as_str()))
-            {
+                .filter(|(lp, _, _, _, _)| prompt_matches_port_prefix(lp, prefix))
+                .collect();
+            let matching_shadow: Vec<&OwnerRec> = matching_prefix
+                .iter()
+                .copied()
+                .filter(|(_, ops, _, _, _)| ops.contains(op))
+                .collect();
+
+            // A prompt matching `<prefix>` declaring `port_name` in `## External ports`, or a
+            // matching owner of `<op>` calling `port_name`, marks `port_name` as a wrapped
+            // external boundary (never shadowed by Guard 4a!).
+            let wrapped_external = matching_prefix
+                .iter()
+                .any(|(_, _, ext_ports, _, _)| ext_ports.contains(port_name.as_str()))
+                || matching_shadow
+                    .iter()
+                    .any(|(_, _, _, called_ports, _)| called_ports.contains(port_name.as_str()));
+
+            let list_sup_4a = scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                CODE_MOCKED_PORT_OWNER_SHADOW,
+                explicit_overrides,
+            );
+            let list_sup_4b = scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+                explicit_overrides,
+            );
+            let list_sup_4c = scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                CODE_MOCKED_PORT_OWNER_MISMATCH,
+                explicit_overrides,
+            );
+
+            if scope_entries.is_empty() {
+                eligible_for_4b[entry_idx] = !list_sup_4b;
+                eligible_for_4c[entry_idx] = !list_sup_4c;
                 continue;
             }
-            let scope_declares = scope_entries.iter().any(|ep| {
-                declared_ports_by_entry
+
+            let mut any_eligible_4b = false;
+            let mut any_eligible_4c = false;
+            for ep in scope_entries {
+                let ep_declares = declared_ports_by_entry
                     .get(ep)
-                    .is_some_and(|set| set.contains(port_name.as_str()))
-            });
-            if scope_declares {
-                continue;
-            }
-            let mut matched_shadow_owner: Option<&str> = None;
-            'outer: for ep in &scope_entries {
-                let ep_part = prompt_part_dir(ep);
-                for (lp, _, _, _) in &matching_shadow {
-                    let same_part = ep_part.is_some() && prompt_part_dir(lp) == ep_part;
-                    let is_self_entry = lp == ep;
-                    if is_self_entry || same_part {
-                        matched_shadow_owner = Some(lp.as_str());
-                        break 'outer;
+                    .is_some_and(|set| set.contains(port_name.as_str()));
+                let mut ep_shadow_owner: Option<&str> = None;
+                if !wrapped_external && !ep_declares && !matching_shadow.is_empty() {
+                    let ep_part = prompt_part_dir(ep);
+                    for (lp, _, _, _, _) in &matching_shadow {
+                        let same_part = ep_part.is_some() && prompt_part_dir(lp) == ep_part;
+                        if lp == ep || same_part {
+                            ep_shadow_owner = Some(lp.as_str());
+                            break;
+                        }
                     }
                 }
-            }
-            if let Some(shadowed_lp) = matched_shadow_owner {
-                shadowed_entry_indices.insert(entry_idx);
-                if !mock_suppressed(CODE_MOCKED_PORT_OWNER_SHADOW, origin, port_name, &mut cache)
-                    && reported_shadow_ports.insert(port_name.clone())
-                {
-                    findings.push(
-                        RawFinding::new(
-                            rel_path,
-                            1,
-                            14,
-                            CODE_MOCKED_PORT_OWNER_SHADOW,
-                            "scenario",
-                            rule_default_severity(CODE_MOCKED_PORT_OWNER_SHADOW),
-                            format!(
-                                "({scope_label}) Port `{port_name}` is mocked with `{}`, shadowing real owner `{shadowed_lp}#{op}` in the same scenario/part.",
-                                pb.action
-                            ),
-                            Some(format!(
-                                "Bind `{port_name}` via `port.prompt({shadowed_lp}#{op})` if exercising the owner, or declare `{port_name}` in `## External ports` if mocking a boundary."
-                            )),
+                if let Some(shadowed_lp) = ep_shadow_owner {
+                    let sup_4a = list_sup_4a
+                        || cache.get(ep).is_some_and(|t| {
+                            markdown_suppresses_code_with_overrides(
+                                &t,
+                                CODE_MOCKED_PORT_OWNER_SHADOW,
+                                explicit_overrides,
+                            )
+                        });
+                    if !sup_4a && reported_shadow_ports.insert(port_name.clone()) {
+                        findings.push(
+                            RawFinding::new(
+                                rel_path,
+                                1,
+                                14,
+                                CODE_MOCKED_PORT_OWNER_SHADOW,
+                                "scenario",
+                                rule_default_severity(CODE_MOCKED_PORT_OWNER_SHADOW),
+                                format!(
+                                    "({scope_label}) Port `{port_name}` is mocked with `{}`, shadowing real owner `{shadowed_lp}#{op}` in the same scenario/part.",
+                                    pb.action
+                                ),
+                                Some(format!(
+                                    "Bind `{port_name}` via `port.prompt({shadowed_lp}#{op})` if exercising the owner, or declare `{port_name}` in `## External ports` if mocking a boundary."
+                                )),
+                            )
+                            .with_rerun("pdd lint"),
+                        );
+                    }
+                    // This entry is structurally shadowed, so neither 4b nor 4c runs for `ep`.
+                    continue;
+                }
+                let sup_4b = list_sup_4b
+                    || cache.get(ep).is_some_and(|t| {
+                        markdown_suppresses_code_with_overrides(
+                            &t,
+                            CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+                            explicit_overrides,
                         )
-                        .with_rerun("pdd lint"),
-                    );
+                    });
+                if !sup_4b {
+                    any_eligible_4b = true;
+                }
+                let sup_4c = list_sup_4c
+                    || cache.get(ep).is_some_and(|t| {
+                        markdown_suppresses_code_with_overrides(
+                            &t,
+                            CODE_MOCKED_PORT_OWNER_MISMATCH,
+                            explicit_overrides,
+                        )
+                    });
+                if !sup_4c {
+                    any_eligible_4c = true;
                 }
             }
+            eligible_for_4b[entry_idx] = any_eligible_4b;
+            eligible_for_4c[entry_idx] = any_eligible_4c;
         }
 
-        // PASS 2 (Guard 4b): Return shape check on non-shadowed fixture bindings with a unique
+        // PASS 2 (Guard 4b): Return shape check on eligible fixture bindings with a unique
         // linked (non-entry, non-native, non-wrapper) owner.
         let mut reported_return_ports: HashSet<String> = HashSet::new();
         if input.simulation_valid {
-            for (entry_idx, (scope_label, port_name, pb, raw_val, origin)) in
+            for (entry_idx, (scope_label, port_name, pb, raw_val, _)) in
                 mock_entries.iter().enumerate()
             {
                 if !pb.is_fixture_lookup
-                    || shadowed_entry_indices.contains(&entry_idx)
+                    || !eligible_for_4b[entry_idx]
                     || reported_return_ports.contains(port_name)
-                    || mock_suppressed(
-                        CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
-                        origin,
-                        port_name,
-                        &mut cache,
-                    )
                 {
                     continue;
                 }
                 let Some((prefix, op)) = port_name.split_once('.') else {
                     continue;
                 };
-                let linked_matching: Vec<&&(String, BTreeSet<String>, HashSet<String>, String)> =
-                    linked_only_owners
-                        .iter()
-                        .filter(|(lp, ops, _, _)| {
-                            prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
-                        })
-                        .collect();
+                // Skip if any prompt matching `<prefix>` declares `port_name` as an external port.
+                if shadow_owner_info.iter().any(|(lp, _, ext_ports, _, _)| {
+                    prompt_matches_port_prefix(lp, prefix) && ext_ports.contains(port_name.as_str())
+                }) {
+                    continue;
+                }
+                let linked_matching: Vec<&&OwnerRec> = linked_only_owners
+                    .iter()
+                    .filter(|(lp, ops, _, _, _)| {
+                        prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
+                    })
+                    .collect();
                 if linked_matching.len() != 1 {
                     continue;
                 }
-                let (lp, _, ext_ports, text) = linked_matching[0];
-                // Skip linked wrappers that themselves declare `port_name` as an external port.
-                if ext_ports.contains(port_name.as_str()) {
+                let (lp, _, ext_ports, called_ports, text) = linked_matching[0];
+                if ext_ports.contains(port_name.as_str())
+                    || called_ports.contains(port_name.as_str())
+                {
                     continue;
                 }
                 if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
@@ -1947,21 +2043,12 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         }
 
         // PASS 3 (Guard 4c): Deterministic `Takes` argument-key parity (`mocked-port-owner-mismatch`).
-        // Excludes only entries structurally shadowed in Pass 1 (per-entry, never leaking across steps!)
-        // and entries suppressed in their originating scope.
         let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
-        for (entry_idx, (scope_label, port_name, pb, _, origin)) in
-            mock_entries.into_iter().enumerate()
+        for (entry_idx, (scope_label, port_name, pb, _, _)) in mock_entries.into_iter().enumerate()
         {
             if pb.is_fixture_lookup
                 && !pb.fixture_arg_objects.is_empty()
-                && !shadowed_entry_indices.contains(&entry_idx)
-                && !mock_suppressed(
-                    CODE_MOCKED_PORT_OWNER_MISMATCH,
-                    &origin,
-                    &port_name,
-                    &mut cache,
-                )
+                && eligible_for_4c[entry_idx]
             {
                 fixture_arg_checks.push(FixtureArgCheck {
                     scope_label,
@@ -1976,7 +2063,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             visible_set,
             &linked_prompts,
             &entry_prompts,
-            &HashSet::new(),
             &mut |p| cache.get(p),
             findings,
         );

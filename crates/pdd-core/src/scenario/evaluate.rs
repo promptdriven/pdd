@@ -194,37 +194,313 @@ impl CodeCheckResult {
     }
 }
 
+/// Complete Unicode full CaseFolding (C + F) over all Unicode scalar values,
+/// delegating ordinary single-character folds to `char::to_lowercase()` and mapping
+/// every scalar where full Unicode CaseFolding differs from lowercasing.
 fn casefold_unicode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
-            'ß' | 'ẞ' => out.push_str("ss"),
-            'ς' | 'Σ' => out.push('σ'),
-            'İ' => out.push_str("i\u{0307}"),
-            'ſ' => out.push('s'),
-            'K' => out.push('k'),
-            'Å' => out.push('å'),
-            'µ' => out.push('μ'),
-            'ϐ' => out.push('β'),
-            'ϑ' => out.push('θ'),
-            'ϕ' => out.push('φ'),
-            'ϖ' => out.push('π'),
-            'ϰ' => out.push('κ'),
-            'ϱ' => out.push('ρ'),
-            'ϵ' => out.push('ε'),
-            'ﬀ' => out.push_str("ff"),
-            'ﬁ' => out.push_str("fi"),
-            'ﬂ' => out.push_str("fl"),
-            'ﬃ' => out.push_str("ffi"),
-            'ﬄ' => out.push_str("ffl"),
-            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            '\u{b5}' => out.push('\u{3bc}'),
+            '\u{df}' => out.push_str("ss"),
+            '\u{149}' => out.push_str("\u{2bc}n"),
+            '\u{17f}' => out.push('s'),
+            '\u{1f0}' => out.push_str("j\u{30c}"),
+            '\u{345}' => out.push('\u{3b9}'),
+            '\u{390}' => out.push_str("\u{3b9}\u{308}\u{301}"),
+            '\u{3b0}' => out.push_str("\u{3c5}\u{308}\u{301}"),
+            '\u{3c2}' => out.push('\u{3c3}'),
+            '\u{3d0}' => out.push('\u{3b2}'),
+            '\u{3d1}' => out.push('\u{3b8}'),
+            '\u{3d5}' => out.push('\u{3c6}'),
+            '\u{3d6}' => out.push('\u{3c0}'),
+            '\u{3f0}' => out.push('\u{3ba}'),
+            '\u{3f1}' => out.push('\u{3c1}'),
+            '\u{3f5}' => out.push('\u{3b5}'),
+            '\u{587}' => out.push_str("\u{565}\u{582}"),
+            '\u{13a0}' => out.push('\u{13a0}'),
+            '\u{13a1}' => out.push('\u{13a1}'),
+            '\u{13a2}' => out.push('\u{13a2}'),
+            '\u{13a3}' => out.push('\u{13a3}'),
+            '\u{13a4}' => out.push('\u{13a4}'),
+            '\u{13a5}' => out.push('\u{13a5}'),
+            '\u{13a6}' => out.push('\u{13a6}'),
+            '\u{13a7}' => out.push('\u{13a7}'),
+            '\u{13a8}' => out.push('\u{13a8}'),
+            '\u{13a9}' => out.push('\u{13a9}'),
+            '\u{13aa}' => out.push('\u{13aa}'),
+            '\u{13ab}' => out.push('\u{13ab}'),
+            '\u{13ac}' => out.push('\u{13ac}'),
+            '\u{13ad}' => out.push('\u{13ad}'),
+            '\u{13ae}' => out.push('\u{13ae}'),
+            '\u{13af}' => out.push('\u{13af}'),
+            '\u{13b0}' => out.push('\u{13b0}'),
+            '\u{13b1}' => out.push('\u{13b1}'),
+            '\u{13b2}' => out.push('\u{13b2}'),
+            '\u{13b3}' => out.push('\u{13b3}'),
+            '\u{13b4}' => out.push('\u{13b4}'),
+            '\u{13b5}' => out.push('\u{13b5}'),
+            '\u{13b6}' => out.push('\u{13b6}'),
+            '\u{13b7}' => out.push('\u{13b7}'),
+            '\u{13b8}' => out.push('\u{13b8}'),
+            '\u{13b9}' => out.push('\u{13b9}'),
+            '\u{13ba}' => out.push('\u{13ba}'),
+            '\u{13bb}' => out.push('\u{13bb}'),
+            '\u{13bc}' => out.push('\u{13bc}'),
+            '\u{13bd}' => out.push('\u{13bd}'),
+            '\u{13be}' => out.push('\u{13be}'),
+            '\u{13bf}' => out.push('\u{13bf}'),
+            '\u{13c0}' => out.push('\u{13c0}'),
+            '\u{13c1}' => out.push('\u{13c1}'),
+            '\u{13c2}' => out.push('\u{13c2}'),
+            '\u{13c3}' => out.push('\u{13c3}'),
+            '\u{13c4}' => out.push('\u{13c4}'),
+            '\u{13c5}' => out.push('\u{13c5}'),
+            '\u{13c6}' => out.push('\u{13c6}'),
+            '\u{13c7}' => out.push('\u{13c7}'),
+            '\u{13c8}' => out.push('\u{13c8}'),
+            '\u{13c9}' => out.push('\u{13c9}'),
+            '\u{13ca}' => out.push('\u{13ca}'),
+            '\u{13cb}' => out.push('\u{13cb}'),
+            '\u{13cc}' => out.push('\u{13cc}'),
+            '\u{13cd}' => out.push('\u{13cd}'),
+            '\u{13ce}' => out.push('\u{13ce}'),
+            '\u{13cf}' => out.push('\u{13cf}'),
+            '\u{13d0}' => out.push('\u{13d0}'),
+            '\u{13d1}' => out.push('\u{13d1}'),
+            '\u{13d2}' => out.push('\u{13d2}'),
+            '\u{13d3}' => out.push('\u{13d3}'),
+            '\u{13d4}' => out.push('\u{13d4}'),
+            '\u{13d5}' => out.push('\u{13d5}'),
+            '\u{13d6}' => out.push('\u{13d6}'),
+            '\u{13d7}' => out.push('\u{13d7}'),
+            '\u{13d8}' => out.push('\u{13d8}'),
+            '\u{13d9}' => out.push('\u{13d9}'),
+            '\u{13da}' => out.push('\u{13da}'),
+            '\u{13db}' => out.push('\u{13db}'),
+            '\u{13dc}' => out.push('\u{13dc}'),
+            '\u{13dd}' => out.push('\u{13dd}'),
+            '\u{13de}' => out.push('\u{13de}'),
+            '\u{13df}' => out.push('\u{13df}'),
+            '\u{13e0}' => out.push('\u{13e0}'),
+            '\u{13e1}' => out.push('\u{13e1}'),
+            '\u{13e2}' => out.push('\u{13e2}'),
+            '\u{13e3}' => out.push('\u{13e3}'),
+            '\u{13e4}' => out.push('\u{13e4}'),
+            '\u{13e5}' => out.push('\u{13e5}'),
+            '\u{13e6}' => out.push('\u{13e6}'),
+            '\u{13e7}' => out.push('\u{13e7}'),
+            '\u{13e8}' => out.push('\u{13e8}'),
+            '\u{13e9}' => out.push('\u{13e9}'),
+            '\u{13ea}' => out.push('\u{13ea}'),
+            '\u{13eb}' => out.push('\u{13eb}'),
+            '\u{13ec}' => out.push('\u{13ec}'),
+            '\u{13ed}' => out.push('\u{13ed}'),
+            '\u{13ee}' => out.push('\u{13ee}'),
+            '\u{13ef}' => out.push('\u{13ef}'),
+            '\u{13f0}' => out.push('\u{13f0}'),
+            '\u{13f1}' => out.push('\u{13f1}'),
+            '\u{13f2}' => out.push('\u{13f2}'),
+            '\u{13f3}' => out.push('\u{13f3}'),
+            '\u{13f4}' => out.push('\u{13f4}'),
+            '\u{13f5}' => out.push('\u{13f5}'),
+            '\u{13f8}' => out.push('\u{13f0}'),
+            '\u{13f9}' => out.push('\u{13f1}'),
+            '\u{13fa}' => out.push('\u{13f2}'),
+            '\u{13fb}' => out.push('\u{13f3}'),
+            '\u{13fc}' => out.push('\u{13f4}'),
+            '\u{13fd}' => out.push('\u{13f5}'),
+            '\u{1c80}' => out.push('\u{432}'),
+            '\u{1c81}' => out.push('\u{434}'),
+            '\u{1c82}' => out.push('\u{43e}'),
+            '\u{1c83}' => out.push('\u{441}'),
+            '\u{1c84}' => out.push('\u{442}'),
+            '\u{1c85}' => out.push('\u{442}'),
+            '\u{1c86}' => out.push('\u{44a}'),
+            '\u{1c87}' => out.push('\u{463}'),
+            '\u{1c88}' => out.push('\u{a64b}'),
+            '\u{1e96}' => out.push_str("h\u{331}"),
+            '\u{1e97}' => out.push_str("t\u{308}"),
+            '\u{1e98}' => out.push_str("w\u{30a}"),
+            '\u{1e99}' => out.push_str("y\u{30a}"),
+            '\u{1e9a}' => out.push_str("a\u{2be}"),
+            '\u{1e9b}' => out.push('\u{1e61}'),
+            '\u{1e9e}' => out.push_str("ss"),
+            '\u{1f50}' => out.push_str("\u{3c5}\u{313}"),
+            '\u{1f52}' => out.push_str("\u{3c5}\u{313}\u{300}"),
+            '\u{1f54}' => out.push_str("\u{3c5}\u{313}\u{301}"),
+            '\u{1f56}' => out.push_str("\u{3c5}\u{313}\u{342}"),
+            '\u{1f80}' => out.push_str("\u{1f00}\u{3b9}"),
+            '\u{1f81}' => out.push_str("\u{1f01}\u{3b9}"),
+            '\u{1f82}' => out.push_str("\u{1f02}\u{3b9}"),
+            '\u{1f83}' => out.push_str("\u{1f03}\u{3b9}"),
+            '\u{1f84}' => out.push_str("\u{1f04}\u{3b9}"),
+            '\u{1f85}' => out.push_str("\u{1f05}\u{3b9}"),
+            '\u{1f86}' => out.push_str("\u{1f06}\u{3b9}"),
+            '\u{1f87}' => out.push_str("\u{1f07}\u{3b9}"),
+            '\u{1f88}' => out.push_str("\u{1f00}\u{3b9}"),
+            '\u{1f89}' => out.push_str("\u{1f01}\u{3b9}"),
+            '\u{1f8a}' => out.push_str("\u{1f02}\u{3b9}"),
+            '\u{1f8b}' => out.push_str("\u{1f03}\u{3b9}"),
+            '\u{1f8c}' => out.push_str("\u{1f04}\u{3b9}"),
+            '\u{1f8d}' => out.push_str("\u{1f05}\u{3b9}"),
+            '\u{1f8e}' => out.push_str("\u{1f06}\u{3b9}"),
+            '\u{1f8f}' => out.push_str("\u{1f07}\u{3b9}"),
+            '\u{1f90}' => out.push_str("\u{1f20}\u{3b9}"),
+            '\u{1f91}' => out.push_str("\u{1f21}\u{3b9}"),
+            '\u{1f92}' => out.push_str("\u{1f22}\u{3b9}"),
+            '\u{1f93}' => out.push_str("\u{1f23}\u{3b9}"),
+            '\u{1f94}' => out.push_str("\u{1f24}\u{3b9}"),
+            '\u{1f95}' => out.push_str("\u{1f25}\u{3b9}"),
+            '\u{1f96}' => out.push_str("\u{1f26}\u{3b9}"),
+            '\u{1f97}' => out.push_str("\u{1f27}\u{3b9}"),
+            '\u{1f98}' => out.push_str("\u{1f20}\u{3b9}"),
+            '\u{1f99}' => out.push_str("\u{1f21}\u{3b9}"),
+            '\u{1f9a}' => out.push_str("\u{1f22}\u{3b9}"),
+            '\u{1f9b}' => out.push_str("\u{1f23}\u{3b9}"),
+            '\u{1f9c}' => out.push_str("\u{1f24}\u{3b9}"),
+            '\u{1f9d}' => out.push_str("\u{1f25}\u{3b9}"),
+            '\u{1f9e}' => out.push_str("\u{1f26}\u{3b9}"),
+            '\u{1f9f}' => out.push_str("\u{1f27}\u{3b9}"),
+            '\u{1fa0}' => out.push_str("\u{1f60}\u{3b9}"),
+            '\u{1fa1}' => out.push_str("\u{1f61}\u{3b9}"),
+            '\u{1fa2}' => out.push_str("\u{1f62}\u{3b9}"),
+            '\u{1fa3}' => out.push_str("\u{1f63}\u{3b9}"),
+            '\u{1fa4}' => out.push_str("\u{1f64}\u{3b9}"),
+            '\u{1fa5}' => out.push_str("\u{1f65}\u{3b9}"),
+            '\u{1fa6}' => out.push_str("\u{1f66}\u{3b9}"),
+            '\u{1fa7}' => out.push_str("\u{1f67}\u{3b9}"),
+            '\u{1fa8}' => out.push_str("\u{1f60}\u{3b9}"),
+            '\u{1fa9}' => out.push_str("\u{1f61}\u{3b9}"),
+            '\u{1faa}' => out.push_str("\u{1f62}\u{3b9}"),
+            '\u{1fab}' => out.push_str("\u{1f63}\u{3b9}"),
+            '\u{1fac}' => out.push_str("\u{1f64}\u{3b9}"),
+            '\u{1fad}' => out.push_str("\u{1f65}\u{3b9}"),
+            '\u{1fae}' => out.push_str("\u{1f66}\u{3b9}"),
+            '\u{1faf}' => out.push_str("\u{1f67}\u{3b9}"),
+            '\u{1fb2}' => out.push_str("\u{1f70}\u{3b9}"),
+            '\u{1fb3}' => out.push_str("\u{3b1}\u{3b9}"),
+            '\u{1fb4}' => out.push_str("\u{3ac}\u{3b9}"),
+            '\u{1fb6}' => out.push_str("\u{3b1}\u{342}"),
+            '\u{1fb7}' => out.push_str("\u{3b1}\u{342}\u{3b9}"),
+            '\u{1fbc}' => out.push_str("\u{3b1}\u{3b9}"),
+            '\u{1fbe}' => out.push('\u{3b9}'),
+            '\u{1fc2}' => out.push_str("\u{1f74}\u{3b9}"),
+            '\u{1fc3}' => out.push_str("\u{3b7}\u{3b9}"),
+            '\u{1fc4}' => out.push_str("\u{3ae}\u{3b9}"),
+            '\u{1fc6}' => out.push_str("\u{3b7}\u{342}"),
+            '\u{1fc7}' => out.push_str("\u{3b7}\u{342}\u{3b9}"),
+            '\u{1fcc}' => out.push_str("\u{3b7}\u{3b9}"),
+            '\u{1fd2}' => out.push_str("\u{3b9}\u{308}\u{300}"),
+            '\u{1fd3}' => out.push_str("\u{3b9}\u{308}\u{301}"),
+            '\u{1fd6}' => out.push_str("\u{3b9}\u{342}"),
+            '\u{1fd7}' => out.push_str("\u{3b9}\u{308}\u{342}"),
+            '\u{1fe2}' => out.push_str("\u{3c5}\u{308}\u{300}"),
+            '\u{1fe3}' => out.push_str("\u{3c5}\u{308}\u{301}"),
+            '\u{1fe4}' => out.push_str("\u{3c1}\u{313}"),
+            '\u{1fe6}' => out.push_str("\u{3c5}\u{342}"),
+            '\u{1fe7}' => out.push_str("\u{3c5}\u{308}\u{342}"),
+            '\u{1ff2}' => out.push_str("\u{1f7c}\u{3b9}"),
+            '\u{1ff3}' => out.push_str("\u{3c9}\u{3b9}"),
+            '\u{1ff4}' => out.push_str("\u{3ce}\u{3b9}"),
+            '\u{1ff6}' => out.push_str("\u{3c9}\u{342}"),
+            '\u{1ff7}' => out.push_str("\u{3c9}\u{342}\u{3b9}"),
+            '\u{1ffc}' => out.push_str("\u{3c9}\u{3b9}"),
+            '\u{ab70}' => out.push('\u{13a0}'),
+            '\u{ab71}' => out.push('\u{13a1}'),
+            '\u{ab72}' => out.push('\u{13a2}'),
+            '\u{ab73}' => out.push('\u{13a3}'),
+            '\u{ab74}' => out.push('\u{13a4}'),
+            '\u{ab75}' => out.push('\u{13a5}'),
+            '\u{ab76}' => out.push('\u{13a6}'),
+            '\u{ab77}' => out.push('\u{13a7}'),
+            '\u{ab78}' => out.push('\u{13a8}'),
+            '\u{ab79}' => out.push('\u{13a9}'),
+            '\u{ab7a}' => out.push('\u{13aa}'),
+            '\u{ab7b}' => out.push('\u{13ab}'),
+            '\u{ab7c}' => out.push('\u{13ac}'),
+            '\u{ab7d}' => out.push('\u{13ad}'),
+            '\u{ab7e}' => out.push('\u{13ae}'),
+            '\u{ab7f}' => out.push('\u{13af}'),
+            '\u{ab80}' => out.push('\u{13b0}'),
+            '\u{ab81}' => out.push('\u{13b1}'),
+            '\u{ab82}' => out.push('\u{13b2}'),
+            '\u{ab83}' => out.push('\u{13b3}'),
+            '\u{ab84}' => out.push('\u{13b4}'),
+            '\u{ab85}' => out.push('\u{13b5}'),
+            '\u{ab86}' => out.push('\u{13b6}'),
+            '\u{ab87}' => out.push('\u{13b7}'),
+            '\u{ab88}' => out.push('\u{13b8}'),
+            '\u{ab89}' => out.push('\u{13b9}'),
+            '\u{ab8a}' => out.push('\u{13ba}'),
+            '\u{ab8b}' => out.push('\u{13bb}'),
+            '\u{ab8c}' => out.push('\u{13bc}'),
+            '\u{ab8d}' => out.push('\u{13bd}'),
+            '\u{ab8e}' => out.push('\u{13be}'),
+            '\u{ab8f}' => out.push('\u{13bf}'),
+            '\u{ab90}' => out.push('\u{13c0}'),
+            '\u{ab91}' => out.push('\u{13c1}'),
+            '\u{ab92}' => out.push('\u{13c2}'),
+            '\u{ab93}' => out.push('\u{13c3}'),
+            '\u{ab94}' => out.push('\u{13c4}'),
+            '\u{ab95}' => out.push('\u{13c5}'),
+            '\u{ab96}' => out.push('\u{13c6}'),
+            '\u{ab97}' => out.push('\u{13c7}'),
+            '\u{ab98}' => out.push('\u{13c8}'),
+            '\u{ab99}' => out.push('\u{13c9}'),
+            '\u{ab9a}' => out.push('\u{13ca}'),
+            '\u{ab9b}' => out.push('\u{13cb}'),
+            '\u{ab9c}' => out.push('\u{13cc}'),
+            '\u{ab9d}' => out.push('\u{13cd}'),
+            '\u{ab9e}' => out.push('\u{13ce}'),
+            '\u{ab9f}' => out.push('\u{13cf}'),
+            '\u{aba0}' => out.push('\u{13d0}'),
+            '\u{aba1}' => out.push('\u{13d1}'),
+            '\u{aba2}' => out.push('\u{13d2}'),
+            '\u{aba3}' => out.push('\u{13d3}'),
+            '\u{aba4}' => out.push('\u{13d4}'),
+            '\u{aba5}' => out.push('\u{13d5}'),
+            '\u{aba6}' => out.push('\u{13d6}'),
+            '\u{aba7}' => out.push('\u{13d7}'),
+            '\u{aba8}' => out.push('\u{13d8}'),
+            '\u{aba9}' => out.push('\u{13d9}'),
+            '\u{abaa}' => out.push('\u{13da}'),
+            '\u{abab}' => out.push('\u{13db}'),
+            '\u{abac}' => out.push('\u{13dc}'),
+            '\u{abad}' => out.push('\u{13dd}'),
+            '\u{abae}' => out.push('\u{13de}'),
+            '\u{abaf}' => out.push('\u{13df}'),
+            '\u{abb0}' => out.push('\u{13e0}'),
+            '\u{abb1}' => out.push('\u{13e1}'),
+            '\u{abb2}' => out.push('\u{13e2}'),
+            '\u{abb3}' => out.push('\u{13e3}'),
+            '\u{abb4}' => out.push('\u{13e4}'),
+            '\u{abb5}' => out.push('\u{13e5}'),
+            '\u{abb6}' => out.push('\u{13e6}'),
+            '\u{abb7}' => out.push('\u{13e7}'),
+            '\u{abb8}' => out.push('\u{13e8}'),
+            '\u{abb9}' => out.push('\u{13e9}'),
+            '\u{abba}' => out.push('\u{13ea}'),
+            '\u{abbb}' => out.push('\u{13eb}'),
+            '\u{abbc}' => out.push('\u{13ec}'),
+            '\u{abbd}' => out.push('\u{13ed}'),
+            '\u{abbe}' => out.push('\u{13ee}'),
+            '\u{abbf}' => out.push('\u{13ef}'),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' => out.push_str("st"),
+            '\u{fb06}' => out.push_str("st"),
+            '\u{fb13}' => out.push_str("\u{574}\u{576}"),
+            '\u{fb14}' => out.push_str("\u{574}\u{565}"),
+            '\u{fb15}' => out.push_str("\u{574}\u{56b}"),
+            '\u{fb16}' => out.push_str("\u{57e}\u{576}"),
+            '\u{fb17}' => out.push_str("\u{574}\u{56d}"),
             other => {
                 for lc in other.to_lowercase() {
-                    if lc == 'ς' {
-                        out.push('σ');
-                    } else {
-                        out.push(lc);
-                    }
+                    out.push(lc);
                 }
             }
         }
@@ -541,23 +817,43 @@ fn eval_int_expr(expr: &ExactValue, value: &ExactValue, obs: &StepObservation<'_
     }
     if let Some(sum_arr) = expr.get("sum").and_then(ExactValue::as_array) {
         let mut total = BigInt::zero();
+        let mut had_invalid = false;
         for child in sum_arr {
             match eval_int_expr(child, value, obs) {
-                IntRelEval::Value(bi) => total = total.add_exact(&bi),
-                other => return other,
+                IntRelEval::Value(bi) => {
+                    if !had_invalid {
+                        total = total.add_exact(&bi);
+                    }
+                }
+                IntRelEval::Unavailable(reason) => return IntRelEval::Unavailable(reason),
+                IntRelEval::Invalid => had_invalid = true,
             }
         }
-        return IntRelEval::Value(total);
+        return if had_invalid {
+            IntRelEval::Invalid
+        } else {
+            IntRelEval::Value(total)
+        };
     }
     if let Some(prod_arr) = expr.get("product").and_then(ExactValue::as_array) {
         let mut total = BigInt::from_u64(1);
+        let mut had_invalid = false;
         for child in prod_arr {
             match eval_int_expr(child, value, obs) {
-                IntRelEval::Value(bi) => total = total.mul_exact(&bi),
-                other => return other,
+                IntRelEval::Value(bi) => {
+                    if !had_invalid {
+                        total = total.mul_exact(&bi);
+                    }
+                }
+                IntRelEval::Unavailable(reason) => return IntRelEval::Unavailable(reason),
+                IntRelEval::Invalid => had_invalid = true,
             }
         }
-        return IntRelEval::Value(total);
+        return if had_invalid {
+            IntRelEval::Invalid
+        } else {
+            IntRelEval::Value(total)
+        };
     }
     IntRelEval::Invalid
 }
@@ -579,15 +875,16 @@ fn evaluate_integer_relation(
     let Some(right_expr) = relation.get("right") else {
         return Ok(false);
     };
-    let left = match eval_int_expr(left_expr, value, obs) {
-        IntRelEval::Value(bi) => bi,
-        IntRelEval::Unavailable(reason) => return Err(Some(reason)),
-        IntRelEval::Invalid => return Ok(false),
-    };
-    let right = match eval_int_expr(right_expr, value, obs) {
-        IntRelEval::Value(bi) => bi,
-        IntRelEval::Unavailable(reason) => return Err(Some(reason)),
-        IntRelEval::Invalid => return Ok(false),
+    let left_eval = eval_int_expr(left_expr, value, obs);
+    let right_eval = eval_int_expr(right_expr, value, obs);
+    if let IntRelEval::Unavailable(reason) = left_eval {
+        return Err(Some(reason));
+    }
+    if let IntRelEval::Unavailable(reason) = right_eval {
+        return Err(Some(reason));
+    }
+    let (IntRelEval::Value(left), IntRelEval::Value(right)) = (left_eval, right_eval) else {
+        return Ok(false);
     };
     let passed = match cmp {
         "eq" => left == right,
@@ -1272,11 +1569,6 @@ pub fn collect_world_check_dependencies(
     Some(deps)
 }
 
-/// Evaluate a compiled `target == "world"` check statically against an unchanged
-/// `initial_world` snapshot, returning `Holds`, `CannotHold`, or `Unknown`.
-/// Always returns `Unknown` when the world contains unresolved seed/step markers,
-/// when non-world references or `/clock` are involved, or when `contains`/`not_contains`
-/// inspects a non-string/missing value (whose hosted semantics cover arrays/objects).
 fn int_expr_hits_string_leaf(
     expr: &ExactValue,
     base_val: Option<&ExactValue>,
@@ -1327,6 +1619,11 @@ fn int_expr_hits_string_leaf(
     false
 }
 
+/// Evaluate a compiled `target == "world"` check statically against an unchanged
+/// `initial_world` snapshot, returning `Holds`, `CannotHold`, or `Unknown`.
+/// Always returns `Unknown` when the world contains unresolved seed/step markers,
+/// when non-world references or `/clock` are involved, when `contains`/`not_contains`
+/// inspects a non-string value, or when `integer_relation` hits a string leaf.
 pub fn evaluate_world_check_static(
     check: &ExactValue,
     initial_world: &ExactValue,
@@ -1685,6 +1982,32 @@ mod tests {
         assert_eq!(
             evaluate_world_check_static(&greek_chk, &greek_world, None),
             StaticVerdict::Holds
+        );
+        // Full Unicode case folding: Armenian `և` == `եւ`, `ŉ` == `ʼn`, `ǰ` == `j\u{030c}`
+        assert_eq!(casefold_unicode("և"), casefold_unicode("եւ"));
+        assert_eq!(casefold_unicode("ŉ"), casefold_unicode("ʼn"));
+        assert_eq!(casefold_unicode("ǰ"), casefold_unicode("j\u{030c}"));
+
+        // Operand-order-independent `integer_relation` observation availability:
+        let empty_in = ExactValue::Object(Vec::new());
+        let rel_missing_left_unavail_right = parse_exact_json(
+            r#"{"target":"result","path":"","op":"integer_relation","value":{"compare":"eq","left":{"field":"/missing"},"right":{"ref_target":"world","ref_path":"/x"}}}"#,
+        )
+        .unwrap();
+        let res_obj = parse_exact_json(r#"{}"#).unwrap();
+        let obs_no_world = StepObservation {
+            result: Some(&res_obj),
+            error: None,
+            has_error: false,
+            input: &empty_in,
+            world: None,
+            calls: None,
+            world_available: false,
+            calls_available: false,
+        };
+        assert_eq!(
+            evaluate_code_check(&rel_missing_left_unavail_right, &obs_no_world).status,
+            "not run"
         );
 
         // Unresolved `$seed` inside step `input` must fail open (`Unknown`).

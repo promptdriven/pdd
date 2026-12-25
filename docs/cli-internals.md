@@ -316,7 +316,7 @@ Use `--fail-on-warning` to fail on any counted offline warning or `--max-warning
 
 #### Scenario runtime-parity rules
 
-Offline lint registers scenario parity rules with explicit proof classes and rollout stages. Heuristic rules never default to `error`, and `preview` rules never fail `pdd lint` or `--fail-on-warning`:
+Offline lint registers scenario parity rules with explicit proof classes and rollout stages. Heuristic rules never default to `error`, and `preview` warnings never fail `pdd lint`, `pdd lint --ai`, or `--fail-on-warning` by default (explicitly promoting a rule to `"error"` in `pdd.json` blocks both commands):
 
 - `unbacked-world-seed` (default `off`, `preview`): optional check for explicitly authored inline/override `initial_world` keys not covered by any binding or world assertion (keys inherited from `$seed` files or local `seeds` macros are always excluded).
 - `unbacked-world-mutation` (default `warn`, uncounted `preview`): evaluates all 16 canonical check operators via `pdd-core`'s `StaticVerdict` (`Holds | CannotHold | Unknown`) with per-step monotonic writes and bidirectional RFC 6901 overlap; fails open (`Unknown`) on unresolved worlds, non-world references, `/clock`, `$simulation`, or default state ports (`kv.*`/`world.*`).

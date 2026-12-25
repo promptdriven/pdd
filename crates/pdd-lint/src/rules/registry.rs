@@ -194,6 +194,62 @@ const REGISTRY: &[RuleSpec] = &[
         counts_toward_warning_limit: true,
     },
     RuleSpec {
+        code: "invalid-json",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-criteria-scope",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "seed-cycle",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-step-ref",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "unknown-criterion",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "story-criterion-mismatch",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "scalar-input",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
         code: "dropped-negative-probes",
         proof_class: ProofClass::ProvenContradiction,
         stage: RuleStage::Error,
@@ -211,10 +267,13 @@ pub fn lookup_rule(code: &str) -> Option<&'static RuleSpec> {
     REGISTRY.iter().find(|r| r.code == code)
 }
 
+/// Lookup a rule's registered default severity. Fails closed to `"error"` for any
+/// unregistered structural refusal code so compiler/simulation refusals can never silently
+/// downgrade to warnings.
 pub fn rule_default_severity(code: &str) -> &'static str {
     lookup_rule(code)
         .map(|r| r.default_severity)
-        .unwrap_or("warn")
+        .unwrap_or("error")
 }
 
 /// Returns `false` for uncounted advisory warnings (such as `legacy-criteria` and `Preview`
@@ -390,5 +449,41 @@ mod tests {
                 );
             }
         }
+
+        // Verify every `ScenarioRefusal::new("<code>", ...)` and `Err(("<code>", ...))` in
+        // `crates/pdd-core/src/scenario/` is registered in `REGISTRY`.
+        let core_scen_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("pdd-core/src/scenario");
+        let refusal_re = regex::Regex::new(
+            r#"(?s)(?:ScenarioRefusal::new|Err\s*\(\s*\()\s*"([a-z][a-z0-9-]+)""#,
+        )
+        .expect("re");
+        let mut stack = vec![core_scen_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let src = std::fs::read_to_string(&path).expect("read");
+                    let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                    for cap in refusal_re.captures_iter(prod) {
+                        let code = &cap[1];
+                        assert!(
+                            lookup_rule(code).is_some(),
+                            "pdd-core scenario refusal `{code}` in {} MUST be registered in RULES",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(rule_default_severity("scalar-input"), "error");
+        assert_eq!(
+            rule_default_severity("unregistered-future-refusal"),
+            "error"
+        );
     }
 }
