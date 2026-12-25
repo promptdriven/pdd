@@ -857,8 +857,10 @@ fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
 fn lease_reacquirer(
     root: PathBuf,
     session: PathBuf,
+    requested_group: Option<AgyModelGroup>,
     requested_pool: Option<String>,
     allow_paid_credits: Option<bool>,
+    require_loopback_route: bool,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     active_beat: ActiveHeartbeatSlot,
@@ -876,7 +878,9 @@ fn lease_reacquirer(
                     let replacement_lease = read_json::<Lease>(
                         &group_dir(&root, current_member.group).join("lease.json"),
                     )
-                    .filter(|l| l.reusable());
+                    .filter(|l| {
+                        l.reusable() && (!require_loopback_route || is_loopback_url(&l.route))
+                    });
                     if let Some(lease) = replacement_lease {
                         remember_secret(&lease.grant);
                         return Ok((
@@ -907,28 +911,26 @@ fn lease_reacquirer(
                 let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
             }
 
-            // If another concurrent window already established a fresh healthy shared lease, join it.
+            // If another concurrent window already established a fresh healthy pool-compatible
+            // shared lease, join it; preserve unrelated pool leases (e.g., Gemini shared seat
+            // while rotating a Claude session) just like initial `join()`.
             let shared_path = root.join("shared.json");
+            let prev_shared = read_json::<SharedGroup>(&shared_path);
+            let lookup = find_shared_lease(&root, requested_group, None, &cwd, &env)?;
             let mut joined_existing: Option<(Uuid, Lease)> = None;
-            if let Some(shared) = read_json::<SharedGroup>(&shared_path) {
-                if old_group != Some(shared.group) {
-                    let dir = group_dir(&root, shared.group);
-                    if let Some(lease) =
-                        read_json::<Lease>(&dir.join("lease.json")).filter(|l| l.reusable())
-                    {
-                        if old_lease
-                            .as_ref()
-                            .is_none_or(|old| lease.route != old.route)
-                            && !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive)
-                                .is_empty()
-                        {
-                            remember_secret(&lease.grant);
-                            joined_existing = Some((shared.group, lease));
-                        }
-                    }
+            if let Some((group, lease)) = lookup.reusable {
+                if old_group != Some(group)
+                    && old_lease
+                        .as_ref()
+                        .is_none_or(|old| lease.route != old.route)
+                    && (!require_loopback_route || is_loopback_url(&lease.route))
+                {
+                    remember_secret(&lease.grant);
+                    joined_existing = Some((group, lease));
                 }
             }
 
+            let preserve_shared = lookup.preserve_shared;
             let (new_group, new_lease, created) = if let Some((g, l)) = joined_existing {
                 (g, l, false)
             } else {
@@ -941,6 +943,14 @@ fn lease_reacquirer(
                     .filter(|s| !s.is_empty())
                 {
                     skip_ids.push(acc_id.to_string());
+                }
+                if let Some(accounts) = lookup.accounts.as_deref() {
+                    let plan = select_agy_candidate(accounts, requested_group, None);
+                    for skip in plan.skip_account_ids {
+                        if !skip_ids.iter().any(|existing| existing == &skip) {
+                            skip_ids.push(skip);
+                        }
+                    }
                 }
                 let mut request = LeaseRequest::for_provider("agy");
                 request.holder_id = &holder;
@@ -973,7 +983,20 @@ fn lease_reacquirer(
                         return Ok((None, None));
                     }
                 };
+                if require_loopback_route && !is_loopback_url(&lease.route) {
+                    let _ = release_cloud_lease(&lease.id, &cwd, &env, 2500);
+                    return Ok((None, None));
+                }
                 lease.auto_rotate = Some(true);
+                let effective_pool = requested_group
+                    .unwrap_or(AgyModelGroup::Gemini)
+                    .requested_pool();
+                let summary = lookup
+                    .accounts
+                    .as_deref()
+                    .and_then(|list| lease.summary(list))
+                    .cloned();
+                lease.record_pool_state(effective_pool, summary.as_ref(), false);
                 (new_group, lease, true)
             };
 
@@ -983,6 +1006,8 @@ fn lease_reacquirer(
                 lease_id: new_lease.id.clone(),
                 pid,
             };
+            let update_shared = created && !preserve_shared;
+            let mut membership_written = false;
             let staged = (|| {
                 if created {
                     create_private_dir_atomic(&new_dir, false).map_err(io_error)?;
@@ -992,15 +1017,29 @@ fn lease_reacquirer(
                     &new_dir.join("pids").join(pid.to_string()),
                     &agy_pid_record(pid, &env, record_herdr_pane),
                 )?;
-                if created {
+                write_json(&session.join("membership.json"), &new_member)?;
+                membership_written = true;
+                if update_shared {
                     write_json(&shared_path, &SharedGroup { group: new_group })?;
                 }
-                write_json(&session.join("membership.json"), &new_member)?;
                 Ok(())
             })();
             if let Err(err) = staged {
+                if membership_written {
+                    if let Some(ref prev_member) = old_member {
+                        let _ = write_json(&session.join("membership.json"), prev_member);
+                    } else {
+                        unlink_quiet(&session.join("membership.json"));
+                    }
+                }
                 if created {
-                    clear_shared_group(&root, new_group);
+                    if update_shared {
+                        if let Some(ref prev) = prev_shared {
+                            let _ = write_json(&shared_path, prev);
+                        } else {
+                            clear_shared_group(&root, new_group);
+                        }
+                    }
                     let _ = fs::remove_dir_all(&new_dir);
                     let _ = release_cloud_lease(&new_lease.id, &cwd, &env, 2500);
                 } else {
@@ -1807,8 +1846,10 @@ fn run_session(
         lease_reacquirer(
             root.clone(),
             session.clone(),
+            requested_group,
             requested_pool,
             parsed.allow_paid_credits(),
+            direct_upstream.is_some(),
             cwd.to_path_buf(),
             env.clone(),
             active_beat.slot(),
@@ -2194,8 +2235,10 @@ mod round2_unit_tests {
         let reacq = lease_reacquirer(
             root.clone(),
             session.clone(),
+            Some(AgyModelGroup::Gemini),
             Some("gemini".to_string()),
             None,
+            false,
             tmp.path().to_path_buf(),
             BTreeMap::new(),
             active_beat,
@@ -2217,6 +2260,36 @@ mod round2_unit_tests {
         assert!(
             root.join("shared.json").exists(),
             "shared.json pointing to replacement lease B must stay intact"
+        );
+
+        // When direct-upstream override requires loopback routes, a non-loopback replacement
+        // route MUST be rejected rather than silently adopted during mid-session rotation.
+        let lease_remote = json!({
+            "lease_id": "lse_replacement_b",
+            "route": "https://gw.example.test/v1/agy-gateway/lse_replacement_b",
+            "grant": "grant_replacement_b",
+            "email": "b@example.test",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2099-01-01T00:00:00Z"
+        });
+        write_json(&dir_b.join("lease.json"), &lease_remote).unwrap();
+        let reacq_loopback = lease_reacquirer(
+            root.clone(),
+            session.clone(),
+            Some(AgyModelGroup::Gemini),
+            Some("gemini".to_string()),
+            None,
+            true,
+            tmp.path().to_path_buf(),
+            BTreeMap::new(),
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(DedupeCache::new()),
+            false,
+        );
+        assert!(
+            reacq_loopback("lse_stale_a").is_none(),
+            "require_loopback_route=true must refuse non-loopback replacement routes"
         );
     }
 

@@ -363,12 +363,12 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
     if err.is_timeout() {
         return (UpstreamErrorKind::Timeout, false, false);
     }
-    if err.is_body() {
+    if err.is_body() || err.is_decode() {
         return (UpstreamErrorKind::Body, false, false);
     }
 
     let mut cur: Option<&(dyn StdError + 'static)> = err.source();
-    let mut saw_h2_ambiguous_cancel = false;
+    let mut saw_h2_disallowed_reason = false;
     let mut saw_hyper_canceled = false;
     let mut saw_stale_candidate = false;
     let mut saw_connect_refused = false;
@@ -385,10 +385,24 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
             {
                 return (UpstreamErrorKind::StaleConnection, true, true);
             }
-            if h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::CANCEL) {
-                saw_h2_ambiguous_cancel = true;
-            } else if h2_err.is_go_away() || h2_err.is_io() {
-                saw_stale_candidate = true;
+            // Reject any other explicit HTTP/2 error reason (PROTOCOL_ERROR, ENHANCE_YOUR_CALM,
+            // RST_STREAM(NO_ERROR), RST_STREAM(CANCEL), etc.) so protocol errors are never
+            // reclassified as stale pooled connections.
+            if h2_err.reason().is_some() {
+                saw_h2_disallowed_reason = true;
+            } else if let Some(io_err) = h2_err.get_io() {
+                match io_err.kind() {
+                    io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionAborted => {
+                        saw_stale_candidate = true;
+                    }
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotConnected => {
+                        saw_connect_refused = true;
+                    }
+                    _ => {}
+                }
             }
         }
         if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
@@ -419,14 +433,13 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
             || lower.contains("broken pipe")
             || lower.contains("connection reset")
             || lower.contains("unexpected eof")
-            || lower.contains("not a result of an error")
         {
             saw_stale_candidate = true;
         }
         cur = source.source();
     }
 
-    if saw_h2_ambiguous_cancel || saw_hyper_canceled {
+    if saw_h2_disallowed_reason || saw_hyper_canceled {
         return (UpstreamErrorKind::Request, false, false);
     }
     if saw_connect_refused || err.is_connect() {
@@ -443,7 +456,7 @@ pub(crate) fn should_retry_upstream_send(
     body_is_replayable: bool,
     request_is_idempotent: bool,
 ) -> bool {
-    if !body_is_replayable || err.is_timeout() || err.is_body() {
+    if !body_is_replayable || err.is_timeout() || err.is_body() || err.is_decode() {
         return false;
     }
     let (kind, guaranteed_unprocessed, stale_pool_candidate) = classify_upstream_error(err);
@@ -455,31 +468,120 @@ pub(crate) fn is_idempotent_method(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// Wraps a local client socket in bidirectional tunnels so local disconnects
+/// (e.g., `BrokenPipe` / `ConnectionReset` when a child exits mid-transfer) are
+/// never misreported as upstream errors or allowed to consume the stderr log slot.
+pub(crate) struct TrackLocalIo<T> {
+    inner: T,
+    local_failed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T> TrackLocalIo<T> {
+    pub(crate) fn new(inner: T) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                local_failed: Arc::clone(&flag),
+            },
+            flag,
+        )
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackLocalIo<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Err(_))) {
+            self.local_failed.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackLocalIo<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Err(_))) {
+            self.local_failed.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(res, std::task::Poll::Ready(Err(_))) {
+            self.local_failed.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(res, std::task::Poll::Ready(Err(_))) {
+            self.local_failed.store(true, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
 pub(crate) fn strip_urls_from_text(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    debug_assert_eq!(lower.len(), input.len());
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = [rest.find("http://"), rest.find("https://")]
-        .into_iter()
-        .flatten()
-        .min()
+    let mut pos = 0usize;
+    while let Some(rel) = [
+        lower[pos..].find("http://"),
+        lower[pos..].find("https://"),
+        lower[pos..].find("ws://"),
+        lower[pos..].find("wss://"),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
     {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx..];
+        let idx = pos + rel;
+        out.push_str(&input[pos..idx]);
+        let after = &input[idx..];
         let mut end = after
             .find(|c: char| {
                 c.is_whitespace()
                     || c.is_control()
-                    || matches!(
-                        c,
-                        '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '[' | ']'
-                    )
+                    || matches!(c, '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\')
             })
             .unwrap_or(after.len());
         let raw_span = &after[..end];
         if !raw_span.contains('?') && !raw_span.contains('#') {
-            while end > 0 && matches!(after.as_bytes()[end - 1], b')' | b',' | b';' | b'.' | b'\'')
-            {
-                end -= 1;
+            while end > 0 {
+                let last = after.as_bytes()[end - 1];
+                if matches!(last, b')' | b',' | b';' | b'.' | b'\'') {
+                    end -= 1;
+                } else if last == b']' {
+                    let slice = &after[..end];
+                    let opens = slice.bytes().filter(|&b| b == b'[').count();
+                    let closes = slice.bytes().filter(|&b| b == b']').count();
+                    if closes > opens {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
         }
         let candidate = &after[..end];
@@ -489,9 +591,9 @@ pub(crate) fn strip_urls_from_text(input: &str) -> String {
         } else {
             out.push_str("[redacted-url]");
         }
-        rest = &after[end..];
+        pos = idx + end;
     }
-    out.push_str(rest);
+    out.push_str(&input[pos..]);
     out
 }
 
@@ -1172,11 +1274,13 @@ impl Router {
             let limiter = Arc::clone(&self.error_log_limiter);
             tokio::spawn(async move {
                 if let Ok(transport) = upgrade.await {
+                    let (mut local_io, local_failed) = TrackLocalIo::new(TokioIo::new(transport));
                     if let Err(err) =
-                        tokio::io::copy_bidirectional(&mut TokioIo::new(transport), &mut upstream)
-                            .await
+                        tokio::io::copy_bidirectional(&mut local_io, &mut upstream).await
                     {
-                        if err.kind() == io::ErrorKind::UnexpectedEof {
+                        if local_failed.load(Ordering::Relaxed)
+                            || err.kind() == io::ErrorKind::UnexpectedEof
+                        {
                             return;
                         }
                         let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
@@ -1844,6 +1948,7 @@ impl Router {
         let lock = Arc::clone(&self.reacquire_lock);
         let lease_route = Arc::clone(&self.lease_route);
         let dedupe = Arc::clone(&self.dedupe);
+        let require_loopback_route = self.direct_upstream.is_some();
         let failed = current.clone();
         let _ = tokio::spawn(async move {
             if let Some(invalidate) = invalidate {
@@ -1865,6 +1970,9 @@ impl Router {
                 if let Ok(Some(fresh)) =
                     tokio::task::spawn_blocking(move || reacquire(&failed_id)).await
                 {
+                    if require_loopback_route && !is_loopback_url(&fresh.route) {
+                        return;
+                    }
                     let mut write = lease_route.write().unwrap_or_else(|err| err.into_inner());
                     *write = fresh;
                     drop(write);
@@ -3487,6 +3595,96 @@ mod tests {
                 let _ = req1.await;
                 let _ = srv.await;
             }
+
+            // Case D: Explicit HTTP/2 protocol failures (GOAWAY(PROTOCOL_ERROR),
+            // GOAWAY(ENHANCE_YOUR_CALM), RST_STREAM(NO_ERROR)) MUST NOT be classified
+            // as stale connections and MUST NOT retry even for idempotent GET.
+            for (label, goaway_code) in [
+                ("goaway_protocol_error", Some(0x01u32)),
+                ("goaway_enhance_your_calm", Some(0x0bu32)),
+                ("rst_stream_no_error", None),
+            ] {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        if let Some(code) = goaway_code {
+                            let mut preface = [0u8; 24];
+                            let _ = sock.read_exact(&mut preface).await;
+                            let _ = sock.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                            let mut tmp = [0u8; 512];
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(100),
+                                sock.read(&mut tmp),
+                            )
+                            .await;
+                            let mut frame = Vec::with_capacity(17);
+                            frame.extend_from_slice(&[0, 0, 8, 0x07, 0x00, 0, 0, 0, 0]);
+                            frame.extend_from_slice(&0u32.to_be_bytes());
+                            frame.extend_from_slice(&code.to_be_bytes());
+                            let _ = sock.write_all(&frame).await;
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        } else if let Ok(mut conn) = h2::server::handshake(sock).await {
+                            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                respond.send_reset(h2::Reason::NO_ERROR);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    futures_util::future::poll_fn(|cx| conn.poll_closed(cx)),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .unwrap();
+                let err = client
+                    .get(format!("http://{addr}/v1/{label}"))
+                    .send()
+                    .await
+                    .expect_err("expected HTTP/2 protocol error");
+                let (kind, guaranteed, stale_candidate) = classify_upstream_error(&err);
+                assert_eq!(
+                    kind,
+                    UpstreamErrorKind::Request,
+                    "{label}: expected Request kind, got {kind:?} ({err:?})"
+                );
+                assert!(!guaranteed, "{label} must not be guaranteed_unprocessed");
+                assert!(!stale_candidate, "{label} must not be stale_candidate");
+                assert!(
+                    !should_retry_upstream_send(&err, true, true),
+                    "{label} must never retry even idempotent GET: {err:?}"
+                );
+                let _ = srv.await;
+            }
         });
+    }
+
+    #[test]
+    fn strip_urls_redacts_ipv6_authorities_and_uppercase_schemes_with_opaque_queries() {
+        let ipv6 = strip_urls_from_text("failed on https://[::1]/private?opaque=privatevalue");
+        assert_eq!(ipv6, "failed on https://[::1]");
+        assert!(!ipv6.contains("opaque"));
+        assert!(!ipv6.contains("privatevalue"));
+
+        let upper_ipv6 = strip_urls_from_text(
+            "failed on HTTPS://[2001:db8::1]:8443/v1/secret?custom_param=hiddenval&next=2",
+        );
+        assert_eq!(upper_ipv6, "failed on https://[2001:db8::1]");
+        assert!(!upper_ipv6.contains("hiddenval"));
+
+        let upper_ws =
+            strip_urls_from_text("ws error WSS://[::1]:9443/realtime?opaque=ws_secret_val");
+        assert_eq!(upper_ws, "ws error wss://[::1]");
+        assert!(!upper_ws.contains("ws_secret_val"));
+
+        let bracketed =
+            strip_urls_from_text("see [https://[::1]/path] and [https://example.com/p]");
+        assert_eq!(bracketed, "see [https://[::1]] and [https://example.com]");
     }
 }

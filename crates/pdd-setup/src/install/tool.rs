@@ -483,7 +483,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                 platform.as_str()
             );
             let _ = writeln!(stdout, "Status: not installed");
-            let _ = writeln!(stdout, "Command: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stdout,
+                    "Command (run from Command Prompt / cmd.exe): {command}"
+                );
+            } else {
+                let _ = writeln!(stdout, "Command: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 0,
@@ -502,7 +509,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
     let is_ci = is_ci_env(opts.env);
     if !opts.yes {
         if opts.interactive && !is_ci && !opts.json {
-            let _ = writeln!(stdout, "This will download and run the herdr installer:");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stdout,
+                    "This will download and run the herdr installer (Command Prompt / cmd.exe):"
+                );
+            } else {
+                let _ = writeln!(stdout, "This will download and run the herdr installer:");
+            }
             let _ = writeln!(stdout, "  {command}");
             let _ = write!(stdout, "Run installer? [y/N] ");
             let _ = stdout.flush();
@@ -545,10 +559,17 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                     stderr,
                     "pdd install herdr: confirmation required to download and run the herdr installer in non-interactive mode."
                 );
-                let _ = writeln!(
-                    stderr,
-                    "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command:"
-                );
+                if platform.is_windows() {
+                    let _ = writeln!(
+                        stderr,
+                        "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the Command Prompt (cmd.exe) command:"
+                    );
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command:"
+                    );
+                }
                 let _ = writeln!(stderr, "  {command}");
             }
             return InstallToolOutcome {
@@ -592,7 +613,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
             write_json_line(stdout, &payload);
         } else {
             let _ = writeln!(stderr, "pdd install herdr: {err_msg}");
-            let _ = writeln!(stderr, "Retry manually with: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stderr,
+                    "Retry manually from Command Prompt (cmd.exe) with: {command}"
+                );
+            } else {
+                let _ = writeln!(stderr, "Retry manually with: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 1,
@@ -629,7 +657,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
             write_json_line(stdout, &payload);
         } else {
             let _ = writeln!(stderr, "pdd install herdr: {err_msg}");
-            let _ = writeln!(stderr, "Retry manually with: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stderr,
+                    "Retry manually from Command Prompt (cmd.exe) with: {command}"
+                );
+            } else {
+                let _ = writeln!(stderr, "Retry manually with: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 1,
@@ -1539,5 +1574,31 @@ mod tests {
         assert_eq!(ws_res.exit_code, 2);
         assert!(!ws_res.executed);
         assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 5. Windows plain-text dry-run and non-interactive output label the command for cmd.exe.
+        let mut win_out = Vec::new();
+        let mut win_err = Vec::new();
+        let win_dry = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&spawn),
+            },
+            &mut win_out,
+            &mut win_err,
+        );
+        assert_eq!(win_dry.exit_code, 0);
+        let win_stdout = String::from_utf8(win_out).unwrap();
+        assert!(
+            win_stdout.contains("Command Prompt / cmd.exe"),
+            "Windows dry-run must state cmd.exe: {win_stdout}"
+        );
     }
 }

@@ -164,10 +164,18 @@ fn install_herdr_dry_run_plain_and_json_never_executes_installer() {
     let path_str = empty_bin.to_string_lossy().into_owned();
 
     let expected_cmd = if cfg!(target_os = "windows") {
-        HERDR_WINDOWS_INSTALL_COMMAND
+        r#"powershell -NoProfile -ExecutionPolicy Bypass -c "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), \"herdr-install-$([guid]::NewGuid()).ps1\"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }""#
     } else {
-        HERDR_UNIX_INSTALL_COMMAND
+        r#"(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp")"#
     };
+    assert_eq!(
+        expected_cmd,
+        if cfg!(target_os = "windows") {
+            HERDR_WINDOWS_INSTALL_COMMAND
+        } else {
+            HERDR_UNIX_INSTALL_COMMAND
+        }
+    );
     assert!(!expected_cmd.contains("| sh"), "{expected_cmd}");
     assert!(!expected_cmd.contains("| iex"), "{expected_cmd}");
     let expected_platform = if cfg!(target_os = "macos") {

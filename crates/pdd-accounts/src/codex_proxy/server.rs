@@ -6,7 +6,7 @@ use super::cache::*;
 use super::*;
 use crate::wrappers::agy_proxy::{
     classify_upstream_error, format_redacted_reqwest_error, is_idempotent_method,
-    sanitize_single_line_detail, should_retry_upstream_send, StderrRateLimiter,
+    sanitize_single_line_detail, should_retry_upstream_send, StderrRateLimiter, TrackLocalIo,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -864,6 +864,29 @@ pub(super) fn has_upgrade_header(headers: &HeaderMap) -> bool {
     })
 }
 
+pub(super) fn is_websocket_upgrade_handshake(
+    method: &Method,
+    headers: &HeaderMap,
+    has_req_body: bool,
+) -> bool {
+    if *method != Method::GET || has_req_body {
+        return false;
+    }
+    let conn_upgrade = headers.get_all(CONNECTION).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    });
+    let upgrade_ws = headers.get_all(UPGRADE).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        })
+    });
+    conn_upgrade && upgrade_ws
+}
+
 pub(super) fn has_disallowed_cache_headers(headers: &HeaderMap) -> bool {
     for name in headers.keys() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -1150,15 +1173,6 @@ impl ProxyState {
         }
 
         let rel_path = stripped_path.unwrap_or_else(|| "/".to_string());
-        let upgrade = has_upgrade_header(req.headers());
-        if upgrade {
-            return self
-                .handle_websocket_upgrade(&mut req, &rel_path, req_query.as_deref())
-                .await;
-        }
-
-        let lease_valid = self.verify_runtime_lease_binding();
-        let cache_enabled = self.cache_dir.is_some();
         let has_req_body = !req.body().is_end_stream()
             || req
                 .headers()
@@ -1167,6 +1181,15 @@ impl ProxyState {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .is_some_and(|n| n > 0)
             || req.headers().contains_key("transfer-encoding");
+        let upgrade = has_upgrade_header(req.headers());
+        if is_websocket_upgrade_handshake(req.method(), req.headers(), has_req_body) {
+            return self
+                .handle_websocket_upgrade(&mut req, &rel_path, req_query.as_deref())
+                .await;
+        }
+
+        let lease_valid = self.verify_runtime_lease_binding();
+        let cache_enabled = self.cache_dir.is_some();
         let disallowed_hdrs = has_disallowed_cache_headers(req.headers());
         let client_if_none_match = header_str(req.headers(), "if-none-match");
         let client_version = header_str(req.headers(), "version");
@@ -1190,7 +1213,7 @@ impl ProxyState {
             lease_valid,
             cache_enabled,
             has_request_body: has_req_body,
-            has_upgrade_header: false,
+            has_upgrade_header: upgrade,
             has_disallowed_request_headers: disallowed_hdrs,
             client_if_none_match: client_if_none_match.clone(),
             force_revalidate: false,
@@ -1856,18 +1879,22 @@ impl ProxyState {
         let rel = rel_path.to_string();
         tokio::spawn(async move {
             let (client_res, upstream_res) = tokio::join!(client_upgrade, upstream.upgrade());
-            let (Ok(client_upgraded), Ok(mut upstream_upgraded)) = (client_res, upstream_res)
-            else {
+            let Ok(mut upstream_upgraded) = upstream_res else {
                 state.log_stream_error("websocket", &rel, "websocket upgrade handshake failed");
                 return;
             };
-            let mut client_io = TokioIo::new(client_upgraded);
+            let Ok(client_upgraded) = client_res else {
+                return;
+            };
+            let (mut client_io, local_failed) = TrackLocalIo::new(TokioIo::new(client_upgraded));
             if let Err(err) =
                 tokio::io::copy_bidirectional(&mut client_io, &mut upstream_upgraded).await
             {
-                // Local client exit without TLS close_notify surfaces as UnexpectedEof;
-                // never blame upstream or burn the 5-second stderr rate-limit slot for it.
-                if err.kind() != io::ErrorKind::UnexpectedEof {
+                // Local client disconnects (BrokenPipe/ConnectionReset/UnexpectedEof) must
+                // never blame upstream or consume the 5-second stderr rate-limit slot.
+                if !local_failed.load(Ordering::Relaxed)
+                    && err.kind() != io::ErrorKind::UnexpectedEof
+                {
                     state.log_stream_error("websocket", &rel, &err.to_string());
                 }
             }

@@ -447,7 +447,8 @@ pub(super) fn run_preflight(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             None => None,
         };
 
-        let mut worker_env = env.clone();
+        let mut worker_env = opts.env.clone();
+        worker_env.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
         pdd_accounts::wrappers::session::remove_herdr_pdd_wrapper(&mut worker_env);
         let mut cmd = Command::new(command);
         cmd.args(args)
@@ -608,6 +609,9 @@ mod worker_herdr_isolation_tests {
         );
         env.insert("HERDR_PDD_WRAPPER".to_string(), "codex".to_string());
         env.insert("HERDR_PANE_ID".to_string(), "pane-parent".to_string());
+        env.insert("PDD_WATCH_ACTION".to_string(), "build".to_string());
+        env.insert("PDD_WATCH_ISSUE".to_string(), "42".to_string());
+        env.insert("UNRELATED_PARENT_VAR".to_string(), "keep-me".to_string());
 
         let mut options = BTreeMap::new();
         options.insert(
@@ -625,7 +629,7 @@ mod worker_herdr_isolation_tests {
                 "sh".to_string(),
                 "-c".to_string(),
                 format!(
-                    "printf '%s' \"${{HERDR_PDD_WRAPPER:-}}\" > '{}'",
+                    "printf '%s|%s|%s|%s' \"${{HERDR_PDD_WRAPPER:-}}\" \"${{PDD_WATCH_ACTION:-}}\" \"${{PDD_WATCH_ISSUE:-}}\" \"${{UNRELATED_PARENT_VAR:-}}\" > '{}'",
                     out_file.display()
                 ),
             ],
@@ -647,8 +651,8 @@ mod worker_herdr_isolation_tests {
         assert_eq!(code, 0);
         assert_eq!(
             fs::read_to_string(&out_file).unwrap(),
-            "",
-            "detached autopilot worker must never inherit parent HERDR_PDD_WRAPPER"
+            "|build|42|keep-me",
+            "detached autopilot worker must strip HERDR_PDD_WRAPPER while preserving watcher and parent env vars"
         );
     }
 }

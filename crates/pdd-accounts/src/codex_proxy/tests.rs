@@ -903,3 +903,191 @@ fn codex_proxy_502_diagnostics_redact_nonce_preserve_head_and_handle_ws_and_401_
     stop.store(true, Ordering::SeqCst);
     let _ = srv.join();
 }
+
+#[test]
+fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_path() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    assert!(
+        !server::is_websocket_upgrade_handshake(&Method::GET, &headers, false),
+        "Connection: Upgrade without Upgrade: websocket must not enter WS path"
+    );
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    assert!(
+        server::is_websocket_upgrade_handshake(&Method::GET, &headers, false),
+        "bodyless GET with Connection: Upgrade + Upgrade: websocket enters WS path"
+    );
+    assert!(
+        !server::is_websocket_upgrade_handshake(&Method::GET, &headers, true),
+        "GET with request body must not enter WS path"
+    );
+    assert!(
+        !server::is_websocket_upgrade_handshake(&Method::POST, &headers, false),
+        "POST with Upgrade: websocket must not enter WS path"
+    );
+
+    // Live check 1: chunked GET with `Connection: Upgrade` MUST NOT enter the retryable
+    // WS upgrade path — when upstream immediately drops the socket, it must hit upstream
+    // once and return 502 (never retrying a streaming request body).
+    let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let drop_hits = Arc::new(AtomicUsize::new(0));
+    let drop_hits_c = Arc::clone(&drop_hits);
+    let drop_stop = Arc::new(AtomicBool::new(false));
+    let drop_stop_c = Arc::clone(&drop_stop);
+    drop_listener.set_nonblocking(true).unwrap();
+    let drop_srv = thread::spawn(move || {
+        while !drop_stop_c.load(Ordering::SeqCst) {
+            match drop_listener.accept() {
+                Ok((mut stream, _)) => {
+                    drop_hits_c.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    drop(stream);
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let grant = "grant-upgrade-body-test";
+    let mut stderr = Vec::new();
+    let drop_proxy = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://{drop_addr}/v1/codex-gateway/lse_up_drop"),
+            lease_id: Some("lse_up_drop".to_string()),
+            account_id: Some("acc_up_drop".to_string()),
+            plan_type: Some("pro".to_string()),
+            owner_solo_mode: true,
+            grant_token: grant.to_string(),
+            runtime_dir: None,
+            env: BTreeMap::new(),
+        },
+        &mut stderr,
+    )
+    .unwrap();
+    let drop_url =
+        Url::parse(&format!("{}/responses", drop_proxy.local_backend_api_url())).unwrap();
+    let mut drop_sock =
+        std::net::TcpStream::connect((drop_url.host_str().unwrap(), drop_url.port().unwrap()))
+            .unwrap();
+    let payload = "keep-this-body";
+    let chunked_get_raw = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {grant}\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+        drop_url.path(),
+        drop_url.port().unwrap(),
+        payload.len()
+    );
+    drop_sock.write_all(chunked_get_raw.as_bytes()).unwrap();
+    drop_sock.flush().unwrap();
+    let _ = drop_sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut drop_resp = String::new();
+    let _ = drop_sock.read_to_string(&mut drop_resp);
+    assert!(
+        drop_resp.starts_with("HTTP/1.1 502"),
+        "chunked GET with Connection: Upgrade must surface 502 on upstream drop, got: {drop_resp:?}"
+    );
+    assert_eq!(
+        drop_hits.load(Ordering::SeqCst),
+        1,
+        "chunked GET with Connection: Upgrade must never retry on upstream drop"
+    );
+    drop(drop_proxy);
+    drop_stop.store(true, Ordering::SeqCst);
+    let _ = drop_srv.join();
+
+    // Live check 2: bodied GET (`Content-Length`) and chunked POST with `Connection: Upgrade`
+    // forward their full request bodies intact through passthrough on a single attempt.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hits_c = Arc::clone(&hits);
+    let seen_bodies_c = Arc::clone(&seen_bodies);
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let mut acc = String::new();
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.contains("keep-this-body") {
+                        break;
+                    }
+                }
+                seen_bodies_c.lock().unwrap().push(acc);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let mut stderr2 = Vec::new();
+    let proxy = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://{up_addr}/v1/codex-gateway/lse_up_body"),
+            lease_id: Some("lse_up_body".to_string()),
+            account_id: Some("acc_up_body".to_string()),
+            plan_type: Some("pro".to_string()),
+            owner_solo_mode: true,
+            grant_token: grant.to_string(),
+            runtime_dir: None,
+            env: BTreeMap::new(),
+        },
+        &mut stderr2,
+    )
+    .unwrap();
+    let raw_url = Url::parse(&format!("{}/responses", proxy.local_backend_api_url())).unwrap();
+    for req_raw in [
+        format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {grant}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: {}\r\n\r\n{payload}",
+            raw_url.path(),
+            raw_url.port().unwrap(),
+            payload.len()
+        ),
+        format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {grant}\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+            raw_url.path(),
+            raw_url.port().unwrap(),
+            payload.len()
+        ),
+    ] {
+        let mut sock =
+            std::net::TcpStream::connect((raw_url.host_str().unwrap(), raw_url.port().unwrap()))
+                .unwrap();
+        sock.write_all(req_raw.as_bytes()).unwrap();
+        sock.flush().unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut resp_buf = String::new();
+        let _ = sock.read_to_string(&mut resp_buf);
+        assert!(
+            resp_buf.starts_with("HTTP/1.1 200"),
+            "expected 200 passthrough response, got: {resp_buf:?}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let captured = seen_bodies.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for (idx, body) in captured.iter().enumerate() {
+        assert!(
+            body.contains("keep-this-body"),
+            "request {idx} must preserve full request body, got: {body:?}"
+        );
+    }
+    drop(proxy);
+    let _ = srv.join();
+}

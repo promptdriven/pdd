@@ -139,6 +139,7 @@ fn run_interactive_claude_setup_token(
         .filter(|s| !s.is_empty())
         .unwrap_or("claude");
     let mut child_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
     child_env
         .entry("COLUMNS".to_string())
         .or_insert_with(|| "500".to_string());
@@ -270,7 +271,9 @@ fn run_provider_login(
         return run_interactive_claude_setup_token(cwd, env, 300_000);
     }
 
-    let bin = env
+    let mut sanitized_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut sanitized_env);
+    let bin = sanitized_env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -289,7 +292,7 @@ fn run_provider_login(
             .args(&args)
             .current_dir(cwd)
             .env_clear()
-            .envs(env)
+            .envs(&sanitized_env)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -322,7 +325,7 @@ fn run_provider_login(
         };
     }
 
-    let res = run_direct_command(bin, &args, cwd, env, 120_000);
+    let res = run_direct_command(bin, &args, cwd, &sanitized_env, 120_000);
     let code = if res.signal() == Some("SIGINT") {
         130
     } else {
@@ -944,6 +947,7 @@ fn enroll_single_iteration(
                 let dir = create_temp_private_dir("pdd-codex-login-", None, env)?;
                 temp_login_dir = Some(dir.clone());
                 let mut login_env = env.clone();
+                crate::wrappers::session::remove_herdr_pdd_wrapper(&mut login_env);
                 login_env.insert("CODEX_HOME".to_string(), dir.to_string_lossy().into_owned());
                 let login_res = run_provider_login(
                     "codex",
@@ -1320,6 +1324,7 @@ fn enroll_single_iteration(
             let dir = create_temp_private_dir("pdd-claude-login-", None, env)?;
             temp_claude_dir = Some(dir.clone());
             let mut claude_env = env.clone();
+            crate::wrappers::session::remove_herdr_pdd_wrapper(&mut claude_env);
             claude_env.insert(
                 "CLAUDE_CONFIG_DIR".to_string(),
                 dir.to_string_lossy().into_owned(),

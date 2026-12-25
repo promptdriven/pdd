@@ -720,18 +720,33 @@ impl Profile {
         let mut changed_alias_conversation: Option<String> = None;
         let mut written_keys: Vec<(String, String)> = Vec::new();
         for (workspace, conversation) in latest {
-            let expected = expected_personal
-                .get(workspace)
-                .map(|v| v.as_deref())
-                .unwrap_or_else(|| previous.get(workspace).map(String::as_str));
-            if previous.get(workspace) != Some(conversation)
-                && personal.get(workspace).map(String::as_str) == expected
-            {
-                personal.insert(workspace.clone(), conversation.clone());
-                written_keys.push((workspace.clone(), conversation.clone()));
-                changed = true;
+            if previous.get(workspace) != Some(conversation) {
                 if workspace_aliases.iter().any(|alias| alias == workspace) {
                     changed_alias_conversation = Some(conversation.clone());
+                }
+                let expected = expected_personal
+                    .get(workspace)
+                    .map(|v| v.as_deref())
+                    .unwrap_or_else(|| previous.get(workspace).map(String::as_str));
+                if personal.get(workspace).map(String::as_str) == expected {
+                    personal.insert(workspace.clone(), conversation.clone());
+                    written_keys.push((workspace.clone(), conversation.clone()));
+                    changed = true;
+                } else if personal.get(workspace).map(String::as_str) == Some(conversation.as_str())
+                {
+                    // Another window already persisted this exact conversation and this window
+                    // resumed it; advance expected_personal so a later conversation change here
+                    // is not blocked by a stale initial baseline.
+                    expected_personal.insert(workspace.clone(), Some(conversation.clone()));
+                    if workspace_aliases.iter().any(|alias| alias == workspace) {
+                        for alias in workspace_aliases {
+                            if personal.get(alias).map(String::as_str)
+                                == Some(conversation.as_str())
+                            {
+                                expected_personal.insert(alias.clone(), Some(conversation.clone()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1223,5 +1238,120 @@ mod tests {
                 "{rel} must be symlinked directly"
             );
         }
+    }
+
+    #[test]
+    fn merge_reconciles_untouched_canonical_alias_when_originating_logical_alias_was_externally_edited(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal");
+        let isolated = dir.path().join("isolated");
+        let cache_dir = personal.join(".gemini/antigravity-cli/cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let canonical = "/real/work/repo".to_string();
+        let logical = "/link/work/repo".to_string();
+        // Initial snapshot: both aliases point to conv-A.
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-A".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let previous = BTreeMap::from([
+            (canonical.clone(), "conv-A".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+
+        // External process concurrently updates personal's logical key to conv-X while leaving canonical untouched at conv-A.
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-X".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Isolated agy updates the logical alias to conv-B.
+        let latest = BTreeMap::from([
+            (canonical.clone(), "conv-A".to_string()),
+            (logical.clone(), "conv-B".to_string()),
+        ]);
+        let mut expected_personal = BTreeMap::new();
+        profile
+            .merge_resume_index_with_aliases(
+                &previous,
+                &latest,
+                &[canonical.clone(), logical.clone()],
+                &mut expected_personal,
+            )
+            .unwrap();
+
+        let merged: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged.get(&logical).map(String::as_str),
+            Some("conv-X"),
+            "concurrent external edit to logical alias must be preserved"
+        );
+        assert_eq!(
+            merged.get(&canonical).map(String::as_str),
+            Some("conv-B"),
+            "untouched canonical alias must still reconcile to conv-B"
+        );
+
+        // Opus P2-2: Window 2 starts at A, Window 1 persists X, Window 2 resumes X and then
+        // starts Y -> expected_personal advances to X on resume so Y is persisted!
+        let mut expected2 = BTreeMap::new();
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-X".to_string()),
+                (logical.clone(), "conv-X".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let resume_x = BTreeMap::from([
+            (canonical.clone(), "conv-X".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        profile
+            .merge_resume_index_with_aliases(
+                &previous,
+                &resume_x,
+                &[canonical.clone(), logical.clone()],
+                &mut expected2,
+            )
+            .unwrap();
+        let start_y = BTreeMap::from([
+            (canonical.clone(), "conv-Y".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        profile
+            .merge_resume_index_with_aliases(
+                &previous,
+                &start_y,
+                &[canonical.clone(), logical.clone()],
+                &mut expected2,
+            )
+            .unwrap();
+        let merged2: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged2.get(&canonical).map(String::as_str),
+            Some("conv-Y"),
+            "Window 2 starting conv-Y after resuming Window 1's conv-X must persist conv-Y"
+        );
+        assert_eq!(
+            merged2.get(&logical).map(String::as_str),
+            Some("conv-Y"),
+            "equivalent alias at conv-X must also reconcile to conv-Y"
+        );
     }
 }
