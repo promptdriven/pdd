@@ -289,6 +289,182 @@
           ]
         ]
       }
+    },
+    {
+      "id": "herdr-resume-skips-input-format-alone",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": [
+          "--input-format",
+          "stream-json"
+        ]
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "disabled_ephemeral"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "herdr-resume-skips-output-format-alone",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": [
+          "--output-format",
+          "json"
+        ]
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "disabled_ephemeral"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "herdr-resume-skips-print-timeout-alone",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": [
+          "--print-timeout",
+          "30"
+        ]
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "disabled_ephemeral"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "herdr-resume-no-session-persistence-false-is-interactive",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": [
+          "--no-session-persistence=false"
+        ]
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "watch_index"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "herdr-resume-plain-interactive-watches-index",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": []
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "watch_index"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-conversation-id-ignores-value-of-i-flag",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": [
+          "-i",
+          "--resume=fake"
+        ]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ]
+        ]
+      }
     }
   ]
 }

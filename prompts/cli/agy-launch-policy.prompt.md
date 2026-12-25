@@ -151,12 +151,13 @@ Before spawning `agy`, the launcher scans forwarded arguments before the first `
 
 **Any non-empty conversation ID passed via `--conversation`, `--resume`, or `-r` (in either space-separated or `=` form before `--`) is captured for Herdr pane restoration.**
 
-Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`:
+Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`, skipping the value operand of unrelated bare value-taking `agy` flags (`--model`, `-m`, `--effort`, `--agent`, `--mode`, `--project`, `--settings`, `--log-file`, `--add-dir`, `--input-format`, `--output-format`, `--json-schema`, `--hub-port`, `--print-timeout`, `-i`, `--prompt-interactive`, `-p`, `--print`, `--prompt`) so prompt or option values such as `["-i", "--resume=fake"]` are never mistaken for resume flags:
 - If a token equals `"--conversation"`, `"--resume"`, or `"-r"`, inspect the next token: if it exists, is not `"--"`, and is non-empty after checking raw length (`> 0`), return `{ conversation_id: next_token }`.
 - Otherwise, if a token starts with `"--conversation="`, `"--resume="`, or `"-r="`, take the substring after `"="`: if it is non-empty, return `{ conversation_id: value }`.
+- If an unrelated bare value-taking flag above appears without `"="`, consume its next token as that flag's value (stopping if the next token is `"--"`).
 - If no matching non-empty ID appears before `"--"`, return `{ conversation_id: null }`.
 
-For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resume=conv-99"]` returns `conversation_id: "conv-99"`, and `["--", "-r", "ignored"]` returns `conversation_id: null`.
+For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resume=conv-99"]` returns `conversation_id: "conv-99"`, and `["-i", "--resume=fake"]` or `["--", "-r", "ignored"]` returns `conversation_id: null`.
 
 ### `classify_agy_herdr_resume`
 

@@ -224,6 +224,69 @@
           ]
         ]
       }
+    },
+    {
+      "id": "whitespace-ci-without-yes-refuses-install",
+      "op": "run_install_tool",
+      "input": {
+        "tool": "herdr",
+        "dry_run": false,
+        "json": false,
+        "yes": false,
+        "interactive": true,
+        "cwd": "/tmp/pdd-install-test",
+        "env": {
+          "PATH": "/tmp/pdd-empty-bin",
+          "HOME": "/tmp/pdd-empty-home",
+          "CI": " "
+        }
+      },
+      "checks": {
+        "non-tty-without-yes-fails-closed": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/installed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/executed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--yes"
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--dry-run"
+          ],
+          [
+            "calls",
+            "process.spawn",
+            "=",
+            0
+          ]
+        ]
+      }
     }
   ]
 }
