@@ -3,6 +3,8 @@
 //! formal finite-grid + 300-world fuzz invariants, real POSIX PTY + signals (`SIGINT`/`SIGWINCH`),
 //! exit-code preservation, fail-open, heartbeat rotation, and secret redaction.
 
+#![cfg(unix)]
+
 use pdd_accounts::cli::format::{
     format_expiry_remaining, format_human_duration, format_status_quota,
 };

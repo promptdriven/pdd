@@ -702,7 +702,8 @@ impl Profile {
         previous: &ResumeIndex,
         latest: &ResumeIndex,
     ) -> io::Result<()> {
-        self.merge_resume_index_with_aliases(previous, latest, &[])
+        let mut expected_personal = BTreeMap::new();
+        self.merge_resume_index_with_aliases(previous, latest, &[], &mut expected_personal)
     }
 
     pub(super) fn merge_resume_index_with_aliases(
@@ -710,17 +711,24 @@ impl Profile {
         previous: &ResumeIndex,
         latest: &ResumeIndex,
         workspace_aliases: &[String],
+        expected_personal: &mut BTreeMap<String, Option<String>>,
     ) -> io::Result<()> {
         let Some(mut personal) = read_resume_index(&self.personal)? else {
             return Ok(());
         };
         let mut changed = false;
         let mut changed_alias_conversation: Option<String> = None;
+        let mut written_keys: Vec<(String, String)> = Vec::new();
         for (workspace, conversation) in latest {
+            let expected = expected_personal
+                .get(workspace)
+                .map(|v| v.as_deref())
+                .unwrap_or_else(|| previous.get(workspace).map(String::as_str));
             if previous.get(workspace) != Some(conversation)
-                && personal.get(workspace) == previous.get(workspace)
+                && personal.get(workspace).map(String::as_str) == expected
             {
                 personal.insert(workspace.clone(), conversation.clone());
+                written_keys.push((workspace.clone(), conversation.clone()));
                 changed = true;
                 if workspace_aliases.iter().any(|alias| alias == workspace) {
                     changed_alias_conversation = Some(conversation.clone());
@@ -728,15 +736,21 @@ impl Profile {
             }
         }
         // Reconcile equivalent workspace keys (canonical, raw, validated logical $PWD) that
-        // already exist in personal `last_conversations.json` and were not concurrently modified,
-        // so a subsequent `--continue` / `-c` never resumes an obsolete alias entry.
+        // already exist in personal `last_conversations.json` and still match the last value
+        // this launcher observed/persisted (so repeated updates A -> B -> C succeed while a
+        // genuine concurrent external edit stays intact).
         if let Some(new_conv) = changed_alias_conversation {
             for alias in workspace_aliases {
+                let expected = expected_personal
+                    .get(alias)
+                    .map(|v| v.as_deref())
+                    .unwrap_or_else(|| previous.get(alias).map(String::as_str));
                 if personal.contains_key(alias)
-                    && personal.get(alias) == previous.get(alias)
+                    && personal.get(alias).map(String::as_str) == expected
                     && personal.get(alias).map(String::as_str) != Some(new_conv.as_str())
                 {
                     personal.insert(alias.clone(), new_conv.clone());
+                    written_keys.push((alias.clone(), new_conv.clone()));
                     changed = true;
                 }
             }
@@ -745,6 +759,9 @@ impl Profile {
             let content = serde_json::to_vec(&personal).map_err(io::Error::other)?;
             write_atomic_private(&self.personal.join(RESUME_PATH), &content, 0o700, 0o600)
                 .map_err(io::Error::other)?;
+            for (k, v) in written_keys {
+                expected_personal.insert(k, Some(v));
+            }
         }
         Ok(())
     }

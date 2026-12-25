@@ -2,6 +2,8 @@
 //! Cloud lease/pool exhaustion logic, Claude/Codex import guards, auto-switch
 //! Stow symlink/mode preservation, and secret redaction against a pure-Rust mock Cloud server.
 
+#![cfg(unix)]
+
 use pdd_accounts::cli::auto_switch::{AUTO_BEGIN, AUTO_END};
 use pdd_accounts::cli::import_auth::extract_claude_token;
 use pdd_accounts::cli::share::resolve_account;

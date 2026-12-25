@@ -43,7 +43,7 @@ use std::error::Error as StdError;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -220,20 +220,42 @@ fn split_unquoted(input: &str, delim: char) -> Vec<&str> {
     parts
 }
 
+fn is_valid_mime_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 fn is_json_media_type(raw_media_type: &str) -> bool {
     let trimmed = raw_media_type.trim();
     let Some((ty, subtype)) = trimmed.split_once('/') else {
         return false;
     };
-    let ty = ty.trim();
-    let subtype = subtype.trim();
-    if ty.is_empty() || subtype.is_empty() || subtype.contains('/') {
+    if !is_valid_mime_token(ty) || !is_valid_mime_token(subtype) {
         return false;
     }
     ((ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"))
         && subtype.eq_ignore_ascii_case("json"))
         || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
-            !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
+            is_valid_mime_token(prefix) && suffix.eq_ignore_ascii_case("json")
         })
 }
 
@@ -346,6 +368,8 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
     }
 
     let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    let mut saw_h2_ambiguous_cancel = false;
+    let mut saw_hyper_canceled = false;
     let mut saw_stale_candidate = false;
     let mut saw_connect_refused = false;
     while let Some(source) = cur {
@@ -361,17 +385,18 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
             {
                 return (UpstreamErrorKind::StaleConnection, true, true);
             }
-            if h2_err.is_go_away() || h2_err.is_reset() || h2_err.is_io() {
+            if h2_err.is_reset() && h2_err.reason() == Some(h2::Reason::CANCEL) {
+                saw_h2_ambiguous_cancel = true;
+            } else if h2_err.is_go_away() || h2_err.is_io() {
                 saw_stale_candidate = true;
             }
         }
         if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
-            // Never mark generic hyper::Error::is_canceled() as guaranteed_unprocessed:
-            // under HTTP/2 stream-concurrency limits a queued request can have HEADERS
-            // dispatched before cancellation surfaces. Only typed RFC 9113 h2 errors above
-            // qualify as guaranteed_unprocessed.
-            if hyper_err.is_canceled() || hyper_err.is_closed() || hyper_err.is_incomplete_message()
-            {
+            // Reject ambiguous Hyper cancellations explicitly so neither GET nor buffered
+            // metadata RPCs replay on generic cancellation.
+            if hyper_err.is_canceled() {
+                saw_hyper_canceled = true;
+            } else if hyper_err.is_closed() || hyper_err.is_incomplete_message() {
                 saw_stale_candidate = true;
             }
         }
@@ -395,15 +420,15 @@ pub(crate) fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKin
             || lower.contains("connection reset")
             || lower.contains("unexpected eof")
             || lower.contains("not a result of an error")
-            || lower.contains("refused stream")
-            || lower.contains("refused_stream")
-            || lower.contains("goaway")
         {
             saw_stale_candidate = true;
         }
         cur = source.source();
     }
 
+    if saw_h2_ambiguous_cancel || saw_hyper_canceled {
+        return (UpstreamErrorKind::Request, false, false);
+    }
     if saw_connect_refused || err.is_connect() {
         return (UpstreamErrorKind::Connect, false, false);
     }
@@ -440,9 +465,23 @@ pub(crate) fn strip_urls_from_text(input: &str) -> String {
     {
         out.push_str(&rest[..idx]);
         let after = &rest[idx..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ','))
+        let mut end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '"' | '<' | '>' | '`' | '{' | '}' | '|' | '\\' | '[' | ']'
+                    )
+            })
             .unwrap_or(after.len());
+        let raw_span = &after[..end];
+        if !raw_span.contains('?') && !raw_span.contains('#') {
+            while end > 0 && matches!(after.as_bytes()[end - 1], b')' | b',' | b';' | b'.' | b'\'')
+            {
+                end -= 1;
+            }
+        }
         let candidate = &after[..end];
         if let Ok(parsed) = Url::parse(candidate) {
             let host = parsed.host_str().unwrap_or("upstream");
@@ -479,6 +518,30 @@ pub(crate) fn sanitize_single_line_detail(
     }
 }
 
+fn format_h2_error_summary(h2_err: &h2::Error) -> String {
+    let kind = if h2_err.is_go_away() {
+        if h2_err.is_remote() {
+            "h2 remote goaway"
+        } else {
+            "h2 goaway"
+        }
+    } else if h2_err.is_reset() {
+        if h2_err.is_remote() {
+            "h2 remote reset"
+        } else {
+            "h2 reset"
+        }
+    } else if h2_err.is_io() {
+        "h2 io error"
+    } else {
+        "h2 protocol error"
+    };
+    match h2_err.reason() {
+        Some(reason) => format!("{kind} ({reason:?})"),
+        None => kind.to_string(),
+    }
+}
+
 pub(crate) fn format_redacted_reqwest_error(
     err: &reqwest::Error,
     extra_secrets: &[&str],
@@ -486,7 +549,13 @@ pub(crate) fn format_redacted_reqwest_error(
     let mut parts: Vec<String> = Vec::new();
     let mut cur: Option<&(dyn StdError + 'static)> = err.source();
     while let Some(source) = cur {
-        let msg = source.to_string();
+        // Summarize typed h2 errors by reason instead of echoing verbatim peer GOAWAY
+        // debug data that could carry untrusted or secret-bearing URLs/tokens.
+        let msg = if let Some(h2_err) = source.downcast_ref::<h2::Error>() {
+            format_h2_error_summary(h2_err)
+        } else {
+            source.to_string()
+        };
         let trimmed = msg.trim();
         if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
             parts.push(trimmed.to_string());
@@ -509,41 +578,30 @@ pub(crate) fn format_redacted_reqwest_error(
     }
 }
 
-pub(crate) const UPSTREAM_ERROR_LOG_INTERVAL_MS: u64 = 5_000;
+pub(crate) const UPSTREAM_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct StderrRateLimiter {
-    last_emit_ms: AtomicU64,
+    last_emit: std::sync::Mutex<Option<Instant>>,
 }
 
 impl StderrRateLimiter {
     pub(crate) fn new() -> Self {
         Self {
-            last_emit_ms: AtomicU64::new(0),
+            last_emit: std::sync::Mutex::new(None),
         }
     }
 
     pub(crate) fn allow_now(&self) -> bool {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(1)
-            .max(1);
-        let mut prev = self.last_emit_ms.load(Ordering::Relaxed);
-        loop {
-            if prev != 0 && now_ms.saturating_sub(prev) < UPSTREAM_ERROR_LOG_INTERVAL_MS {
+        let now = Instant::now();
+        let mut guard = self.last_emit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = *guard {
+            if now.saturating_duration_since(prev) < UPSTREAM_ERROR_LOG_INTERVAL {
                 return false;
             }
-            match self.last_emit_ms.compare_exchange_weak(
-                prev,
-                now_ms,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => prev = actual,
-            }
         }
+        *guard = Some(now);
+        true
     }
 }
 
@@ -1118,6 +1176,9 @@ impl Router {
                         tokio::io::copy_bidirectional(&mut TokioIo::new(transport), &mut upstream)
                             .await
                     {
+                        if err.kind() == io::ErrorKind::UnexpectedEof {
+                            return;
+                        }
                         let secrets = [proxy_pass.as_str(), userinfo_token.as_str()];
                         let safe_host = safe_host_for_diagnostic(&tunnel_host, &secrets);
                         let detail = sanitize_single_line_detail(&err.to_string(), &secrets, 240);
@@ -1729,9 +1790,8 @@ impl Router {
                 }
             }
         };
-        return self
-            .finish_gateway_streaming_response(current, start_generation, upstream)
-            .await;
+        self.finish_gateway_streaming_response(current, start_generation, upstream)
+            .await
     }
 
     async fn finish_gateway_streaming_response(
@@ -1774,14 +1834,45 @@ impl Router {
         current: &LeaseRoute,
         response_decision: self::stream::GatewayResponseDecision,
     ) {
-        if let Some(invalidate) = self.invalidate_lease.clone() {
-            // Commit the local invalidation before the child can act on the response.
-            let failed_lease_id = current.lease_id.clone();
-            let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
-        }
-        if response_decision.reacquire_lease {
-            self.try_reacquire_lease(current).await;
-        }
+        // Detach the entire invalidation + reacquisition sequence BEFORE the first `.await`
+        // so downstream stream cancellation during invalidation cannot drop reacquisition.
+        let invalidate = self.invalidate_lease.clone();
+        let reacquire = response_decision
+            .reacquire_lease
+            .then(|| self.reacquire_lease.clone())
+            .flatten();
+        let lock = Arc::clone(&self.reacquire_lock);
+        let lease_route = Arc::clone(&self.lease_route);
+        let dedupe = Arc::clone(&self.dedupe);
+        let failed = current.clone();
+        let _ = tokio::spawn(async move {
+            if let Some(invalidate) = invalidate {
+                let failed_lease_id = failed.lease_id.clone();
+                let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
+            }
+            if let Some(reacquire) = reacquire {
+                let _guard = lock.lock().await;
+                {
+                    let cur = lease_route.read().unwrap_or_else(|err| err.into_inner());
+                    if cur.lease_id != failed.lease_id
+                        || cur.grant != failed.grant
+                        || cur.route != failed.route
+                    {
+                        return;
+                    }
+                }
+                let failed_id = failed.lease_id.clone();
+                if let Ok(Some(fresh)) =
+                    tokio::task::spawn_blocking(move || reacquire(&failed_id)).await
+                {
+                    let mut write = lease_route.write().unwrap_or_else(|err| err.into_inner());
+                    *write = fresh;
+                    drop(write);
+                    dedupe.purge(PurgeReason::LeaseRotated);
+                }
+            }
+        })
+        .await;
     }
 
     fn stream_gateway_response(
@@ -1904,41 +1995,6 @@ impl Router {
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         response
-    }
-
-    async fn try_reacquire_lease(&self, failed: &LeaseRoute) {
-        let Some(reacquire) = self.reacquire_lease.clone() else {
-            return;
-        };
-        let lock = Arc::clone(&self.reacquire_lock);
-        let lease_route = Arc::clone(&self.lease_route);
-        let dedupe = Arc::clone(&self.dedupe);
-        let failed = failed.clone();
-        // Detach lock + reacquire + in-memory swap so caller cancellation cannot desync
-        // `membership.json` from `self.lease_route`.
-        let _ = tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            {
-                let cur = lease_route.read().unwrap_or_else(|err| err.into_inner());
-                if cur.lease_id != failed.lease_id
-                    || cur.grant != failed.grant
-                    || cur.route != failed.route
-                {
-                    // Another concurrent request already swapped in a fresh lease.
-                    return;
-                }
-            }
-            let failed_id = failed.lease_id.clone();
-            if let Ok(Some(fresh)) =
-                tokio::task::spawn_blocking(move || reacquire(&failed_id)).await
-            {
-                let mut write = lease_route.write().unwrap_or_else(|err| err.into_inner());
-                *write = fresh;
-                drop(write);
-                dedupe.purge(PurgeReason::LeaseRotated);
-            }
-        })
-        .await;
     }
 
     async fn forward_direct_upstream(
@@ -2866,10 +2922,22 @@ mod tests {
             hyper::header::HeaderValue::from_static("application/json; charset=utf-8"),
         );
         assert!(clearcut_requests_json(None, &hdrs_ct_json));
+
+        let mut hdrs_malformed = HeaderMap::new();
+        hdrs_malformed.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static(
+                "application/x-protobuf, application/not a type+json",
+            ),
+        );
+        assert!(
+            !clearcut_requests_json(None, &hdrs_malformed),
+            "malformed MIME token containing spaces must be rejected"
+        );
     }
 
     #[test]
-    fn strip_urls_from_text_redacts_earliest_https_before_later_http() {
+    fn strip_urls_from_text_redacts_earliest_https_and_signed_query_commas_parens_apostrophes() {
         let raw = "failed https://api.example.test/v1/secret?key=TOPSECRET via http://proxy.local:8080/p?tok=PROXYTOK";
         let stripped = strip_urls_from_text(raw);
         assert_eq!(
@@ -2878,6 +2946,13 @@ mod tests {
         );
         assert!(!stripped.contains("TOPSECRET"));
         assert!(!stripped.contains("PROXYTOK"));
+
+        let signed =
+            "peer goaway: https://api.example/x?fields=a,b&sig=o'k(1)&access_token=opaque123";
+        let stripped_signed = strip_urls_from_text(signed);
+        assert_eq!(stripped_signed, "peer goaway: https://api.example");
+        assert!(!stripped_signed.contains("opaque123"));
+        assert!(!stripped_signed.contains("access_token"));
     }
 
     #[test]
@@ -3176,38 +3251,47 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Case A: Real h2 server sends remote GOAWAY(NO_ERROR) on conn 1, succeeds on conn 2.
+            // Case A: Raw HTTP/2 wire remote GOAWAY(NO_ERROR, last_stream_id=0) with ZERO REFUSED_STREAM
+            // plus untrusted secret-bearing debug data -> proves GOAWAY-specific typed match AND typed summary
+            // redacts peer debug data!
             {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
                 let addr = listener.local_addr().unwrap();
-                let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let conns_srv = Arc::clone(&conns);
                 let srv = tokio::spawn(async move {
-                    // Connection 1: accept handshake, send graceful GOAWAY(NO_ERROR) immediately
-                    // as soon as first request arrives without processing it? Better: send initial
-                    // GOAWAY(NO_ERROR, last_stream_id=0) right after handshake!
-                    if let Ok((sock, _)) = listener.accept().await {
-                        conns_srv.fetch_add(1, Ordering::SeqCst);
-                        if let Ok(mut conn) = h2::server::handshake(sock).await {
-                            conn.graceful_shutdown();
-                            while let Some(res) = conn.accept().await {
-                                if let Ok((_req, mut respond)) = res {
-                                    respond.send_reset(h2::Reason::REFUSED_STREAM);
-                                }
-                            }
-                        }
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut preface = [0u8; 24];
+                        let _ = sock.read_exact(&mut preface).await;
+                        let _ = sock.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                        let mut tmp = [0u8; 512];
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            sock.read(&mut tmp),
+                        )
+                        .await;
+                        let debug = b"https://api.example/x?fields=a,b&access_token=GOAWAY_SECRET_42";
+                        let payload_len = 8 + debug.len();
+                        let mut frame = Vec::with_capacity(9 + payload_len);
+                        frame.push(((payload_len >> 16) & 0xff) as u8);
+                        frame.push(((payload_len >> 8) & 0xff) as u8);
+                        frame.push((payload_len & 0xff) as u8);
+                        frame.push(0x07); // GOAWAY
+                        frame.push(0x00);
+                        frame.extend_from_slice(&0u32.to_be_bytes());
+                        frame.extend_from_slice(&0u32.to_be_bytes()); // last_stream_id = 0
+                        frame.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
+                        frame.extend_from_slice(debug);
+                        let _ = sock.write_all(&frame).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        drop(sock);
                     }
-                    // Connection 2: serve 200 OK
                     if let Ok((sock, _)) = listener.accept().await {
-                        conns_srv.fetch_add(1, Ordering::SeqCst);
                         if let Ok(mut conn) = h2::server::handshake(sock).await {
                             if let Some(Ok((_req, mut respond))) = conn.accept().await {
-                                let resp = hyper::Response::builder()
-                                    .status(200)
-                                    .body(())
-                                    .unwrap();
+                                let resp = hyper::Response::builder().status(200).body(()).unwrap();
                                 if let Ok(mut send) = respond.send_response(resp, false) {
-                                    let _ = send.send_data(Bytes::from_static(b"ok-h2"), true);
+                                    let _ = send.send_data(Bytes::from_static(b"ok-goaway"), true);
                                 }
                             }
                             let _ = futures_util::future::poll_fn(|cx| conn.poll_closed(cx)).await;
@@ -3223,15 +3307,39 @@ mod tests {
                 let url = format!("http://{addr}/v1alpha:fetchConfig");
                 let mut attempt = 0u8;
                 let resp = loop {
-                    match client.post(&url).body(Bytes::from_static(b"{}")).send().await {
+                    match client
+                        .post(&url)
+                        .body(Bytes::from_static(b"{}"))
+                        .send()
+                        .await
+                    {
                         Ok(r) => break r,
                         Err(err) => {
+                            let mut saw_goaway = false;
+                            let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+                            while let Some(s) = cur {
+                                if let Some(h2e) = s.downcast_ref::<h2::Error>() {
+                                    if h2e.is_go_away()
+                                        && h2e.is_remote()
+                                        && h2e.reason() == Some(h2::Reason::NO_ERROR)
+                                    {
+                                        saw_goaway = true;
+                                    }
+                                }
+                                cur = s.source();
+                            }
+                            assert!(
+                                saw_goaway,
+                                "Case A must exercise explicit remote GOAWAY(NO_ERROR) without REFUSED_STREAM: {err:?}"
+                            );
+                            let summary = format_redacted_reqwest_error(&err, &[]);
+                            assert!(
+                                !summary.contains("GOAWAY_SECRET_42"),
+                                "typed h2 error summary must never echo peer GOAWAY debug data: {summary}"
+                            );
                             let (kind, guaranteed_unprocessed, _) = classify_upstream_error(&err);
                             assert_eq!(kind, UpstreamErrorKind::StaleConnection);
-                            assert!(
-                                guaranteed_unprocessed,
-                                "remote h2 GOAWAY(NO_ERROR)/REFUSED_STREAM must be classified guaranteed_unprocessed: {err:?}"
-                            );
+                            assert!(guaranteed_unprocessed);
                             assert!(should_retry_upstream_send(&err, true, false));
                             if attempt == 0 {
                                 attempt += 1;
@@ -3242,8 +3350,49 @@ mod tests {
                     }
                 };
                 assert_eq!(resp.status(), StatusCode::OK);
-                assert_eq!(resp.text().await.unwrap(), "ok-h2");
+                assert_eq!(resp.text().await.unwrap(), "ok-goaway");
                 assert_eq!(attempt, 1);
+                drop(client);
+                let _ = srv.await;
+            }
+
+            // Case D: Explicit remote RST_STREAM(CANCEL) MUST NOT be retried even for GET (P2-3)!
+            {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    if let Ok((sock, _)) = listener.accept().await {
+                        if let Ok(mut conn) = h2::server::handshake(sock).await {
+                            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                                respond.send_reset(h2::Reason::CANCEL);
+                                // Drive the h2 connection so the queued RST_STREAM(CANCEL) frame flushes to the wire!
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    futures_util::future::poll_fn(|cx| conn.poll_closed(cx)),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                });
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .unwrap();
+                let err = client
+                    .get(format!("http://{addr}/v1/cancel-test"))
+                    .send()
+                    .await
+                    .expect_err("expected RST_STREAM(CANCEL) error");
+                let (kind, guaranteed_unprocessed, stale) = classify_upstream_error(&err);
+                assert_eq!(kind, UpstreamErrorKind::Request);
+                assert!(!guaranteed_unprocessed);
+                assert!(!stale);
+                assert!(
+                    !should_retry_upstream_send(&err, true, true),
+                    "ambiguous RST_STREAM(CANCEL) MUST NOT retry even for GET"
+                );
                 drop(client);
                 let _ = srv.await;
             }

@@ -978,23 +978,36 @@ fn lease_reacquirer(
             };
 
             let new_dir = group_dir(&root, new_group);
-            if created {
-                create_private_dir_atomic(&new_dir, false).map_err(io_error)?;
-                write_json(&new_dir.join("lease.json"), &new_lease)?;
-            }
-            write_json(
-                &new_dir.join("pids").join(pid.to_string()),
-                &agy_pid_record(pid, &env, record_herdr_pane),
-            )?;
             let new_member = Membership {
                 group: new_group,
                 lease_id: new_lease.id.clone(),
                 pid,
             };
-            if created {
-                write_json(&shared_path, &SharedGroup { group: new_group })?;
+            let staged = (|| {
+                if created {
+                    create_private_dir_atomic(&new_dir, false).map_err(io_error)?;
+                    write_json(&new_dir.join("lease.json"), &new_lease)?;
+                }
+                write_json(
+                    &new_dir.join("pids").join(pid.to_string()),
+                    &agy_pid_record(pid, &env, record_herdr_pane),
+                )?;
+                if created {
+                    write_json(&shared_path, &SharedGroup { group: new_group })?;
+                }
+                write_json(&session.join("membership.json"), &new_member)?;
+                Ok(())
+            })();
+            if let Err(err) = staged {
+                if created {
+                    clear_shared_group(&root, new_group);
+                    let _ = fs::remove_dir_all(&new_dir);
+                    let _ = release_cloud_lease(&new_lease.id, &cwd, &env, 2500);
+                } else {
+                    unlink_quiet(&new_dir.join("pids").join(pid.to_string()));
+                }
+                return Err(err);
             }
-            write_json(&session.join("membership.json"), &new_member)?;
 
             let mut release_old = None;
             if let Some(member) = old_member {
@@ -1849,6 +1862,10 @@ fn run_session(
             let workspace_keys = &workspace_keys;
             let resume = scope.spawn(move || {
                 let mut previous = previous;
+                let mut expected_personal: BTreeMap<String, Option<String>> = workspace_keys
+                    .iter()
+                    .map(|k| (k.clone(), previous.get(k).cloned()))
+                    .collect();
                 let mut last_fingerprint = initial_resume_fp;
                 loop {
                     let done = !matches!(
@@ -1871,6 +1888,7 @@ fn run_session(
                                         &previous,
                                         &latest,
                                         workspace_keys,
+                                        &mut expected_personal,
                                     )
                                     .map_err(io_error)
                             })?;
@@ -2249,11 +2267,14 @@ mod round2_unit_tests {
             changed_workspace_conversation(&previous, &latest, &keys),
             Some("new-raw-42")
         );
+        let mut expected_personal: BTreeMap<String, Option<String>> = keys
+            .iter()
+            .map(|k| (k.clone(), previous.get(k).cloned()))
+            .collect();
         profile
-            .merge_resume_index_with_aliases(&previous, &latest, &keys)
+            .merge_resume_index_with_aliases(&previous, &latest, &keys, &mut expected_personal)
             .unwrap();
 
-        // Next --continue lookup (which checks canonical first!) MUST see new-raw-42, NOT old-canon!
         let merged: BTreeMap<String, String> =
             serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
         assert_eq!(
@@ -2267,6 +2288,44 @@ mod round2_unit_tests {
         assert_eq!(
             lookup_workspace_conversation(&merged, &keys),
             Some("new-raw-42")
+        );
+
+        let previous2 = latest;
+        let mut latest2 = previous2.clone();
+        latest2.insert(link_str.clone(), "new-raw-99".to_string());
+        profile
+            .merge_resume_index_with_aliases(&previous2, &latest2, &keys, &mut expected_personal)
+            .unwrap();
+        let merged2: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
+        assert_eq!(
+            merged2.get(&link_str).map(String::as_str),
+            Some("new-raw-99")
+        );
+        assert_eq!(
+            merged2.get(&canon_str).map(String::as_str),
+            Some("new-raw-99")
+        );
+
+        let mut ext = merged2.clone();
+        ext.insert(canon_str.clone(), "external-X".to_string());
+        fs::write(&personal_idx_path, serde_json::to_vec(&ext).unwrap()).unwrap();
+        let previous3 = latest2;
+        let mut latest3 = previous3.clone();
+        latest3.insert(link_str.clone(), "new-raw-100".to_string());
+        profile
+            .merge_resume_index_with_aliases(&previous3, &latest3, &keys, &mut expected_personal)
+            .unwrap();
+        let merged3: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&personal_idx_path).unwrap()).unwrap();
+        assert_eq!(
+            merged3.get(&canon_str).map(String::as_str),
+            Some("external-X"),
+            "concurrent external edit on personal canonical entry must be preserved"
+        );
+        assert_eq!(
+            merged3.get(&link_str).map(String::as_str),
+            Some("new-raw-100")
         );
     }
 }

@@ -471,7 +471,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  herdr       Herdr Mission-Control for Autopilot (https://herdr.dev)\n",
             "\n",
             "Options:\n",
-            "  --yes       Run installer without [y/N] prompt (required non-TTY/--json).\n",
+            "  --yes       Skip [y/N] prompt (required in non-TTY, CI, or --json).\n",
             "  --dry-run   Print the platform install command and status without executing.\n",
             "  --json      Print structured JSON output on stdout.\n",
             "\n",

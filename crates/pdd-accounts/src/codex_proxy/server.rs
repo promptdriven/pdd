@@ -1399,7 +1399,7 @@ impl ProxyState {
             }
         }
 
-        let mut attempt = 0u8;
+        let mut transport_retries_used = 0u8;
         let upstream = loop {
             match self
                 .upstream
@@ -1410,8 +1410,8 @@ impl ProxyState {
             {
                 Ok(resp) => break resp,
                 Err(err) => {
-                    if attempt == 0 && should_retry_upstream_send(&err, true, true) {
-                        attempt += 1;
+                    if transport_retries_used == 0 && should_retry_upstream_send(&err, true, true) {
+                        transport_retries_used += 1;
                         continue;
                     }
                     leader_guard.complete(LeaderOutcome::ForwardDirectly);
@@ -1530,7 +1530,6 @@ impl ProxyState {
                 req_headers.insert(ACCEPT_ENCODING, orig_ae.clone());
             }
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            let mut fresh_attempt = 0u8;
             let fresh_up = loop {
                 match self
                     .upstream
@@ -1541,8 +1540,10 @@ impl ProxyState {
                 {
                     Ok(resp) => break resp,
                     Err(err) => {
-                        if fresh_attempt == 0 && should_retry_upstream_send(&err, true, true) {
-                            fresh_attempt += 1;
+                        if transport_retries_used == 0
+                            && should_retry_upstream_send(&err, true, true)
+                        {
+                            transport_retries_used += 1;
                             continue;
                         }
                         return self.bad_gateway_json_response(&Method::GET, rel_path, &err);
@@ -1819,15 +1820,25 @@ impl ProxyState {
         };
         let mut headers = filtered_hop_by_hop_headers(req.headers(), true);
         headers.remove(HOST);
-        let upstream = match self
-            .upstream_ws
-            .request(req.method().clone(), url)
-            .headers(headers)
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => return self.bad_gateway_json_response(req.method(), rel_path, &err),
+        let ws_idempotent = is_idempotent_method(req.method());
+        let mut ws_attempt = 0u8;
+        let upstream = loop {
+            match self
+                .upstream_ws
+                .request(req.method().clone(), url.clone())
+                .headers(headers.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => break resp,
+                Err(err) => {
+                    if ws_attempt == 0 && should_retry_upstream_send(&err, true, ws_idempotent) {
+                        ws_attempt += 1;
+                        continue;
+                    }
+                    return self.bad_gateway_json_response(req.method(), rel_path, &err);
+                }
+            }
         };
         let status = upstream.status();
         let up_headers = upstream.headers().clone();
@@ -1854,7 +1865,11 @@ impl ProxyState {
             if let Err(err) =
                 tokio::io::copy_bidirectional(&mut client_io, &mut upstream_upgraded).await
             {
-                state.log_stream_error("websocket", &rel, &err.to_string());
+                // Local client exit without TLS close_notify surfaces as UnexpectedEof;
+                // never blame upstream or burn the 5-second stderr rate-limit slot for it.
+                if err.kind() != io::ErrorKind::UnexpectedEof {
+                    state.log_stream_error("websocket", &rel, &err.to_string());
+                }
             }
         });
 

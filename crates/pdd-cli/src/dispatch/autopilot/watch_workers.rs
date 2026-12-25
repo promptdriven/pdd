@@ -457,11 +457,14 @@ pub(super) fn run_readonly_triage_agent(
         .get("PDD_AUTOPILOT_AGENT_CMD")
         .filter(|s| !s.trim().is_empty())
     {
+        let mut triage_env = opts.env.clone();
+        pdd_accounts::wrappers::session::remove_herdr_pdd_wrapper(&mut triage_env);
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(agent_cmd)
             .current_dir(root)
-            .envs(opts.env)
+            .env_clear()
+            .envs(&triage_env)
             .env("PDD_WATCH_ACTION", "decide")
             .env("PDD_WATCH_ISSUE", num.to_string())
             .env("PDD_WATCH_ISSUE_TITLE", title)
@@ -673,20 +676,26 @@ pub(super) fn spawn_action_worker(
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot resolve current pdd binary: {e}"))?;
 
+    let mut preflight_env = opts.env.clone();
+    pdd_accounts::wrappers::session::remove_herdr_pdd_wrapper(&mut preflight_env);
     let mut preflight = Command::new(&current_exe);
-    preflight.current_dir(root).envs(opts.env).args([
-        "autopilot",
-        "preflight",
-        "--worktree-dir",
-        &worktrees_dir.to_string_lossy(),
-        "--lease-file",
-        &lease_lock_path.to_string_lossy(),
-        "--exit-record",
-        &exit_record_path.to_string_lossy(),
-        "--deadline-seconds",
-        &deadline_secs.to_string(),
-        "--",
-    ]);
+    preflight
+        .current_dir(root)
+        .env_clear()
+        .envs(&preflight_env)
+        .args([
+            "autopilot",
+            "preflight",
+            "--worktree-dir",
+            &worktrees_dir.to_string_lossy(),
+            "--lease-file",
+            &lease_lock_path.to_string_lossy(),
+            "--exit-record",
+            &exit_record_path.to_string_lossy(),
+            "--deadline-seconds",
+            &deadline_secs.to_string(),
+            "--",
+        ]);
 
     preflight
         .env("PDD_WATCH_ACTION", &action.kind)

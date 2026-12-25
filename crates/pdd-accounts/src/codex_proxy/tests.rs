@@ -837,6 +837,67 @@ fn codex_proxy_502_diagnostics_redact_nonce_preserve_head_and_handle_ws_and_401_
         "expected multi-level connect cause in diagnostic message, got: {msg}"
     );
 
+    // 8. Post-header mid-stream truncation on /stream-drop preserves HTTP 200 status, errors
+    // mid-stream, and emits a sanitized redacted diagnostic on a fresh rate-limiter window (MP-5).
+    let mut stderr3 = Vec::new();
+    let proxy3 = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://127.0.0.1:{up_port}/backend-api"),
+            lease_id: Some("lse_stream_drop_secret".to_string()),
+            account_id: Some("acc_stream_drop".to_string()),
+            plan_type: Some("team".to_string()),
+            owner_solo_mode: false,
+            grant_token: grant.to_string(),
+            runtime_dir: None,
+            env: BTreeMap::new(),
+        },
+        &mut stderr3,
+    )
+    .unwrap();
+    let nonce3 = proxy3.state.nonce.clone();
+    {
+        let mut guard = server::TEST_CODEX_PROXY_STDERR.lock().unwrap();
+        *guard = Some(Vec::new());
+    }
+    let stream_resp = client
+        .get(format!("{}/stream-drop", proxy3.local_backend_api_url()))
+        .header("authorization", format!("Bearer {grant}"))
+        .send()
+        .unwrap();
+    assert_eq!(
+        stream_resp.status(),
+        200,
+        "already-committed 200 status must be preserved before mid-stream truncation"
+    );
+    let body_res = stream_resp.bytes();
+    assert!(
+        body_res.is_err(),
+        "truncated stream body must surface a read error"
+    );
+    thread::sleep(Duration::from_millis(50));
+    let stream_stderr = {
+        let mut guard = server::TEST_CODEX_PROXY_STDERR.lock().unwrap();
+        guard.take().unwrap_or_default()
+    };
+    assert!(
+        stream_stderr
+            .iter()
+            .any(|l| l.contains("stream error") && l.contains("/stream-drop")),
+        "expected redacted mid-stream diagnostic in stderr, got: {stream_stderr:?}"
+    );
+    for line in &stream_stderr {
+        assert!(
+            !line.contains(&nonce3),
+            "stream stderr leaked nonce: {line}"
+        );
+        assert!(!line.contains(grant), "stream stderr leaked grant: {line}");
+        assert!(
+            !line.contains("lse_stream_drop_secret"),
+            "stream stderr leaked lease_id: {line}"
+        );
+    }
+
+    drop(proxy3);
     drop(proxy2);
     drop(proxy);
     stop.store(true, Ordering::SeqCst);

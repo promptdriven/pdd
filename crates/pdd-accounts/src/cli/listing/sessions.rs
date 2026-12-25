@@ -625,26 +625,103 @@ pub fn run_whoami_command(
     let env_pane = clean_opt_str(env.get("HERDR_PANE_ID").map(String::as_str));
     let env_wrapper = clean_opt_str(env.get("HERDR_PDD_WRAPPER").map(String::as_str));
 
-    // Take every field of `current_pane` from ONE matched live session in strict priority order:
-    // (1) same pane AND same seat label, (2) same seat label, (3) same pane.
-    // Never splice an unrelated child's `PDD_ACTIVE_SEAT`/`PDD_ACTIVE_ACCOUNT_OWNER` onto another seat's session.
-    let matched_session = match (env_pane.as_deref(), env_seat.as_deref()) {
-        (Some(pane), Some(seat)) => live_sessions
+    let explicit_env_provider = env_wrapper
+        .as_deref()
+        .filter(|w| VALID_PROVIDERS.contains(w));
+    let seat_tier_provider = explicit_env_provider.or_else(|| env_seat.as_ref().map(|_| "claude"));
+    let pick_from_tier = |candidates: Vec<&LiveLocalSession>,
+                          prefer_provider: Option<&str>|
+     -> Option<LiveLocalSession> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut narrowed = candidates;
+        if let Some(prov) = prefer_provider {
+            let by_prov: Vec<&LiveLocalSession> = narrowed
+                .iter()
+                .copied()
+                .filter(|s| s.provider == prov)
+                .collect();
+            if !by_prov.is_empty() {
+                narrowed = by_prov;
+            } else if explicit_env_provider.is_some() {
+                return None;
+            }
+        }
+        if narrowed.len() > 1 {
+            if let Some(owner) = env_owner.as_deref() {
+                let by_owner: Vec<&LiveLocalSession> = narrowed
+                    .iter()
+                    .copied()
+                    .filter(|s| s.owner_login.as_deref() == Some(owner))
+                    .collect();
+                if !by_owner.is_empty() {
+                    narrowed = by_owner;
+                }
+            }
+        }
+        let first = narrowed[0];
+        if narrowed
             .iter()
-            .find(|s| s.herdr_pane.as_deref() == Some(pane) && s.label == seat)
-            .or_else(|| live_sessions.iter().find(|s| s.label == seat))
-            .or_else(|| {
+            .all(|s| s.provider == first.provider && s.account_id == first.account_id)
+        {
+            Some(first.clone())
+        } else {
+            None
+        }
+    };
+
+    let pane_compatible_for_seat_tier = |s: &&LiveLocalSession| -> bool {
+        match (env_pane.as_deref(), s.herdr_pane.as_deref()) {
+            (Some(pane), Some(s_pane)) => s_pane == pane,
+            (Some(_), None) => true,
+            (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    };
+
+    let matched_session = match (env_pane.as_deref(), env_seat.as_deref()) {
+        (Some(pane), Some(seat)) => pick_from_tier(
+            live_sessions
+                .iter()
+                .filter(|s| s.herdr_pane.as_deref() == Some(pane) && s.label == seat)
+                .collect(),
+            seat_tier_provider,
+        )
+        .or_else(|| {
+            pick_from_tier(
                 live_sessions
                     .iter()
-                    .find(|s| s.herdr_pane.as_deref() == Some(pane))
-            }),
-        (None, Some(seat)) => live_sessions.iter().find(|s| s.label == seat),
-        (Some(pane), None) => live_sessions
-            .iter()
-            .find(|s| s.herdr_pane.as_deref() == Some(pane)),
+                    .filter(|s| s.label == seat && pane_compatible_for_seat_tier(s))
+                    .collect(),
+                seat_tier_provider,
+            )
+        })
+        .or_else(|| {
+            pick_from_tier(
+                live_sessions
+                    .iter()
+                    .filter(|s| s.herdr_pane.as_deref() == Some(pane))
+                    .collect(),
+                explicit_env_provider,
+            )
+        }),
+        (None, Some(seat)) => pick_from_tier(
+            live_sessions
+                .iter()
+                .filter(|s| s.label == seat && pane_compatible_for_seat_tier(s))
+                .collect(),
+            seat_tier_provider,
+        ),
+        (Some(pane), None) => pick_from_tier(
+            live_sessions
+                .iter()
+                .filter(|s| s.herdr_pane.as_deref() == Some(pane))
+                .collect(),
+            explicit_env_provider,
+        ),
         (None, None) => None,
-    }
-    .cloned();
+    };
 
     let current_pane: Option<Value> = if let Some(ref s) = matched_session {
         Some(json!({
@@ -657,16 +734,9 @@ pub fn run_whoami_command(
             "mode": s.mode,
         }))
     } else if let Some(ref seat) = env_seat {
-        let inferred_provider = env_wrapper
-            .as_deref()
-            .filter(|w| VALID_PROVIDERS.contains(w))
+        let inferred_provider = explicit_env_provider
             .map(str::to_string)
-            .or_else(|| {
-                live_sessions
-                    .iter()
-                    .find(|s| s.label == *seat)
-                    .map(|s| s.provider.clone())
-            })
+            .or_else(|| Some("claude".to_string()))
             .or_else(|| normalized_filter.clone());
         let matches_filter = normalized_filter
             .as_deref()
@@ -675,11 +745,11 @@ pub fn run_whoami_command(
             json!({
                 "provider": inferred_provider,
                 "seat": seat,
-                "account_id": live_sessions.iter().find(|s| s.label == *seat).and_then(|s| s.account_id.clone()),
+                "account_id": Value::Null,
                 "owner_login": env_owner,
-                "pid": live_sessions.iter().find(|s| s.label == *seat).and_then(|s| s.pid),
+                "pid": Value::Null,
                 "herdr_pane": env_pane,
-                "mode": live_sessions.iter().find(|s| s.label == *seat).map(|s| s.mode.as_str()),
+                "mode": Value::Null,
             })
         })
     } else {
@@ -831,5 +901,125 @@ mod whoami_identity_tests {
         assert_eq!(cp["pid"], my_pid);
         assert_eq!(cp["mode"], "pinned");
         assert_eq!(cp["herdr_pane"], "pane-shared-1");
+    }
+
+    #[test]
+    fn whoami_disambiguates_duplicate_labels_and_plain_terminal_never_claims_other_herdr_pane() {
+        let tmp = tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let my_pid = std::process::id();
+
+        let codex_rt = state_dir.join("codex-runtime");
+        let codex_pids = codex_rt.join("pids");
+        fs::create_dir_all(&codex_pids).unwrap();
+        fs::write(
+            codex_rt.join("lease.json"),
+            serde_json::to_vec(&json!({
+                "lease_id": "lse_cx_team",
+                "account_id": "acc_cx_team",
+                "label": "team",
+                "owner_login": "alice",
+                "auto_rotate": true,
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            codex_pids.join(my_pid.to_string()),
+            serde_json::to_vec(&json!({ "pid": my_pid, "lease_id": "lse_cx_team" })).unwrap(),
+        )
+        .unwrap();
+
+        let agy_dir = state_dir.join("agy-runtime").join("lease-2222");
+        let agy_pids = agy_dir.join("pids");
+        fs::create_dir_all(&agy_pids).unwrap();
+        fs::write(
+            agy_dir.join("lease.json"),
+            serde_json::to_vec(&json!({
+                "lease_id": "lse_agy_team",
+                "account_id": "acc_agy_team",
+                "label": "team",
+                "owner_login": "bob",
+                "auto_rotate": true,
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            agy_pids.join(my_pid.to_string()),
+            serde_json::to_vec(&json!({ "pid": my_pid })).unwrap(),
+        )
+        .unwrap();
+
+        let cl_rt = state_dir.join("claude-runtime").join("shared");
+        let cl_pids = cl_rt.join("pids");
+        fs::create_dir_all(&cl_pids).unwrap();
+        fs::write(
+            cl_rt.join("lease.json"),
+            serde_json::to_vec(&json!({
+                "lease_id": "lse_cl_shared",
+                "account_id": "acc_cl_shared",
+                "label": "shared-cl",
+                "owner_login": "carol",
+                "auto_rotate": true,
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cl_pids.join(my_pid.to_string()),
+            serde_json::to_vec(&json!({
+                "pid": my_pid,
+                "lease_id": "lse_cl_shared",
+                "herdr_pane_id": "pane-7"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut env1 = BTreeMap::new();
+        env1.insert(
+            "PDD_STATE_DIR".to_string(),
+            state_dir.to_string_lossy().into_owned(),
+        );
+        env1.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        env1.insert("PDD_ACTIVE_SEAT".to_string(), "team".to_string());
+        env1.insert("PDD_ACTIVE_ACCOUNT_OWNER".to_string(), "bob".to_string());
+        env1.insert("HERDR_PDD_WRAPPER".to_string(), "agy".to_string());
+        let res1 = run_whoami_command(None, true, &env1, crate::core::types::now_epoch_ms());
+        assert_eq!(res1.exit_code, 0);
+        let parsed1: Value = serde_json::from_str(&res1.message).unwrap();
+        assert_eq!(parsed1["current_pane"]["provider"], "agy");
+        assert_eq!(parsed1["current_pane"]["account_id"], "acc_agy_team");
+        assert_eq!(parsed1["current_pane"]["owner_login"], "bob");
+
+        let mut env2 = BTreeMap::new();
+        env2.insert(
+            "PDD_STATE_DIR".to_string(),
+            state_dir.to_string_lossy().into_owned(),
+        );
+        env2.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        env2.insert("PDD_ACTIVE_SEAT".to_string(), "shared-cl".to_string());
+        env2.insert("PDD_ACTIVE_ACCOUNT_OWNER".to_string(), "carol".to_string());
+        let res2 = run_whoami_command(None, true, &env2, crate::core::types::now_epoch_ms());
+        assert_eq!(res2.exit_code, 0);
+        let parsed2: Value = serde_json::from_str(&res2.message).unwrap();
+        assert_eq!(parsed2["current_pane"]["provider"], "claude");
+        assert_eq!(parsed2["current_pane"]["seat"], "shared-cl");
+        assert!(
+            parsed2["current_pane"]["herdr_pane"].is_null(),
+            "plain terminal must never inherit another window's Herdr pane-7: {}",
+            parsed2["current_pane"]
+        );
     }
 }

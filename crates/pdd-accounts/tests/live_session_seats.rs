@@ -2,6 +2,8 @@
 //! runtime `lease.json` already follows Cloud rebinds through the heartbeat.
 //! Reading them must not write `accounts-state.json`.
 
+#![cfg(unix)]
+
 use pdd_accounts::wrappers::codex::apply_pinned_codex_heartbeat_refresh;
 use pdd_accounts::wrappers::live_seats::live_session_seats;
 use serde_json::json;
