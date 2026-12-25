@@ -365,7 +365,12 @@ impl CodexCatalogProxy {
                     .no_brotli()
                     .no_deflate()
                     .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT),
+                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+                    .pool_idle_timeout(Some(Duration::from_secs(30)))
+                    .tcp_keepalive(Some(Duration::from_secs(30)))
+                    .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+                    .http2_keep_alive_timeout(Duration::from_secs(10))
+                    .http2_keep_alive_while_idle(false),
             )
             .build()
             .map_err(io::Error::other)?;
@@ -586,6 +591,78 @@ pub(super) fn empty_response(status: StatusCode) -> Response<ProxyBody> {
             .boxed_unsync(),
     );
     *resp.status_mut() = status;
+    resp
+}
+
+fn bad_gateway_json_response(
+    method: &Method,
+    path_only: &str,
+    err: &reqwest::Error,
+) -> Response<ProxyBody> {
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_body() {
+        "body"
+    } else {
+        "request"
+    };
+    let clean_path: String = path_only
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("/")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let raw_detail = std::error::Error::source(err)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "upstream transport failure".to_string());
+    let detail: String = redact_secrets(&raw_detail, &[])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect();
+    let _ = writeln!(
+        io::stderr().lock(),
+        "pdd-codex: proxy upstream error ({kind}) for {method} {clean_path}: {detail}"
+    );
+    let body = Bytes::from(
+        serde_json::json!({
+            "error": {
+                "code": 502,
+                "status": "BAD_GATEWAY",
+                "message": format!("pdd codex proxy upstream failed ({kind}): {detail}"),
+                "pdd_proxy_error": kind,
+            }
+        })
+        .to_string(),
+    );
+    let len = body.len();
+    let wire = if *method == Method::HEAD {
+        Bytes::new()
+    } else {
+        body
+    };
+    let mut resp = Response::new(
+        Full::new(wire)
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    );
+    *resp.status_mut() = StatusCode::BAD_GATEWAY;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(cl) = hyper::header::HeaderValue::from_str(&len.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, cl);
+    }
     resp
 }
 
@@ -1239,15 +1316,18 @@ impl ProxyState {
             }
         }
 
-        let Ok(upstream) = self
+        let upstream = match self
             .upstream
             .request(Method::GET, url.clone())
             .headers(req_headers.clone())
             .send()
             .await
-        else {
-            leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            return empty_response(StatusCode::BAD_GATEWAY);
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                leader_guard.complete(LeaderOutcome::ForwardDirectly);
+                return bad_gateway_json_response(&Method::GET, url.path(), &err);
+            }
         };
 
         let status = upstream.status();
@@ -1354,14 +1434,16 @@ impl ProxyState {
                 req_headers.insert(ACCEPT_ENCODING, orig_ae.clone());
             }
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            let Ok(fresh_up) = self
+            let path_for_err = url.path().to_string();
+            let fresh_up = match self
                 .upstream
                 .request(Method::GET, url)
                 .headers(req_headers)
                 .send()
                 .await
-            else {
-                return empty_response(StatusCode::BAD_GATEWAY);
+            {
+                Ok(resp) => resp,
+                Err(err) => return bad_gateway_json_response(&Method::GET, &path_for_err, &err),
             };
             let fresh_status = fresh_up.status();
             let fresh_headers = fresh_up.headers().clone();
@@ -1398,9 +1480,12 @@ impl ProxyState {
         let mut overflow = false;
         let mut stream = upstream.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                leader_guard.complete(LeaderOutcome::ForwardDirectly);
-                return empty_response(StatusCode::BAD_GATEWAY);
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    leader_guard.complete(LeaderOutcome::ForwardDirectly);
+                    return bad_gateway_json_response(&Method::GET, url.path(), &err);
+                }
             };
             raw_buf.extend_from_slice(&chunk);
             if raw_buf.len() > MAX_CACHE_ENTRY_BYTES {
@@ -1565,14 +1650,18 @@ impl ProxyState {
         let (parts, body) = req.into_parts();
         let mut headers = filtered_hop_by_hop_headers(&parts.headers, false);
         headers.remove(HOST);
-        let request = self.upstream.request(parts.method, url).headers(headers);
+        let request = self
+            .upstream
+            .request(parts.method.clone(), url)
+            .headers(headers);
         let request = if body.is_end_stream() {
             request
         } else {
             request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
         };
-        let Ok(upstream) = request.send().await else {
-            return empty_response(StatusCode::BAD_GATEWAY);
+        let upstream = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) => return bad_gateway_json_response(&parts.method, parts.uri.path(), &err),
         };
         let status = upstream.status();
         let up_headers = upstream.headers().clone();

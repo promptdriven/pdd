@@ -499,7 +499,7 @@ pub(crate) fn purge_idle_lease_dirs_under(
 
 pub fn strip_pdd_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
-        .filter(|(k, _)| !k.starts_with("PDD_"))
+        .filter(|(k, _)| !k.starts_with("PDD_") && k.as_str() != "HERDR_PDD_WRAPPER")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }

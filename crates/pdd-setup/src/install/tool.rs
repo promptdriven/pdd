@@ -1403,12 +1403,12 @@ mod tests {
         let spawns = AtomicUsize::new(0);
         let spawn = |_p: &str,
                      _a: &[String],
-                     cwd: &Path,
+                     _cwd: &Path,
                      _e: &BTreeMap<String, String>,
                      _t: u64|
          -> ExecResult {
             spawns.fetch_add(1, Ordering::SeqCst);
-            fake_exec(0, "", "", cwd)
+            panic!("spawn must never be invoked when consent fails closed")
         };
 
         // 1. Non-interactive plain without --yes -> exit 2, stderr guidance, 0 spawns.

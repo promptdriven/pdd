@@ -544,8 +544,8 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             ),
         };
         #[cfg(unix)]
-        let herdr_active =
-            super::herdr::Pane::from_env(env).is_some() && activate_stable_herdr_hooks(&session);
+        let herdr_active = super::herdr::Pane::from_env(env)
+            .is_some_and(|pane| activate_stable_herdr_hooks(&session, Some(pane.id)));
         #[cfg(not(unix))]
         let herdr_active = false;
         let home = session.runtime_dir();

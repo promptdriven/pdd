@@ -310,7 +310,10 @@ fn hooks_already_contain_herdr(settings: &Value) -> bool {
         })
 }
 
-pub(in crate::wrappers) fn activate_stable_herdr_hooks(session: &CodexRuntimeSession) -> bool {
+pub(in crate::wrappers) fn activate_stable_herdr_hooks(
+    session: &CodexRuntimeSession,
+    pane_id: Option<&str>,
+) -> bool {
     let uid = current_uid();
     let runtime = session.runtime_dir();
     let user_hooks = session.user_codex_home().join("hooks.json");
@@ -367,6 +370,7 @@ pub(in crate::wrappers) fn activate_stable_herdr_hooks(session: &CodexRuntimeSes
             now_epoch_ms(),
             session.lease_id(),
             true,
+            pane_id,
         );
         let _ = uid;
         Ok(true)

@@ -1235,6 +1235,9 @@ test -n "$settings"
         &["--print", "hi"][..],
         &["--no-session-persistence", "--resume", "claude-ephemeral-2"][..],
         &["--bare", "--resume", "claude-ephemeral-3"][..],
+        &["--print=true", "--resume", "claude-ephemeral-4"][..],
+        &["--bare=true", "--resume", "claude-ephemeral-5"][..],
+        &["-pc", "--resume", "claude-ephemeral-6"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
             .current_dir(dir.path())

@@ -401,6 +401,12 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
                 "--no-session-persistence" if !value.eq_ignore_ascii_case("false") => {
                     has_no_session_persistence_flag = true;
                 }
+                "--print" if !value.eq_ignore_ascii_case("false") => {
+                    has_print_flag = true;
+                }
+                "--bare" if !value.eq_ignore_ascii_case("false") => {
+                    saw_bare_flag = true;
+                }
                 _ => {}
             }
             i += 1;
@@ -467,6 +473,30 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             has_any_session_only = true;
             if subcommand.is_none() {
                 has_session_only_before_subcmd = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-')
+            && !token.starts_with("--")
+            && token.len() > 2
+            && !token.contains('=')
+        {
+            let cluster = &token[1..];
+            // Combined short boolean flag cluster (e.g. `-pc`, `-cp`, `-pv`), stopping before
+            // value-taking short options (`-r`, `-d`, `-w`, `-n`) so attached values aren't misread.
+            for ch in cluster.chars() {
+                if matches!(ch, 'r' | 'd' | 'w' | 'n') {
+                    break;
+                }
+                if ch == 'p' {
+                    has_print_flag = true;
+                    has_any_session_only = true;
+                    if subcommand.is_none() {
+                        has_session_only_before_subcmd = true;
+                    }
+                    break;
+                }
             }
             i += 1;
             continue;
@@ -853,6 +883,10 @@ mod herdr_ephemeral_tests {
             sv(&["--no-session-persistence=true"]),
             sv(&["--bare"]),
             sv(&["-p", "--no-session-persistence", "--resume", "c-42"]),
+            sv(&["--print=true", "--resume", "c-42"]),
+            sv(&["--bare=true"]),
+            sv(&["-pc"]),
+            sv(&["-cp"]),
         ] {
             let inv = inspect_claude_invocation(&args);
             assert!(!inv.allows_herdr_resume_reporting(), "{args:?}");

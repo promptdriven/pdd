@@ -2012,10 +2012,23 @@ sleep 0.25
 "#,
     );
 
+    // Seed existing workspace conversation A before ephemeral runs to prove ephemeral
+    // launches NEVER clobber personal last_conversations.json (A -> ephemeral B -> --continue == A!).
+    let home = Path::new(&env["HOME"]);
+    let canon_cwd = fs::canonicalize(&cwd).unwrap();
+    let personal_index = home.join(".gemini/antigravity-cli/cache/last_conversations.json");
+    fs::create_dir_all(personal_index.parent().unwrap()).unwrap();
+    fs::write(
+        &personal_index,
+        serde_json::json!({ canon_cwd.to_string_lossy().as_ref(): "interactive-A" }).to_string(),
+    )
+    .unwrap();
+
     for args in [
         &["-p", "review this"][..],
         &["--print", "review this"][..],
         &["--prompt=review this"][..],
+        &["--input-format", "text", "--output-format", "stream-json"][..],
         &["--no-session-persistence", "--conversation", "explicit-99"][..],
     ] {
         let output = run_wrapper(&env, &fixture)
@@ -2036,6 +2049,13 @@ sleep 0.25
         assert!(
             listener.accept().is_err(),
             "ephemeral agy {args:?} must never send pane.report_agent_session"
+        );
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(&personal_index).unwrap()).unwrap();
+        assert_eq!(
+            saved[canon_cwd.to_string_lossy().as_ref()],
+            "interactive-A",
+            "ephemeral agy {args:?} must never overwrite workspace resumable conversation A"
         );
     }
 }
@@ -2121,6 +2141,67 @@ sleep 0.25
     );
     let pid_rec: Value = serde_json::from_str(&fs::read_to_string(&pid_dump).unwrap()).unwrap();
     assert_eq!(pid_rec["herdr_pane_id"], "pane-agy-42");
+
+    // 1b. Pinned interactive agy persists auto_rotate=false in lease.json so whoami reports mode="pinned",
+    // while ephemeral `-p` omits herdr_pane_id from pids/<pid> so it never hijacks current_pane.
+    let lease_dump = tmp.path().join("pinned_lease.json");
+    let eph_pid_dump = tmp.path().join("eph_pid.json");
+    let fixture_pinned = fake_script(
+        tmp.path(),
+        r#"
+for f in "$TEST_STATE_DIR"/agy-runtime/lease-*/lease.json; do
+  if [ -f "$f" ]; then cp "$f" "$TEST_LEASE_DUMP"; fi
+done
+"#,
+    );
+    let out_pin = run_wrapper(&env, &fixture_pinned)
+        .current_dir(&link_cwd)
+        .args(["--account", "seat-a"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-agy-42")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .env("TEST_STATE_DIR", &state_dir)
+        .env("TEST_LEASE_DUMP", &lease_dump)
+        .output()
+        .unwrap();
+    assert!(
+        out_pin.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_pin.stderr)
+    );
+    let pinned_lease: Value =
+        serde_json::from_str(&fs::read_to_string(&lease_dump).unwrap()).unwrap();
+    assert_eq!(pinned_lease["auto_rotate"], false);
+
+    let fixture_eph_pid = fake_script(
+        tmp.path(),
+        r#"
+for f in "$TEST_STATE_DIR"/agy-runtime/lease-*/pids/*; do
+  if [ -f "$f" ]; then cp "$f" "$TEST_EPH_PID_DUMP"; fi
+done
+"#,
+    );
+    let out_eph_pid = run_wrapper(&env, &fixture_eph_pid)
+        .current_dir(&link_cwd)
+        .args(["-p", "quick check"])
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "pane-agy-42")
+        .env("HERDR_SOCKET_PATH", &socket)
+        .env("TEST_STATE_DIR", &state_dir)
+        .env("TEST_EPH_PID_DUMP", &eph_pid_dump)
+        .output()
+        .unwrap();
+    assert!(
+        out_eph_pid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_eph_pid.stderr)
+    );
+    let eph_pid_rec: Value =
+        serde_json::from_str(&fs::read_to_string(&eph_pid_dump).unwrap()).unwrap();
+    assert!(
+        eph_pid_rec.get("herdr_pane_id").is_none(),
+        "ephemeral child must omit herdr_pane_id: {eph_pid_rec}"
+    );
 
     // 2. Interactive session from symlinked cwd writing a new canonical workspace ID reports it.
     let fixture_canon = fake_script(

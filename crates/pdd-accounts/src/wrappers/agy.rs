@@ -230,6 +230,8 @@ struct Lease {
     owner_login: Option<String>,
     #[serde(default)]
     invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_rotate: Option<bool>,
     expires_at: String,
     last_heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +316,7 @@ impl Lease {
                 .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
             owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
+            auto_rotate: None,
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
             cached_pool_state: None,
@@ -795,11 +798,18 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
 }
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let _ = locked(&root, || {
-            let group = read_json::<Membership>(&session.join("membership.json"))
-                .map(|m| m.group)
-                .unwrap_or(initial_group);
+            let current = read_json::<Membership>(&session.join("membership.json"));
+            let group = match current {
+                Some(member) => {
+                    if !failed_lease_id.is_empty() && member.lease_id != failed_lease_id {
+                        return Ok(());
+                    }
+                    member.group
+                }
+                None => initial_group,
+            };
             clear_shared_group(&root, group);
             Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
         });
@@ -853,6 +863,7 @@ fn lease_reacquirer(
     env: BTreeMap<String, String>,
     active_beat: ActiveHeartbeatSlot,
     dedupe: Arc<DedupeCache>,
+    record_herdr_pane: bool,
 ) -> LeaseReacquirer {
     Arc::new(move || {
         let (swapped, release_old_lease_id) = locked(&root, || {
@@ -920,7 +931,7 @@ fn lease_reacquirer(
                     Ok(reply) => reply,
                     Err(_) => return Ok((None, None)),
                 };
-                let lease = match Lease::from_reply(&reply) {
+                let mut lease = match Lease::from_reply(&reply) {
                     Ok(lease) => lease,
                     Err(_) => {
                         if let Some(id) = reply
@@ -933,6 +944,7 @@ fn lease_reacquirer(
                         return Ok((None, None));
                     }
                 };
+                lease.auto_rotate = Some(true);
                 (new_group, lease, true)
             };
 
@@ -943,7 +955,7 @@ fn lease_reacquirer(
             }
             write_json(
                 &new_dir.join("pids").join(pid.to_string()),
-                &agy_pid_record(pid, &env),
+                &agy_pid_record(pid, &env, record_herdr_pane),
             )?;
             let new_member = Membership {
                 group: new_group,
@@ -996,6 +1008,7 @@ fn lease_reacquirer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join(
     root: &Path,
     session: &Path,
@@ -1004,6 +1017,7 @@ fn join(
     allow_paid_credits: Option<bool>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    record_herdr_pane: bool,
 ) -> Result<(Membership, Lease, Vec<String>), CloudAccountsError> {
     let saved_state = read_cloud_accounts_state(env);
     let pinned_default_id = saved_state
@@ -1113,6 +1127,7 @@ fn join(
                 .and_then(|list| lease.summary(list))
                 .or_else(|| reply.get("account").filter(|a| a.is_object()))
                 .cloned();
+            lease.auto_rotate = Some(preferred.is_none());
             if preferred.is_none() {
                 let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
                 lease.record_pool_state(effective_pool, summary.as_ref(), used_gemini_fallback);
@@ -1156,7 +1171,7 @@ fn join(
             }
             write_json(
                 &dir.join("pids").join(pid.to_string()),
-                &agy_pid_record(pid, env),
+                &agy_pid_record(pid, env, record_herdr_pane),
             )?;
             if created && preferred.is_none() && !lookup.preserve_shared {
                 write_json(&shared_path, &SharedGroup { group })?;
@@ -1177,14 +1192,16 @@ fn join(
     })
 }
 
-fn agy_pid_record(pid: u32, env: &BTreeMap<String, String>) -> Value {
+fn agy_pid_record(pid: u32, env: &BTreeMap<String, String>, record_herdr_pane: bool) -> Value {
     let mut rec = json!({ "pid": pid });
-    if let Some(pane_id) = env
-        .get("HERDR_PANE_ID")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        rec["herdr_pane_id"] = Value::String(pane_id.to_string());
+    if record_herdr_pane {
+        if let Some(pane_id) = env
+            .get("HERDR_PANE_ID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            rec["herdr_pane_id"] = Value::String(pane_id.to_string());
+        }
     }
     rec
 }
@@ -1211,6 +1228,18 @@ fn lookup_workspace_conversation<'a>(
     workspace_keys
         .iter()
         .find_map(|key| index.get(key).map(String::as_str))
+}
+
+fn changed_workspace_conversation<'a>(
+    previous: &BTreeMap<String, String>,
+    latest: &'a BTreeMap<String, String>,
+    workspace_keys: &[String],
+) -> Option<&'a str> {
+    workspace_keys.iter().find_map(|key| {
+        let new_id = latest.get(key).map(String::as_str)?;
+        let old_id = previous.get(key).map(String::as_str);
+        (old_id != Some(new_id)).then_some(new_id)
+    })
 }
 
 fn remove_session_dir(session: &Path) -> Result<(), CloudAccountsError> {
@@ -1649,6 +1678,8 @@ fn run_session(
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("agy");
+    let herdr_resume = classify_agy_herdr_resume(rest_args);
+    let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
     let (member, lease, notices) = match join(
         &root,
         &session,
@@ -1657,6 +1688,7 @@ fn run_session(
         parsed.allow_paid_credits(),
         cwd,
         env,
+        report_herdr_resume,
     ) {
         Ok(leased) => leased,
         Err(err) => {
@@ -1719,6 +1751,7 @@ fn run_session(
             env.clone(),
             active_beat.slot(),
             Arc::clone(&dedupe),
+            report_herdr_resume,
         )
     });
     let proxy = lease.start_proxy(
@@ -1734,79 +1767,80 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let previous = profile
-        .resume_index()
-        .map_err(io_error)?
-        .unwrap_or_default();
-    let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
-    let workspace_keys = workspace_resume_keys(cwd);
-    let herdr_resume = classify_agy_herdr_resume(rest_args);
-    let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
-    match herdr_resume.mode {
-        AgyHerdrResumeMode::DisabledEphemeral => {}
-        AgyHerdrResumeMode::ExplicitId => {
-            if let Some(id) = herdr_resume.conversation_id {
-                super::herdr_socket::report_resume(env, "agy", id);
+    let (result, resume_result) = if !report_herdr_resume {
+        (
+            spawn_session_binary(command, rest_args, cwd, &child_env),
+            Ok(()),
+        )
+    } else {
+        let previous = profile
+            .resume_index()
+            .map_err(io_error)?
+            .unwrap_or_default();
+        let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
+        let workspace_keys = workspace_resume_keys(cwd);
+        match herdr_resume.mode {
+            AgyHerdrResumeMode::DisabledEphemeral => {}
+            AgyHerdrResumeMode::ExplicitId => {
+                if let Some(id) = herdr_resume.conversation_id {
+                    super::herdr_socket::report_resume(env, "agy", id);
+                }
             }
-        }
-        AgyHerdrResumeMode::ContinueWorkspace => {
-            if let Some(id) = lookup_workspace_conversation(&previous, &workspace_keys) {
-                super::herdr_socket::report_resume(env, "agy", id);
+            AgyHerdrResumeMode::ContinueWorkspace => {
+                if let Some(id) = lookup_workspace_conversation(&previous, &workspace_keys) {
+                    super::herdr_socket::report_resume(env, "agy", id);
+                }
             }
+            AgyHerdrResumeMode::WatchIndex => {}
         }
-        AgyHerdrResumeMode::WatchIndex => {}
-    }
-    let (result, resume_result) = std::thread::scope(|scope| {
-        let (stop, wake) = mpsc::channel();
-        let profile = &profile;
-        let root = &root;
-        let workspace_keys = &workspace_keys;
-        let resume = scope.spawn(move || {
-            let mut previous = previous;
-            let mut last_fingerprint = initial_resume_fp;
-            loop {
-                let done = !matches!(
-                    wake.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                );
-                if let Some(latest) = profile
-                    .resume_index_if_changed(&mut last_fingerprint, done)
-                    .map_err(io_error)?
-                {
-                    if latest != previous {
-                        if report_herdr_resume {
-                            let old_id = lookup_workspace_conversation(&previous, workspace_keys);
+        std::thread::scope(|scope| {
+            let (stop, wake) = mpsc::channel();
+            let profile = &profile;
+            let root = &root;
+            let workspace_keys = &workspace_keys;
+            let resume = scope.spawn(move || {
+                let mut previous = previous;
+                let mut last_fingerprint = initial_resume_fp;
+                loop {
+                    let done = !matches!(
+                        wake.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    if let Some(latest) = profile
+                        .resume_index_if_changed(&mut last_fingerprint, done)
+                        .map_err(io_error)?
+                    {
+                        if latest != previous {
                             if let Some(new_id) =
-                                lookup_workspace_conversation(&latest, workspace_keys)
-                                    .filter(|id| old_id != Some(*id))
+                                changed_workspace_conversation(&previous, &latest, workspace_keys)
                             {
                                 super::herdr_socket::report_resume(env, "agy", new_id);
                             }
+                            locked(root, || {
+                                profile
+                                    .merge_resume_index(&previous, &latest)
+                                    .map_err(io_error)
+                            })?;
+                            previous = latest;
                         }
-                        locked(root, || {
-                            profile
-                                .merge_resume_index(&previous, &latest)
-                                .map_err(io_error)
-                        })?;
-                        previous = latest;
+                    }
+                    if done {
+                        return Ok(());
                     }
                 }
-                if done {
-                    return Ok(());
-                }
-            }
-        });
-        let result = spawn_session_binary(command, rest_args, cwd, &child_env);
-        let _ = stop.send(());
-        (
-            result,
-            resume.join().unwrap_or_else(|_| {
-                Err(io_error(
-                    "Antigravity resume index worker stopped unexpectedly.",
-                ))
-            }),
-        )
-    });
+            });
+            let result = spawn_session_binary(command, rest_args, cwd, &child_env);
+            let _ = stop.send(());
+            (
+                result,
+                resume.join().unwrap_or_else(|_| {
+                    Err(io_error(
+                        "Antigravity resume index worker stopped unexpectedly.",
+                    ))
+                }),
+            )
+        })
+    };
     drop(proxy);
     active_beat.stop();
     if let Some(error) = result.spawn_error() {
@@ -1985,3 +2019,71 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
 
 #[cfg(all(test, unix))]
 mod startup_gc_tests;
+
+#[cfg(test)]
+mod round2_unit_tests {
+    use super::*;
+
+    #[test]
+    fn changed_workspace_conversation_detects_raw_fallback_update_when_canonical_unchanged() {
+        let keys = vec!["/private/var/work".to_string(), "/var/work".to_string()];
+        let prev = BTreeMap::from([
+            ("/private/var/work".to_string(), "old-canon".to_string()),
+            ("/var/work".to_string(), "old-raw".to_string()),
+        ]);
+        let latest = BTreeMap::from([
+            ("/private/var/work".to_string(), "old-canon".to_string()),
+            ("/var/work".to_string(), "new-raw-42".to_string()),
+        ]);
+        assert_eq!(
+            changed_workspace_conversation(&prev, &latest, &keys),
+            Some("new-raw-42")
+        );
+        // When both unchanged -> None
+        assert_eq!(changed_workspace_conversation(&prev, &prev, &keys), None);
+    }
+
+    #[test]
+    fn lease_invalidator_ignores_late_invalidation_for_already_rotated_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agy-runtime");
+        let session = tmp.path().join("s-1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        let group_b = Uuid::new_v4();
+        let dir_b = group_dir(&root, group_b);
+        fs::create_dir_all(&dir_b).unwrap();
+        let lease_b = json!({
+            "lease_id": "lse_new_b",
+            "route": "http://127.0.0.1:9/v1/agy-gateway/lse_new_b",
+            "grant": "grant_b",
+            "email": "b@example.test",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2099-01-01T00:00:00Z"
+        });
+        write_json(&dir_b.join("lease.json"), &lease_b).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group: group_b,
+                lease_id: "lse_new_b".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+
+        let inv = lease_invalidator(root.clone(), session.clone(), group_b);
+        // Late invalidation for old lease A must NOT invalidate new lease B!
+        inv("lse_old_a");
+        let after_old: Value =
+            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
+        assert_eq!(after_old["invalidated"], false);
+
+        // Matching invalidation for lease B MUST invalidate lease B.
+        inv("lse_new_b");
+        let after_new: Value =
+            serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
+        assert_eq!(after_new["invalidated"], true);
+    }
+}

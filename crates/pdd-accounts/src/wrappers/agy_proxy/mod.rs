@@ -81,7 +81,7 @@ const UPSTREAM_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const UPSTREAM_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
-pub(super) type LeaseInvalidator = Arc<dyn Fn() + Send + Sync>;
+pub(super) type LeaseInvalidator = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub(super) struct LeaseRoute {
@@ -167,12 +167,18 @@ fn respond(status: StatusCode) -> Response<ProxyBody> {
 
 fn respond_with_body(
     status: StatusCode,
+    method: &Method,
     content_type: &'static str,
     body: Bytes,
 ) -> Response<ProxyBody> {
     let len = body.len();
+    let wire_body = if *method == Method::HEAD {
+        Bytes::new()
+    } else {
+        body
+    };
     let mut response = Response::new(
-        Full::new(body)
+        Full::new(wire_body)
             .map_err(|never| match never {})
             .boxed_unsync(),
     );
@@ -187,6 +193,35 @@ fn respond_with_body(
     response
 }
 
+fn accept_header_allows_json(raw: &str) -> bool {
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let Some(media_type) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if !media_type.to_ascii_lowercase().contains("json") {
+            continue;
+        }
+        let mut q_zero = false;
+        for param in segments {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("q") {
+                if let Ok(q) = v.trim().parse::<f32>() {
+                    if q <= 0.0 {
+                        q_zero = true;
+                    }
+                }
+            }
+        }
+        if !q_zero {
+            return true;
+        }
+    }
+    false
+}
+
 fn clearcut_requests_json(query: Option<&str>, headers: &HeaderMap) -> bool {
     if let Some(q) = query {
         for pair in q.split('&') {
@@ -197,28 +232,41 @@ fn clearcut_requests_json(query: Option<&str>, headers: &HeaderMap) -> bool {
             }
         }
     }
-    for header in [CONTENT_TYPE, ACCEPT] {
-        for val in headers.get_all(&header) {
-            if val
-                .to_str()
-                .is_ok_and(|s| s.to_ascii_lowercase().contains("json"))
-            {
-                return true;
-            }
+    for val in headers.get_all(CONTENT_TYPE) {
+        if val
+            .to_str()
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("json"))
+        {
+            return true;
+        }
+    }
+    for val in headers.get_all(ACCEPT) {
+        if val.to_str().is_ok_and(accept_header_allows_json) {
+            return true;
         }
     }
     false
 }
 
-fn telemetry_stub_response(query: Option<&str>, headers: &HeaderMap) -> Response<ProxyBody> {
+fn telemetry_stub_response(
+    method: &Method,
+    query: Option<&str>,
+    headers: &HeaderMap,
+) -> Response<ProxyBody> {
     if clearcut_requests_json(query, headers) {
         respond_with_body(
             StatusCode::OK,
+            method,
             "application/json",
             Bytes::from_static(b"{}"),
         )
     } else {
-        respond_with_body(StatusCode::OK, "application/x-protobuf", Bytes::new())
+        respond_with_body(
+            StatusCode::OK,
+            method,
+            "application/x-protobuf",
+            Bytes::new(),
+        )
     }
 }
 
@@ -278,13 +326,11 @@ fn classify_upstream_error(err: &reqwest::Error) -> (UpstreamErrorKind, bool, bo
             }
         }
         let lower = source.to_string().to_ascii_lowercase();
-        if lower.contains("refused_stream") {
-            return (UpstreamErrorKind::StaleConnection, true, true);
-        }
         if lower.contains("connection closed before message completed")
             || lower.contains("broken pipe")
             || lower.contains("connection reset")
             || lower.contains("unexpected eof")
+            || lower.contains("refused stream")
             || lower.contains("goaway")
         {
             saw_stale_candidate = true;
@@ -437,7 +483,7 @@ fn bad_gateway_diagnostic_response(
         }
     });
     let body = Bytes::from(payload.to_string());
-    respond_with_body(StatusCode::BAD_GATEWAY, "application/json", body)
+    respond_with_body(StatusCode::BAD_GATEWAY, method, "application/json", body)
 }
 
 fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
@@ -589,7 +635,8 @@ impl SessionProxy {
                 .tcp_keepalive(Some(UPSTREAM_TCP_KEEPALIVE))
                 .http2_keep_alive_interval(Some(UPSTREAM_HTTP2_KEEP_ALIVE_INTERVAL))
                 .http2_keep_alive_timeout(UPSTREAM_HTTP2_KEEP_ALIVE_TIMEOUT)
-                .http2_keep_alive_while_idle(false),
+                .http2_keep_alive_while_idle(false)
+                .retry(reqwest::retry::never()),
         );
         let upstream = upstream_builder.build().map_err(io::Error::other)?;
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -952,7 +999,7 @@ impl Router {
             return respond(StatusCode::BAD_REQUEST);
         }
         if host == TELEMETRY_HOST {
-            return telemetry_stub_response(req.uri().query(), req.headers());
+            return telemetry_stub_response(req.method(), req.uri().query(), req.headers());
         }
         if !has_placeholder_bearer_auth(req.headers()) {
             let (parts, body) = req.into_parts();
@@ -1020,6 +1067,7 @@ impl Router {
                         parts.method,
                         headers,
                         GatewayRequestBody::Incoming(body),
+                        false,
                     )
                     .await;
                 if purge_cache {
@@ -1044,6 +1092,7 @@ impl Router {
                         parts.method,
                         headers,
                         GatewayRequestBody::Incoming(body),
+                        false,
                     )
                     .await;
             }
@@ -1070,6 +1119,7 @@ impl Router {
                             overflow_chunk,
                             rest,
                         },
+                        false,
                     )
                     .await;
             }
@@ -1105,6 +1155,7 @@ impl Router {
                     parts.method,
                     headers,
                     GatewayRequestBody::Buffered(req_body),
+                    false,
                 )
                 .await;
         };
@@ -1135,6 +1186,7 @@ impl Router {
                     parts.method,
                     headers,
                     GatewayRequestBody::Buffered(req_body),
+                    true,
                 )
                 .await
             }
@@ -1148,6 +1200,7 @@ impl Router {
                     parts.method,
                     headers,
                     GatewayRequestBody::Buffered(req_body),
+                    true,
                 )
                 .await
             }
@@ -1233,6 +1286,7 @@ impl Router {
                 response_decision.stream_scan_mode,
                 true,
                 start_gen,
+                current.lease_id.clone(),
             );
         }
 
@@ -1244,6 +1298,7 @@ impl Router {
                 response_decision.stream_scan_mode,
                 false,
                 start_gen,
+                current.lease_id.clone(),
             );
         }
 
@@ -1256,6 +1311,7 @@ impl Router {
                 response_decision.stream_scan_mode,
                 false,
                 start_gen,
+                current.lease_id.clone(),
             );
         }
 
@@ -1272,6 +1328,7 @@ impl Router {
                 response_decision.stream_scan_mode,
                 false,
                 start_gen,
+                current.lease_id.clone(),
             );
         }
 
@@ -1295,7 +1352,8 @@ impl Router {
             if scanner.push_chunk(&chunk) {
                 leader_guard.finish_without_storing(200, false, true, false);
                 if let Some(invalidate) = self.invalidate_lease.clone() {
-                    let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+                    let failed_lease_id = current.lease_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
                 }
                 return self.spill_buffered_and_stream(
                     status,
@@ -1306,6 +1364,7 @@ impl Router {
                     scanner,
                     true,
                     start_gen,
+                    current.lease_id.clone(),
                 );
             }
             if scanner.is_scan_unsafe() {
@@ -1319,6 +1378,7 @@ impl Router {
                     scanner,
                     false,
                     start_gen,
+                    current.lease_id.clone(),
                 );
             }
             if buf.len().saturating_add(chunk.len()) > max_body_bytes {
@@ -1332,6 +1392,7 @@ impl Router {
                     scanner,
                     false,
                     start_gen,
+                    current.lease_id.clone(),
                 );
             }
             buf.extend_from_slice(&chunk);
@@ -1349,7 +1410,8 @@ impl Router {
         if eof_low_credit {
             leader_guard.finish_without_storing(200, false, true, false);
             if let Some(invalidate) = self.invalidate_lease.clone() {
-                let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+                let failed_lease_id = current.lease_id.clone();
+                let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
             }
         } else if scanner.is_scan_unsafe() {
             leader_guard.finish_without_storing(200, false, false, true);
@@ -1387,6 +1449,7 @@ impl Router {
         method: Method,
         headers: HeaderMap,
         body: GatewayRequestBody,
+        allow_read_only_retry: bool,
     ) -> Response<ProxyBody> {
         let secrets = [
             current.grant.as_str(),
@@ -1438,7 +1501,7 @@ impl Router {
         };
 
         let buffered_bytes = replayable_body.flatten();
-        let idempotent = is_idempotent_method(&method);
+        let idempotent = allow_read_only_retry || is_idempotent_method(&method);
         let mut attempt = 0u8;
         let upstream = loop {
             let mut request = self
@@ -1502,6 +1565,7 @@ impl Router {
             response_decision.stream_scan_mode,
             already_invalidated,
             start_generation,
+            current.lease_id.clone(),
         )
     }
 
@@ -1512,7 +1576,8 @@ impl Router {
     ) {
         if let Some(invalidate) = self.invalidate_lease.clone() {
             // Commit the local invalidation before the child can act on the response.
-            let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+            let failed_lease_id = current.lease_id.clone();
+            let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
         }
         if response_decision.reacquire_lease {
             self.try_reacquire_lease(current).await;
@@ -1526,6 +1591,7 @@ impl Router {
         scan_mode: self::stream::StreamScanMode,
         initial_invalidated: bool,
         start_generation: u64,
+        lease_id: String,
     ) -> Response<ProxyBody> {
         let mut headers = filtered_headers(upstream.headers());
         for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
@@ -1547,7 +1613,8 @@ impl Router {
                         dedupe.purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
                         if let Some(invalidate) = stream_invalidator.as_ref() {
                             let invalidate = Arc::clone(invalidate);
-                            tokio::task::spawn_blocking(move || invalidate());
+                            let failed_lease_id = lease_id.clone();
+                            tokio::task::spawn_blocking(move || invalidate(&failed_lease_id));
                         }
                     }
                 }
@@ -1581,6 +1648,7 @@ impl Router {
         mut scanner: LowCreditStreamScanner,
         initial_invalidated: bool,
         start_generation: u64,
+        lease_id: String,
     ) -> Response<ProxyBody>
     where
         S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -1600,7 +1668,8 @@ impl Router {
                         dedupe.purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
                         if let Some(invalidate) = stream_invalidator.as_ref() {
                             let invalidate = Arc::clone(invalidate);
-                            tokio::task::spawn_blocking(move || invalidate());
+                            let failed_lease_id = lease_id.clone();
+                            tokio::task::spawn_blocking(move || invalidate(&failed_lease_id));
                         }
                     }
                 }
@@ -2111,7 +2180,7 @@ mod tests {
     #[test]
     fn clearcut_telemetry_stub_returns_200_for_protobuf_and_json() {
         let empty_headers = HeaderMap::new();
-        let proto = telemetry_stub_response(None, &empty_headers);
+        let proto = telemetry_stub_response(&Method::POST, None, &empty_headers);
         assert_eq!(proto.status(), StatusCode::OK);
         assert_eq!(
             proto.headers().get(CONTENT_TYPE).unwrap(),
@@ -2119,7 +2188,11 @@ mod tests {
         );
         assert_eq!(proto.headers().get(CONTENT_LENGTH).unwrap(), "0");
 
-        let json_q = telemetry_stub_response(Some("format=json&hasfast=true"), &empty_headers);
+        let json_q = telemetry_stub_response(
+            &Method::POST,
+            Some("format=json&hasfast=true"),
+            &empty_headers,
+        );
         assert_eq!(json_q.status(), StatusCode::OK);
         assert_eq!(
             json_q.headers().get(CONTENT_TYPE).unwrap(),
@@ -2132,11 +2205,49 @@ mod tests {
             CONTENT_TYPE,
             hyper::header::HeaderValue::from_static("application/json; charset=utf-8"),
         );
-        let json_h = telemetry_stub_response(None, &json_hdrs);
+        let json_h = telemetry_stub_response(&Method::POST, None, &json_hdrs);
         assert_eq!(json_h.status(), StatusCode::OK);
         assert_eq!(
             json_h.headers().get(CONTENT_TYPE).unwrap(),
             "application/json"
+        );
+
+        let mut accept_q0 = HeaderMap::new();
+        accept_q0.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static("application/json;q=0, application/x-protobuf"),
+        );
+        let proto_q0 = telemetry_stub_response(&Method::POST, None, &accept_q0);
+        assert_eq!(
+            proto_q0.headers().get(CONTENT_TYPE).unwrap(),
+            "application/x-protobuf"
+        );
+
+        let mut accept_json = HeaderMap::new();
+        accept_json.insert(
+            ACCEPT,
+            hyper::header::HeaderValue::from_static("application/json;q=0.9"),
+        );
+        let json_acc = telemetry_stub_response(&Method::POST, None, &accept_json);
+        assert_eq!(
+            json_acc.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+
+        let head_json = telemetry_stub_response(&Method::HEAD, Some("format=json"), &empty_headers);
+        assert_eq!(head_json.status(), StatusCode::OK);
+        assert_eq!(head_json.headers().get(CONTENT_LENGTH).unwrap(), "2");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let head_bytes = rt
+            .block_on(head_json.into_body().collect())
+            .unwrap()
+            .to_bytes();
+        assert!(
+            head_bytes.is_empty(),
+            "HEAD response must carry an empty wire body"
         );
     }
 
@@ -2179,6 +2290,8 @@ mod tests {
 
         let stale_drops = Arc::new(AtomicUsize::new(0));
         let stale_drops_srv = Arc::clone(&stale_drops);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
         let server = thread::spawn(move || {
             // Connection 1: serve GET 1 with keep-alive, then wait for GET 2 on the same pooled
             // socket and drop it without replying (exact ALB/edge half-closed keep-alive race).
@@ -2211,16 +2324,27 @@ mod tests {
                 );
                 let _ = sock.flush();
             }
-            // Connection 3: receive a streaming POST, record hit, then abruptly drop without reply.
-            // The proxy MUST NOT retry / double-send this POST!
-            {
-                let (mut sock, _) = listener.accept().unwrap();
-                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap();
-                assert!(n > 0);
-                post_hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                drop(sock);
+            // Keep accepting until signaled so any accidental POST retry is accepted and counted!
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_srv.load(AtomicOrdering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if let Ok(n) = sock.read(&mut buf) {
+                            if n > 0 && buf[..n].starts_with(b"POST ") {
+                                post_hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                            }
+                        }
+                        drop(sock);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
         });
 
@@ -2305,8 +2429,77 @@ mod tests {
             "streaming POST must never be double-sent"
         );
 
+        // Wait briefly while the listener stays open to prove no spurious retry arrives.
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            post_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "streaming POST must never be double-sent while listener remains open"
+        );
+
+        // 4. HTTP/2 ALPN HEAD against Clearcut JSON, failing gateway, and failing direct upstream
+        // must never trigger an HTTP/2 wire-framing error.
+        let head_tel = client
+            .head("https://play.googleapis.com/log?format=json")
+            .send()
+            .unwrap();
+        assert_eq!(head_tel.status().as_u16(), 200);
+        assert_eq!(head_tel.headers().get(CONTENT_LENGTH).unwrap(), "2");
+        assert!(head_tel.bytes().unwrap().is_empty());
+
+        let head_gw = client
+            .head("https://daily-cloudcode-pa.googleapis.com/v1internal:headDrop")
+            .bearer_auth(PLACEHOLDER)
+            .send()
+            .unwrap();
+        assert_eq!(head_gw.status().as_u16(), 502);
+        assert_eq!(
+            head_gw
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(head_gw.bytes().unwrap().is_empty());
+
+        stop.store(true, AtomicOrdering::SeqCst);
         drop(proxy);
         server.join().unwrap();
+
+        // Also test HEAD against failing direct upstream (no placeholder auth).
+        let dir2 = tempfile::tempdir().unwrap();
+        let closed_direct = Url::parse("http://127.0.0.1:9").unwrap();
+        let proxy2 = SessionProxy::start(
+            dir2.path(),
+            Url::parse("http://127.0.0.1:9/v1/agy-gateway/lse_direct_head").unwrap(),
+            "grant_direct_head".to_string(),
+            None,
+            None,
+            Some(closed_direct),
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let ca2 = std::fs::read(&proxy2.ca_cert).unwrap();
+        let c2 = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(&proxy2.url).unwrap())
+            .add_root_certificate(reqwest::Certificate::from_pem(&ca2).unwrap())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let head_direct = c2
+            .head("https://daily-cloudcode-pa.googleapis.com/v1internal:directHead")
+            .send()
+            .unwrap();
+        assert_eq!(head_direct.status().as_u16(), 502);
+        assert_eq!(
+            head_direct
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(head_direct.bytes().unwrap().is_empty());
+        drop(proxy2);
     }
 
     #[test]

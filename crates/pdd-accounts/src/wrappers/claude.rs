@@ -727,10 +727,13 @@ fn acquire_shared_claude_session_with_options(
         )?;
         let pid_path = pids_dir.join(pid.to_string());
         let lock_path = pid_path.with_extension("lock");
-        let herdr_pane = env
-            .get("HERDR_PANE_ID")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
+        let herdr_pane = allow_herdr_resume
+            .then(|| {
+                env.get("HERDR_PANE_ID")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
         let mut pid_rec = json!({
             "pid": pid,
             "startedAt": now_ms,
@@ -952,15 +955,17 @@ fn acquire_pinned_claude_session_with_options(
             obj.insert("auto_rotate".to_string(), Value::Bool(false));
             // `pdd accounts` shows active status only while this process is alive.
             obj.insert("pid".to_string(), Value::from(pid));
-            if let Some(pane_id) = env
-                .get("HERDR_PANE_ID")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert(
-                    "herdr_pane_id".to_string(),
-                    Value::String(pane_id.to_string()),
-                );
+            if allow_herdr_resume {
+                if let Some(pane_id) = env
+                    .get("HERDR_PANE_ID")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert(
+                        "herdr_pane_id".to_string(),
+                        Value::String(pane_id.to_string()),
+                    );
+                }
             }
         }
         let (settings_path, bare_env) = write_session_settings_file(

@@ -268,7 +268,7 @@ pub(super) fn should_sweep_session_dir(
     }
 }
 
-const AGY_VALUE_TAKING_FLAGS: [&str; 19] = [
+pub(super) const AGY_VALUE_TAKING_FLAGS: [&str; 19] = [
     "--model",
     "-m",
     "--effort",
@@ -308,12 +308,24 @@ pub(super) struct AgyHerdrResumeDecision<'a> {
 fn token_is_ephemeral_or_non_interactive_agy(token: &str) -> bool {
     if matches!(
         token,
-        "-p" | "--print" | "--prompt" | "--no-session-persistence"
+        "-p" | "--print"
+            | "--prompt"
+            | "--input-format"
+            | "--output-format"
+            | "--print-timeout"
+            | "--no-session-persistence"
     ) {
         return true;
     }
     if let Some((name, value)) = token.split_once('=') {
-        if matches!(name, "-p" | "--print" | "--prompt") {
+        if matches!(
+            name,
+            "-p" | "--print"
+                | "--prompt"
+                | "--input-format"
+                | "--output-format"
+                | "--print-timeout"
+        ) {
             return true;
         }
         if name == "--no-session-persistence" && !value.eq_ignore_ascii_case("false") {
@@ -403,21 +415,43 @@ pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecisi
 
 #[allow(dead_code)]
 pub(super) fn conversation_id(args: &[String]) -> Option<&str> {
-    let mut iter = args.iter().take_while(|arg| arg.as_str() != "--");
-    while let Some(arg) = iter.next() {
-        if matches!(arg.as_str(), "--conversation" | "--resume" | "-r") {
-            if let Some(next) = iter.next() {
-                if !next.is_empty() {
-                    return Some(next.as_str());
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--conversation" | "--resume" | "-r") {
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
                 }
+                if !next.is_empty() {
+                    return Some(next);
+                }
+                i += 2;
+                continue;
             }
+            i += 1;
             continue;
         }
         if let Some((name, id)) = arg.split_once('=') {
             if matches!(name, "--conversation" | "--resume" | "-r") && !id.is_empty() {
                 return Some(id);
             }
+            i += 1;
+            continue;
         }
+        if AGY_VALUE_TAKING_FLAGS.contains(&arg) {
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
     }
     None
 }
@@ -443,6 +477,9 @@ mod tests {
             sv(&["--no-session-persistence=true"]),
             sv(&["--conversation", "conv-1", "-p", "hello"]),
             sv(&["--continue", "--no-session-persistence"]),
+            sv(&["--input-format", "text", "--output-format", "stream-json"]),
+            sv(&["--output-format=json"]),
+            sv(&["--print-timeout", "30s"]),
         ] {
             let d = classify_agy_herdr_resume(&args);
             assert_eq!(d.mode, AgyHerdrResumeMode::DisabledEphemeral, "{args:?}");

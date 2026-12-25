@@ -104,6 +104,14 @@ pub(crate) fn parse_requested_model_group(rest_args: &[String]) -> Option<AgyMod
             .or_else(|| token.strip_prefix("-m="))
         {
             last_model = Some(val);
+        } else if super::launch_policy::AGY_VALUE_TAKING_FLAGS.contains(&token) {
+            if let Some(next) = rest_args.get(idx + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                idx += 2;
+                continue;
+            }
         }
         idx += 1;
     }
