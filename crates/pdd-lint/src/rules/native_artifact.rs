@@ -101,6 +101,11 @@ fn is_clean_path_segment(seg: &str) -> bool {
         .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
 }
 
+fn is_indexed_child_path_segment(seg: &str) -> bool {
+    !seg.chars()
+        .any(|c| c.is_whitespace() || (NON_PATH_CHARS.contains(&c) && !matches!(c, '+' | '@')))
+}
+
 fn has_uri_scheme(raw: &str) -> bool {
     let Some((scheme, _rest)) = raw.split_once(':') else {
         return false;
@@ -294,19 +299,28 @@ impl<'a> RepoIndex<'a> {
 
     /// True when every segment of `resolved` is clean, except directory
     /// segments whose prefix matches an indexed visible directory (so deleted
-    /// ordinary files inside `app/@modal/` or `src/R&D/` still warn while
-    /// unindexed `@scope/provider` or `app/@modal/foo?bar=1` stay skipped).
+    /// ordinary files inside `app/@modal/` or `src/R&D/` still warn) or
+    /// segments whose only extra punctuation is `+`/`@` directly beneath an
+    /// indexed visible directory (preserving deleted files such as
+    /// `src/routes/+page.svelte`, `assets/logo@2x.png`, and
+    /// `src/@types/global.d.ts` while keeping unindexed `@scope/provider`,
+    /// `image/svg+xml`, and `app/@modal/foo?bar=1` skipped).
     fn has_valid_own_path_segments(&self, resolved: &str) -> bool {
         let mut prefix = String::with_capacity(resolved.len());
         let mut parts = resolved.split('/').peekable();
         while let Some(seg) = parts.next() {
+            let parent_len = prefix.len();
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(seg);
             if !is_clean_path_segment(seg) {
                 let is_dir = parts.peek().is_some();
-                if !is_dir || !self.ci_has_dir(&prefix) {
+                let indexed_dir = is_dir && self.ci_has_dir(&prefix);
+                let indexed_parent_child = parent_len > 0
+                    && is_indexed_child_path_segment(seg)
+                    && self.ci_has_dir(&prefix[..parent_len]);
+                if !indexed_dir && !indexed_parent_child {
                     return false;
                 }
             }
@@ -577,7 +591,13 @@ where
             }
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
-                let path = span.split('#').next().unwrap_or(span).trim();
+                let (path, has_fragment) = match span.split_once('#') {
+                    Some((prefix, _)) => (prefix.trim(), true),
+                    None => (span, false),
+                };
+                if has_fragment && !path.contains('/') && !path.contains('.') {
+                    continue;
+                }
                 let Some(resolved) = index.resolve_own_span_path(path) else {
                     continue;
                 };
@@ -674,10 +694,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("src/R&D")).unwrap();
         std::fs::create_dir_all(root.path().join("app/@modal")).unwrap();
+        std::fs::create_dir_all(root.path().join("server")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/routes")).unwrap();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
         std::fs::write(root.path().join("src/provider.py"), "").unwrap();
         std::fs::write(root.path().join("src/R&D/README.md"), "").unwrap();
         std::fs::write(root.path().join("app/@modal/page.tsx"), "").unwrap();
         std::fs::write(root.path().join("app/@modal/other.tsx"), "").unwrap();
+        std::fs::write(root.path().join("server/app.rs"), "").unwrap();
+        std::fs::write(root.path().join("src/routes/+layout.svelte"), "").unwrap();
+        std::fs::write(root.path().join("assets/logo.png"), "").unwrap();
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
@@ -690,6 +716,9 @@ mod tests {
             "src/R&D/README.md".into(),
             "app/@modal/page.tsx".into(),
             "app/@modal/other.tsx".into(),
+            "server/app.rs".into(),
+            "src/routes/+layout.svelte".into(),
+            "assets/logo.png".into(),
             "Manifest.custom".into(),
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
@@ -702,11 +731,11 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs`, `Server#start()` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
-Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, and `src/R&D/gone.rs`.
+Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `src/R&D/gone.rs`, `src/routes/+page.svelte`, `assets/logo@2x.png`, and `src/@types/global.d.ts`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -719,7 +748,10 @@ Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, a
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
         assert_eq!(
             lines,
-            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 11]
+            [
+                4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11,
+                11
+            ]
         );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
@@ -745,6 +777,9 @@ Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, a
             "app/@modal/page.tsx",
             "app/@modal/deleted.tsx",
             "src/R&D/gone.rs",
+            "src/routes/+page.svelte",
+            "assets/logo@2x.png",
+            "src/@types/global.d.ts",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }

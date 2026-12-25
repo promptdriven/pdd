@@ -144,6 +144,12 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         "app/@modal/other.tsx",
         "export default function Other() {}\n",
     );
+    s.write("server/app.rs", "fn main() {}\n");
+    s.write("src/routes/+layout.svelte", "<slot />\n");
+    s.write("src/routes/+page.svelte", "<p>hi</p>\n");
+    s.write("assets/logo.png", "png\n");
+    s.write("assets/logo@2x.png", "png2x\n");
+    s.write("src/@types/global.d.ts", "export {};\n");
     s.write("Manifest.custom", "x=1\n");
     s.write("Makefile", "all:\n");
     s.write(".eslintrc.json", "{}\n");
@@ -152,7 +158,7 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
     s.write("R&D.custom", "x=1\n");
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`, `src/provider.py#Adapter::call()`, `Makefile`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs`, `Server#start()` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.\n",
     );
     s.init("main");
     s.commit("clean native adapter");
@@ -258,14 +264,17 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         "missing deleted-file finding under indexed punctuated dir src/R&D/ on line 9: {bad_findings:#?}"
     );
 
-    // Deleting and committing removal of app/@modal/page.tsx while app/@modal/other.tsx remains
-    // still warns in both Git and --no-git modes while unindexed @scope/provider stays skipped.
+    // Criterion 4 (indexed-punctuated-dir): committed removals beneath indexed directories
+    // still warn in both Git and --no-git modes while unindexed @scope/provider and Server#start() stay skipped.
     fs::remove_file(s.repo.join("app/@modal/page.tsx")).unwrap();
+    fs::remove_file(s.repo.join("src/routes/+page.svelte")).unwrap();
+    fs::remove_file(s.repo.join("assets/logo@2x.png")).unwrap();
+    fs::remove_file(s.repo.join("src/@types/global.d.ts")).unwrap();
     s.write(
         "prompts/provider.prompt.md",
-        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx` and `@scope/provider`.\n",
+        "---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/+page.svelte`, `assets/logo@2x.png`, `src/@types/global.d.ts`, `@scope/provider`, and `Server#start()`.\n",
     );
-    s.commit("delete modal page");
+    s.commit("delete punctuated indexed children");
     for args in [
         &["lint", "--fail-on-warning", "--json"][..],
         &["lint", "--no-git", "--fail-on-warning", "--json"][..],
@@ -273,15 +282,22 @@ fn native_ownership_own_prose_and_frontmatter_replays_story_on_cli() {
         let deleted = s.run(args);
         assert_eq!(deleted.code, 1, "{args:?}: {deleted:?}");
         let del_findings = deleted.json()["findings"].as_array().unwrap().clone();
-        assert_eq!(del_findings.len(), 1, "{args:?}: {deleted:?}");
-        assert_eq!(del_findings[0]["code"], json!("native-only-stale-path"));
-        assert!(
-            del_findings[0]["message"]
-                .as_str()
-                .unwrap()
-                .contains("app/@modal/page.tsx"),
-            "{args:?}: {deleted:?}"
-        );
+        assert_eq!(del_findings.len(), 4, "{args:?}: {deleted:?}");
+        let del_msgs: Vec<&str> = del_findings
+            .iter()
+            .map(|f| f["message"].as_str().unwrap())
+            .collect();
+        for expected in [
+            "app/@modal/page.tsx",
+            "src/routes/+page.svelte",
+            "assets/logo@2x.png",
+            "src/@types/global.d.ts",
+        ] {
+            assert!(
+                del_msgs.iter().any(|m| m.contains(expected)),
+                "{args:?}: missing deletion finding for {expected}: {del_msgs:#?}"
+            );
+        }
     }
 
     // Criterion 3 (explicit-ownership): frontmatter owns: stays strict for escaping/absolute paths.

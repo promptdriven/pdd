@@ -4,22 +4,24 @@
     "peer_calls": [],
     "files": {
       "/clean/src/provider.py": {"kind":"file","content":""},
-      "/clean/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, `@scope/provider`, and `!src/provider.py`.\n"},
+      "/clean/server/app.rs": {"kind":"file","content":""},
+      "/clean/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, `Server#start()`, `@scope/provider`, and `!src/provider.py`.\n"},
       "/missing/src/provider.py": {"kind":"file","content":""},
       "/missing/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn the adapter (`src/provider.py` and `src/gone.rs`) calling `api.openai.com` and `https://docs.rs` with CLI `0.164.0`, configured via `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, `@scope/provider`, and `!src/provider.py`.\n"},
       "/explicit/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\nowns: ../outside.rs\n---\n# Provider adapter\n"},
       "/indexed-dir/app/@modal/other.tsx": {"kind":"file","content":""},
-      "/indexed-dir/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx` and `@scope/provider`.\n"}
+      "/indexed-dir/src/routes/+layout.svelte": {"kind":"file","content":""},
+      "/indexed-dir/prompts/provider.prompt.md": {"kind":"file","content":"---\nkind: native-only\nreason: Calls a configured HTTPS provider.\n---\n# Provider adapter\n\nOwn `app/@modal/page.tsx`, `src/routes/+page.svelte`, and `@scope/provider`.\n"}
     }
   },
   "simulation": {
     "fs.read": "kv.get(/files, key=/path)",
     "git.exec": "port.write(/peer_calls)",
     "lint_files.walk": {"action":"fixture.lookup","cases":[
-      {"args":{"path":"/clean"},"result":{"paths":["/clean/prompts/provider.prompt.md","/clean/src/provider.py"]}},
+      {"args":{"path":"/clean"},"result":{"paths":["/clean/prompts/provider.prompt.md","/clean/src/provider.py","/clean/server/app.rs"]}},
       {"args":{"path":"/missing"},"result":{"paths":["/missing/prompts/provider.prompt.md","/missing/src/provider.py"]}},
       {"args":{"path":"/explicit"},"result":{"paths":["/explicit/prompts/provider.prompt.md"]}},
-      {"args":{"path":"/indexed-dir"},"result":{"paths":["/indexed-dir/prompts/provider.prompt.md","/indexed-dir/app/@modal/other.tsx"]}}
+      {"args":{"path":"/indexed-dir"},"result":{"paths":["/indexed-dir/prompts/provider.prompt.md","/indexed-dir/app/@modal/other.tsx","/indexed-dir/src/routes/+layout.svelte"]}}
     ]}
   },
   "steps": [
@@ -50,9 +52,11 @@
       "id":"indexed_dir","op":"run_offline_lint",
       "input":{"cwd":"/indexed-dir","targets":[],"no_git":true,"json":true,"metrics":false,"max_warnings":0},
       "checks":{"indexed-punctuated-dir":[
-        ["result","/exit_code","=",1],["result","/findings","count",1],
+        ["result","/exit_code","=",1],["result","/findings","count",2],
         ["result","/findings/0/code","=","native-only-stale-path"],["result","/findings/0/severity","=","warn"],
-        ["result","/findings/0/line","=",7],["result","/findings/0/message","contains","app/@modal/page.tsx"]
+        ["result","/findings/0/line","=",7],["result","/findings/0/message","contains","app/@modal/page.tsx"],
+        ["result","/findings/1/code","=","native-only-stale-path"],["result","/findings/1/severity","=","warn"],
+        ["result","/findings/1/line","=",7],["result","/findings/1/message","contains","src/routes/+page.svelte"]
       ]}
     }
   ]
