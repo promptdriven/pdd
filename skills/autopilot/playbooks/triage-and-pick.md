@@ -2,6 +2,8 @@
 
 Recompute every open issue cleanly against `origin/<base>:PRD.md` and `.pdd/autopilot/triage.md` on every tick. Never maintain a `seen_issues` cursor and never truncate pagination (`per_page=100` across all `Link: rel="next"` pages).
 
+**Product authority rule:** `origin/<base>:PRD.md` is the primary authority for product direction, principles, and scope — always outranking noisy, vague, or unaligned GitHub issue prose. Resolve ambiguity from `PRD.md` and existing owning prompts first; adapt aligned goals to simpler PRD-compliant surfaces (`adapted: true`, 0 pings) rather than guessing from issue text or bouncing routine questions back to a person.
+
 ## 1. Decision order (first match wins)
 
 | # | Test | Verdict | Human pings |

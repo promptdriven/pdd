@@ -1,6 +1,6 @@
 # Autopilot PRD decision validator and choice card renderer
 
-Validates structured `pdd.autopilot.triage.v2` issue decisions against `origin/<base>:PRD.md` and `.pdd/autopilot/triage.md`, rejects unsupported escalations or private repository leaks, and renders compact three-option `[DECIDE]` cards.
+Validates structured `pdd.autopilot.triage.v2` issue decisions against `origin/<base>:PRD.md` (the primary authority for product direction and scope over noisy or vague issue prose) and `.pdd/autopilot/triage.md`, rejects unsupported escalations or private repository leaks, and renders compact three-option `[DECIDE]` cards.
 
 Without code-enforced citation checks, models invent nonexistent `PRD.md` rules, escalate routine enhancements instead of adapting them to a simpler surface, disguise features as bugs without reproductions, or leak private repository names onto public issues. Checking quotes, options, reproductions, and alias leaks in code keeps every escalation grounded and silent adaptations safe.
 

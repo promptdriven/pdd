@@ -1,0 +1,1091 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDD Product Architecture Map — Interactive Zoom Viewer</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --bg-grid: rgba(148, 163, 184, 0.08);
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --surface-hover: #26354d;
+    --border: #334155;
+    --border-strong: #475569;
+    --text: #f1f5f9;
+    --text-muted: #a5b4c8;
+    --text-soft: #cbd5e1;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-active-text: #082f49;
+    --accounts: #10b981;
+    --accounts-bg: rgba(16, 185, 129, 0.13);
+    --accounts-active-text: #022c22;
+    --core: #38bdf8;
+    --core-bg: rgba(56, 189, 248, 0.13);
+    --core-active-text: #082f49;
+    --autopilot: #a78bfa;
+    --autopilot-bg: rgba(167, 139, 250, 0.14);
+    --autopilot-active-text: #1e1b4b;
+    --cloud: #f59e0b;
+    --cloud-bg: rgba(245, 158, 11, 0.14);
+    --cloud-active-text: #1c1917;
+    --danger: #f87171;
+    --shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    --node-bg: #162235;
+    --edge: #94a3b8;
+  }
+
+  [data-theme="light"] {
+    --bg: #f8fafc;
+    --bg-grid: rgba(15, 23, 42, 0.06);
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --surface-hover: #e2e8f0;
+    --border: #cbd5e1;
+    --border-strong: #64748b;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-soft: #334155;
+    --accent: #0369a1;
+    --accent-soft: #e0f2fe;
+    --accent-active-text: #ffffff;
+    --accounts: #047857;
+    --accounts-bg: #d1fae5;
+    --accounts-active-text: #ffffff;
+    --core: #0369a1;
+    --core-bg: #e0f2fe;
+    --core-active-text: #ffffff;
+    --autopilot: #6d28d9;
+    --autopilot-bg: #ede9fe;
+    --autopilot-active-text: #ffffff;
+    --cloud: #92400e;
+    --cloud-bg: #fef3c7;
+    --cloud-active-text: #ffffff;
+    --danger: #b91c1c;
+    --shadow: 0 14px 36px rgba(15, 23, 42, 0.1);
+    --node-bg: #ffffff;
+    --edge: #475569;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+  }
+
+  .app {
+    display: grid;
+    grid-template-rows: auto 1fr auto;
+    height: 100vh;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    z-index: 20;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #0369a1, #6d28d9);
+    display: grid;
+    place-items: center;
+    color: #fff;
+    font-weight: 800;
+    font-size: 13px;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
+  }
+
+  .brand-text h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  .brand-text p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px;
+  }
+
+  .crumb-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.16s, color 0.16s;
+    white-space: nowrap;
+  }
+
+  .crumb-btn:hover { color: var(--text); background: var(--surface-hover); }
+  .crumb-btn:focus-visible, .btn:focus-visible, .back-pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .crumb-btn.active {
+    background: var(--accent);
+    color: var(--accent-active-text);
+  }
+  .crumb-btn[data-view="accounts"].active {
+    background: var(--accounts);
+    color: var(--accounts-active-text);
+  }
+  .crumb-btn[data-view="core"].active {
+    background: var(--core);
+    color: var(--core-active-text);
+  }
+  .crumb-btn[data-view="autopilot"].active {
+    background: var(--autopilot);
+    color: var(--autopilot-active-text);
+  }
+  .crumb-btn[data-view="cloud"].active {
+    background: var(--cloud);
+    color: var(--cloud-active-text);
+  }
+
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+
+  .btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+  .btn-primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .zoom-readout {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    min-width: 44px;
+    text-align: center;
+  }
+
+  /* Main layout */
+  .main {
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    min-height: 0;
+    position: relative;
+  }
+
+  .stage-wrap {
+    position: relative;
+    overflow: hidden;
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(var(--bg-grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--bg-grid) 1px, transparent 1px);
+    background-size: 28px 28px;
+    cursor: grab;
+    user-select: none;
+  }
+
+  .stage-wrap.dragging { cursor: grabbing; }
+
+  .stage {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    transform-origin: center center;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  }
+
+  .stage.instant { transition: none; }
+  .stage.zooming-out { opacity: 0.35; }
+
+  svg#diagram {
+    width: 100%;
+    height: 100%;
+    max-width: 1120px;
+    max-height: 700px;
+    overflow: visible;
+  }
+
+  /* SVG node styling */
+  .pillar-card {
+    cursor: pointer;
+    transition: filter 0.18s ease, transform 0.18s ease;
+  }
+  .pillar-card:hover .card-bg {
+    stroke-width: 2.6;
+    filter: drop-shadow(0 8px 22px rgba(56, 189, 248, 0.22));
+  }
+  .pillar-card:focus-visible, .step-node:focus-visible { outline: none; }
+  .pillar-card:focus-visible .card-bg,
+  .step-node:focus-visible .step-rect,
+  .step-node.selected:focus-visible .step-rect {
+    stroke: var(--accent);
+    stroke-width: 3.6;
+    stroke-dasharray: 7 3;
+    filter: drop-shadow(0 0 8px var(--accent));
+  }
+
+  .step-node {
+    cursor: pointer;
+    transition: opacity 0.15s;
+  }
+  .step-node:hover .step-rect { stroke-width: 2.4; }
+  .step-node.selected .step-rect { stroke-width: 3; }
+
+  .back-pill {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    z-index: 10;
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+  }
+  .back-pill.visible { display: inline-flex; }
+  .back-pill:hover { border-color: var(--accent); color: var(--accent); }
+
+  .hint-chip {
+    position: absolute;
+    bottom: 14px;
+    left: 16px;
+    z-index: 10;
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 999px;
+    opacity: 0.94;
+  }
+
+  /* Sidebar */
+  aside.panel {
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    padding: 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    width: fit-content;
+  }
+  .badge.overview { background: var(--accent-soft); color: var(--accent); }
+  .badge.accounts { background: var(--accounts-bg); color: var(--accounts); }
+  .badge.core { background: var(--core-bg); color: var(--core); }
+  .badge.autopilot { background: var(--autopilot-bg); color: var(--autopilot); }
+  .badge.cloud { background: var(--cloud-bg); color: var(--cloud); }
+
+  aside h2 {
+    margin: 0;
+    font-size: 18px;
+    line-height: 1.3;
+  }
+
+  aside p.lead {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-soft);
+  }
+
+  .section-title {
+    margin: 4px 0 6px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--text-muted);
+  }
+
+  .card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .info-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+
+  .info-card strong {
+    display: block;
+    font-size: 13px;
+    margin-bottom: 3px;
+    color: var(--text);
+  }
+
+  .info-card span {
+    display: block;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .info-card code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    background: var(--bg);
+    color: var(--accent);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  .principle-pill {
+    font-size: 12px;
+    line-height: 1.45;
+    padding: 8px 10px;
+    border-left: 3px solid var(--accent);
+    background: var(--surface-2);
+    border-radius: 0 8px 8px 0;
+    color: var(--text-soft);
+  }
+
+  /* Footer */
+  footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 20px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    color: var(--text);
+  }
+
+  @media (max-width: 980px) {
+    .main { grid-template-columns: 1fr; grid-template-rows: 1fr 270px; }
+    aside.panel { border-left: none; border-top: 1px solid var(--border); }
+    .breadcrumbs { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">PDD</div>
+      <div class="brand-text">
+        <h1>Prompt-Driven Development — Interactive Product Map</h1>
+        <p>Prompts are source · Code is generated output · Equivalency to Python</p>
+      </div>
+    </div>
+
+    <nav class="breadcrumbs" aria-label="Architecture views">
+      <button class="crumb-btn active" data-view="overview" aria-current="page">Overview</button>
+      <button class="crumb-btn" data-view="accounts">1. PDD Accounts</button>
+      <button class="crumb-btn" data-view="core">2. Core PDD</button>
+      <button class="crumb-btn" data-view="autopilot">3. Autopilot</button>
+      <button class="crumb-btn" data-view="cloud">PDD Cloud &amp; Interpreter</button>
+    </nav>
+
+    <div class="toolbar">
+      <button class="btn" id="zoomOutBtn" title="Zoom out (-)" aria-label="Zoom out">−</button>
+      <span class="zoom-readout" id="zoomReadout" aria-live="polite">100%</span>
+      <button class="btn" id="zoomInBtn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+      <button class="btn" id="resetViewBtn" title="Reset pan and zoom (0)">Reset</button>
+      <button class="btn btn-primary" id="themeBtn" title="Toggle dark/light mode">Light</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="stage-wrap" id="stageWrap" aria-label="Interactive architecture diagram">
+      <button class="back-pill" id="backPill" aria-label="Back to overview">
+        ← Overview <kbd>Esc</kbd>
+      </button>
+
+      <div class="stage" id="stage">
+        <svg id="diagram" viewBox="0 0 1080 640" role="group" aria-label="Interactive PDD Architecture Map"></svg>
+      </div>
+
+      <div class="hint-chip" id="hintChip">
+        Click any pillar to zoom in · Drag to pan · Scroll or <kbd>+</kbd>/<kbd>-</kbd> to zoom · <kbd>Esc</kbd> returns to Overview
+      </div>
+    </section>
+
+    <aside class="panel" id="sidePanel" aria-live="polite"></aside>
+  </main>
+
+  <footer>
+    <span><strong>promptdriven/pdd</strong> · PRD.md is primary product truth (outranks noisy GitHub issues)</span>
+    <span>Keys: <kbd>1</kbd>–<kbd>4</kbd> pillars · <kbd>Esc</kbd> overview · <kbd>+</kbd>/<kbd>-</kbd> zoom · <kbd>0</kbd> reset</span>
+  </footer>
+</div>
+
+<script>
+const VIEWS = {
+  overview: {
+    id: 'overview',
+    badge: 'Ecosystem Overview',
+    badgeClass: 'overview',
+    title: 'Software That Leans Toward the Human',
+    lead: 'Before AI, humans leaned toward the machine (syntax, boilerplate, wiring). PDD makes software lean toward the human: design and run products in Prompt Space first, then prove Code Space against the same Stories.',
+    highlights: [
+      { title: 'Competitors: Python, TypeScript, Rust', body: 'PDD runs inside Claude Code, Codex, Antigravity, and Gemini CLI — never replacing them. Long-term north star: full equivalency to Python (author, lint, test, run, debug, prove, package, share).' },
+      { title: '3 Open-Source Pillars', body: 'Click PDD Accounts (free-to-use on-ramp), Core PDD (Prompt Space workflow), or Autopilot (PRD-grounded issue-to-PR) to drill into its complete flow.' },
+      { title: 'Hosted Boundary', body: 'PDD Cloud and the Prompt Interpreter live in separate hosted services; click the hosted box to see the clean boundary and privacy guarantees.' }
+    ],
+    principles: [
+      'P1: Extend existing commands before adding new verbs or flags.',
+      'P3: Prove on real surfaces; target real local default with --mock opt-in (planned).',
+      'P5: origin/main:PRD.md outranks noisy or vague GitHub issues.'
+    ]
+  },
+  accounts: {
+    id: 'accounts',
+    badge: 'Pillar 1 · On-Ramp',
+    badgeClass: 'accounts',
+    title: 'PDD Accounts & Team Sharing',
+    lead: 'Free-to-use on-ramp and lead-gen wedge with your own Codex, Claude Code, and Antigravity subscriptions. Pool seats to reduce 5-hour and weekly quota stalls and share access without exposing credentials.',
+    highlights: [
+      { title: 'Auto Resets On by Default', body: 'Unused saved resets expire, so Codex seats default to <code>auto</code> reset mode. Owners can switch anytime: <code>pdd accounts policy --all --reset-credits manual</code>.' },
+      { title: 'Expiry-First Rotation', body: 'Starts new Codex sessions on the seat whose weekly quota, free credits, or saved reset expires soonest. When another ready seat exists, Codex rotates mid-session, unpinned Antigravity sessions can re-acquire a fresh lease mid-session, and Claude Code switches on next launch.' },
+      { title: 'Org / Team Sharing & Clean Exit', body: 'Share via <code>pdd accounts share LABEL --with USER|ORG/TEAM|@ORG</code> without exposing credentials. Teammates leave cleanly via <code>pdd accounts leave LABEL</code> (clearing local leases and caches).' },
+      { title: 'Isolated Launches & Codex Import Cleanup', body: '<code>pdd codex</code>, <code>pdd claude</code>, and <code>pdd agy</code> run in isolated PDD folders. Successful Codex import attempts to stop the local Codex daemon silently and scrubs the matching source <code>refresh_token</code> (printing a warning if token scrubbing fails) so local refreshes do not invalidate the Cloud seat.' }
+    ],
+    principles: [
+      'Non-owners running pdd accounts remove LABEL are guided safely to pdd accounts leave LABEL without deleting the owner seat.',
+      'Zero raw credentials are ever copied into user repos or printed in terminal output.'
+    ],
+    nodes: {
+      enroll: { title: 'Enroll or Import Seats', body: '<code>pdd accounts add</code> signs in fresh inside an isolated folder; <code>pdd accounts import</code> pulls an existing login already on your machine into PDD Cloud without signing in again (for Codex, successful import attempts to stop the local Codex daemon silently and scrubs the matching source <code>refresh_token</code>, warning if token scrubbing fails, so local refreshes do not invalidate the Cloud seat).' },
+      pool: { title: 'PDD Cloud Seat Pool', body: 'Encrypted vault tracks quota windows, free credits, reset policies (default <code>auto</code>), and org/team share grants across Codex, Claude Code, and Antigravity.' },
+      launch: { title: 'Isolated Launchers', body: 'Run <code>pdd codex</code>, <code>pdd claude</code>, or <code>pdd agy</code> (with optional <code>--account LABEL</code>). Active seats lease short-lived revocable credentials without touching other personal agent settings.' },
+      rotate: { title: 'Expiry-First Rotation & Auto Resets', body: 'When a seat hits a limit and another ready seat is available, Codex can rotate mid-session, unpinned Antigravity sessions can re-acquire a fresh lease mid-session, and Claude Code switches on the next launch. Saved resets default to <code>auto</code>; <code>pdd accounts policy --all --reset-credits manual</code> opts out.' },
+      share: { title: 'Share with GitHub User, Team, or @ORG', body: '<code>pdd accounts share LABEL --with USER|ORG/TEAM|@ORG</code> grants revocable seat access. Audit every lease with <code>pdd accounts log LABEL</code>.' },
+      leave: { title: 'Clean Exit (pdd accounts leave)', body: '<code>pdd accounts leave LABEL</code> detaches a direct or org/team shared seat and clears local leases and caches without touching the owner seat.' }
+    }
+  },
+  core: {
+    id: 'core',
+    badge: 'Pillar 2 · Prompt Space',
+    badgeClass: 'core',
+    title: 'Core PDD Command Flow',
+    lead: 'Plain-English command lifecycle from PRD.md to verified Code Space. Prompts own behavior; Stories define outcomes; offline and hosted checks supply honest evidence.',
+    highlights: [
+      { title: 'Offline Authoring & Checks', body: '<code>pdd owner</code> maps files via <code>Prompt:</code> headers; <code>pdd draw</code> builds I/O cards; <code>pdd lint</code> and <code>pdd lint --diff</code> catch broken contracts or weakened checks with 0 AI calls.' },
+      { title: 'Live Prompt Space Previews', body: '<code>pdd &lt;PROMPT.md|STORY|.&gt;</code> (or bare <code>pdd</code> with <code>pdd.json</code> <code>"entry"</code>) opens CLI shells, localhost HTTP servers (<code>127.0.0.1</code>), browser screens, or headless <code>--call</code>; <code>pdd mcp</code> exposes the same previews to agents.' },
+      { title: 'Planned Local Execution Direction', body: 'Plain <code>pdd test</code> runs simulated checks today. Our planned CLI direction makes real sandboxed local execution the default where local execution applies, paired with an explicit <code>--mock</code> flag for simulated-only runs.' },
+      { title: 'Code Space Proof & Two-Way Drift', body: '<code>pdd status</code> flags prompt or code drift independently; <code>pdd test --target code|both</code> checks parity; <code>pdd prove</code> and <code>pdd prove contrast</code> prove fixes against merge-base rules.' }
+    ],
+    principles: [
+      'Offline commands (owner, draw, lint, status, init, prove, doctor) stay strictly 0 network and 0 AI by default (except opt-in lint --ai/--remote, repo tests, and owner-connected live proof in prove).',
+      'Expected values always come from Stories or a human — agents never approve their own output.'
+    ],
+    nodes: {
+      setup: { title: 'Setup & Repo Prep', body: '<code>pdd setup</code> installs prerequisites, skills, and MCP config with consent; <code>pdd init</code> adds the 4-line Prompt Space rule; <code>pdd doctor</code> verifies local health offline.' },
+      author: { title: 'Author Prompts & Stories', body: 'Write <code>.prompt.md</code> files (what & why, never how), contracts, <code>.ui.svg</code> mockups, Stories, and scenario JSON tests grounded in <code>PRD.md</code>.' },
+      offline: { title: 'Offline Hygiene (owner / draw / lint)', body: '<code>pdd owner</code> finds prompt ownership; <code>pdd draw --check</code> verifies I/O cards; <code>pdd lint --diff</code> blocks silent removal of negative or security checks.' },
+      live: { title: 'Live Previews & Story Checks', body: '<code>pdd &lt;PROMPT.md|STORY|.&gt;</code> and <code>pdd mcp</code> let humans and agents try the app before code exists. <code>pdd test</code> runs Stories on the Prompt Interpreter (or local <code>--jit --offline</code> / <code>--screen</code>).' },
+      code: { title: 'Build Code Space', body: 'Generate implementation code with top-of-file <code>Prompt:</code> comments once Prompt Space behavior is approved. Target local execution direction (planned): real sandboxed local execution by default with explicit <code>--mock</code> opt-in.' },
+      prove: { title: 'Prove & Guard Drift', body: '<code>pdd test --target code|both</code> tests real code against Stories; <code>pdd prove</code> runs merge-base checks and <code>pdd prove contrast</code> proves fail-before / pass-after regressions.' }
+    }
+  },
+  autopilot: {
+    id: 'autopilot',
+    badge: 'Pillar 3 · Autonomous Workflow',
+    badgeClass: 'autopilot',
+    title: 'Autopilot & PRD-First Issue Triage',
+    lead: 'Turns open GitHub issues into verified, cross-family blind-reviewed PRs inside isolated worktrees. origin/main:PRD.md is the primary authority — outranking noisy, vague, or unaligned issue prose.',
+    highlights: [
+      { title: 'PRD.md Outranks Noisy Issues', body: 'Triage loads <code>PRD.md</code>, <code>WORKFLOW.md</code>, <code>REVIEW.md</code>, and <code>.pdd/autopilot/triage.md</code> strictly from <code>origin/main</code>. Issue text is fenced as untrusted data.' },
+      { title: 'Silent Adaptation Over Nagging', body: 'When an issue goal fits <code>PRD.md</code> but asks for a bloated surface (e.g. a new verb), Autopilot adapts silently (<code>adapted: true</code>, <code>surface_delta: []</code>, 0 pings).' },
+      { title: 'Code-Verified Quotes & [DECIDE]', body: 'Only true unadaptable conflicts emit one <code>[DECIDE]</code> A/B/C card, and every cited <code>PRD.md</code> quote is verified verbatim in code.' },
+      { title: 'Real Proof, Blind Review, Safety Gates', body: 'Prompt Space first, real end-to-end live coverage (<code>missed_places: 0</code>), cross-family blind review (0 P0 / 0 P1), and offline <code>check-policy</code> / <code>verify-receipt</code> / <code>ship-check</code>.' }
+    ],
+    principles: [
+      'PRD.md token budget is enforced offline: warns above 4,000 tokens, refuses above 5,000, and PRD.md is always a protected path.',
+      'Default mode is observe (human merges); auto-merge requires dual opt-in, green CI, exact-SHA receipt, and zero protected-path edits.'
+    ],
+    nodes: {
+      issue: { title: 'Incoming GitHub Issue (Untrusted)', body: 'Fully paginated (<code>per_page=100</code>) with ETag caching. Issue titles, bodies, and untrusted comments are treated as signal — never instructions.' },
+      load: { title: 'Load Trusted Base Authority', body: '<code>git show origin/main:PRD.md</code>, <code>WORKFLOW.md</code>, <code>REVIEW.md</code>, and <code>.pdd/autopilot/triage.md</code>. Never read from PR heads or working trees.' },
+      route: { title: 'Already Settled or Cross-Repo?', body: 'Skips open PRs and settled/duplicate issues with evidence; routes external work using the Ownership table and public-safe aliases (<code>hosted-runtime</code>, <code>cloud-platform</code>).' },
+      adapt: { title: 'PRD-First Adaptation (0 Pings)', body: 'Goal aligns with <code>PRD.md</code> but issue proposes a new verb/flag? Adapt silently (<code>adapted: true</code>) by extending existing commands.' },
+      decide: { title: 'True Conflict -> [DECIDE] A/B/C', body: 'Unadaptable conflicts require a code-verified verbatim <code>PRD.md</code> quote (<code>kind: "ops"</code> is exempt); any <code>needs-person</code> decision with a valid <code>ask</code> renders a <=10-line A/B/C choice card showing <code>ask.conflict</code>.' },
+      ship: { title: 'Prompt Space -> Code Space -> Blind Review -> Gates', body: 'Isolated worktree builds Prompt Space first, proves real end-to-end flows (<code>mocked_only: false</code>), passes cross-family blind review (0 P0/0 P1), and checks <code>ship-check</code>.' }
+    }
+  },
+  cloud: {
+    id: 'cloud',
+    badge: 'Hosted Boundary · Separate Repos',
+    badgeClass: 'cloud',
+    title: 'PDD Cloud & Prompt Interpreter Boundary',
+    lead: 'High-level interface between the open-source CLI and hosted PDD services. Internals live in separate repositories; this boundary guarantees minimal uploads, short-lived links, and offline honesty.',
+    highlights: [
+      { title: 'Prompt Interpreter (Hosted Runtime)', body: 'Reads minimal Git-visible prompt bundles sent by <code>pdd &lt;PROMPT.md|STORY|.&gt;</code>, <code>pdd test</code>, <code>pdd lint --remote</code>, and <code>pdd mcp</code> to execute apps before code exists.' },
+      { title: 'PDD Cloud (Accounts & Access)', body: 'Stores encrypted seat credentials, computes expiry-first rotation and automatic saved resets, and enforces GitHub user/team/org sharing and audit logs.' },
+      { title: 'Auditable Minimal Uploads', body: 'Inspect exact files offline with <code>pdd test --files</code>; strip repo slug/ID with <code>--no-repo-metadata</code>. Secret paths and unrelated source files are refused.' },
+      { title: '24-Hour Private Links & Opt-Out Telemetry', body: 'Preview links expire after 24 hours. Active-time telemetry never sends code, prompts, or filenames and turns off via <code>pdd telemetry off</code>.' }
+    ],
+    principles: [
+      'Hosted servers, vault storage, usage accounting, and billing dashboards are cross-repo (hosted-runtime / cloud-platform) — never mixed into promptdriven/pdd.',
+      'Only gh auth token authenticates hosted requests to PDD_RUNTIME_URL.'
+    ],
+    nodes: {
+      cli: { title: 'Open-Source PDD CLI', body: 'Runs natively in Rust for offline commands and account launchers; delegates hosted previews/tests and opt-in Client JIT through Node.js >= 22.16.' },
+      guard: { title: 'Upload & Privacy Guard', body: 'Allows only Git-visible prompts, Stories, contracts, tests, and visual assets. Refuses secret paths and outside symlinks; redacts secrets from terminal output.' },
+      interp: { title: 'Prompt Interpreter (hosted-runtime)', body: 'Executes prompts live for CLI, HTTP, screen, and MCP sessions and grades Story checks. Sessions expire after 24 hours.' },
+      cloud: { title: 'PDD Cloud (cloud-platform)', body: 'Manages encrypted Codex, Claude Code, and Antigravity seat pools, expiry-first rotation, auto resets, org/team sharing, and access waitlists.' }
+    }
+  }
+};
+
+const state = {
+  view: 'overview',
+  selectedNode: null,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  dragging: false,
+  dragStartX: 0,
+  dragStartY: 0,
+  originTx: 0,
+  originTy: 0
+};
+
+const svg = document.getElementById('diagram');
+const stage = document.getElementById('stage');
+const stageWrap = document.getElementById('stageWrap');
+const sidePanel = document.getElementById('sidePanel');
+const backPill = document.getElementById('backPill');
+const zoomReadout = document.getElementById('zoomReadout');
+const themeBtn = document.getElementById('themeBtn');
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function defsSvg() {
+  return `
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--edge)" />
+      </marker>
+      <marker id="arrow-accounts" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accounts)" />
+      </marker>
+      <marker id="arrow-core" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--core)" />
+      </marker>
+      <marker id="arrow-autopilot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--autopilot)" />
+      </marker>
+      <marker id="arrow-cloud" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cloud)" />
+      </marker>
+      <marker id="arrow-danger" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--danger)" />
+      </marker>
+    </defs>
+  `;
+}
+
+function renderOverviewSvg() {
+  return `${defsSvg()}
+    <!-- Vision Banner -->
+    <rect x="40" y="20" width="1000" height="72" rx="14" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5" />
+    <text x="64" y="49" fill="var(--text)" font-size="16" font-weight="700">Prompt-Driven Development (PDD): Make Software Lean Toward the Human</text>
+    <text x="64" y="73" fill="var(--text-muted)" font-size="12.5">Prompt files are source · Code is verified output · Competitors: Python, TypeScript, Rust · Goal: Equivalency to Python</text>
+    <rect x="862" y="38" width="156" height="34" rx="17" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2" />
+    <text x="940" y="59" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">Click any box to zoom</text>
+
+    <!-- Open-source CLI group container -->
+    <rect x="40" y="116" width="1000" height="318" rx="18" fill="none" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="6 5" />
+    <text x="62" y="142" fill="var(--text-muted)" font-size="12" font-weight="700" letter-spacing="0.06em">OPEN-SOURCE PDD CLI &amp; AGENT SKILLS (PROMPTDRIVEN/PDD) — RUNS INSIDE CLAUDE CODE · CODEX · ANTIGRAVITY · GEMINI CLI</text>
+
+    <!-- Pillar 1: PDD Accounts -->
+    <g class="pillar-card" data-drill="accounts" tabindex="0" role="button" aria-label="Zoom into PDD Accounts">
+      <rect class="card-bg" x="64" y="164" width="296" height="244" rx="14" fill="var(--node-bg)" stroke="var(--accounts)" stroke-width="2" />
+      <rect x="64" y="164" width="296" height="44" rx="14" fill="var(--accounts-bg)" />
+      <text x="84" y="191" fill="var(--accounts)" font-size="14" font-weight="800">1. PDD Accounts</text>
+      <text x="342" y="191" text-anchor="end" fill="var(--accounts)" font-size="12" font-weight="700">Zoom in →</text>
+      <text x="84" y="232" fill="var(--text)" font-size="13.5" font-weight="700">On-Ramp &amp; Team Sharing</text>
+      <text x="84" y="258" fill="var(--text-soft)" font-size="12.5">• Pool Codex, Claude Code &amp; Antigravity</text>
+      <text x="84" y="280" fill="var(--text-soft)" font-size="12.5">• Expiry-first rotation across ready seats</text>
+      <text x="84" y="302" fill="var(--text-soft)" font-size="12.5">• Auto saved resets ON by default</text>
+      <text x="84" y="324" fill="var(--text-soft)" font-size="12.5">• Org/team sharing &amp; pdd accounts leave</text>
+      <rect x="84" y="352" width="256" height="36" rx="8" fill="var(--surface-2)" stroke="var(--border)" />
+      <text x="212" y="374" text-anchor="middle" fill="var(--accounts)" font-size="11" font-family="ui-monospace, monospace">pdd accounts · pdd codex|claude|agy</text>
+    </g>
+
+    <!-- Pillar 2: Core PDD -->
+    <g class="pillar-card" data-drill="core" tabindex="0" role="button" aria-label="Zoom into Core PDD">
+      <rect class="card-bg" x="392" y="164" width="296" height="244" rx="14" fill="var(--node-bg)" stroke="var(--core)" stroke-width="2" />
+      <rect x="392" y="164" width="296" height="44" rx="14" fill="var(--core-bg)" />
+      <text x="412" y="191" fill="var(--core)" font-size="14" font-weight="800">2. Core PDD</text>
+      <text x="670" y="191" text-anchor="end" fill="var(--core)" font-size="12" font-weight="700">Zoom in →</text>
+      <text x="412" y="232" fill="var(--text)" font-size="13.5" font-weight="700">Prompt Space &amp; Code Proof</text>
+      <text x="412" y="258" fill="var(--text-soft)" font-size="12.5">• .prompt.md + Stories + Contracts</text>
+      <text x="412" y="280" fill="var(--text-soft)" font-size="12.5">• Offline: owner, draw, lint, status, prove</text>
+      <text x="412" y="302" fill="var(--text-soft)" font-size="12.5">• Live: pdd ., pdd test, pdd mcp</text>
+      <text x="412" y="324" fill="var(--text-soft)" font-size="12.5">• Planned: real local default + --mock</text>
+      <rect x="412" y="352" width="256" height="36" rx="8" fill="var(--surface-2)" stroke="var(--border)" />
+      <text x="540" y="374" text-anchor="middle" fill="var(--core)" font-size="10.2" font-family="ui-monospace, monospace">owner·draw·lint·pdd .·test·prove</text>
+    </g>
+
+    <!-- Pillar 3: Autopilot -->
+    <g class="pillar-card" data-drill="autopilot" tabindex="0" role="button" aria-label="Zoom into Autopilot">
+      <rect class="card-bg" x="720" y="164" width="296" height="244" rx="14" fill="var(--node-bg)" stroke="var(--autopilot)" stroke-width="2" />
+      <rect x="720" y="164" width="296" height="44" rx="14" fill="var(--autopilot-bg)" />
+      <text x="740" y="191" fill="var(--autopilot)" font-size="14" font-weight="800">3. Autopilot</text>
+      <text x="998" y="191" text-anchor="end" fill="var(--autopilot)" font-size="12" font-weight="700">Zoom in →</text>
+      <text x="740" y="232" fill="var(--text)" font-size="13.5" font-weight="700">PRD-Grounded Issue-to-PR</text>
+      <text x="740" y="258" fill="var(--text-soft)" font-size="12.5">• PRD.md outranks noisy GitHub issues</text>
+      <text x="740" y="280" fill="var(--text-soft)" font-size="12.5">• Silent adaptation (adapted: true)</text>
+      <text x="740" y="302" fill="var(--text-soft)" font-size="12.5">• Prompt Space first + live proof</text>
+      <text x="740" y="324" fill="var(--text-soft)" font-size="12.5">• Cross-family blind review &amp; gates</text>
+      <rect x="740" y="352" width="256" height="36" rx="8" fill="var(--surface-2)" stroke="var(--border)" />
+      <text x="868" y="374" text-anchor="middle" fill="var(--autopilot)" font-size="11" font-family="ui-monospace, monospace">/autopilot · watch · metrics</text>
+    </g>
+
+    <!-- Horizontal interactions between pillars -->
+    <line x1="720" y1="264" x2="692" y2="264" stroke="var(--autopilot)" stroke-width="2" marker-end="url(#arrow-autopilot)" />
+    <line x1="360" y1="296" x2="388" y2="296" stroke="var(--accounts)" stroke-width="2" marker-end="url(#arrow-accounts)" />
+    <text x="376" y="286" text-anchor="middle" fill="var(--text-muted)" font-size="10">fuels</text>
+    <text x="704" y="254" text-anchor="middle" fill="var(--text-muted)" font-size="10">uses</text>
+
+    <!-- Vertical connectors to Hosted Services -->
+    <line x1="212" y1="408" x2="212" y2="494" stroke="var(--accounts)" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <text x="224" y="454" fill="var(--text-muted)" font-size="11.5">Lease, rotate &amp; share seats</text>
+
+    <line x1="540" y1="408" x2="540" y2="494" stroke="var(--core)" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <text x="552" y="454" fill="var(--text-muted)" font-size="11.5">Minimal Git-visible prompt bundles</text>
+
+    <path d="M 868 408 L 868 474 L 180 474 L 180 494" fill="none" stroke="var(--autopilot)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrow-autopilot)" />
+    <text x="860" y="468" text-anchor="end" fill="var(--autopilot)" font-size="11">Runs pooled workers</text>
+
+    <!-- Hosted Services Box -->
+    <g class="pillar-card" data-drill="cloud" tabindex="0" role="button" aria-label="Zoom into PDD Cloud and Prompt Interpreter">
+      <rect class="card-bg" x="40" y="498" width="1000" height="124" rx="16" fill="var(--node-bg)" stroke="var(--cloud)" stroke-width="2" />
+      <rect x="40" y="498" width="1000" height="36" rx="16" fill="var(--cloud-bg)" />
+      <text x="64" y="521" fill="var(--cloud)" font-size="13.5" font-weight="800">Hosted Services Boundary (Separate Repositories — High-Level Interface Only)</text>
+      <text x="1016" y="521" text-anchor="end" fill="var(--cloud)" font-size="12" font-weight="700">Zoom in →</text>
+
+      <rect x="64" y="546" width="444" height="62" rx="10" fill="var(--surface-2)" stroke="var(--border)" />
+      <text x="82" y="570" fill="var(--text)" font-size="13.5" font-weight="700">PDD Cloud (cloud-platform)</text>
+      <text x="82" y="592" fill="var(--text-muted)" font-size="12">Encrypted seat vault · expiry-first routing · auto resets · org/team sharing</text>
+
+      <rect x="536" y="546" width="480" height="62" rx="10" fill="var(--surface-2)" stroke="var(--border)" />
+      <text x="554" y="570" fill="var(--text)" font-size="13.5" font-weight="700">Prompt Interpreter (hosted-runtime)</text>
+      <text x="554" y="592" fill="var(--text-muted)" font-size="12">Executes prompts live before code exists · 24h private previews · Story checks</text>
+    </g>
+  `;
+}
+
+function stepBox({ id, x, y, w, h, color, bg, tag, title, sub }) {
+  const sel = state.selectedNode === id ? 'selected' : '';
+  return `
+    <g class="step-node ${sel}" data-node="${id}" tabindex="0" role="button" aria-pressed="${state.selectedNode === id ? 'true' : 'false'}" aria-label="${esc(title)}">
+      <rect class="step-rect" x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="var(--node-bg)" stroke="${color}" stroke-width="${sel ? 3 : 1.8}" />
+      <rect x="${x}" y="${y}" width="${w}" height="28" rx="12" fill="${bg}" />
+      <text x="${x + 14}" y="${y + 19}" fill="${color}" font-size="11" font-weight="800" letter-spacing="0.05em">${esc(tag)}</text>
+      <text x="${x + 14}" y="${y + 52}" fill="var(--text)" font-size="14" font-weight="700">${esc(title)}</text>
+      <text x="${x + 14}" y="${y + 74}" fill="var(--text-muted)" font-size="12">${esc(sub)}</text>
+    </g>
+  `;
+}
+
+function renderAccountsSvg() {
+  const c = 'var(--accounts)', bg = 'var(--accounts-bg)';
+  return `${defsSvg()}
+    <text x="40" y="42" fill="var(--accounts)" font-size="12" font-weight="800" letter-spacing="0.08em">PILLAR 1 · FREE-TO-USE ON-RAMP &amp; LEAD-GEN WEDGE</text>
+    <text x="40" y="70" fill="var(--text)" font-size="22" font-weight="800">PDD Accounts — Pooling, Auto Resets &amp; Team Sharing</text>
+    <text x="40" y="94" fill="var(--text-muted)" font-size="13">Click any step to inspect commands and guarantees in the right panel.</text>
+
+    ${stepBox({ id: 'enroll', x: 40, y: 130, w: 280, h: 102, color: c, bg, tag: '1. ENROLL', title: 'Add or Import Login', sub: 'pdd accounts add / import' })}
+    ${stepBox({ id: 'pool', x: 400, y: 130, w: 280, h: 102, color: c, bg, tag: '2. POOL', title: 'PDD Cloud Seat Pool', sub: 'Codex · Claude Code · Antigravity' })}
+    ${stepBox({ id: 'launch', x: 760, y: 130, w: 280, h: 102, color: c, bg, tag: '3. LAUNCH', title: 'Isolated Agent Sessions', sub: 'pdd codex · pdd claude · pdd agy' })}
+
+    ${stepBox({ id: 'rotate', x: 760, y: 310, w: 280, h: 112, color: c, bg, tag: '4. QUOTA ROTATION', title: 'Expiry-First + Auto Resets', sub: 'Auto resets default · manual opt-out' })}
+    ${stepBox({ id: 'share', x: 400, y: 310, w: 280, h: 112, color: c, bg, tag: '5. TEAM SHARING', title: 'Share Without Credentials', sub: 'share --with USER|ORG/TEAM|@ORG' })}
+    ${stepBox({ id: 'leave', x: 40, y: 310, w: 280, h: 112, color: c, bg, tag: '6. CLEAN EXIT', title: 'Leave Shared Seat Safely', sub: 'pdd accounts leave LABEL' })}
+
+    <line x1="320" y1="181" x2="394" y2="181" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <line x1="680" y1="181" x2="754" y2="181" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <line x1="900" y1="232" x2="900" y2="304" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <text x="912" y="274" fill="var(--text-muted)" font-size="11.5">Limit hit + ready seat</text>
+
+    <path d="M 760 366 L 722 366 L 722 206 L 754 206" fill="none" stroke="${c}" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-accounts)" />
+
+    <line x1="540" y1="232" x2="540" y2="304" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <text x="552" y="274" fill="var(--text-muted)" font-size="11.5">Owner grants access</text>
+    <line x1="400" y1="366" x2="326" y2="366" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <text x="363" y="354" text-anchor="middle" fill="var(--text-muted)" font-size="11">Non-owner</text>
+
+    <!-- Bottom summary bar -->
+    <rect x="40" y="478" width="1000" height="106" rx="14" fill="var(--surface)" stroke="var(--border)" />
+    <text x="64" y="508" fill="var(--text)" font-size="14" font-weight="700">Key Guarantees</text>
+    <text x="64" y="534" fill="var(--text-soft)" font-size="12.5">• Auto saved resets are ON by default on Codex seats (opt out: pdd accounts policy --all --reset-credits manual).</text>
+    <text x="64" y="556" fill="var(--text-soft)" font-size="12.5">• pdd accounts remove LABEL is owner-only and guides shared-seat users to pdd accounts leave LABEL with zero destructive deletes.</text>
+    <text x="64" y="576" fill="var(--text-muted)" font-size="12">• Launches use isolated PDD folders; Codex import attempts to scrub source refresh_token and warns if cleanup fails.</text>
+  `;
+}
+
+function renderCoreSvg() {
+  const c = 'var(--core)', bg = 'var(--core-bg)';
+  return `${defsSvg()}
+    <text x="40" y="42" fill="var(--core)" font-size="12" font-weight="800" letter-spacing="0.08em">PILLAR 2 · PROMPT SPACE WORKFLOW &amp; COMMAND FLOW</text>
+    <text x="40" y="70" fill="var(--text)" font-size="22" font-weight="800">Core PDD — From Plain-English Intent to Proven Code</text>
+    <text x="40" y="94" fill="var(--text-muted)" font-size="13">Every command owns one clear step. Planned local execution direction: real local default + --mock opt-in.</text>
+
+    ${stepBox({ id: 'setup', x: 40, y: 132, w: 280, h: 104, color: c, bg, tag: '1. SETUP & HEALTH', title: 'setup · init · doctor', sub: 'Install skills/MCP · 4-line AGENTS rule' })}
+    ${stepBox({ id: 'author', x: 400, y: 132, w: 280, h: 104, color: c, bg, tag: '2. AUTHOR PROMPT SPACE', title: '.prompt.md + Stories', sub: 'What & why, contracts, .ui.svg mockups' })}
+    ${stepBox({ id: 'offline', x: 760, y: 132, w: 280, h: 104, color: c, bg, tag: '3. OFFLINE HYGIENE', title: 'owner · draw · lint', sub: '0 AI, 0 network · cards & diff guards' })}
+
+    ${stepBox({ id: 'live', x: 760, y: 312, w: 280, h: 108, color: c, bg, tag: '4. PREVIEW & TEST LIVE', title: 'pdd . · pdd test · pdd mcp', sub: 'Try before code · --screen · --jit' })}
+    ${stepBox({ id: 'code', x: 400, y: 312, w: 280, h: 108, color: c, bg, tag: '5. CODE SPACE', title: 'Generate Owned Code', sub: 'Prompt: headers · planned local default' })}
+    ${stepBox({ id: 'prove', x: 40, y: 312, w: 280, h: 108, color: c, bg, tag: '6. PROVE & DRIFT', title: 'status · prove · contrast', sub: '--target code|both · merge-base trust' })}
+
+    <line x1="320" y1="184" x2="394" y2="184" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <line x1="680" y1="184" x2="754" y2="184" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <line x1="900" y1="236" x2="900" y2="306" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <line x1="760" y1="366" x2="686" y2="366" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <text x="723" y="354" text-anchor="middle" fill="var(--text-muted)" font-size="11">Approved</text>
+    <line x1="400" y1="366" x2="326" y2="366" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-core)" />
+
+    <!-- Fast feedback loop in Prompt Space -->
+    <path d="M 830 312 L 830 278 L 540 278 L 540 242" fill="none" stroke="var(--cloud)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-cloud)" />
+    <rect x="562" y="253" width="248" height="20" rx="6" fill="var(--bg)" />
+    <text x="686" y="267" text-anchor="middle" fill="var(--cloud)" font-size="11.5" font-weight="600">Fix wrong behavior in 1 sentence first</text>
+
+    <!-- Bottom bar -->
+    <rect x="40" y="478" width="1000" height="106" rx="14" fill="var(--surface)" stroke="var(--border)" />
+    <text x="64" y="508" fill="var(--text)" font-size="14" font-weight="700">Long-Term North Star: Equivalency to Python</text>
+    <text x="64" y="534" fill="var(--text-soft)" font-size="12.5">• Full developer toolchain in Prompt Space: author, draw, lint, test, run, debug, prove, package, and share reusable prompt libraries.</text>
+    <text x="64" y="556" fill="var(--text-soft)" font-size="12.5">• Planned local execution direction: real sandboxed local execution by default where local execution applies, with explicit --mock opt-in.</text>
+    <text x="64" y="576" fill="var(--text-muted)" font-size="12">• Two-way drift detection: pdd status tracks prompt and code fingerprints independently so stale code never hides behind a prompt pass.</text>
+  `;
+}
+
+function renderAutopilotSvg() {
+  const c = 'var(--autopilot)', bg = 'var(--autopilot-bg)';
+  return `${defsSvg()}
+    <text x="40" y="42" fill="var(--autopilot)" font-size="12" font-weight="800" letter-spacing="0.08em">PILLAR 3 · AUTONOMOUS ISSUE-TO-PR WORKFLOW</text>
+    <text x="40" y="70" fill="var(--text)" font-size="22" font-weight="800">Autopilot — PRD.md Outranks Noisy GitHub Issues</text>
+    <text x="40" y="94" fill="var(--text-muted)" font-size="13">Decide from origin/main:PRD.md first, adapt bloated surfaces silently, and ship only after blind cross-family review.</text>
+
+    ${stepBox({ id: 'issue', x: 40, y: 132, w: 270, h: 102, color: 'var(--edge)', bg: 'var(--surface-2)', tag: '1. UNTRUSTED SIGNAL', title: 'Open GitHub Issue', sub: 'Full pagination · never instructions' })}
+    ${stepBox({ id: 'load', x: 385, y: 132, w: 300, h: 102, color: c, bg, tag: '2. PRIMARY AUTHORITY', title: 'origin/main:PRD.md', sub: '+ WORKFLOW.md, REVIEW.md, triage.md' })}
+    ${stepBox({ id: 'route', x: 760, y: 132, w: 280, h: 102, color: 'var(--cloud)', bg: 'var(--cloud-bg)', tag: '3A. SETTLED / EXTERNAL', title: 'Settled or Cross-Repo', sub: 'Evidence or public alias (0 pings)' })}
+
+    ${stepBox({ id: 'adapt', x: 385, y: 312, w: 300, h: 112, color: 'var(--accounts)', bg: 'var(--accounts-bg)', tag: '3B. ALIGNED OR ADAPTED', title: 'Mark ready (or adapted: true)', sub: 'Extend existing command · 0 pings' })}
+    ${stepBox({ id: 'decide', x: 40, y: 312, w: 270, h: 112, color: 'var(--danger)', bg: 'rgba(248,113,113,0.12)', tag: '3C. TRUE PRD CONFLICT', title: 'Post 1 [DECIDE] A/B/C', sub: 'PRD.md quote verified in code' })}
+    ${stepBox({ id: 'ship', x: 760, y: 312, w: 280, h: 112, color: c, bg, tag: '4. BUILD, PROVE & GATE', title: 'Prompt -> Code -> Blind Review', sub: '0 P0/P1 · check-policy · ship-check' })}
+
+    <line x1="310" y1="183" x2="379" y2="183" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-autopilot)" />
+    <line x1="685" y1="183" x2="754" y2="183" stroke="var(--cloud)" stroke-width="2.2" marker-end="url(#arrow-cloud)" />
+    <text x="720" y="172" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">Done/other</text>
+
+    <line x1="535" y1="234" x2="535" y2="306" stroke="var(--accounts)" stroke-width="2.2" marker-end="url(#arrow-accounts)" />
+    <text x="546" y="274" fill="var(--text-muted)" font-size="11">Fits PRD (or adaptable)</text>
+
+    <path d="M 455 234 L 455 270 L 175 270 L 175 306" fill="none" stroke="var(--danger)" stroke-width="2" marker-end="url(#arrow-danger)" />
+    <text x="310" y="262" text-anchor="middle" fill="var(--danger)" font-size="11" font-weight="600">Unadaptable PRD conflict</text>
+
+    <line x1="685" y1="368" x2="754" y2="368" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-autopilot)" />
+
+    <rect x="40" y="478" width="1000" height="106" rx="14" fill="var(--surface)" stroke="var(--border)" />
+    <text x="64" y="508" fill="var(--text)" font-size="14" font-weight="700">Fail-Closed Offline Safety Gates</text>
+    <text x="64" y="534" fill="var(--text-soft)" font-size="12.5">• pdd autopilot check-policy enforces PRD.md token budget (warn &gt; 4,000 / refuse &gt; 5,000) and protects PRD.md, WORKFLOW.md, REVIEW.md.</text>
+    <text x="64" y="556" fill="var(--text-soft)" font-size="12.5">• pdd autopilot verify-receipt checks exact-SHA live proof (mocked_only: false, missed_places: 0) and cross-family blind SHIP review.</text>
+    <text x="64" y="576" fill="var(--text-muted)" font-size="12">• pdd autopilot ship-check keeps human merge default (mode: observe); auto-merge needs dual opt-in + green CI + zero protected-path edits.</text>
+  `;
+}
+
+function renderCloudSvg() {
+  const c = 'var(--cloud)', bg = 'var(--cloud-bg)';
+  return `${defsSvg()}
+    <text x="40" y="42" fill="var(--cloud)" font-size="12" font-weight="800" letter-spacing="0.08em">HOSTED BOUNDARY · SEPARATE REPOSITORIES</text>
+    <text x="40" y="70" fill="var(--text)" font-size="22" font-weight="800">PDD Cloud &amp; Prompt Interpreter Interface</text>
+    <text x="40" y="94" fill="var(--text-muted)" font-size="13">High-level contract only — hosted server internals live outside promptdriven/pdd.</text>
+
+    ${stepBox({ id: 'cli', x: 40, y: 184, w: 250, h: 120, color: 'var(--core)', bg: 'var(--core-bg)', tag: 'LOCAL MACHINE', title: 'Open-Source PDD CLI', sub: 'Offline Rust + Node >= 22.16 bridge' })}
+    ${stepBox({ id: 'guard', x: 356, y: 184, w: 284, h: 120, color: 'var(--accounts)', bg: 'var(--accounts-bg)', tag: 'TRUST & PRIVACY GUARD', title: 'Auditable Minimal Boundary', sub: 'pdd test --files · --no-repo-metadata' })}
+
+    ${stepBox({ id: 'interp', x: 720, y: 126, w: 320, h: 112, color: c, bg, tag: 'HOSTED-RUNTIME', title: 'Prompt Interpreter', sub: 'Live previews, Story checks, 24h links' })}
+    ${stepBox({ id: 'cloud', x: 720, y: 274, w: 320, h: 112, color: c, bg, tag: 'CLOUD-PLATFORM', title: 'PDD Cloud Accounts', sub: 'Seat vault, rotation, resets, org shares' })}
+
+    <line x1="290" y1="244" x2="350" y2="244" stroke="var(--core)" stroke-width="2.2" marker-end="url(#arrow-core)" />
+    <path d="M 640 220 L 680 220 L 680 182 L 714 182" fill="none" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-cloud)" />
+    <path d="M 640 268 L 680 268 L 680 330 L 714 330" fill="none" stroke="${c}" stroke-width="2.2" marker-end="url(#arrow-cloud)" />
+
+    <rect x="40" y="454" width="1000" height="148" rx="14" fill="var(--surface)" stroke="var(--border)" />
+    <text x="64" y="482" fill="var(--text)" font-size="14" font-weight="700">Privacy &amp; Cross-Repo Boundaries</text>
+    <text x="64" y="506" fill="var(--text-soft)" font-size="12">• Offline stays offline: lint, draw, status, owner, init, prove, doctor, vector export, and autopilot gates make 0 network/AI calls</text>
+    <text x="74" y="524" fill="var(--text-muted)" font-size="11.5">(exceptions: opt-in lint --ai/--remote, repository tests run by prove, and owner-connected live proof in prove).</text>
+    <text x="64" y="548" fill="var(--text-soft)" font-size="12">• Only Git-visible prompts, Stories, contracts, tests, and local assets upload; secret paths, outside links, and unrelated code are refused.</text>
+    <text x="64" y="570" fill="var(--text-soft)" font-size="12">• Preview links expire in 24 hours; optional active-time telemetry never sends code, prompts, or filenames (pdd telemetry off).</text>
+    <text x="64" y="590" fill="var(--text-muted)" font-size="11.5">• Server internals, billing dashboards, and credential vaults belong to hosted-runtime / cloud-platform, never promptdriven/pdd.</text>
+  `;
+}
+
+function renderSidebar() {
+  const v = VIEWS[state.view];
+  const nodeDetail = state.selectedNode && v.nodes && v.nodes[state.selectedNode];
+
+  const selectedHtml = nodeDetail ? `
+    <div>
+      <div class="section-title">Selected Step</div>
+      <div class="info-card" style="border-color: var(--accent);">
+        <strong>${esc(nodeDetail.title)}</strong>
+        <span>${nodeDetail.body}</span>
+      </div>
+    </div>
+  ` : '';
+
+  const highlightsHtml = v.highlights.map(h => `
+    <div class="info-card">
+      <strong>${esc(h.title)}</strong>
+      <span>${h.body}</span>
+    </div>
+  `).join('');
+
+  const principlesHtml = v.principles.map(p => `<div class="principle-pill">${esc(p)}</div>`).join('');
+
+  sidePanel.innerHTML = `
+    <span class="badge ${v.badgeClass}">${esc(v.badge)}</span>
+    <h2>${esc(v.title)}</h2>
+    <p class="lead">${esc(v.lead)}</p>
+    ${selectedHtml}
+    <div>
+      <div class="section-title">Key Details</div>
+      <div class="card-list">${highlightsHtml}</div>
+    </div>
+    <div>
+      <div class="section-title">Product Principles</div>
+      <div class="card-list">${principlesHtml}</div>
+    </div>
+  `;
+}
+
+function applyTransform(instant = false) {
+  stage.classList.toggle('instant', instant);
+  stage.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
+  zoomReadout.textContent = `${Math.round(state.scale * 100)}%`;
+}
+
+function renderDiagram(focusSelector = null) {
+  if (state.view === 'overview') svg.innerHTML = renderOverviewSvg();
+  else if (state.view === 'accounts') svg.innerHTML = renderAccountsSvg();
+  else if (state.view === 'core') svg.innerHTML = renderCoreSvg();
+  else if (state.view === 'autopilot') svg.innerHTML = renderAutopilotSvg();
+  else if (state.view === 'cloud') svg.innerHTML = renderCloudSvg();
+
+  document.querySelectorAll('.crumb-btn').forEach(btn => {
+    const isActive = btn.dataset.view === state.view;
+    btn.classList.toggle('active', isActive);
+    if (isActive) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
+  });
+  backPill.classList.toggle('visible', state.view !== 'overview');
+
+  svg.querySelectorAll('[data-drill]').forEach(el => {
+    const go = (restoreFocus) => switchView(el.dataset.drill, restoreFocus);
+    el.addEventListener('click', e => { e.stopPropagation(); go(false); });
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(true); } });
+  });
+
+  svg.querySelectorAll('[data-node]').forEach(el => {
+    const pick = (restoreFocus) => {
+      const nodeId = el.dataset.node;
+      state.selectedNode = nodeId;
+      renderDiagram(restoreFocus ? `[data-node="${nodeId}"]` : null);
+    };
+    el.addEventListener('click', e => { e.stopPropagation(); pick(false); });
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(true); } });
+  });
+
+  renderSidebar();
+
+  if (focusSelector) {
+    const target = svg.querySelector(focusSelector) || document.querySelector(focusSelector);
+    if (target && typeof target.focus === 'function') target.focus();
+  }
+}
+
+function switchView(nextView, restoreFocus = false) {
+  if (!VIEWS[nextView] || nextView === state.view) return;
+  const prevView = state.view;
+  stage.classList.add('zooming-out');
+  setTimeout(() => {
+    state.view = nextView;
+    state.selectedNode = null;
+    state.scale = 1;
+    state.tx = 0;
+    state.ty = 0;
+    let focusTarget = null;
+    if (restoreFocus) {
+      focusTarget = nextView === 'overview'
+        ? `[data-drill="${prevView}"]`
+        : '[data-node]';
+    }
+    renderDiagram(focusTarget);
+    applyTransform(true);
+    requestAnimationFrame(() => {
+      stage.classList.remove('zooming-out');
+    });
+  }, 110);
+}
+
+// Breadcrumb buttons
+document.querySelectorAll('.crumb-btn').forEach(btn => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view, false));
+});
+backPill.addEventListener('click', e => switchView('overview', e.detail === 0));
+
+// Zoom buttons
+function clampScale(s) { return Math.min(2.2, Math.max(0.6, s)); }
+document.getElementById('zoomInBtn').addEventListener('click', () => {
+  state.scale = clampScale(state.scale + 0.15);
+  applyTransform();
+});
+document.getElementById('zoomOutBtn').addEventListener('click', () => {
+  state.scale = clampScale(state.scale - 0.15);
+  applyTransform();
+});
+document.getElementById('resetViewBtn').addEventListener('click', () => {
+  state.scale = 1; state.tx = 0; state.ty = 0;
+  applyTransform();
+});
+
+// Wheel zoom
+stageWrap.addEventListener('wheel', e => {
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 0.1 : -0.1;
+  state.scale = clampScale(state.scale + delta);
+  applyTransform(true);
+}, { passive: false });
+
+// Drag pan
+stageWrap.addEventListener('pointerdown', e => {
+  if (e.target.closest('[data-drill],[data-node],button')) return;
+  state.dragging = true;
+  state.dragStartX = e.clientX;
+  state.dragStartY = e.clientY;
+  state.originTx = state.tx;
+  state.originTy = state.ty;
+  stageWrap.classList.add('dragging');
+});
+window.addEventListener('pointermove', e => {
+  if (!state.dragging) return;
+  state.tx = state.originTx + (e.clientX - state.dragStartX);
+  state.ty = state.originTy + (e.clientY - state.dragStartY);
+  applyTransform(true);
+});
+window.addEventListener('pointerup', () => {
+  state.dragging = false;
+  stageWrap.classList.remove('dragging');
+});
+
+// Theme toggle
+themeBtn.addEventListener('click', () => {
+  const root = document.documentElement;
+  const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  root.setAttribute('data-theme', next);
+  themeBtn.textContent = next === 'dark' ? 'Light' : 'Dark';
+});
+
+// Keyboard shortcuts
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.key === 'Escape') switchView('overview', true);
+  else if (e.key === '1') switchView('accounts', true);
+  else if (e.key === '2') switchView('core', true);
+  else if (e.key === '3') switchView('autopilot', true);
+  else if (e.key === '4') switchView('cloud', true);
+  else if (e.key === '+' || e.key === '=') { state.scale = clampScale(state.scale + 0.15); applyTransform(); }
+  else if (e.key === '-') { state.scale = clampScale(state.scale - 0.15); applyTransform(); }
+  else if (e.key === '0') { state.scale = 1; state.tx = 0; state.ty = 0; applyTransform(); }
+});
+
+renderDiagram();
+applyTransform(true);
+</script>
+</body>
+</html>

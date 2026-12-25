@@ -18,6 +18,8 @@ New to PDD? Read the [README](../README.md), then the [Usage guide](USAGE.md).
 
 ## Product docs and contracts for this repository
 
+- [Product requirements (PRD)](../PRD.md): vision, three-pillar architecture, principles, and issue-triage authority.
+- [Interactive product map](prd-map.html): self-contained clickable zoom viewer for the three PDD pillars and hosted boundary.
 - [Product architecture](../product/architecture.md): system diagram, Rust crates, runtime host, journeys, and design rules.
 - [Product map](../product/map.md): parts, Stories, and journeys of PDD itself.
 - [Product plan](../product/plan.md): part boundaries, runs, and prompt ownership.

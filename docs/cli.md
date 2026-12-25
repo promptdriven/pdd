@@ -166,7 +166,7 @@ Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your cod
 | Command | What it does |
 |---|---|
 | `pdd autopilot [--json]` | Show how to run the /autopilot skill ($autopilot in Codex) in your coding agent, with offline safety gates, setup, and metrics pointers. Autopilot selects Herdr Mission-Control inside a live Herdr session. |
-| `pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]` | Read WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and product_plan_max_tokens budget, and block protected paths across the diff, including deletions and both sides of renames. |
+| `pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]` | Read PRD.md, WORKFLOW.md, .pdd/autopilot/triage.md, and product/plan.md strictly from --base (default origin/main), validate schema hygiene and PRD.md (> 4000 warn / > 5000 refuse) plus product_plan_max_tokens budgets, and block protected paths across the diff, including deletions and both sides of renames. |
 | `pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]` | Verify a pdd.autopilot.receipt.v1 or pdd.autopilot.receipt.v2 JSON proof receipt against --head-sha (default git rev-parse HEAD): Prompt Space ancestor proof, repro-before, real-surface live-after commands, Full-Flow Live Coverage & Missed-Places Audit, and a cross-family independent blind SHIP verdict with 0 P0 and 0 P1 findings. |
 | `pdd autopilot ship-check --receipt PATH [--base REF] [--diff-ref REF] [--head-sha SHA] [--ci-green] [--draft-only] [--json]` | Run check-policy, verify-receipt, CI status, and base-branch mode together: refuses auto-merge with observe_mode_inbox_only and prints a [SHIP] Founder Inbox card in mode: observe, and exits 0 in mode: auto only when policy, exact-SHA receipt, and --ci-green all pass. |
 | `pdd autopilot preflight --worktree-dir PATH [--reclaim RECORD]... [--dry-run] [--lease-file PATH] [--exit-record PATH] [--deadline-seconds N] [--json] [-- COMMAND [ARG...]]` | Reclaim retired clean pushed worktrees, check the destination for the emergency disk limit, and optionally launch a worker command under an exclusive lease lock, deadline, atomic exit record, and trusted base workflow environment. |
@@ -174,7 +174,7 @@ Autopilot runs as the `/autopilot` skill (`$autopilot` in Codex) inside your cod
 | `pdd metrics [--repo OWNER/REPO] [--tz IANA] [--day-start HH:MM] [--days N\|--weeks N\|--window DUR\|today\|yesterday] [--by day\|week] [--since ISO] [--until ISO] [--scope autopilot\|all] [--details] [--markdown\|--json] [--offline]` | Measure issue pool, taken rate, PRs, merge conversion, in-review backlog, regressions, and run outcomes across daily or weekly windows for any timezone and day boundary. |
 <!-- END GENERATED: cli-commands:autopilot -->
 
-Autopilot reads `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` from the trusted base branch. `preflight` reclaims eligible worktrees before measuring disk, and `ship-check` blocks protected paths even in auto mode.
+Autopilot reads `PRD.md`, `WORKFLOW.md`, `REVIEW.md`, `.pdd/autopilot/triage.md`, and `product/plan.md` from the trusted base branch. `preflight` reclaims eligible worktrees before measuring disk, and `ship-check` blocks protected paths even in auto mode.
 
 More detail: [Workflow configuration and playbooks](cli-internals.md#workflow-configuration-workflowmd-and-playbooks), [Execution pipeline and trust boundaries](cli-internals.md#tick-pipeline-worktrees-and-trust-boundaries), [Local state and personal profile](cli-internals.md#post-merge-circuit-breaker-and-local-state).
 
@@ -236,7 +236,7 @@ Most people do not need these commands. Open a group to see its table.
 <details>
 <summary><b>Cloud accounts:</b> <code>pdd accounts</code>, <code>pdd codex</code>, <code>pdd claude</code>, <code>pdd agy</code></summary>
 
-`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Your own `~/.codex/auth.json`, `~/.claude`, and Antigravity settings stay untouched. PDD Cloud may use the saved usage resets of Codex accounts by itself, because a reset that nobody uses is lost at its end date. The reset mode of an account is `auto` until its owner changes it. To turn this off for all your Codex accounts, run `pdd accounts policy --all --reset-credits manual`. The owner can also use a saved reset at any time with `pdd accounts reset LABEL`.
+`pdd accounts` manages Codex, Claude, and Antigravity logins in PDD Cloud. Pooled sessions run in isolated PDD homes without touching other personal `~/.claude` or Antigravity settings (for Codex, successful `pdd accounts import` attempts to stop the local Codex daemon silently and scrubs the matching source `refresh_token`, warning if token scrubbing fails, so local refreshes do not invalidate the Cloud seat). PDD Cloud may use the saved usage resets of Codex accounts by itself, because a reset that nobody uses is lost at its end date. The reset mode of an account is `auto` until its owner changes it. To turn this off for all your Codex accounts, run `pdd accounts policy --all --reset-credits manual`. The owner can also use a saved reset at any time with `pdd accounts reset LABEL`.
 
 <!-- BEGIN GENERATED: cli-commands:accounts -->
 | Command | What it does |

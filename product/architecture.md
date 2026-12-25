@@ -113,7 +113,7 @@ sequenceDiagram
     Wrap-->>Dev: launch native agent with seat visibility & quota rotation
 ```
 
-- `pdd accounts` enrolls, imports, lists, shares, pauses, and audits Codex, Claude Code, and Antigravity (`agy`) seats while keeping `~/.codex`, `~/.claude`, and personal Antigravity profiles untouched.
+- `pdd accounts` enrolls, imports, lists, shares, pauses, and audits Codex, Claude Code, and Antigravity (`agy`) seats using isolated PDD homes (for Codex, successful `import` attempts to stop the local Codex daemon silently and scrubs the matching source `refresh_token`, warning if scrubbing fails).
 - `pdd codex`, `pdd claude`, and `pdd agy` materialize credentials exclusively into PDD-managed isolated homes (or ephemeral `agy` session directories with localhost-only proxy) and rotate to the next ready seat on quota exhaustion.
 - The CLI spends a usage-reset credit only for an explicit `pdd accounts reset LABEL --yes`. PDD Cloud may use one of a Codex seat by itself, until the owner sets the reset mode to `manual`.
 

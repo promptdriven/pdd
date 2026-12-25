@@ -46,7 +46,7 @@ pub(super) const STALL_THRESHOLD_HOURS: i64 = 2;
 pub(super) const DEFAULT_INTERVAL_SECS: u64 = 60;
 pub(super) const DEFAULT_DEADLINE_SECS: u64 = 3600;
 pub(super) const TRIAGE_TIMEOUT_SECS: u64 = 120;
-pub(super) const DECISION_PROMPT_VERSION: &str = "triage-v2-prd-1";
+pub(super) const DECISION_PROMPT_VERSION: &str = "triage-v2-prd-2";
 pub(super) const MAX_TRIAGE_FAILURES: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -749,6 +749,15 @@ fn run_single_tick(
 
         // Compute dependency_states from cached wait_on AND persisted merged linked PRs so merges trigger re-decision!
         let mut dependency_states = BTreeMap::new();
+        let author_assoc_norm = normalize_author_association(
+            item.get("author_association")
+                .and_then(Value::as_str)
+                .unwrap_or("NONE"),
+        );
+        dependency_states.insert(
+            "author_association".to_string(),
+            author_assoc_norm.to_string(),
+        );
         if let Some(prev_dec) = existing_decisions.iter().find(|d| d.issue == num) {
             for dep in &prev_dec.wait_on {
                 if let Ok(dep_num) = dep.trim().trim_start_matches('#').parse::<u64>() {

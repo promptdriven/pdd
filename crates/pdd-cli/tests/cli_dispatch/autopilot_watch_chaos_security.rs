@@ -957,3 +957,323 @@ sys.exit(0)
         "PR #820 must reach [SHIP] after proof-only repair + re-review! inbox={inbox2}"
     );
 }
+
+#[test]
+fn chaos_r9_real_binary_triage_adapts_bloated_issue_escalates_conflict_and_recomputes_on_prompt_version(
+) {
+    let tmp = tempdir().unwrap();
+    let (_bare, work) = setup_bare_and_clone(tmp.path());
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Compute the exact real base-commit v1 decision_key (`prompt_version = "triage-v2-prd-1"`,
+    // `dependency_states = {}`) for issue #91 from the repo PRD.md and triage.md blob SHAs.
+    // On base, the watcher would reuse this cached escalation and NEVER re-triage #91.
+    // With `triage-v2-prd-2` + `author_association`, the real binary invalidates it and re-triages #91.
+    let sha256_hex = |s: &str| -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(s.as_bytes());
+        hex::encode(h.finalize())
+    };
+    let prd_text = fs::read_to_string(work.join("PRD.md")).unwrap();
+    let triage_text = fs::read_to_string(work.join(".pdd/autopilot/triage.md")).unwrap();
+    let v1_canonical = json!({
+        "body": "Please add pdd audit --verbose --mode=all to check blind probes.",
+        "dependency_states": {},
+        "labels": [],
+        "prd_blob_sha": sha256_hex(&prd_text),
+        "prompt_version": "triage-v2-prd-1",
+        "state": "open",
+        "title": "Add brand new pdd audit verb with 12 flags",
+        "triage_blob_sha": sha256_hex(&triage_text),
+        "trusted_comments": []
+    })
+    .to_string();
+    let v1_decision_key = format!("sha256:{}", sha256_hex(&v1_canonical));
+
+    let state_dir = home.join(".local/state/pdd-autopilot/promptdriven-chaos");
+    let dec_dir = state_dir.join("decisions");
+    fs::create_dir_all(&dec_dir).unwrap();
+    fs::write(
+        dec_dir.join("91.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "pdd.autopilot.triage.v2",
+            "issue": 91,
+            "decision_key": v1_decision_key,
+            "verdict": "needs-person",
+            "kind": "enhancement",
+            "adapted": false,
+            "cites": [{"file": "PRD.md", "clause": "P1", "quote": "Extend an existing command before adding a verb."}],
+            "evidence": [],
+            "goal": "Old stale escalation",
+            "plan": "",
+            "surface_delta": ["pdd audit"],
+            "wait_on": [],
+            "target": null,
+            "parts": [],
+            "ask": {
+                "wants": "New verb",
+                "conflict": "PRD.md P1",
+                "options": {"A": "Update PRD", "B": "Extend prove", "C": "Close"},
+                "recommended": "B",
+                "rationale": "Simpler"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Issue #91: noisy/bloated enhancement -> adapts silently (`adapted: true`, 0 pings).
+    // Issue #92: direct unadaptable PRD conflict -> emits 1 `[DECIDE]` A/B/C card.
+    let store_path = tmp.path().join("gh-store.json");
+    fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&json!({
+            "etag": "\"v-r9\"",
+            "page_size": 10,
+            "issues": [
+                {
+                    "number": 91,
+                    "title": "Add brand new pdd audit verb with 12 flags",
+                    "body": "Please add pdd audit --verbose --mode=all to check blind probes.",
+                    "state": "open",
+                    "author_association": "OWNER",
+                    "labels": [],
+                    "updated_at": "2026-12-24T00:00:00Z"
+                },
+                {
+                    "number": 92,
+                    "title": "Build a replacement IDE inside pdd",
+                    "body": "We explicitly want a full desktop IDE built into promptdriven/pdd.",
+                    "state": "open",
+                    "author_association": "OWNER",
+                    "labels": [],
+                    "updated_at": "2026-12-24T00:00:00Z"
+                }
+            ],
+            "pulls": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    write_fake_gh(&bin_dir, &store_path);
+
+    // Real binary invokes `claude` on PATH (default triage agent when PDD_AUTOPILOT_AGENT_CMD is unset!).
+    // Verify the stdin triage prompt passes PRD.md before untrusted issue data and handles
+    // both silent adaptation (#91) and verbatim-quote [DECIDE] escalation (#92).
+    let seen_dir = tmp.path().join("seen-prompts");
+    fs::create_dir_all(&seen_dir).unwrap();
+    let claude_bin = bin_dir.join("claude");
+    let script_body = r#"#!/usr/bin/env python3
+import json, re, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+m = re.search(r'<untrusted_issue_data issue="(\d+)"', prompt)
+assert m, "missing untrusted_issue_data fence"
+num = int(m.group(1))
+Path("__SEEN__").joinpath(f"issue-{num}.prompt.txt").write_text(prompt)
+assert "PRODUCT AUTHORITY:" in prompt, "missing PRD-first PRODUCT AUTHORITY instruction"
+assert ("Author Association: OWNER" in prompt or "Author Association: NONE" in prompt), "missing trusted author_association metadata"
+assoc_pos = prompt.index("Author Association: ")
+assert prompt.index("PRODUCT AUTHORITY:") < prompt.index("=== PRD.md ===") < assoc_pos < prompt.rindex("<untrusted_issue_data"), "authority, PRD, and trusted metadata must precede untrusted data"
+if num == 91:
+    rec = {
+        "schema": "pdd.autopilot.triage.v2",
+        "issue": 91,
+        "decision_key": "ignored-overwritten-by-host",
+        "verdict": "ready",
+        "kind": "enhancement",
+        "adapted": True,
+        "cites": [{"file": "PRD.md", "clause": "P1", "quote": "Extend an existing command before adding a verb."}],
+        "evidence": [{"path": "PRD.md", "finding": "aligned goal adapted to existing command"}],
+        "repro": None,
+        "contract_unchanged": False,
+        "goal": "Check blind probes without adding a new CLI verb",
+        "plan": "Extend pdd prove instead of adding pdd audit",
+        "surface_delta": [],
+        "wait_on": [],
+        "target": None,
+        "parts": [],
+        "ask": None
+    }
+else:
+    rec = {
+        "schema": "pdd.autopilot.triage.v2",
+        "issue": 92,
+        "decision_key": "ignored-overwritten-by-host",
+        "verdict": "needs-person",
+        "kind": "enhancement",
+        "adapted": False,
+        "cites": [{"file": "PRD.md", "clause": "P1", "quote": "Extend an existing command before adding a verb."}],
+        "evidence": [{"path": "PRD.md", "finding": "contradicts PRD scope"}],
+        "repro": None,
+        "contract_unchanged": False,
+        "goal": "Build a replacement desktop IDE inside pdd",
+        "plan": "",
+        "surface_delta": ["pdd ide"],
+        "wait_on": [],
+        "target": None,
+        "parts": [],
+        "ask": {
+            "wants": "A full desktop IDE inside pdd",
+            "conflict": "PRD.md P1",
+            "options": {
+                "A": "Update PRD.md to include an IDE and build",
+                "B": "Keep pdd inside existing editors/agents",
+                "C": "Close as out of scope"
+            },
+            "recommended": "C",
+            "rationale": "Conflicts with PRD scope"
+        }
+    }
+print(json.dumps({"result": json.dumps(rec)}))
+sys.exit(0)
+"#
+    .replace("__SEEN__", &seen_dir.display().to_string());
+    crate::test_executable::write_executable(&claude_bin, script_body, 0o755);
+
+    // Pin reviewer_cli explicitly to none so primary triage runs `claude` (not a host profile default).
+    let cfg_dir = home.join(".config/pdd-autopilot");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("profile.md"),
+        "mode: observe\nreviewer_cli: none\n",
+    )
+    .unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+    // Run two watch ticks so both #91 and #92 finish triage even if host load throttles concurrency to 1!
+    let mut last_stdout = String::new();
+    for _ in 0..2 {
+        let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+            .current_dir(&work)
+            .args([
+                "autopilot",
+                "watch",
+                "--once",
+                "--shadow",
+                "--max-concurrent",
+                "2",
+                "--json",
+            ])
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("PATH", &test_path)
+            .env_remove("PDD_AUTOPILOT_AGENT_CMD")
+            .env_remove("PDD_AUTOPILOT_USE_PDD_WRAPPERS")
+            .env_remove("PDD_AUTOPILOT_PROFILE")
+            .env_remove("PDD_STATE_DIR")
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_AUTOPILOT_REPO", "promptdriven/chaos")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        last_stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    }
+
+    // 1. Both #91 (stale cached key invalidated by prompt_version) and #92 were triaged by real binary
+    assert!(
+        seen_dir.join("issue-91.prompt.txt").is_file(),
+        "stdout={last_stdout}"
+    );
+    assert!(
+        seen_dir.join("issue-92.prompt.txt").is_file(),
+        "stdout={last_stdout}"
+    );
+
+    // 2. #91 adapted silently -> verdict=ready, adapted=true, 0 [DECIDE] cards
+    let d91: Value =
+        serde_json::from_str(&fs::read_to_string(dec_dir.join("91.json")).unwrap()).unwrap();
+    assert_eq!(d91["verdict"], "ready", "watch stdout={last_stdout}");
+    assert_eq!(d91["adapted"], true);
+    assert_ne!(d91["decision_key"], v1_decision_key);
+
+    // 3. #92 direct PRD conflict -> verdict=needs-person + rendered [DECIDE] A/B/C card in inbox.md
+    let d92: Value =
+        serde_json::from_str(&fs::read_to_string(dec_dir.join("92.json")).unwrap()).unwrap();
+    assert_eq!(d92["verdict"], "needs-person");
+    let inbox = fs::read_to_string(state_dir.join("inbox.md")).unwrap_or_default();
+    assert!(
+        inbox.contains("[DECIDE] #92:"),
+        "Expected [DECIDE] card for #92 in inbox.md: {inbox}"
+    );
+    assert!(
+        !inbox.contains("[DECIDE] #91:"),
+        "Adapted issue #91 must emit zero [DECIDE] cards: {inbox}"
+    );
+
+    // 4. Prove changing ONLY `author_association` (OWNER -> NONE) invalidates the cached v2 decision_key
+    // and forces real re-triage with `Author Association: NONE`!
+    let key_as_owner = d91["decision_key"].as_str().unwrap().to_string();
+    let _ = fs::remove_file(seen_dir.join("issue-91.prompt.txt"));
+    fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&json!({
+            "etag": "\"v-r9-role-change\"",
+            "page_size": 10,
+            "issues": [
+                {
+                    "number": 91,
+                    "title": "Add brand new pdd audit verb with 12 flags",
+                    "body": "Please add pdd audit --verbose --mode=all to check blind probes.",
+                    "state": "open",
+                    "author_association": "NONE",
+                    "labels": [],
+                    "updated_at": "2026-12-24T00:00:00Z"
+                }
+            ],
+            "pulls": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_role = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .current_dir(&work)
+        .args([
+            "autopilot",
+            "watch",
+            "--once",
+            "--shadow",
+            "--max-concurrent",
+            "2",
+            "--json",
+        ])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("PATH", &test_path)
+        .env_remove("PDD_AUTOPILOT_AGENT_CMD")
+        .env_remove("PDD_AUTOPILOT_USE_PDD_WRAPPERS")
+        .env_remove("PDD_AUTOPILOT_PROFILE")
+        .env_remove("PDD_STATE_DIR")
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_AUTOPILOT_REPO", "promptdriven/chaos")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_role.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_role.stderr)
+    );
+    let retriaged_prompt = fs::read_to_string(seen_dir.join("issue-91.prompt.txt"))
+        .expect("Role change (OWNER -> NONE) must invalidate cached decision and re-triage #91!");
+    assert!(retriaged_prompt.contains("Author Association: NONE"));
+    let d91_after: Value =
+        serde_json::from_str(&fs::read_to_string(dec_dir.join("91.json")).unwrap()).unwrap();
+    assert_ne!(
+        d91_after["decision_key"].as_str().unwrap(),
+        key_as_owner.as_str(),
+        "Changing author_association must rotate decision_key!"
+    );
+}
