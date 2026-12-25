@@ -137,7 +137,7 @@ fn push_simulation_findings<F>(
 
     let resolved_doc;
     let mut initial_world_seed_ok = true;
-    let (doc_for_sim, mut resolved_world) = match resolve_initial_world_exact(
+    let mut resolved_world = resolve_initial_world_exact(
         compiled_world,
         authored_world,
         &authored_local_seed_names,
@@ -149,34 +149,30 @@ fn push_simulation_findings<F>(
             }
             read_file(raw)
         },
-    ) {
-        Ok(resolved) => {
-            if compiled_world.get("$seed").is_some() {
-                let mut cloned = doc.clone();
-                cloned["initial_world"] = resolved.value.clone();
-                resolved_doc = cloned;
-                (&resolved_doc, resolved)
-            } else {
-                (doc, resolved)
-            }
-        }
-        Err((code, detail)) => {
-            initial_world_seed_ok = false;
-            findings.push(
-                RawFinding::new(
-                    rel_path,
-                    1,
-                    10,
-                    code,
-                    "scenario",
-                    crate::rules::registry::rule_default_severity(code),
-                    format!("(initial_world.$seed) {detail}"),
-                    Some("Provide a readable seed object and valid set overrides.".into()),
-                )
-                .with_rerun("pdd lint"),
-            );
-            (doc, ResolvedWorld::unavailable(compiled_world.clone()))
-        }
+    );
+    let doc_for_sim = if let Some((code, detail)) = &resolved_world.error {
+        initial_world_seed_ok = false;
+        findings.push(
+            RawFinding::new(
+                rel_path,
+                1,
+                10,
+                *code,
+                "scenario",
+                crate::rules::registry::rule_default_severity(code),
+                format!("(initial_world.$seed) {detail}"),
+                Some("Provide a readable seed object and valid set overrides.".into()),
+            )
+            .with_rerun("pdd lint"),
+        );
+        doc
+    } else if compiled_world.get("$seed").is_some() {
+        let mut cloned = doc.clone();
+        cloned["initial_world"] = resolved_world.value.clone();
+        resolved_doc = cloned;
+        &resolved_doc
+    } else {
+        doc
     };
 
     if push_file_seed_findings(

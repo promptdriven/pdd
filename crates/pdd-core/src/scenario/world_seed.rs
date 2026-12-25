@@ -78,6 +78,7 @@ pub struct ResolvedWorld {
     pub value: Value,
     pub provenance: WorldProvenance,
     pub availability: WorldAvailability,
+    pub error: Option<(&'static str, String)>,
 }
 
 impl ResolvedWorld {
@@ -88,6 +89,23 @@ impl ResolvedWorld {
             value,
             provenance: WorldProvenance::default(),
             availability: WorldAvailability::Unavailable,
+            error: None,
+        }
+    }
+
+    pub fn unavailable_with_error(
+        fallback: ExactValue,
+        provenance: WorldProvenance,
+        code: &'static str,
+        detail: String,
+    ) -> Self {
+        let value = fallback.to_serde();
+        Self {
+            exact: fallback,
+            value,
+            provenance,
+            availability: WorldAvailability::Unavailable,
+            error: Some((code, detail)),
         }
     }
 }
@@ -361,14 +379,37 @@ fn collect_merge_patch_explicit_pointers(
 pub use resolve_initial_world_exact as resolve_initial_world;
 
 /// Resolve `initial_world` (including chained external `$seed` wrappers and `set` overrides)
-/// in exact arbitrary-precision JSON, returning `(ExactValue, Value, WorldProvenance, WorldAvailability)`.
+/// in exact arbitrary-precision JSON. Always returns a `ResolvedWorld`: on seed-resolution errors,
+/// `availability` is `WorldAvailability::Unavailable`, `provenance` preserves everything observed
+/// up to the failure, and `error` carries `Some((code, detail))`.
 pub fn resolve_initial_world_exact(
     compiled_world: &ExactValue,
     authored_world: Option<&ExactValue>,
     authored_local_seed_names: &HashSet<String>,
+    read_seed: impl FnMut(&str) -> Option<String>,
+) -> ResolvedWorld {
+    let mut provenance = WorldProvenance::default();
+    match resolve_initial_world_inner(
+        compiled_world,
+        authored_world,
+        authored_local_seed_names,
+        &mut provenance,
+        read_seed,
+    ) {
+        Ok(resolved) => resolved,
+        Err((code, detail)) => {
+            ResolvedWorld::unavailable_with_error(compiled_world.clone(), provenance, code, detail)
+        }
+    }
+}
+
+fn resolve_initial_world_inner(
+    compiled_world: &ExactValue,
+    authored_world: Option<&ExactValue>,
+    authored_local_seed_names: &HashSet<String>,
+    provenance: &mut WorldProvenance,
     mut read_seed: impl FnMut(&str) -> Option<String>,
 ) -> Result<ResolvedWorld, (&'static str, String)> {
-    let mut provenance = WorldProvenance::default();
     let mut world = compiled_world.clone();
 
     if let Some(aw) = authored_world {
@@ -510,7 +551,7 @@ pub fn resolve_initial_world_exact(
                     authored_child,
                     authored_local_seed_names,
                     &world,
-                    &mut provenance,
+                    provenance,
                     true,
                     0,
                 );
@@ -529,8 +570,9 @@ pub fn resolve_initial_world_exact(
     Ok(ResolvedWorld {
         exact: world,
         value,
-        provenance,
+        provenance: std::mem::take(provenance),
         availability,
+        error: None,
     })
 }
 
@@ -586,8 +628,7 @@ mod tests {
                 ),
                 _ => None,
             }
-        })
-        .unwrap();
+        });
         assert_eq!(res.availability, WorldAvailability::Known);
         assert!(res.provenance.inherited_external);
         assert_eq!(
@@ -612,8 +653,7 @@ mod tests {
                 .unwrap();
         let res = resolve_initial_world_exact(&compiled, Some(&compiled), &HashSet::new(), |p| {
             (p == "contracts/base.json").then(|| r#"{"shared": [1]}"#.to_string())
-        })
-        .unwrap();
+        });
         assert!(res.provenance.explicit_root_replaced);
         assert_eq!(
             res.provenance.explicit_authored_pointers(&res.exact),
@@ -623,8 +663,7 @@ mod tests {
         let expanded = parse_exact_json(r#"{"shared": [1], "extra": [2]}"#).unwrap();
         let authored = parse_exact_json(r#"{"$use": "base"}"#).unwrap();
         let local_seeds: HashSet<String> = ["base".to_string()].into();
-        let local = resolve_initial_world_exact(&expanded, Some(&authored), &local_seeds, |_| None)
-            .unwrap();
+        let local = resolve_initial_world_exact(&expanded, Some(&authored), &local_seeds, |_| None);
         assert!(local.provenance.inherited_local_macro);
         assert!(local
             .provenance
@@ -638,8 +677,7 @@ mod tests {
         let res = resolve_initial_world_exact(&compiled, Some(&compiled), &HashSet::new(), |p| {
             (p == "contracts/nums.json")
                 .then(|| r#"{"big": 18446744073709551616, "whole": 5.0}"#.to_string())
-        })
-        .unwrap();
+        });
         assert_eq!(
             res.exact
                 .get("big")
@@ -661,8 +699,7 @@ mod tests {
             Some(&authored_nested),
             &local_names,
             |_| None,
-        )
-        .unwrap();
+        );
         let ptrs_nested: Vec<String> = res_nested
             .provenance
             .explicit_authored_pointers(&res_nested.exact)
@@ -679,8 +716,7 @@ mod tests {
             Some(&authored_patch),
             &local_names,
             |_| None,
-        )
-        .unwrap();
+        );
         let ptrs_patch: Vec<String> = res_patch
             .provenance
             .explicit_authored_pointers(&res_patch.exact)
@@ -694,8 +730,7 @@ mod tests {
     fn nested_unresolved_seed_marks_world_unavailable() {
         let compiled =
             parse_exact_json(r#"{"accounts":{"$seed":"contracts/missing.json"}}"#).unwrap();
-        let res = resolve_initial_world(&compiled, Some(&compiled), &HashSet::new(), |_| None)
-            .expect("nested unresolved seed does not error at top level");
+        let res = resolve_initial_world(&compiled, Some(&compiled), &HashSet::new(), |_| None);
         assert_eq!(res.availability, WorldAvailability::Unavailable);
     }
 
@@ -711,8 +746,7 @@ mod tests {
             } else {
                 None
             }
-        })
-        .unwrap();
+        });
         assert!(res.provenance.inherited_local_macro);
         assert!(res.provenance.inherited_external);
         assert_eq!(res.provenance.seed_files, vec!["contracts/base.json"]);
@@ -730,8 +764,8 @@ mod tests {
             parse_exact_json(r#"{"$use":"base","patch":{"settings":{"a":null,"c":3}}}"#).unwrap();
         let compiled = parse_exact_json(r#"{"settings":{"b":2,"c":3}}"#).unwrap();
         let local_seeds: HashSet<String> = ["base".to_string()].into();
-        let res =
-            resolve_initial_world(&compiled, Some(&authored), &local_seeds, |_| None).unwrap();
+        let res = resolve_initial_world(&compiled, Some(&authored), &local_seeds, |_| None);
+        assert!(res.error.is_none());
         let ptrs: Vec<String> = res
             .provenance
             .explicit_authored_pointers(&res.exact)
@@ -745,14 +779,26 @@ mod tests {
         let res_empty =
             resolve_initial_world(&compiled, Some(&empty_patch_authored), &local_seeds, |_| {
                 None
-            })
-            .unwrap();
+            });
+        assert!(res_empty.error.is_none());
         assert!(
             res_empty
                 .provenance
                 .explicit_authored_pointers(&res_empty.exact)
                 .is_empty(),
             "empty merge-patch object must not mark inherited settings as authored"
+        );
+
+        // Missing top-level `$seed` returns `ResolvedWorld` with `WorldAvailability::Unavailable`,
+        // `error: Some(("seed-file-missing", ...))`, and `provenance.inherited_external == true`.
+        let missing = parse_exact_json(r#"{"$seed":"contracts/missing.json"}"#).unwrap();
+        let missing_res =
+            resolve_initial_world_exact(&missing, Some(&missing), &HashSet::new(), |_| None);
+        assert_eq!(missing_res.availability, WorldAvailability::Unavailable);
+        assert!(missing_res.provenance.inherited_external);
+        assert_eq!(
+            missing_res.error.as_ref().map(|(c, _)| *c),
+            Some("seed-file-missing")
         );
     }
 }
