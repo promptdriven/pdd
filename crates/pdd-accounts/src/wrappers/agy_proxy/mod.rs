@@ -568,10 +568,20 @@ pub(crate) const MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES: usize = 4 * 1024 * 1024;
 /// once hop-by-hop `Transfer-Encoding` is stripped. Buffer them up to a bounded cap so
 /// `reqwest::Body::from(bytes)` carries a known Content-Length across both HTTP/1.1 and HTTP/2.
 pub(crate) async fn buffer_unknown_len_body(
+    body: Incoming,
+    max_bytes: usize,
+) -> Result<Bytes, StatusCode> {
+    buffer_unknown_len_body_with_prefix(Vec::new(), body, max_bytes).await
+}
+
+async fn buffer_unknown_len_body_with_prefix(
+    mut out: Vec<u8>,
     mut body: Incoming,
     max_bytes: usize,
 ) -> Result<Bytes, StatusCode> {
-    let mut out = Vec::new();
+    if out.len() > max_bytes {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
         if let Ok(data) = frame.into_data() {
@@ -1868,6 +1878,31 @@ impl Router {
                     }
                     GatewayRequestBody::Incoming(incoming) => {
                         reqwest::Body::wrap_stream(BodyDataStream::new(incoming))
+                    }
+                    GatewayRequestBody::Spilled {
+                        prefix,
+                        overflow_chunk,
+                        rest,
+                    } if needs_known_len => {
+                        if prefix.len().saturating_add(overflow_chunk.len())
+                            > MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES
+                        {
+                            return respond(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        let mut initial =
+                            Vec::with_capacity(prefix.len().saturating_add(overflow_chunk.len()));
+                        initial.extend_from_slice(&prefix);
+                        initial.extend_from_slice(&overflow_chunk);
+                        match buffer_unknown_len_body_with_prefix(
+                            initial,
+                            rest,
+                            MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => reqwest::Body::from(bytes),
+                            Err(status) => return respond(status),
+                        }
                     }
                     GatewayRequestBody::Spilled {
                         prefix,
@@ -3750,5 +3785,120 @@ mod tests {
         let bracketed =
             strip_urls_from_text("see [https://[::1]/path] and [https://example.com/p]");
         assert_eq!(bracketed, "see [https://[::1]] and [https://example.com]");
+    }
+
+    #[test]
+    fn agy_proxy_spilled_chunked_get_on_allowlisted_url_preserves_body_over_http1() {
+        use std::io::Write as _;
+        use std::net::TcpListener as StdTcpListener;
+
+        let gw_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let seen_req = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_req_c = Arc::clone(&seen_req);
+        let gw = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = gw_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let mut acc = String::new();
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.contains("agy-chunked-get-body") {
+                        break;
+                    }
+                }
+                *seen_req_c.lock().unwrap() = acc;
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let route =
+            Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_chunked_get")).unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            "pddg_chunked_get_secret".to_string(),
+            None,
+            None,
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
+            let ca_pem = fs::read(&proxy.ca_cert).unwrap();
+            let mut root_store = rustls::RootCertStore::empty();
+            for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+                root_store.add(cert.unwrap()).unwrap();
+            }
+            let tls_cfg = Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            );
+            let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+
+            let proxy_url = Url::parse(proxy.url.as_str()).unwrap();
+            let mut tcp = tokio::net::TcpStream::connect((
+                proxy_url.host_str().unwrap(),
+                proxy_url.port().unwrap(),
+            ))
+            .await
+            .unwrap();
+            let auth = STANDARD.encode(format!(
+                "{}:{}",
+                proxy_url.username(),
+                proxy_url.password().unwrap_or("")
+            ));
+            let connect_req = format!(
+                "CONNECT aicode.googleapis.com:443 HTTP/1.1\r\nHost: aicode.googleapis.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            );
+            tcp.write_all(connect_req.as_bytes()).await.unwrap();
+            let mut hdr_buf = [0u8; 256];
+            let n = tcp.read(&mut hdr_buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&hdr_buf[..n])
+                    .unwrap()
+                    .starts_with("HTTP/1.1 200"),
+                "CONNECT failed"
+            );
+
+            let server_name =
+                rustls::pki_types::ServerName::try_from("aicode.googleapis.com").unwrap();
+            let mut tls = connector.connect(server_name, tcp).await.unwrap();
+            let payload = "agy-chunked-get-body";
+            let raw_get = format!(
+                "GET /v1alpha:fetchConfig HTTP/1.1\r\nHost: aicode.googleapis.com\r\nAuthorization: Bearer {PLACEHOLDER}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                payload.len()
+            );
+            tls.write_all(raw_get.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tls.read_to_end(&mut resp).await;
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200"),
+                "expected 200 OK for spilled chunked GET, got: {resp_str:?}"
+            );
+        });
+        drop(proxy);
+        let _ = gw.join();
+        let captured = seen_req.lock().unwrap();
+        assert!(
+            captured.contains("agy-chunked-get-body"),
+            "upstream gateway must receive full chunked GET body on spilled allowlisted URL, got: {captured:?}"
+        );
     }
 }

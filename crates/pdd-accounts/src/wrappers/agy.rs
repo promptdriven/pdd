@@ -828,10 +828,23 @@ fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> Le
                     }
                     member.group
                 }
-                None => initial_group,
+                None => {
+                    // Session cleanup already removed membership.json; never blindly
+                    // invalidate initial_group (which another live window may still use).
+                    if !failed_lease_id.is_empty() {
+                        return Ok(());
+                    }
+                    initial_group
+                }
             };
+            let lease_path = group_dir(&root, group).join("lease.json");
+            if !failed_lease_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_none_or(|lease| lease.id != failed_lease_id)
+            {
+                return Ok(());
+            }
             clear_shared_group(&root, group);
-            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+            Lease::invalidate_file(&lease_path)
         });
     })
 }
@@ -931,15 +944,27 @@ fn lease_reacquirer(
                 let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
             }
 
+            let failed_acc_id = old_lease
+                .as_ref()
+                .map(|l| l.account_id.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
             // If another concurrent window already established a fresh healthy pool-compatible
-            // shared lease, join it; preserve unrelated pool leases (e.g., Gemini shared seat
-            // while rotating a Claude session) just like initial `join()`.
+            // shared lease on a DIFFERENT account, join it; preserve unrelated pool leases (and
+            // any live shared lease rejected because it shares the failed account).
             let shared_path = root.join("shared.json");
             let prev_shared = read_json::<SharedGroup>(&shared_path);
             let lookup = find_shared_lease(&root, requested_group, None, &cwd, &env)?;
             let mut joined_existing: Option<(Uuid, Lease)> = None;
+            let mut preserve_shared = lookup.preserve_shared;
             if let Some((group, lease)) = lookup.reusable {
-                if old_group != Some(group)
+                let same_failed_account = failed_acc_id
+                    .as_deref()
+                    .is_some_and(|failed| lease.account_id == failed);
+                if same_failed_account {
+                    preserve_shared = true;
+                } else if old_group != Some(group)
                     && old_lease
                         .as_ref()
                         .is_none_or(|old| lease.route != old.route)
@@ -950,24 +975,21 @@ fn lease_reacquirer(
                 }
             }
 
-            let preserve_shared = lookup.preserve_shared;
             let (new_group, new_lease, created) = if let Some((g, l)) = joined_existing {
                 (g, l, false)
             } else {
+                let accounts = lookup
+                    .accounts
+                    .or_else(|| fetch_agy_accounts_fail_open(&cwd, &env));
                 let new_group = Uuid::new_v4();
                 let holder = format!("pdd-agy-{new_group}");
-                let failed_acc_id = old_lease
-                    .as_ref()
-                    .map(|l| l.account_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
                 let mut skip_ids = Vec::new();
                 if let Some(ref acc_id) = failed_acc_id {
                     skip_ids.push(acc_id.clone());
                 }
                 // Exclude the just-failed seat BEFORE running pool selection so the selector
                 // does not prefer the failed seat and skip every remaining healthy seat.
-                let plan = lookup.accounts.as_deref().map(|accounts| {
+                let plan = accounts.as_deref().map(|accounts| {
                     let remaining: Vec<Value> = accounts
                         .iter()
                         .filter(|acc| {
@@ -1060,8 +1082,7 @@ fn lease_reacquirer(
                 let effective_pool = requested_group
                     .unwrap_or(AgyModelGroup::Gemini)
                     .requested_pool();
-                let summary = lookup
-                    .accounts
+                let summary = accounts
                     .as_deref()
                     .and_then(|list| lease.summary(list))
                     .or_else(|| reply.get("account").filter(|a| a.is_object()))
@@ -2031,7 +2052,12 @@ fn run_session(
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }
     // Always complete write-back under the runtime lock before releasing the cleanup process.
-    locked(&root, || profile.write_back().map_err(io_error))?;
+    // Ephemeral runs never publish `last_conversations.json` into personal home.
+    locked(&root, || {
+        profile
+            .write_back_with_options(report_herdr_resume)
+            .map_err(io_error)
+    })?;
     resume_result?;
     drop(cleanup);
     let received_signal = signals.received_signal_name();
@@ -2269,6 +2295,34 @@ mod round2_unit_tests {
         let after_new: Value =
             serde_json::from_str(&fs::read_to_string(dir_b.join("lease.json")).unwrap()).unwrap();
         assert_eq!(after_new["invalidated"], true);
+
+        // If session cleanup already deleted membership.json, a late invalidator call with a
+        // non-empty failed_lease_id MUST NOT fall back to initial_group and invalidate it.
+        let dir_init = group_dir(&root, group_b);
+        fs::create_dir_all(&dir_init).unwrap();
+        write_json(
+            &dir_init.join("lease.json"),
+            &json!({
+                "lease_id": "lse_live_other",
+                "route": "http://127.0.0.1:9/v1/agy-gateway/lse_live_other",
+                "grant": "grant_other",
+                "email": "o@example.test",
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "last_heartbeat_at": "2099-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group: group_b }).unwrap();
+        let _ = fs::remove_file(session.join("membership.json"));
+        inv("lse_old_a");
+        let after_missing: Value =
+            serde_json::from_str(&fs::read_to_string(dir_init.join("lease.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after_missing["invalidated"], false,
+            "missing membership.json must not fall back to initial_group and invalidate another live lease"
+        );
     }
     #[test]
     fn lease_reacquirer_checks_failed_lease_id_and_reconciles_replacement_without_invalidating_it()
@@ -2571,16 +2625,107 @@ mod round2_unit_tests {
         let rotated = reacq("lse_win2_b")
             .expect("Window 2 rotating off failed seat B must recover onto seat A instead of skipping all seats");
         assert_eq!(rotated.lease_id, "lse_rotated_a");
-        let skips = seen_skips.lock().unwrap();
-        assert!(!skips.is_empty());
-        assert!(
-            skips.iter().any(|s| s == &vec!["acc_seat_b".to_string()]),
-            "reacquire must skip only failed seat B, never both seats: {skips:?}"
-        );
+        {
+            let skips = seen_skips.lock().unwrap();
+            assert!(!skips.is_empty());
+            assert!(
+                skips.iter().any(|s| s == &vec!["acc_seat_b".to_string()]),
+                "reacquire must skip only failed seat B, never both seats: {skips:?}"
+            );
+        }
         let shared_after: SharedGroup = read_json(&root.join("shared.json")).unwrap();
         assert_eq!(
             shared_after.group, group_a,
             "Window 1's shared.json pointer to seat A must be preserved"
+        );
+
+        // Same-account shared.json lease must NOT be rejoined when rotating off that account,
+        // AND single-window rotation (with shared.json cleared) must still fetch `/v1/accounts`
+        // so quota-aware selection picks healthy seat A over depleted-Gemini seat B.
+        let group_b2 = Uuid::new_v4();
+        let dir_b2 = group_dir(&root, group_b2);
+        fs::create_dir_all(dir_b2.join("pids")).unwrap();
+        write_json(
+            &dir_b2.join("lease.json"),
+            &json!({
+                "lease_id": "lse_other_win_b2",
+                "account_id": "acc_seat_b",
+                "label": "seat-b",
+                "route": format!("http://{addr}/v1/agy-gateway/lse_other_win_b2"),
+                "grant": "pddg_win_b2",
+                "email": "b@example.test",
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "last_heartbeat_at": "2099-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+        write_json(
+            &dir_b2.join("pids").join(std::process::id().to_string()),
+            &json!({"pid": std::process::id()}),
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group: group_b2 }).unwrap();
+
+        let group_b3 = Uuid::new_v4();
+        let dir_b3 = group_dir(&root, group_b3);
+        fs::create_dir_all(dir_b3.join("pids")).unwrap();
+        write_json(
+            &dir_b3.join("lease.json"),
+            &json!({
+                "lease_id": "lse_failed_b3",
+                "account_id": "acc_seat_b",
+                "label": "seat-b",
+                "route": format!("http://{addr}/v1/agy-gateway/lse_failed_b3"),
+                "grant": "pddg_b3",
+                "email": "b@example.test",
+                "invalidated": false,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "last_heartbeat_at": "2099-01-01T00:00:00Z"
+            }),
+        )
+        .unwrap();
+        let session_w3 = tmp.path().join("s-w3");
+        fs::create_dir_all(&session_w3).unwrap();
+        write_json(
+            &session_w3.join("membership.json"),
+            &Membership {
+                group: group_b3,
+                lease_id: "lse_failed_b3".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        let mut env_w3 = BTreeMap::new();
+        env_w3.insert("PDD_ACCOUNTS_URL".to_string(), format!("http://{addr}"));
+        env_w3.insert("PDD_TOKEN".to_string(), "tok_test_rotate".to_string());
+        env_w3.insert(
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        );
+        let reacq_w3 = lease_reacquirer(
+            root.clone(),
+            session_w3,
+            Some(AgyModelGroup::ClaudeGpt),
+            Some("claude_gpt".to_string()),
+            None,
+            true,
+            tmp.path().to_path_buf(),
+            env_w3,
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(DedupeCache::new()),
+            false,
+        );
+        let rotated_w3 = reacq_w3("lse_failed_b3")
+            .expect("must rotate off failed acc_seat_b rather than rejoining another acc_seat_b shared lease");
+        assert_eq!(
+            rotated_w3.lease_id, "lse_rotated_a",
+            "must NOT rejoin same-account shared lease lse_other_win_b2"
+        );
+        let shared_preserved: SharedGroup = read_json(&root.join("shared.json")).unwrap();
+        assert_eq!(
+            shared_preserved.group, group_b2,
+            "rejected same-account shared.json held by another window must be preserved"
         );
 
         stop.store(true, std::sync::atomic::Ordering::SeqCst);

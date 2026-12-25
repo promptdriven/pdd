@@ -831,7 +831,7 @@ impl Profile {
         child
     }
 
-    pub(super) fn write_back(&self) -> io::Result<()> {
+    pub(super) fn write_back_with_options(&self, publish_resume_index: bool) -> io::Result<()> {
         for branch in PROFILE_BRANCHES.iter().map(Path::new) {
             if !branch.as_os_str().is_empty()
                 && (!matches!(metadata(&self.personal, branch), Ok(Some(meta)) if meta.is_dir())
@@ -843,6 +843,9 @@ impl Profile {
                 let entry = entry?;
                 let relative = branch.join(entry.file_name());
                 let kind = entry.file_type()?;
+                if !publish_resume_index && relative == Path::new(RESUME_PATH) {
+                    continue;
+                }
                 if relative == Path::new(ONBOARDING_PATH) {
                     self.write_onboarding()?;
                     continue;
@@ -1352,6 +1355,30 @@ mod tests {
             merged2.get(&logical).map(String::as_str),
             Some("conv-Y"),
             "equivalent alias at conv-X must also reconcile to conv-Y"
+        );
+
+        // Astra P2-2: on a fresh personal home without `last_conversations.json`, an ephemeral
+        // run (`write_back_with_options(false)`) must NEVER publish a newly created isolated
+        // `last_conversations.json` into personal home.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_personal = fresh_dir.path().join("personal");
+        let fresh_isolated = fresh_dir.path().join("isolated");
+        fs::create_dir_all(fresh_personal.join(".gemini/antigravity-cli/cache")).unwrap();
+        let fresh_profile = Profile::stage(&fresh_personal, &fresh_isolated).unwrap();
+        fs::write(
+            fresh_isolated.join(RESUME_PATH),
+            r#"{"/work/repo":"conv-ephemeral-new"}"#,
+        )
+        .unwrap();
+        fresh_profile.write_back_with_options(false).unwrap();
+        assert!(
+            !fresh_personal.join(RESUME_PATH).exists(),
+            "ephemeral write_back must never publish personal last_conversations.json"
+        );
+        fresh_profile.write_back_with_options(true).unwrap();
+        assert!(
+            !fresh_personal.join(RESUME_PATH).exists(),
+            "write_back keeps RESUME_PATH private (managed solely by interactive merge_resume_index)"
         );
     }
 }
