@@ -1,0 +1,380 @@
+// Prompt: prompts/cli/code-space-jit.prompt.md
+
+//! Only the host supplies approvals and completed verification outcomes.
+//! This module deliberately has no input for repository verification records.
+use super::reverse_sync::{reconcile_edit, Edit, History, Outcome, Phase};
+use super::{
+    tracker::{classify, digest, normalized},
+    Decision, Policy, Route, Snapshot,
+};
+use crate::verification_records::read;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Binding {
+    pub kind: String,
+    pub build: Vec<String>,
+    pub start: Vec<String>,
+    pub env: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    /// Grants approval implicitly. Use only for a build run by PDD on this host.
+    LocalPddBuild,
+    LocalStoryRun,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Grant {
+    commands: String,
+    approved: bool,
+    generation: u64,
+}
+type Grants = BTreeMap<String, Grant>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Record {
+    workspace: String,
+    stem: String,
+    commands: String,
+    generation: u64,
+    prompt_hash: String,
+    proof_hash: String,
+    verified_at: u64,
+    origin: Origin,
+    passed: bool,
+    baseline: Snapshot,
+}
+#[derive(Clone, Debug)]
+pub struct Receipt(Record);
+impl Receipt {
+    pub fn matches(&self, s: &Snapshot) -> bool {
+        self.0.passed && self.0.prompt_hash == s.prompt_hash && self.0.proof_hash == s.proof_hash
+    }
+    pub fn baseline(&self) -> &Snapshot {
+        &self.0.baseline
+    }
+    pub fn origin(&self) -> Origin {
+        self.0.origin
+    }
+}
+
+pub fn classify_code_unit_freshness(
+    baseline: Option<&Snapshot>,
+    current: Result<&Snapshot, Decision>,
+    receipt: Option<&Receipt>,
+    policy: Policy,
+) -> Decision {
+    let now = match current {
+        Ok(s) => s,
+        Err(d) => return d,
+    };
+    classify(
+        baseline,
+        now,
+        receipt.is_some_and(|r| r.matches(now)),
+        policy,
+    )
+}
+
+#[derive(Debug)]
+pub struct Trust {
+    pub ask: bool,
+    pub route: Route,
+    pub receipt: Option<Receipt>,
+}
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    root: PathBuf,
+    dir: PathBuf,
+    id: String,
+    commands: String,
+    bindings: BTreeMap<String, Binding>,
+}
+
+fn config(root: &Path) -> io::Result<Option<String>> {
+    match fs::symlink_metadata(root.join("pdd.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => read(root, "pdd.json")
+            .map(|b| Some(normalized(&b)))
+            .ok_or_else(|| io::Error::other("unreadable pdd.json")),
+    }
+}
+fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut temp = NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(&mut temp, value)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match File::open(path) {
+        Ok(f) if fs::symlink_metadata(path)?.is_file() => Ok(Some(serde_json::from_reader(f)?)),
+        Ok(_) => Err(io::Error::other("linked local evidence")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Workspace {
+    pub fn open(root: &Path, bindings: BTreeMap<String, Binding>) -> io::Result<Self> {
+        let home = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|p| p.join(".local/state")))
+            .ok_or_else(|| io::Error::other("missing state directory"))?;
+        Self::at(root, &home, bindings)
+    }
+    /// state_home is a host path, never a project setting.
+    pub fn at(
+        root: &Path,
+        state_home: &Path,
+        bindings: BTreeMap<String, Binding>,
+    ) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let dir = state_home.join("pdd/code-jit");
+        if dir.starts_with(&root) {
+            return Err(io::Error::other("state inside workspace"));
+        }
+        fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize()?;
+        if dir.starts_with(&root) || dir.ancestors().any(|p| p.join(".git").exists()) {
+            return Err(io::Error::other("state inside checkout"));
+        }
+        for name in ["receipts", "builds", "edits"] {
+            let sub = dir.join(name);
+            fs::create_dir_all(&sub)?;
+            if sub.canonicalize()? != sub {
+                return Err(io::Error::other("linked state directory"));
+            }
+        }
+        let id = digest(root.as_os_str().as_encoded_bytes());
+        let commands = Self::fingerprint(&root, &bindings)?;
+        Ok(Self {
+            root,
+            dir,
+            id,
+            bindings,
+            commands,
+        })
+    }
+    fn fingerprint(root: &Path, bindings: &BTreeMap<String, Binding>) -> io::Result<String> {
+        Ok(digest(serde_json::to_vec(&(bindings, config(root)?))?))
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn binding(&self, stem: &str) -> io::Result<&Binding> {
+        self.bindings
+            .get(stem)
+            .filter(|b| b.start.first().is_some_and(|s| !s.trim().is_empty()))
+            .ok_or_else(|| io::Error::other("missing-binding"))
+    }
+    fn key(&self, stem: &str) -> String {
+        digest(serde_json::to_vec(&(&self.id, stem)).unwrap())
+    }
+    fn path(&self, stem: &str) -> PathBuf {
+        self.dir
+            .join("receipts")
+            .join(format!("{}.json", self.key(stem)))
+    }
+    pub fn build_dir(&self, stem: &str) -> PathBuf {
+        self.dir
+            .join("builds")
+            .join(self.key(stem))
+            .join(&self.commands)
+    }
+    fn checkpoint(&self, stem: &str) -> PathBuf {
+        self.dir
+            .join("edits")
+            .join(format!("{}.json", self.key(stem)))
+    }
+    pub fn history(&self, stem: &str) -> io::Result<Option<History>> {
+        load(&self.checkpoint(stem))
+    }
+    /// Serialize save, resume and worker events against the last local checkpoint.
+    /// The host supplies Snapshot::code_revision() as code revision for pinned development calls.
+    pub fn reconcile(&self, edit: Edit, reserve: impl FnOnce() -> bool) -> io::Result<Outcome> {
+        let _lock = self.lock()?;
+        if self
+            .history(&edit.prior.unit)?
+            .is_some_and(|h| h != edit.prior)
+        {
+            return Err(io::Error::other("obsolete"));
+        }
+        let outcome = reconcile_edit(edit, reserve);
+        self.remove_receipts(&outcome.invalidated)?;
+        write(&self.checkpoint(&outcome.snapshot.unit), &outcome.snapshot)?;
+        Ok(outcome)
+    }
+    fn lock(&self) -> io::Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("trust.lock"))?;
+        file.lock()?;
+        if Self::fingerprint(&self.root, &self.bindings)? != self.commands {
+            return Err(io::Error::other("changed-binding"));
+        }
+        Ok(file)
+    }
+    fn grant(&self, approve: bool) -> io::Result<(Grant, bool)> {
+        let path = self.dir.join("trust.json");
+        let mut grants: Grants = load(&path)?.unwrap_or_default();
+        let old = grants.get(&self.id);
+        let changed = old.is_none_or(|g| g.commands != self.commands);
+        let grant = if changed {
+            Grant {
+                commands: self.commands.clone(),
+                approved: approve,
+                generation: old.map_or(1, |g| g.generation + 1),
+            }
+        } else {
+            let mut g = old.unwrap().clone();
+            g.approved |= approve;
+            g
+        };
+        if changed || old.is_some_and(|g| g.approved != grant.approved) {
+            grants.insert(self.id.clone(), grant.clone());
+            write(&path, &grants)?;
+        }
+        Ok((grant, changed && !approve))
+    }
+    pub fn approve(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
+        self.grant(true).map(|_| ())
+    }
+    pub fn workspace_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
+        self.binding(stem)?;
+        let _lock = self.lock()?;
+        let (grant, ask) = self.grant(false)?;
+        if !grant.approved {
+            return Ok(Trust {
+                ask,
+                route: Route::Interpreter,
+                receipt: None,
+            });
+        }
+        if let Some(h) = self.history(stem)? {
+            if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
+                || matches!(
+                    h.state,
+                    super::State::MissingOrUnknown | super::State::Stale
+                )
+            {
+                return Ok(Trust {
+                    ask: false,
+                    route: Route::Blocked,
+                    receipt: None,
+                });
+            }
+        }
+        let receipt = load::<Record>(&self.path(stem))?
+            .filter(|r| {
+                r.passed
+                    && r.workspace == self.id
+                    && r.stem == stem
+                    && r.commands == self.commands
+                    && r.generation == grant.generation
+            })
+            .map(Receipt);
+        let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
+        Ok(Trust {
+            ask: false,
+            route: if ready {
+                Route::Local
+            } else {
+                Route::LocalStories
+            },
+            receipt,
+        })
+    }
+    /// Host callback after a passing build or local Stories, never a development turn.
+    pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
+        self.binding(stem)?;
+        let _lock = self.lock()?;
+        if !pinned.current(&self.root) {
+            return Err(io::Error::other("obsolete"));
+        }
+        if self.history(stem)?.is_some_and(|h| h.phase != Phase::Idle) {
+            return Err(io::Error::other("intent-required"));
+        }
+        let (grant, _) = self.grant(origin == Origin::LocalPddBuild)?;
+        if !grant.approved {
+            return Err(io::Error::other("permission"));
+        }
+        write(
+            &self.path(stem),
+            &Record {
+                workspace: self.id.clone(),
+                stem: stem.into(),
+                commands: self.commands.clone(),
+                generation: grant.generation,
+                prompt_hash: pinned.prompt_hash.clone(),
+                proof_hash: pinned.proof_hash.clone(),
+                verified_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(io::Error::other)?
+                    .as_secs(),
+                passed: true,
+                origin,
+                baseline: pinned.clone(),
+            },
+        )
+    }
+    pub fn invalidate(&self, stems: &[String]) -> io::Result<()> {
+        let _lock = self.lock()?;
+        self.remove_receipts(stems)
+    }
+    fn remove_receipts(&self, stems: &[String]) -> io::Result<()> {
+        for stem in stems {
+            if let Err(e) = fs::remove_file(self.path(stem)) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn try_environment(
+    allowed: &[String],
+    ambient: &BTreeMap<String, String>,
+    scratch: &Path,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    #[cfg(unix)]
+    env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        env.insert("SystemRoot".into(), root.to_string_lossy().into_owned());
+        env.insert(
+            "PATH".into(),
+            PathBuf::from(root)
+                .join("System32")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    env.extend(
+        allowed
+            .iter()
+            .filter_map(|k| ambient.get(k).map(|v| (k.clone(), v.clone()))),
+    );
+    env.insert(
+        "PDD_SCRATCH_DB".into(),
+        scratch.join("test.sqlite").to_string_lossy().into_owned(),
+    );
+    env
+}

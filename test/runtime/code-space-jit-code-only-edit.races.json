@@ -1,0 +1,66 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "restart",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c2","prompt":"p1","state":"unverified","phase":"capturing","regular":1000,"charges":1}, "event":"resume"},
+      "checks": {"protect-edits": [["result","/snapshot/phase","=","capturing"], ["result","/snapshot/charges","=",1], ["result","/jobs","=",[]]]}
+    },
+    {
+      "id": "save-again",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"restart#/snapshot"}, "event":"save", "origin":"human", "code":"c3"},
+      "checks": {
+        "protect-edits": [
+          ["result","/snapshot/state","=","conflict"],
+          ["result","/snapshot/code","=","c3"],
+          ["result","/snapshot/prompt","=","p1"],
+          ["result","/route","=","interpreter"],
+          ["result","/jobs","=",[]],
+          ["result","/writes","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "late-result",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"save-again#/snapshot"}, "event":"worker", "origin":"worker", "worker_code":"c2"},
+      "checks": {
+        "protect-edits": [
+          ["result","/reason","=","obsolete"],
+          ["result","/snapshot/code","=","c3"],
+          ["result","/snapshot/state","=","conflict"],
+          ["result","/snapshot/charges","=",1],
+          ["result","/proof","=",false],
+          ["result","/writes","=",[]],
+          ["result","/jobs","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "new-intent",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"restart#/snapshot"}, "event":"save", "prompt":"p2"},
+      "checks": {"protect-edits": [["result","/snapshot/state","=","conflict"], ["result","/snapshot/code","=","c2"], ["result","/snapshot/prompt","=","p2"], ["result","/route","=","interpreter"], ["result","/writes","=",[]]]}
+    },
+    {
+      "id": "same-code-stale-intent",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"new-intent#/snapshot"}, "event":"worker", "origin":"worker", "worker_code":"c2"},
+      "checks": {"protect-edits": [["result","/reason","=","obsolete"], ["result","/snapshot/prompt","=","p2"], ["result","/jobs","=",[]], ["result","/writes","=",[]], ["result","/snapshot/charges","=",1]]}
+    },
+    {
+      "id": "own-write",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"restart#/snapshot"}, "event":"worker", "origin":"worker", "worker_code":"c2"},
+      "checks": {"protect-edits": [["result","/reason","=","worker-write"], ["result","/jobs","=",[]], ["result","/snapshot/charges","=",1], ["result","/proof","=",false]]}
+    },
+    {
+      "id": "newer-private-work",
+      "op": "reconcile_edit",
+      "input": {"prior":{"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"save", "code":"c2", "private_newer":true},
+      "checks": {"protect-edits": [["result","/snapshot/state","=","conflict"], ["result","/route","=","interpreter"], ["result","/writes","=",[]], ["result","/jobs","=",[]]]}
+    }
+  ]
+}
