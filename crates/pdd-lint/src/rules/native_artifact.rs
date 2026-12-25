@@ -32,11 +32,11 @@ pub(crate) const NATIVE_ONLY_STALE_PATH: &str = "native-only-stale-path";
 const CATEGORY: &str = "prompt artifact";
 const SEVERITY: &str = "warn";
 
-/// Characters that never occur in a concrete repository-relative path token
-/// inside an `Own` line inline-code span.
+/// Shell, URL, and glob punctuation that rejects non-indexed `Own`-line
+/// path candidates (indexed visible artifacts are checked before this filter).
 const NON_PATH_CHARS: &[char] = &[
     '*', '?', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=', '&',
-    '^', '(', ')', ':',
+    ';', '^', '(', ')', ':',
 ];
 
 /// Inline code spans of one Markdown line as content byte ranges, using
@@ -507,6 +507,9 @@ where
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
                 let path = span.split('#').next().unwrap_or(span).trim();
+                if path.contains("://") {
+                    continue;
+                }
                 let Some(resolved) = resolve_repo_path(path) else {
                     continue;
                 };
@@ -624,7 +627,7 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `date;tools/../run.sh` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom`.
