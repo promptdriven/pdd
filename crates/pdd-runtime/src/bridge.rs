@@ -156,6 +156,8 @@ pub struct ServeOptions {
     pub serve_header: Option<String>,
     pub explicit_port: bool,
     pub auto_rollover: bool,
+    pub host_mode: Option<String>,
+    pub surfaces: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -281,6 +283,32 @@ pub fn locate_runtime_runner_on_disk(
         }
     }
     Ok(None)
+}
+
+pub fn verify_runner_supports_managed_serve(runner_path: &Path) -> Result<(), String> {
+    let Some(dir) = runner_path.parent() else {
+        return Err(
+            "The resolved runtime runner does not support --host-mode / --surfaces (missing managed-serve.mjs). Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    };
+    if !dir.join("managed-serve.mjs").is_file() {
+        return Err(
+            "The resolved runtime runner does not support --host-mode / --surfaces (missing managed-serve.mjs). Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    }
+    let source = fs::read_to_string(runner_path).map_err(|_| {
+        "The resolved runtime runner could not be read to verify managed preview support. Run `pdd update` or reinstall @promptdriven/pdd."
+            .to_string()
+    })?;
+    if !source.contains("./managed-serve.mjs") || !source.contains("prepareManagedServeRun") {
+        return Err(
+            "The resolved runtime runner is stale and does not wire managed-serve.mjs for --host-mode / --surfaces. Run `pdd update` or reinstall @promptdriven/pdd."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub fn locate_runtime_runner(
@@ -666,6 +694,12 @@ fn build_try_options_json(
     }
     if ext.serve_options.auto_rollover {
         map.insert("--auto-rollover".to_string(), Value::Bool(true));
+    }
+    if let Some(ref host_mode) = ext.serve_options.host_mode {
+        map.insert("--host-mode".to_string(), Value::String(host_mode.clone()));
+    }
+    if let Some(ref surfaces) = ext.serve_options.surfaces {
+        map.insert("--surfaces".to_string(), Value::String(surfaces.clone()));
     }
     if ext.live_local.enabled {
         map.insert("--live-local".to_string(), Value::Bool(true));
@@ -1494,6 +1528,12 @@ pub fn run_try_ext(
             return code;
         }
     };
+    if ext.serve_options.host_mode.is_some() || ext.serve_options.surfaces.is_some() {
+        if let Err(msg) = verify_runner_supports_managed_serve(&bridge.runner) {
+            write_err(&format!("{msg}\n"));
+            return 5;
+        }
+    }
     let options_map = build_try_options_json(ext, words, env);
     let overlay = collect_scenario_overlay(cwd);
     let repo_metadata = resolve_repo_metadata(cwd, env, ext.base.no_repo_metadata);

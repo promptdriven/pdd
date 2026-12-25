@@ -30,6 +30,7 @@ import {
   withJobContextHeaders,
 } from './hosted-context.mjs';
 import { redactHostedString, runHeadlessCall } from './headless-call.mjs';
+import { prepareManagedServeRun } from './managed-serve.mjs';
 import { maybeServePlainUiTry } from './plain-ui-serve.mjs';
 import {
   RuntimeScopeError,
@@ -2798,36 +2799,51 @@ async function main() {
 
   if (command === 'try') {
     const root = findGitRoot(payload.cwd ?? process.cwd()) ?? (payload.cwd ?? process.cwd());
-    const plainUiCode = await maybeServePlainUiTry({
+    const managedServe = prepareManagedServeRun({
       mod,
       located,
       payload: { ...payload, root },
       ports,
       env: runEnv,
     });
-    if (plainUiCode !== null) {
-      return typeof plainUiCode === 'number' ? plainUiCode : 0;
+    if (!managedServe.ok) {
+      (ports.stderr ?? process.stderr).write(`${managedServe.message}\n`);
+      return managedServe.exitCode;
+    }
+    if (!managedServe.managed) {
+      const plainUiCode = await maybeServePlainUiTry({
+        mod,
+        located,
+        payload: { ...payload, root },
+        ports,
+        env: runEnv,
+      });
+      if (plainUiCode !== null) {
+        return typeof plainUiCode === 'number' ? plainUiCode : 0;
+      }
     }
     // Reporting the parent's TTY must not implicitly start an agent on captured output.
-    if (!process.stdout.isTTY && payload.options?.['--agent'] === undefined) ports.agentBridge = false;
-    const websiteClose = typeof ports.fetch === 'function' ? watchTryClosedFromWebsite(ports.fetch) : null;
-    if (websiteClose) ports.fetch = websiteClose.fetch;
+    const effectiveOptions = managedServe.options ?? (payload.options ?? {});
+    const effectivePorts = managedServe.ports ?? ports;
+    if (!process.stdout.isTTY && effectiveOptions['--agent'] === undefined) effectivePorts.agentBridge = false;
+    const websiteClose = typeof effectivePorts.fetch === 'function' ? watchTryClosedFromWebsite(effectivePorts.fetch) : null;
+    if (websiteClose) effectivePorts.fetch = websiteClose.fetch;
     const archGraphPath = typeof payload.arch_graph_path === 'string' && payload.arch_graph_path.trim()
       ? payload.arch_graph_path.trim()
       : undefined;
     const tryPorts = archGraphPath
-      ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
-      : ports;
+      ? { ...effectivePorts, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
+      : effectivePorts;
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),
         words: payload.words ?? [],
-        options: payload.options ?? {},
+        options: effectiveOptions,
         ...(authoredLinePort.authoredLineCounts ? { authoredLineCounts: authoredLinePort.authoredLineCounts } : {}),
         ...(archGraphPath ? { archGraphPath } : {}),
         client: {
-          version: ports.clientVersion,
-          pddVersion: ports.clientVersion,
+          version: effectivePorts.clientVersion,
+          pddVersion: effectivePorts.clientVersion,
           runtimeClientVersion: located.version,
         },
       },

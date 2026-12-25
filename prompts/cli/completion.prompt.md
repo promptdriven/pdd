@@ -39,11 +39,12 @@ Builds a ready-to-source `bash` or `zsh` completion script ending with one trail
 
 - Top-level subcommands, nested subcommands (such as `install herdr`, `vector export`, `jit status`, and `accounts list`), option names, and static option values all derive from `command_names` and the catalog's public routes.
 - Quiet aliases (`-V`, `upgrade`), hidden flags, and retired command words (`check`, `simulate`, `sim`, `try`, `workflow`, `approve`, `graph`, `contracts`, `product`, `files`) are omitted from completion output.
-- Option value choices stay scoped to the matched command prefix and option. Empty-prefix direct execution routes contribute their non-hidden option choices without inventing fake subcommand names.
+- Option value choices stay scoped to the matched command prefix and option. Empty-prefix direct execution routes contribute their non-hidden option choices and managed serve flag names (`--host-mode`, `--surfaces`) without inventing fake subcommand names.
 
 Common context-scoped choices include:
 
 - `--tab`: `call`, `screen`, `terminal`, `world`
+- `--host-mode`: `embed`, `mcp-app`, `web`
 - `--theme` on `draw`: `auto`, `light`, `dark`
 - `--provider` on `lint --ai`: `auto`, `codex`, `claude`, `gemini`, `pdd-codex`, `pdd-claude`
 

@@ -1,0 +1,260 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "plain-ui-bypass-host-mode",
+      "op": "classify_plain_ui_serve",
+      "input": {
+        "has_app_map": false,
+        "has_http_routes": false,
+        "has_surfaces": false,
+        "has_ui_render": true,
+        "has_ui_controls": true,
+        "has_host_mode": true,
+        "has_explicit_surfaces": false
+      },
+      "checks": {
+        "bypass-plain-ui": [
+          ["result", "/mode", "=", "delegate"]
+        ]
+      }
+    },
+    {
+      "id": "plain-ui-bypass-surfaces",
+      "op": "classify_plain_ui_serve",
+      "input": {
+        "has_app_map": false,
+        "has_http_routes": false,
+        "has_surfaces": false,
+        "has_ui_render": true,
+        "has_ui_controls": false,
+        "has_host_mode": false,
+        "has_explicit_surfaces": true
+      },
+      "checks": {
+        "bypass-plain-ui": [
+          ["result", "/mode", "=", "delegate"]
+        ]
+      }
+    },
+    {
+      "id": "mcp-app-single-admitted-ok",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "trusted_host_config": {
+          "hostOrigin": "https://host.example.com",
+          "audience": "player",
+          "principal_session_id": "sess_player_1",
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-mcp",
+              "audience": "player",
+              "hostModes": ["mcp-app", "web"],
+              "frameAncestors": ["https://host.example.com"],
+              "admitted": true
+            },
+            {
+              "surfaceId": "admin",
+              "endpoint": "admin-mcp",
+              "audience": "admin",
+              "hostModes": ["web"],
+              "admitted": false
+            }
+          ]
+        }
+      },
+      "checks": {
+        "mcp-app-single-admitted": [
+          ["result", "/ok", "=", true],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/host_mode", "=", "mcp-app"],
+          ["result", "/admitted_surfaces", "=", ["player"]],
+          ["result", "/mcp_app_pins/hostOrigin", "=", "https://host.example.com"],
+          ["result", "/mcp_app_pins/endpoint", "=", "player-mcp"],
+          ["result", "/mcp_app_pins/surfaceId", "=", "player"],
+          ["result", "/mcp_app_pins/audience", "=", "player"],
+          ["result", "/mcp_app_pins/principal_session_id", "=", "sess_player_1"],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "embed-multi-surface-ok",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "embed",
+        "surfaces_csv": " player , viewer ",
+        "client_version": "2.6.2",
+        "supports_embed_host_mode": true,
+        "trusted_host_config": {
+          "audience": "player",
+          "frameAncestors": ["https://embed.example.com"],
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-web",
+              "audience": "player",
+              "hostModes": ["embed", "web"],
+              "frameAncestors": ["https://embed.example.com"],
+              "admitted": true
+            },
+            {
+              "surfaceId": "viewer",
+              "endpoint": "viewer-web",
+              "audience": "player",
+              "hostModes": ["embed", "web"],
+              "frameAncestors": ["https://embed.example.com"],
+              "admitted": true
+            },
+            {
+              "surfaceId": "admin",
+              "endpoint": "admin-web",
+              "audience": "admin",
+              "hostModes": ["web"],
+              "admitted": false
+            }
+          ]
+        }
+      },
+      "checks": {
+        "web-and-embed-multi-surface": [
+          ["result", "/ok", "=", true],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/host_mode", "=", "embed"],
+          ["result", "/admitted_surfaces", "=", ["player", "viewer"]],
+          ["result", "/surface_profile/mode", "=", "embed"],
+          ["result", "/surface_profile/frameAncestors", "=", ["https://embed.example.com"]],
+          ["result", "/exit_code", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "embed-missing-capability-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "embed",
+        "surfaces_csv": "player",
+        "client_version": "2.6.0",
+        "supports_embed_host_mode": false,
+        "trusted_host_config": {
+          "frameAncestors": ["https://embed.example.com"],
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-web",
+              "audience": "player",
+              "hostModes": ["embed"],
+              "frameAncestors": ["https://embed.example.com"],
+              "admitted": true
+            }
+          ]
+        }
+      },
+      "checks": {
+        "web-and-embed-multi-surface": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "missing_embed_capability"],
+          ["result", "/exit_code", "=", 5]
+        ]
+      }
+    },
+    {
+      "id": "web-excluded-admin-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "web",
+        "surfaces_csv": "admin",
+        "client_version": "2.6.2",
+        "trusted_host_config": {
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-web",
+              "audience": "player",
+              "hostModes": ["web"],
+              "admitted": true
+            },
+            {
+              "surfaceId": "admin",
+              "endpoint": "admin-web",
+              "audience": "admin",
+              "hostModes": ["web"],
+              "admitted": false
+            }
+          ]
+        }
+      },
+      "checks": {
+        "web-and-embed-multi-surface": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "surface_not_admitted"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "host-mode-without-serve-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": false,
+        "host_mode": "web",
+        "client_version": "2.6.2"
+      },
+      "checks": {
+        "flag-and-csv-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "serve_required"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "invalid-host-mode-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "bogus",
+        "client_version": "2.6.2"
+      },
+      "checks": {
+        "flag-and-csv-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "invalid_host_mode"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "blank-surfaces-csv-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "web",
+        "surfaces_csv": "player,",
+        "client_version": "2.6.2"
+      },
+      "checks": {
+        "flag-and-csv-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "invalid_surfaces"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    }
+  ]
+}

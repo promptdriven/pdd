@@ -1,0 +1,236 @@
+{
+  "entry_path": "prompts/cli/runtime-seam.prompt.md",
+  "steps": [
+    {
+      "id": "unsupported-version-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.5.9",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true
+      },
+      "checks": {
+        "version-and-capability-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "unsupported_runtime_client_version"],
+          ["result", "/exit_code", "=", 5]
+        ]
+      }
+    },
+    {
+      "id": "omitted-capability-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": false
+      },
+      "checks": {
+        "version-and-capability-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "missing_mcp_app_capability"],
+          ["result", "/exit_code", "=", 5]
+        ]
+      }
+    },
+    {
+      "id": "missing-pin-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "missing_pin"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "mismatched-audience-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "trusted_host_config": {
+          "hostOrigin": "https://host.example.com",
+          "audience": "admin",
+          "principal_session_id": "sess_player_1",
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-mcp",
+              "audience": "player",
+              "hostModes": ["mcp-app"],
+              "frameAncestors": ["https://host.example.com"],
+              "admitted": true
+            }
+          ]
+        }
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "mismatched_audience"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "ambiguous-mcp-app-selection-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player,viewer",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "trusted_host_config": {
+          "hostOrigin": "https://host.example.com",
+          "audience": "player",
+          "principal_session_id": "sess_player_1"
+        }
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "ambiguous_selection"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "surfaces-without-trusted-views-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "web",
+        "surfaces_csv": "admin",
+        "client_version": "2.6.2"
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "missing_pin"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "mcp-app-unpinned-cli-surface-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "trusted_host_config": {
+          "hostOrigin": "https://host.example.com",
+          "endpoint": "player-mcp",
+          "audience": "player",
+          "principal_session_id": "sess_player_1"
+        }
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "missing_pin"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "mcp-app-pin-view-conflict-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "trusted_host_config": {
+          "mcpApp": {
+            "hostOrigin": "https://host.example.com",
+            "endpoint": "other-mcp",
+            "surfaceId": "player",
+            "audience": "player",
+            "principal_session_id": "sess_player_1"
+          },
+          "views": [
+            {
+              "surfaceId": "player",
+              "endpoint": "player-mcp",
+              "audience": "player",
+              "hostModes": ["mcp-app"],
+              "frameAncestors": ["https://host.example.com"],
+              "admitted": true
+            }
+          ]
+        }
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "ambiguous_selection"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "mcp-app-serve-token-refused",
+      "op": "plan_managed_serve",
+      "input": {
+        "serve": true,
+        "host_mode": "mcp-app",
+        "surfaces_csv": "player",
+        "client_version": "2.6.2",
+        "supports_mcp_app_preview": true,
+        "supports_interactive_mcp_app": true,
+        "serve_token": true,
+        "trusted_host_config": {
+          "hostOrigin": "https://host.example.com",
+          "endpoint": "player-mcp",
+          "surfaceId": "player",
+          "audience": "player",
+          "principal_session_id": "sess_player_1"
+        }
+      },
+      "checks": {
+        "pin-audience-ambiguity-refusals": [
+          ["result", "/ok", "=", false],
+          ["result", "/delegate_plain_ui", "=", true],
+          ["result", "/error_code", "=", "isolated_listener_required"],
+          ["result", "/exit_code", "=", 2]
+        ]
+      }
+    }
+  ]
+}
