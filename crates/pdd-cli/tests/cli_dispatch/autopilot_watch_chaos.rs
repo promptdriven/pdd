@@ -1083,7 +1083,6 @@ sys.exit(0)
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn chaos_store_json_concurrent_writes_never_lose_entries() {
     let tmp = tempdir().unwrap();
