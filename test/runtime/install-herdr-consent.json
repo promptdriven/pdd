@@ -1,0 +1,229 @@
+{
+  "entry_path": "prompts/cli/cli-update.prompt.md",
+  "steps": [
+    {
+      "id": "dry-run-json-previews-mktemp-without-spawn",
+      "op": "run_install_tool",
+      "input": {
+        "tool": "herdr",
+        "dry_run": true,
+        "json": true,
+        "yes": false,
+        "interactive": false,
+        "cwd": "/tmp/pdd-install-test",
+        "env": {
+          "PATH": "/tmp/pdd-empty-bin",
+          "HOME": "/tmp/pdd-empty-home"
+        }
+      },
+      "checks": {
+        "dry-run-previews-mktemp-command": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/installed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/executed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/command",
+            "contains",
+            "mktemp"
+          ],
+          [
+            "calls",
+            "process.spawn",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "non-tty-without-yes-refuses-install",
+      "op": "run_install_tool",
+      "input": {
+        "tool": "herdr",
+        "dry_run": false,
+        "json": false,
+        "yes": false,
+        "interactive": false,
+        "cwd": "/tmp/pdd-install-test",
+        "env": {
+          "PATH": "/tmp/pdd-empty-bin",
+          "HOME": "/tmp/pdd-empty-home"
+        }
+      },
+      "checks": {
+        "non-tty-without-yes-fails-closed": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/installed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/executed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--yes"
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--dry-run"
+          ],
+          [
+            "calls",
+            "process.spawn",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "json-without-yes-even-on-tty-refuses-install",
+      "op": "run_install_tool",
+      "input": {
+        "tool": "herdr",
+        "dry_run": false,
+        "json": true,
+        "yes": false,
+        "interactive": true,
+        "cwd": "/tmp/pdd-install-test",
+        "env": {
+          "PATH": "/tmp/pdd-empty-bin",
+          "HOME": "/tmp/pdd-empty-home"
+        }
+      },
+      "checks": {
+        "json-without-yes-fails-closed": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/installed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/executed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--yes"
+          ],
+          [
+            "result",
+            "/error",
+            "contains",
+            "--dry-run"
+          ],
+          [
+            "calls",
+            "process.spawn",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unsupported-tool-fails-closed",
+      "op": "run_install_tool",
+      "input": {
+        "tool": "unknown-tool",
+        "dry_run": false,
+        "json": true,
+        "yes": true,
+        "interactive": false,
+        "cwd": "/tmp/pdd-install-test",
+        "env": {
+          "PATH": "/tmp/pdd-empty-bin",
+          "HOME": "/tmp/pdd-empty-home"
+        }
+      },
+      "checks": {
+        "unsupported-tool-exits-2": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/executed",
+            "=",
+            false
+          ],
+          [
+            "calls",
+            "process.spawn",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

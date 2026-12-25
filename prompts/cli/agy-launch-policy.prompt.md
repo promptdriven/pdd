@@ -25,6 +25,7 @@ Without these launcher policies, `pdd agy` burns CPU continuously while idle by 
 | `decide_shared_lease_fast_path` | `{ invalidated: bool, account_id?: text \| null, has_live_pids: bool, remaining_ms: int, min_remaining_ms: int, heartbeat_age_ms?: int \| null, warm_window_ms: int, requested_pool?: text \| null, cached_pool?: text \| null, cached_gemini_depleted?: bool \| null, cached_claude_gpt_depleted?: bool \| null, cached_used_gemini_fallback?: bool, pinned_default_id?: text \| null }` | `{ decision: "fast_reuse" \| "probe_cloud" \| "invalid_local", reason: text }` | — | — |
 | `should_sweep_session_dir` | `{ valid_session_name: bool, is_current_session: bool, is_safe_dir: bool, recorded_pids_count: int, any_pid_alive: bool, dir_age_ms?: int \| null, grace_window_ms: int }` | `{ sweep: bool, reason: text }` | — | — |
 | `extract_agy_conversation_id` | `{ rest_args: text[] }` | `{ conversation_id: text \| null }` | — | — |
+| `classify_agy_herdr_resume` | `{ rest_args: text[] }` | `{ mode: "disabled_ephemeral" \| "explicit_id" \| "continue_workspace" \| "watch_index", conversation_id: text \| null, continue_latest: bool }` | — | — |
 
 ## Dependencies
 
@@ -156,3 +157,20 @@ Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`:
 - If no matching non-empty ID appears before `"--"`, return `{ conversation_id: null }`.
 
 For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resume=conv-99"]` returns `conversation_id: "conv-99"`, and `["--", "-r", "ignored"]` returns `conversation_id: null`.
+
+### `classify_agy_herdr_resume`
+
+Before launching `agy` inside a Herdr pane, the launcher classifies forwarded arguments before the first `--` to decide whether Herdr `pane.report_agent_session` reporting is disabled (non-interactive or ephemeral run), uses an explicit conversation ID, continues the workspace's existing conversation (`--continue` / `-c`), or watches `last_conversations.json` for a new conversation.
+
+**Non-interactive and ephemeral `agy` invocations (`-p`, `--print`, `--prompt`, `--no-session-persistence`) never report to Herdr; interactive `--continue` and `-c` continue the workspace's recorded conversation.**
+
+Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`. When a bare value-taking `agy` flag (`--model`, `-m`, `--effort`, `--agent`, `--mode`, `--project`, `--settings`, `--log-file`, `--add-dir`, `--input-format`, `--output-format`, `--json-schema`, `--hub-port`, `--print-timeout`, `-i`, `--prompt-interactive`, `--conversation`, `--resume`, `-r`) appears without `=`, consume its next token as that flag's value (stopping if the next token is `"--"`) so prompt or option values such as `["-i", "-p"]` are not misclassified as flags. Apply these rules from top to bottom and return the first match:
+
+| # | Condition (before `"--"`) | `mode` | `conversation_id` | `continue_latest` |
+|---|---|---|---|---|
+| 1 | Any token is `"-p"`, `"--print"`, `"--prompt"`, or `"--no-session-persistence"`, or starts with `"-p="`, `"--print="`, `"--prompt="`, or `"--no-session-persistence="` (except `"--no-session-persistence=false"`) | `"disabled_ephemeral"` | `null` | `false` |
+| 2 | `extract_agy_conversation_id` finds a non-empty `id` via `--conversation`, `--resume`, or `-r` | `"explicit_id"` | `id` | `false` |
+| 3 | Any token is `"--continue"` or `"-c"` | `"continue_workspace"` | `null` | `true` |
+| 4 | Otherwise | `"watch_index"` | `null` | `false` |
+
+For example: `["-p", "review this"]` and `["--conversation", "c-1", "--no-session-persistence"]` return `mode: "disabled_ephemeral"`, `["--continue"]` and `["-c"]` return `mode: "continue_workspace"` with `continue_latest: true`, `["-i", "-p"]` and `["--", "-p"]` return `mode: "watch_index"`, and `["-r", "conv-7"]` returns `mode: "explicit_id"` with `conversation_id: "conv-7"`.

@@ -22,7 +22,7 @@ Running an updater against a Git checkout, a root-owned prefix, or the wrong pac
 | `apply_auto_update` | `{ install_kind: text, current_version: text, candidate?, command_result: {stdout: text, stderr: text, exit_code: int} }` | `{ installed_version: text, command_result }` | — | `install.activate` |
 | `run_cli_update` | `{ cwd, env, package_root?, dry_run: bool, json?: bool }` | `{ exit_code: int }` | `unowned_prefix`, `git_checkout_refused`, `npm_failed`, `native_binary_missing` | `install-kind.classify_install_kind`, `install-kind.npm_command_for_install`, `release-notice.pick_latest_release`, `path-diagnostic.format_host_install_warnings`, `skills-install.sync_owned_user_skills`, `cli-update.preview_runtime_client_update`, `process.spawn`, `http.get` |
 | `preview_runtime_client_update` | `{ active_version?: text, active_source?: "managed" \| "bundled" \| "override" \| "none", override_path?: text, registry_versions?: text[], registry_available: bool, hint_version?: text, no_install?: bool }` | `{ status: "update_available" \| "up_to_date" \| "override" \| "install_disabled" \| "check_unavailable", active_version: text or null, active_source: text, latest_compatible: text or null, apply_command: text or null, line: text, writes_marker: bool, writes_files: bool }` | — | — |
-| `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `install_failed` | `process.spawn` |
+| `run_install_tool` | `{ tool?: text, dry_run: bool, json: bool, yes?: bool, interactive?: bool, cwd, env }` | `{ exit_code: int, ok: bool, tool?, installed: bool, version?, path?, platform, command?, executed: bool, error? }` | `unsupported_tool`, `confirmation_required`, `install_failed` | `process.spawn` |
 
 ## External ports
 
@@ -170,11 +170,21 @@ Installs an optional companion tool (`herdr` for Herdr Mission-Control) using it
 
 **When `herdr` is already on `PATH` (or `~/.local/bin/herdr` on Unix), doing it twice changes nothing and never re-runs the installer.**
 
-The tool name is normalized case-insensitively and accepts `herdr` only. On Linux and macOS the installer runs `curl -fsSL https://herdr.dev/install.sh | sh`; on Windows it runs `powershell -ExecutionPolicy Bypass -c "irm https://herdr.dev/install.ps1 | iex"`. When `herdr` is already present, PDD reads `herdr --version` best-effort, prints its path and version, hints `herdr update`, and exits `0`. Under `--dry-run`, PDD makes no shell or network calls and prints the detected install state and platform command with exit `0`. Under `--json`, stdout carries only the structured JSON payload (`ok`, `tool`, `installed`, `version`, `path`, `platform`, `command`, `executed`, and `error` on failure) and never installer subprocess output.
+The tool name is normalized case-insensitively and accepts `herdr` only. On Linux and macOS the installer downloads to a temporary file before running so a `curl` failure is never masked by a pipeline: `set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp"`. On Windows it downloads to a temporary `.ps1` file under PowerShell (`powershell -NoProfile -ExecutionPolicy Bypass -c "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), \"herdr-install-$([guid]::NewGuid()).ps1\"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }"`).
 
-For example: Tessa runs `pdd install herdr --dry-run --json` on Linux before installing Herdr; PDD returns `installed: false`, `executed: false`, the `curl -fsSL https://herdr.dev/install.sh | sh` command, and exit `0`.
+When `herdr` is already present, PDD reads `herdr --version` best-effort (skipping even the version probe under `--dry-run`), prints its path and version, hints `herdr update`, and exits `0` with `executed: false`. Under `--dry-run`, PDD makes no shell or network calls and prints the detected install state and platform command with exit `0` and `executed: false`.
+
+When `herdr` is not installed and `--dry-run` is false, explicit consent is always required before downloading or executing the remote installer:
+- When `yes` is `true` (`--yes`), PDD executes the platform installer without prompting.
+- When `yes` is false or omitted, `interactive` is `true` (an interactive terminal with `CI` unset/empty), and `json` is `false`, PDD displays the exact command and prompts `Run installer? [y/N] `; declining prints `Canceled. herdr was not installed.` and exits `0` with `ok: true`, `installed: false`, and `executed: false`.
+- When `yes` is false or omitted and either `interactive` is `false` (piped stdin, non-TTY stdout, or non-empty `CI` env var) or `json` is `true`, PDD **fails closed** with `confirmation_required` (`exit_code: 2`, `ok: false`, `installed: false`, `executed: false`, zero subprocess or network calls) and tells the caller to re-run interactively, pass `--yes`, or pass `--dry-run`.
+
+Under `--json`, stdout carries only the structured JSON payload (`ok`, `tool`, `installed`, `version`, `path`, `platform`, `command`, `executed`, and `error` on failure) and never installer subprocess output or interactive prompts.
+
+For example: Tessa runs `pdd install herdr --dry-run --json` on Linux before installing Herdr; PDD returns `installed: false`, `executed: false`, the `mktemp` Linux install command, and exit `0`. Running `pdd install herdr` with piped stdin (`interactive: false`, `yes: false`) or `pdd install herdr --json` (`yes: false`) when `herdr` is absent refuses with `confirmation_required` (`exit_code: 2`, `ok: false`, `executed: false`, `error` naming `--yes` and `--dry-run`) without running `curl`.
 
 It says no when:
 
 - the tool name is missing or not `herdr` → `unsupported_tool` (exit `2`, listing supported tools)
+- `herdr` is not installed, `dry_run` is `false`, `yes` is `false` (or omitted), and either `interactive` is `false` (or non-empty `CI` in `env`) or `json` is `true` → `confirmation_required` (exit `2`, `ok: false`, `executed: false`, telling the caller to pass `--yes` or `--dry-run`)
 - the official installer exits non-zero, times out after 180 seconds, or `herdr` is still missing afterward → `install_failed` (exit `1` with manual retry command)
