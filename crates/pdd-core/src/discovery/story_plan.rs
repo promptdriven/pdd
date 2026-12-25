@@ -30,11 +30,13 @@ pub struct PlannedFile<'a> {
 
 impl PlannedFile<'_> {
     pub fn exact_document(&self) -> Option<ExactValue> {
-        parse_exact_json(self.compiled.as_deref()?).ok()
+        let raw = self.compiled.as_deref()?;
+        parse_exact_json(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()
     }
 
     pub fn exact_authored_document(&self) -> Option<ExactValue> {
-        parse_exact_json(self.authored.as_deref()?).ok()
+        let raw = self.authored.as_deref()?;
+        parse_exact_json(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()
     }
 
     /// Scenario-level lint suppressions extracted from local authored metadata

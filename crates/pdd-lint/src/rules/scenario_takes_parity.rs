@@ -7,7 +7,9 @@
 //! declared structured `Takes` top-level keys.
 
 use crate::rules::RawFinding;
-use pdd_core::discovery::preflight::extract_prose_operations;
+use pdd_core::discovery::preflight::{
+    extract_prose_operations, parse_plain_markdown_calls, parse_plain_markdown_ports,
+};
 use pdd_core::markdown::{is_separator_row, table_cells};
 use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fences};
 use serde_json::Value;
@@ -120,6 +122,7 @@ pub(crate) fn parse_structured_object_keys(
     parts.push(&body[start..]);
 
     let mut keys = Vec::new();
+    let mut parsed_key_count = 0usize;
     for part in parts {
         let p = part.trim();
         if p.is_empty() {
@@ -153,6 +156,7 @@ pub(crate) fn parse_structured_object_keys(
         });
         let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
         if valid_start && valid_rest {
+            parsed_key_count += 1;
             if include_optional || !is_optional {
                 keys.push(key.to_string());
             }
@@ -160,7 +164,7 @@ pub(crate) fn parse_structured_object_keys(
             return None;
         }
     }
-    if keys.len() >= min_keys {
+    if parsed_key_count >= min_keys && !keys.is_empty() {
         Some(keys)
     } else {
         None
@@ -431,6 +435,18 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             if is_native_only_prompt(text) {
                 continue;
             }
+            // Exclude thin wrappers that declare `port_name` in `## External ports` or
+            // entry prompts that explicitly call `port_name` as an external boundary.
+            if parse_plain_markdown_ports(text).contains(port_name.as_str()) {
+                continue;
+            }
+            if entry_prompts.contains(cand)
+                && parse_plain_markdown_calls(text)
+                    .into_iter()
+                    .any(|c| c.valid && c.full == port_name)
+            {
+                continue;
+            }
             let ops = extract_prose_operations(text);
             if ops.contains(op) || extract_interface_takes_keys(text, op).is_some() {
                 matching_owners.push((cand.clone(), text.to_string()));
@@ -465,7 +481,9 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
                             14,
                             CODE_MOCKED_PORT_OWNER_MISMATCH,
                             "scenario",
-                            "error",
+                            crate::rules::registry::rule_default_severity(
+                                CODE_MOCKED_PORT_OWNER_MISMATCH,
+                            ),
                             format!(
                                 "({scope_label}) Mock `fixture.lookup` `cases[].args` uses undeclared top-level key(s) [{}] not in `{owner_path}#{op}` `Takes` schema.",
                                 unknown.join(", ")
@@ -798,5 +816,38 @@ mod tests {
             "{:?}",
             findings[0]
         );
+    }
+
+    #[test]
+    fn unbraced_returns_keeps_required_keys_when_optional_keys_present() {
+        let prompt = "# Service\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `create` | `name: text, note?: text` | `id: text, reason?: text` |\n";
+        assert_eq!(
+            extract_interface_required_return_keys(prompt, "create"),
+            Some(vec!["id".to_string()])
+        );
+    }
+
+    #[test]
+    fn thin_wrapper_entry_with_different_external_arg_names_is_not_flagged() {
+        let wrapper = "# Mail\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ recipient: text }` | `{ sent: bool }` | `mail.send` |\n\n## External ports\n- `mail.send`\n";
+        let checks = vec![FixtureArgCheck {
+            scope_label: "simulation.mail.send".to_string(),
+            port_name: "mail.send".to_string(),
+            arg_objects: vec![as_map(json!({ "to": "alice@example.com" }))],
+        }];
+        let vis: HashSet<String> = ["prompts/mail.prompt.md".to_string()].into();
+        let entry: HashSet<String> = ["prompts/mail.prompt.md".to_string()].into();
+        let mut findings = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/mail.json",
+            checks,
+            &vis,
+            &[],
+            &entry,
+            &HashSet::new(),
+            &mut |p| (p == "prompts/mail.prompt.md").then(|| wrapper.to_string()),
+            &mut findings,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
     }
 }

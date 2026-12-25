@@ -4,7 +4,9 @@
 //! path-level provenance tracking (external `$seed`, local `seeds` macros, outermost `set`
 //! overrides, root replacement), and explicit availability reporting.
 
-use super::evaluate::{encode_root_key_pointer, exact_contains_step_ref};
+use super::evaluate::{
+    encode_root_key_pointer, exact_contains_step_ref, exact_contains_unresolved_seed,
+};
 use super::exact_json::{is_valid_json_pointer, parse_exact_json, ExactValue};
 use pdd_infra::path::is_canonical_repo_path;
 use serde_json::Value;
@@ -37,8 +39,13 @@ impl WorldProvenance {
     /// (never inherited keys from shared external `$seed` files or local `seeds` macros).
     pub fn explicit_authored_pointers(&self, resolved: &ExactValue) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        if self.explicit_root_replaced || (!self.inherited_external && !self.inherited_local_macro)
-        {
+        if !self.inherited_external && !self.inherited_local_macro && !self.explicit_root_replaced {
+            for key in &self.explicit_inline_top_keys {
+                out.push((key.clone(), encode_root_key_pointer(key)));
+            }
+            return out;
+        }
+        if self.explicit_root_replaced {
             if let Some(entries) = resolved.as_object() {
                 for (key, _) in entries {
                     out.push((key.clone(), encode_root_key_pointer(key)));
@@ -166,7 +173,7 @@ pub fn set_exact_seed_pointer(
     }
 }
 
-fn parse_canonical_array_index(token: &str) -> Option<usize> {
+pub(crate) fn parse_canonical_array_index(token: &str) -> Option<usize> {
     if token.is_empty() || (token.len() > 1 && token.starts_with('0')) {
         return None;
     }
@@ -178,6 +185,39 @@ fn parse_canonical_array_index(token: &str) -> Option<usize> {
 
 /// Resolve `initial_world` (including chained external `$seed` wrappers and `set` overrides)
 /// in exact arbitrary-precision JSON, returning `(ExactValue, Value, WorldProvenance, WorldAvailability)`.
+fn escape_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+/// Recursively collect explicit pointers authored by an RFC 7396 merge `patch` object.
+/// Null values delete keys rather than authoring surviving data, and nested objects
+/// recurse so patching one child key never taints inherited sibling keys.
+fn collect_merge_patch_explicit_pointers(
+    patch_val: &ExactValue,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    let Some(entries) = patch_val.as_object() else {
+        return;
+    };
+    for (k, v) in entries {
+        if matches!(v, ExactValue::Null) {
+            continue;
+        }
+        let child_ptr = format!("{prefix}/{}", escape_pointer_token(k));
+        if let Some(sub) = v.as_object() {
+            if !sub.is_empty() {
+                collect_merge_patch_explicit_pointers(v, &child_ptr, out);
+                continue;
+            }
+        }
+        out.push(child_ptr);
+    }
+}
+
+/// Canonical alias matching `prompts/cli/scenario-compile.prompt.md`.
+pub use resolve_initial_world_exact as resolve_initial_world;
+
 pub fn resolve_initial_world_exact(
     compiled_world: &ExactValue,
     authored_world: Option<&ExactValue>,
@@ -199,12 +239,12 @@ pub fn resolve_initial_world_exact(
                     }
                 }
             }
-            if let Some(patch_entries) = aw.get("patch").and_then(ExactValue::as_object) {
-                for (key, _) in patch_entries {
-                    provenance
-                        .explicit_override_pointers
-                        .push(encode_root_key_pointer(key));
-                }
+            if let Some(patch_val) = aw.get("patch") {
+                collect_merge_patch_explicit_pointers(
+                    patch_val,
+                    "",
+                    &mut provenance.explicit_override_pointers,
+                );
             }
         }
     }
@@ -269,8 +309,9 @@ pub fn resolve_initial_world_exact(
                     format!("Seed set overrides for \"{path}\" must be a JSON object."),
                 ));
             };
-            if chain_depth == 0 {
-                // Only the scenario's outermost wrapper `set` overrides are scenario-authored.
+            if chain_depth == 0 && !provenance.inherited_local_macro {
+                // Only the scenario's own outermost wrapper `set` overrides are scenario-authored
+                // (never `set` overrides expanded from a local `seeds` macro).
                 for (ptr, _) in set_entries {
                     if ptr.is_empty() {
                         provenance.explicit_root_replaced = true;
@@ -315,7 +356,8 @@ pub fn resolve_initial_world_exact(
         }
     }
 
-    let availability = if exact_contains_step_ref(&world) {
+    let availability = if exact_contains_step_ref(&world) || exact_contains_unresolved_seed(&world)
+    {
         WorldAvailability::Unavailable
     } else {
         WorldAvailability::Known
@@ -413,5 +455,56 @@ mod tests {
                 .map(|b| b.to_decimal_string()),
             Some("18446744073709551616".to_string())
         );
+    }
+
+    #[test]
+    fn nested_unresolved_seed_marks_world_unavailable() {
+        let compiled =
+            parse_exact_json(r#"{"accounts":{"$seed":"contracts/missing.json"}}"#).unwrap();
+        let res = resolve_initial_world(&compiled, Some(&compiled), &HashSet::new(), |_| None)
+            .expect("nested unresolved seed does not error at top level");
+        assert_eq!(res.availability, WorldAvailability::Unavailable);
+    }
+
+    #[test]
+    fn local_macro_wrapping_external_seed_does_not_leak_macro_set_as_explicit() {
+        let authored = parse_exact_json(r#"{"$use":"base"}"#).unwrap();
+        let compiled =
+            parse_exact_json(r#"{"$seed":"contracts/base.json","set":{"/sessions":[1]}}"#).unwrap();
+        let local_seeds: HashSet<String> = ["base".to_string()].into();
+        let res = resolve_initial_world(&compiled, Some(&authored), &local_seeds, |p| {
+            if p == "contracts/base.json" {
+                Some(r#"{"sessions":[],"accounts":[1]}"#.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert!(res.provenance.inherited_local_macro);
+        assert!(res.provenance.inherited_external);
+        assert_eq!(res.provenance.seed_files, vec!["contracts/base.json"]);
+        assert!(
+            res.provenance
+                .explicit_authored_pointers(&res.exact)
+                .is_empty(),
+            "macro-inherited set override must NOT be marked explicitly authored"
+        );
+    }
+
+    #[test]
+    fn merge_patch_null_deletion_and_nested_sibling_provenance() {
+        let authored =
+            parse_exact_json(r#"{"$use":"base","patch":{"settings":{"a":null,"c":3}}}"#).unwrap();
+        let compiled = parse_exact_json(r#"{"settings":{"b":2,"c":3}}"#).unwrap();
+        let local_seeds: HashSet<String> = ["base".to_string()].into();
+        let res =
+            resolve_initial_world(&compiled, Some(&authored), &local_seeds, |_| None).unwrap();
+        let ptrs: Vec<String> = res
+            .provenance
+            .explicit_authored_pointers(&res.exact)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(ptrs, vec!["/settings/c".to_string()]);
     }
 }

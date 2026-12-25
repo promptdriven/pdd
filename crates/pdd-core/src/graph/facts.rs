@@ -68,7 +68,9 @@ pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {
     refs
 }
 
-/// Extract repository-relative `$seed` file paths referenced in `initial_world` or step inputs.
+/// Extract external `$seed` file references from `seeds`, `initial_world`, and step inputs.
+/// Preserves clean repo-relative or scenario-relative paths (caller resolves relative to repo root
+/// or scenario directory).
 pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
     fn visit(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         match val {
@@ -76,7 +78,11 @@ pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
                 if let Some(raw) = map.get("$seed").and_then(Value::as_str) {
                     let clean = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
                     if !clean.is_empty()
-                        && is_canonical_repo_path(clean)
+                        && !clean.starts_with('/')
+                        && !clean.starts_with('~')
+                        && !clean.contains('\\')
+                        && !clean.contains('#')
+                        && clean.ends_with(".json")
                         && seen.insert(clean.to_string())
                     {
                         out.push(clean.to_string());
@@ -101,6 +107,9 @@ pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
     };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    if let Some(seeds) = obj.get("seeds") {
+        visit(seeds, &mut seen, &mut out);
+    }
     if let Some(iw) = obj.get("initial_world") {
         visit(iw, &mut seen, &mut out);
     }

@@ -971,7 +971,7 @@ pub fn lint_repo_project_with_svg(
         let Some(raw) = caches.get_full(&real_root, sc) else {
             continue;
         };
-        if serde_json::from_str::<Value>(&raw).is_err() {
+        if serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).is_err() {
             raw_findings.push(RawFinding::new(
                 sc,
                 1,

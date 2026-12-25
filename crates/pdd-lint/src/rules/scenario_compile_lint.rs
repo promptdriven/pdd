@@ -445,7 +445,7 @@ pub(crate) fn check_scenario_size(
             12,
             "scenario-oversized",
             "scenario",
-            "warn",
+            crate::rules::registry::rule_default_severity("scenario-oversized"),
             format!("Scenario {path} has {}.", reasons.join(" and ")),
             "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
         )
@@ -473,10 +473,9 @@ pub(crate) fn collect_planned_scenario_findings(
             None,
         ));
     }
-    let authored_doc = file
-        .authored
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let authored_doc = file.authored.as_deref().and_then(|text| {
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
+    });
     if let Some(ref doc) = authored_doc {
         if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
             findings.push(RawFinding::with_fix(

@@ -367,7 +367,6 @@ pub struct BindingEffects {
     pub is_fixture_lookup: bool,
     pub is_port_write: bool,
     pub has_unknown_effects: bool,
-    pub composed_fixture_replies: Vec<Map<String, Value>>,
     pub fixture_arg_objects: Vec<Map<String, Value>>,
 }
 
@@ -386,7 +385,7 @@ fn set_value_at_pointer(root: &mut Value, ptr: &str, replacement: Value) -> Opti
         cur = match cur {
             Value::Object(map) => map.get_mut(tok)?,
             Value::Array(arr) => {
-                let idx = tok.parse::<usize>().ok()?;
+                let idx = crate::scenario::world_seed::parse_canonical_array_index(tok)?;
                 arr.get_mut(idx)?
             }
             _ => return None,
@@ -398,7 +397,7 @@ fn set_value_at_pointer(root: &mut Value, ptr: &str, replacement: Value) -> Opti
             Some(())
         }
         Value::Array(arr) => {
-            let idx = last.parse::<usize>().ok()?;
+            let idx = crate::scenario::world_seed::parse_canonical_array_index(last)?;
             let slot = arr.get_mut(idx)?;
             *slot = replacement;
             Some(())
@@ -436,7 +435,6 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
     let mut read_pointers = Vec::new();
     let mut write_pointers = Vec::new();
     let mut adapter_target = None;
-    let mut composed_fixture_replies = Vec::new();
     let mut fixture_arg_objects = Vec::new();
 
     let wp = obj
@@ -536,17 +534,8 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                     write_pointers.push(log_p);
                 }
             }
-            let r_tmpl = obj.get("result_template");
-            let r_ptr = obj.get("result_value_pointer").and_then(Value::as_str);
             if let Some(cases) = obj.get("cases").and_then(Value::as_array) {
                 for case in cases {
-                    if let Some(res) = case.get("result") {
-                        if let Some(Value::Object(composed)) =
-                            compose_fixture_reply(r_tmpl, r_ptr, res)
-                        {
-                            composed_fixture_replies.push(composed);
-                        }
-                    }
                     if let Some(args) = case
                         .get("args")
                         .and_then(Value::as_object)
@@ -569,7 +558,6 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
         is_fixture_lookup,
         is_port_write,
         has_unknown_effects,
-        composed_fixture_replies,
         fixture_arg_objects,
     })
 }

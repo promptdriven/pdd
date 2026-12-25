@@ -11,6 +11,10 @@ pub mod simulation;
 mod step_target;
 pub(crate) mod story_criteria;
 pub mod world_seed;
+pub use world_seed::{
+    resolve_initial_world, resolve_initial_world_exact, ResolvedWorld, WorldAvailability,
+    WorldProvenance,
+};
 
 use checks::{
     apply_pointer_set_in_place, expand_tuple_checks, is_numeric_or_labeled_id,

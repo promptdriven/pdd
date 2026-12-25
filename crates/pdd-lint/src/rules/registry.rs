@@ -328,4 +328,52 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn every_parity_rule_code_is_registered_and_uses_registry_severity() {
+        let parity_codes = [
+            CODE_SELF_BOUND_PORT_PROMPT,
+            CODE_PORT_PROMPT_CYCLE,
+            CODE_UNBACKED_WORLD_MUTATION,
+            CODE_UNBACKED_WORLD_SEED,
+            CODE_UNDECLARED_HTML_SELECTOR,
+            CODE_UNDECLARED_SCREEN_ACTION,
+            CODE_MOCKED_PORT_OWNER_SHADOW,
+            CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+            CODE_MOCKED_PORT_OWNER_MISMATCH,
+            "scenario-oversized",
+        ];
+        for code in parity_codes {
+            assert!(
+                lookup_rule(code).is_some(),
+                "parity/scenario rule `{code}` MUST be registered in RULES"
+            );
+        }
+
+        // Static source-level guardrail: verify no CODE_* constant in scenario_parity.rs
+        // or scenario_takes_parity.rs is unregistered, and no finding in those modules
+        // hardcodes `"error"` bypassing `rule_default_severity(...)`.
+        let lint_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/rules");
+        for rel in ["scenario_parity.rs", "scenario_takes_parity.rs"] {
+            let src = std::fs::read_to_string(lint_dir.join(rel))
+                .unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
+            let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for line in prod_src.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("pub const CODE_") {
+                    if let Some((_, rhs)) = trimmed.split_once('=') {
+                        let code = rhs.trim().trim_end_matches(';').trim_matches('"');
+                        assert!(
+                            lookup_rule(code).is_some(),
+                            "declared constant `{code}` in {rel} is missing from RULES registry"
+                        );
+                    }
+                }
+                assert!(
+                    trimmed != "\"error\"," && !trimmed.contains(", \"error\","),
+                    "hardcoded \"error\" severity in {rel} bypasses Rule Registry: {trimmed}"
+                );
+            }
+        }
+    }
 }

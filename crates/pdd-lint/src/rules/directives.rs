@@ -20,13 +20,10 @@ fn token_matches_code(tok: &str, code: &str) -> bool {
     false
 }
 
-/// Detect an opening or closing CommonMark code fence (` ``` ` or `~~~`, indented at most 3 spaces).
+/// Detect an opening or closing Markdown code fence (` ``` ` or `~~~`), including
+/// fences indented 4+ spaces inside nested list items.
 fn fence_run(line: &str) -> Option<(char, usize, &str)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &line[leading_spaces..];
+    let rest = line.trim_start_matches([' ', '\t']);
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -116,6 +113,13 @@ mod tests {
         assert!(markdown_suppresses_code(valid, "unbacked-world-mutation"));
         assert!(markdown_suppresses_code(valid, "self-bound-port-prompt"));
         assert!(!markdown_suppresses_code(valid, "undeclared-html-selector"));
+
+        let list_fenced =
+            "1. Example:\n\n    ```html\n    <!-- pdd-lint-disable all -->\n    ```\n";
+        assert!(!markdown_suppresses_code(
+            list_fenced,
+            "unbacked-world-mutation"
+        ));
     }
 
     #[test]

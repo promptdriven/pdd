@@ -247,7 +247,7 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
     let root = dir.path();
 
     // 2a. `pdd vector export` output with `expect_world` and omitted `simulation`
-    let prompt = "# Counter\n\n## Shared state\n\n- `count` — int\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `inc` | `{}` | `{ count: int }` |\n";
+    let prompt = "# Counter\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `inc` | `{}` | `{ count: int }` |\n";
     let story = "# Counter\n\n## Acceptance criteria\n\n1. Incrementing raises count to 1.\n";
     write(root, "prompts/counter.prompt.md", prompt);
     write(root, "user_stories/counter.md", story);
@@ -629,5 +629,79 @@ fn suite4_preview_warning_limit_and_seed_diff_scope() {
     assert_eq!(
         code, 0,
         "preview-stage warning must NOT fail --fail-on-warning: {doc:#}"
+    );
+
+    // Explicit opt-in promotion to `"error"` via `pdd.json` MUST make lint exit 1!
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"rules":{"unbacked-world-mutation":"error"}}}"#,
+    );
+    let (mut out_err, mut err_err) = (String::new(), String::new());
+    let code_err =
+        run_local_lint_buffered_with_warning_limit(&req, Some(0), &mut out_err, &mut err_err);
+    let doc_err: Value = serde_json::from_str(&out_err).unwrap();
+    assert_eq!(
+        code_err, 1,
+        "explicit promotion of unbacked-world-mutation to error must exit 1: {doc_err:#}"
+    );
+    assert!(
+        doc_err["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unbacked-world-mutation" && f["severity"] == "error"),
+        "expected promoted error severity: {doc_err:#}"
+    );
+
+    // Also prove editing a seed JSON file living under `tests/` referenced via `seeds.base.$seed`
+    // selects the dependent scenario in `--diff`!
+    write(root, "pdd.json", r#"{}"#);
+    write(root, "tests/seed-world.json", r#"{"items": []}"#);
+    write(
+        root,
+        "tests/app.json",
+        &json!({
+            "entry_path": "prompts/app.prompt.md",
+            "seeds": {"base": {"$seed": "tests/seed-world.json"}},
+            "initial_world": {"$use": "base"},
+            "simulation": {"clock.now": "clock.now"},
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {"ok": [["world", "/items", "count", 0]]}
+            }]
+        })
+        .to_string(),
+    );
+    assert!(std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "tests-seed"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    write(root, "tests/seed-world.json", r#"{"items": [42]}"#);
+    let (mut out_t, mut err_t) = (String::new(), String::new());
+    let code_t = run_local_lint_buffered_with_warning_limit(&req, Some(0), &mut out_t, &mut err_t);
+    let doc_t: Value = serde_json::from_str(&out_t).unwrap();
+    assert_eq!(code_t, 0, "{doc_t:#}");
+    assert_eq!(
+        doc_t["counts"]["tests"], 1,
+        "editing tests/seed-world.json referenced from seeds.base.$seed must select tests/app.json under --diff: {doc_t:#}"
+    );
+    assert!(
+        doc_t["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unbacked-world-mutation"),
+        "expected unbacked-world-mutation after tests/seed-world.json edit: {doc_t:#}"
     );
 }

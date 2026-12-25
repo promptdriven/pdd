@@ -1598,3 +1598,534 @@ fn guard1_reachability_guard3_html_ranges_and_guard4_composed_replies_work_end_t
         "range/iframe/class/negative-html must produce 0 UI findings: {ui_findings:#?}"
     );
 }
+
+#[test]
+fn guard1_self_bound_and_cycles_fire_via_direct_local_peer_and_downstream_self_loop() {
+    // 1. Direct & transitive (local op + peer prompt) `self-bound-port-prompt` MUST fire,
+    // while unrelated unit step NOT reaching the port MUST stay silent.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/orch.prompt.md",
+        "# Orch\n\nLinks: [Helper](helper.prompt.md)\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `start` | `{}` | `{ ok: bool }` | `dispatch` |\n| `dispatch` | `{}` | `{ ok: bool }` | `helper.relay` |\n| `health` | `{}` | `{ ok: bool }` | — |\n",
+    );
+    write(
+        root,
+        "prompts/helper.prompt.md",
+        "# Helper\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `relay` | `{}` | `{ ok: bool }` | `orch.start` |\n",
+    );
+    write(
+        root,
+        "user_stories/orch.md",
+        "# Orch\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+    );
+    write(
+        root,
+        "tests/orch.json",
+        &json!({
+            "entry_path": "prompts/orch.prompt.md",
+            "simulation": {
+                "orch.start": "port.prompt(prompts/orch.prompt.md#start)"
+            },
+            "steps": [
+                {"id": "hit-self", "op": "start", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}},
+                {"id": "safe-unit", "op": "health", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    );
+    let (status, doc) = lint(root);
+    assert_eq!(status, 0, "preview guard must not fail lint: {doc:#}");
+    let sb: Vec<&Value> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "self-bound-port-prompt")
+        .collect();
+    assert_eq!(
+        sb.len(),
+        1,
+        "expected exactly 1 self-bound-port-prompt via local+peer reachability: {doc:#}"
+    );
+    assert!(sb[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("steps.hit-self"));
+
+    // 2. Downstream self-loop (`checkout#submit -> mailer#send -> mailer#send`) MUST fire
+    // `port-prompt-recursion-cycle`, and step override breaking the cycle MUST silence it.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    write(
+        root2,
+        "prompts/checkout.prompt.md",
+        "# Checkout\n\nLinks: [Mailer](mailer.prompt.md)\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `submit` | `{}` | `{ ok: bool }` | `mailer.send` |\n",
+    );
+    write(
+        root2,
+        "prompts/mailer.prompt.md",
+        "# Mailer\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{}` | `{ ok: bool }` | `mailer.send` |\n",
+    );
+    write(
+        root2,
+        "user_stories/checkout.md",
+        "# Checkout\n\n## Acceptance criteria\n\n1. **ok** Submits.\n",
+    );
+    write(
+        root2,
+        "tests/checkout.json",
+        &json!({
+            "entry_path": "prompts/checkout.prompt.md",
+            "simulation": {
+                "mailer.send": "port.prompt(prompts/mailer.prompt.md#send)"
+            },
+            "steps": [{"id": "s1", "op": "submit", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+        })
+        .to_string(),
+    );
+    let (s2, d2) = lint(root2);
+    assert_eq!(s2, 0, "{d2:#}");
+    let cyc: Vec<&Value> = d2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "port-prompt-recursion-cycle")
+        .collect();
+    assert_eq!(
+        cyc.len(),
+        1,
+        "downstream self-loop must fire port-prompt-recursion-cycle: {d2:#}"
+    );
+    assert!(cyc[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("prompts/mailer.prompt.md#send -> prompts/mailer.prompt.md#send"));
+}
+
+#[test]
+fn guard2_arrays_nested_missing_seed_optin_unused_seed_and_temporal_step_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "pdd.json",
+        r#"{"lint":{"rules":{"unbacked-world-seed":"warn"}}}"#,
+    );
+    write(
+        root,
+        "prompts/svc.prompt.md",
+        "# Svc\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ ok: bool }` |\n",
+    );
+    write(
+        root,
+        "user_stories/svc.md",
+        "# Svc\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+    );
+    // 1. Array `contains`/`not_contains` must fail open (0 `unbacked-world-mutation`), while
+    // genuinely unused inline `orphan` triggers opt-in `unbacked-world-seed`.
+    write(
+        root,
+        "tests/svc.json",
+        &json!({
+            "entry_path": "prompts/svc.prompt.md",
+            "initial_world": {"tags": ["vip"], "events": [], "orphan": {"k": 1}},
+            "simulation": {"clock.now": "clock.now"},
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {
+                    "ok": [
+                        ["world", "/tags", "contains", "vip"],
+                        ["world", "/events", "not_contains", "SECRET"]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    );
+    let (s1, d1) = lint(root);
+    assert_eq!(s1, 0, "{d1:#}");
+    let codes1: Vec<&str> = d1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(
+        !codes1.contains(&"unbacked-world-mutation"),
+        "array contains/not_contains must not trigger false unbacked-world-mutation: {d1:#}"
+    );
+    assert!(
+        codes1.contains(&"unbacked-world-seed"),
+        "opt-in unbacked-world-seed must fire for unused inline key: {d1:#}"
+    );
+
+    // 2. Nested unresolved `$seed` must NOT cascade `unbacked-world-mutation`!
+    write(
+        root,
+        "tests/svc.json",
+        &json!({
+            "entry_path": "prompts/svc.prompt.md",
+            "initial_world": {"accounts": {"$seed": "contracts/missing.json"}},
+            "simulation": {"clock.now": "clock.now"},
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": {"ok": [["world", "/accounts/0/balance", "=", 99]]}
+            }]
+        })
+        .to_string(),
+    );
+    let (_s2, d2) = lint(root);
+    let codes2: Vec<&str> = d2["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(codes2.contains(&"seed-file-missing"), "{codes2:?}");
+    assert!(
+        !codes2.contains(&"unbacked-world-mutation"),
+        "nested missing $seed must NOT cascade fake unbacked-world-mutation: {d2:#}"
+    );
+
+    // 3. Omitted simulation on step 1 with override ONLY on step 2 must NOT cause a false
+    // warning on step 1 (temporal per-step model).
+    write(
+        root,
+        "tests/svc.json",
+        &json!({
+            "entry_path": "prompts/svc.prompt.md",
+            "initial_world": {"balance": 100},
+            "steps": [
+                {
+                    "id": "s1",
+                    "op": "run",
+                    "input": {},
+                    "checks": {"ok": [["world", "/balance", "=", 75]]}
+                },
+                {
+                    "id": "s2",
+                    "op": "run",
+                    "input": {},
+                    "simulation_overrides": [{
+                        "operation": "clock.now",
+                        "criterion_id": "ok",
+                        "failure_quote": "q",
+                        "reason": "r",
+                        "binding": {"action": "clock.now"}
+                    }],
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (s3, d3) = lint(root);
+    assert_eq!(s3, 0, "{d3:#}");
+    assert!(
+        !d3["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unbacked-world-mutation"),
+        "later-step override must not retroactively break step 1 default-state fail-open: {d3:#}"
+    );
+}
+
+#[test]
+fn guard3_positive_and_negative_ranges_templates_links_and_error_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "docs/extra-controls.md",
+        "# Extra UI Controls\n\n- `button#linked-ok`\n",
+    );
+    write(
+        root,
+        "prompts/screen.prompt.md",
+        "# Screen\n\nSee [Policy](../policy.md#admin).\n\n## Dependencies\n\n- [Extra](../docs/extra-controls.md)\n\n<div data-id=\"secret\"></div>\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{}` | `{ html: text }` |\n| `handle_event` | `{ event: object }` | `{ html: text }` |\n\n## Controls\n\n| Control | Element |\n|---|---|\n| Slots | `button#slot-01` through `button#slot-08` |\n| Grid | `div#cell-1-1` through `div#cell-4-4` |\n| Single hyphen | `button#step-1-3` |\n| Autopilot | `button#toggle-autopilot-<id>` |\n",
+    );
+    write(
+        root,
+        "user_stories/screen.md",
+        "# Screen\n\n## Acceptance criteria\n\n1. **ok** Renders.\n",
+    );
+    write(
+        root,
+        "tests/screen.json",
+        &json!({
+            "entry_path": "prompts/screen.prompt.md",
+            "steps": [
+                {
+                    "id": "valid-controls",
+                    "op": "render",
+                    "input": {},
+                    "checks": {
+                        "ok": [
+                            ["html_exists", "button#slot-04", true],
+                            ["html_exists", "div#cell-2-3", true],
+                            ["html_exists", "button[id=\"toggle-autopilot-comp-macbook:maya-dev/pocket\"]", true],
+                            ["html_exists", "button#linked-ok", true],
+                            ["html_exists", "button#ghost-absent", false]
+                        ]
+                    }
+                },
+                {
+                    "id": "valid-slash-event",
+                    "op": "handle_event",
+                    "input": {"event": {"kind": "button", "target": "toggle-autopilot-comp-macbook:maya-dev/pocket"}},
+                    "checks": {"ok": [["html_exists", "button#slot-01", true]]}
+                },
+                {
+                    "id": "undeclared-controls",
+                    "op": "handle_event",
+                    "input": {"event": {"kind": "button", "target": "admin"}},
+                    "checks": {
+                        "ok": [
+                            ["error", "", "exists", false],
+                            ["html_exists", "button#step-2", true],
+                            ["html_exists", "div#secret", true]
+                        ]
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (status, doc) = lint(root);
+    assert_eq!(status, 0, "preview UI findings must not fail lint: {doc:#}");
+    let html_msgs: Vec<String> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "undeclared-html-selector")
+        .map(|f| f["message"].as_str().unwrap().to_string())
+        .collect();
+    let act_msgs: Vec<String> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "undeclared-screen-action")
+        .map(|f| f["message"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        html_msgs.len(),
+        2,
+        "expected exactly #step-2 (non-range) and #secret (data-id ignored), got: {html_msgs:?}"
+    );
+    assert!(html_msgs.iter().any(|m| m.contains("#step-2")));
+    assert!(html_msgs.iter().any(|m| m.contains("#secret")));
+    assert_eq!(
+        act_msgs.len(),
+        1,
+        "error exists=false must NOT disable action check and link anchor #admin must NOT declare control: {act_msgs:?}"
+    );
+    assert!(act_msgs[0].contains("admin"));
+}
+
+#[test]
+fn guard4_shadow_exclusion_return_shape_thin_wrapper_per_step_scope_and_bom_suppress() {
+    // 1. Thin wrapper with DIFFERENT external wire arg AND return keys -> 0 findings across 4a, 4b, 4c!
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/mail.prompt.md",
+        "# Mail\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ recipient: text }` | `{ sent: bool }` | `mail.send` |\n\n## External ports\n\n- `mail.send`\n",
+    );
+    write(
+        root,
+        "user_stories/mail.md",
+        "# Mail\n\n## Acceptance criteria\n\n1. **ok** Sends.\n",
+    );
+    write(
+        root,
+        "tests/mail.json",
+        &json!({
+            "entry_path": "prompts/mail.prompt.md",
+            "simulation": {
+                "mail.send": {
+                    "action": "fixture.lookup",
+                    "cases": [{"args": {"to": "alice@example.com"}, "result": {"message_id": "m1"}}]
+                }
+            },
+            "steps": [{"id": "s1", "op": "send", "input": {"recipient": "alice@example.com"}, "checks": {"ok": [["result", "/sent", "=", true]]}}]
+        })
+        .to_string(),
+    );
+    let (s_wrap, d_wrap) = lint(root);
+    assert_eq!(s_wrap, 0, "{d_wrap:#}");
+    assert!(
+        d_wrap["findings"].as_array().unwrap().is_empty(),
+        "thin wrapper with different external arg & return keys must have 0 findings: {d_wrap:#}"
+    );
+
+    // 2. Shadowed owner excludes BOTH Guard 4b AND Guard 4c consistently whether 4a is active,
+    // disabled via `lint_suppress`, or disabled via `pdd.json`!
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    write(
+        root2,
+        "prompts/billing/checkout.prompt.md",
+        "# Checkout\n\n## Dependencies
+
+- [Invoices](invoices.prompt.md)\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ ok: bool }` |\n",
+    );
+    write(
+        root2,
+        "prompts/billing/invoices.prompt.md",
+        "# Invoices\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text }` | `id: text, reason?: text` |\n",
+    );
+    write(
+        root2,
+        "user_stories/checkout.md",
+        "# Checkout\n\n## Acceptance criteria\n\n1. **ok** Closes.\n",
+    );
+    let shadow_doc = json!({
+        "entry_path": "prompts/billing/checkout.prompt.md",
+        "simulation": {
+            "billing.closeInvoice": {
+                "action": "fixture.lookup",
+                "cases": [{"args": {"invoiceId": "bad"}, "result": true}]
+            }
+        },
+        "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+    });
+    write(root2, "tests/checkout.json", &shadow_doc.to_string());
+    let (sa, da) = lint(root2);
+    assert_eq!(sa, 0, "shadowed port must exclude Guard 4c error: {da:#}");
+    let ca: Vec<&str> = da["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert_eq!(ca, vec!["mocked-port-owner-shadow"], "{da:#}");
+
+    // Disabling 4a via `lint_suppress` (with UTF-8 BOM!) must produce the EXACT same exclusion of 4b & 4c!
+    let mut sup_shadow = shadow_doc.clone();
+    sup_shadow["lint_suppress"] = json!(["mocked-port-owner-shadow"]);
+    write(
+        root2,
+        "tests/checkout.json",
+        &format!("\u{feff}{}", sup_shadow),
+    );
+    let (sb, db) = lint(root2);
+    assert_eq!(sb, 0, "{db:#}");
+    assert!(
+        db["findings"].as_array().unwrap().is_empty(),
+        "BOM lint_suppress on 4a must preserve shadow exclusion for 4b & 4c: {db:#}"
+    );
+
+    // 3. Cross-part linked owner (NOT shadowed): non-object composed reply `true` fires Guard 4b
+    // (`mocked-port-return-shape`) and bad Takes key fires Guard 4c (`mocked-port-owner-mismatch`)!
+    // Also verify step 2's Markdown directive & port declaration CANNOT silence step 1's override,
+    // and a 4-space nested list fenced directive CANNOT silence step 1!
+    let dir3 = tempfile::tempdir().unwrap();
+    let root3 = dir3.path();
+    write(
+        root3,
+        "prompts/app/runner.prompt.md",
+        "# Runner\n\n1. Example:\n\n    ```html\n    <!-- pdd-lint-disable all -->\n    ```\n\n## Dependencies
+
+- [Invoices](../billing/invoices.prompt.md)\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ ok: bool }` |\n",
+    );
+    write(
+        root3,
+        "prompts/app/other.prompt.md",
+        "<!-- pdd-lint-disable mocked-port-owner-mismatch -->\n# Other\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `noop` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n",
+    );
+    write(
+        root3,
+        "prompts/billing/invoices.prompt.md",
+        "# Invoices\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text }` | `id: text, reason?: text` |\n",
+    );
+    write(
+        root3,
+        "user_stories/runner.md",
+        "# Runner\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+    );
+    write(
+        root3,
+        "tests/runner.json",
+        &json!({
+            "steps": [
+                {
+                    "id": "s1",
+                    "entry_path": "prompts/app/runner.prompt.md",
+                    "op": "run",
+                    "input": {},
+                    "simulation_overrides": [{
+                        "operation": "billing.closeInvoice",
+                        "criterion_id": "ok",
+                        "failure_quote": "q",
+                        "reason": "r",
+                        "binding": {
+                            "action": "fixture.lookup",
+                            "cases": [{"args": {"invoiceId": "bad"}, "result": true}]
+                        }
+                    }],
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                },
+                {
+                    "id": "s2",
+                    "entry_path": "prompts/app/other.prompt.md",
+                    "op": "noop",
+                    "input": {},
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let (sc, dc) = lint(root3);
+    assert_eq!(
+        sc, 1,
+        "step 1 bad Takes must exit 1 despite step 2 directive & list-fenced example: {dc:#}"
+    );
+    let cc: Vec<&str> = dc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["code"].as_str())
+        .collect();
+    assert!(
+        cc.contains(&"mocked-port-return-shape"),
+        "non-object reply `true` against `id: text, reason?: text` must fire Guard 4b: {dc:#}"
+    );
+    assert!(
+        cc.contains(&"mocked-port-owner-mismatch"),
+        "step 1 bad Takes must fire Guard 4c even when step 2 suppresses it: {dc:#}"
+    );
+
+    // Explicit split-rule override (`mocked-port-owner-mismatch: off`, `mocked-port-return-shape: error`)
+    write(
+        root3,
+        "pdd.json",
+        r#"{"lint":{"rules":{"mocked-port-owner-mismatch":"off","mocked-port-return-shape":"error"}}}"#,
+    );
+    let (sd, dd) = lint(root3);
+    assert_eq!(
+        sd, 1,
+        "explicit split-rule error overrides umbrella off: {dd:#}"
+    );
+    let cd: Vec<(&str, &str)> = dd["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| Some((f["code"].as_str()?, f["severity"].as_str()?)))
+        .collect();
+    assert!(
+        cd.contains(&("mocked-port-return-shape", "error")),
+        "{dd:#}"
+    );
+    assert!(
+        !cd.iter().any(|(c, _)| *c == "mocked-port-owner-mismatch"),
+        "{dd:#}"
+    );
+}
