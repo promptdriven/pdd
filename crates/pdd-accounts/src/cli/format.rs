@@ -719,10 +719,17 @@ pub fn extract_reset_credits_mode(account: &Value) -> Option<&str> {
 }
 
 const MAX_REAUTH_REASON_DISPLAY_CHARS: usize = 80;
+const MAX_REAUTH_FIELD_CHARS: usize = 256;
 
 fn sanitize_reauth_field(raw: Option<&str>) -> Option<String> {
     let clean = sanitize_status_text(raw);
-    let safe = redact_secrets(&clean, &[]).trim().to_string();
+    let safe: String = redact_secrets(&clean, &[])
+        .trim()
+        .chars()
+        .take(MAX_REAUTH_FIELD_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
     (!safe.is_empty()).then_some(safe)
 }
 
@@ -1290,6 +1297,15 @@ mod tests {
             assert!(!humanized.contains('\n'));
             assert!(!humanized.contains("SYNTHETIC_FIXTURE"));
             assert!(humanized.chars().count() <= 80);
+
+            // Oversized reauth_reason / reauth_at strings are bounded to 256 chars in JSON.
+            let huge = json!({
+                "state": "reauth_required",
+                "reauth_reason": "x".repeat(500),
+                "reauth_at": "2026-12-14T10:30:00Z".to_string() + &"a".repeat(400),
+            });
+            assert_eq!(extract_reauth_reason(&huge).unwrap().chars().count(), 256);
+            assert_eq!(extract_reauth_at(&huge).unwrap().chars().count(), 256);
 
             // Owner-only fallback to last_refresh_error when reauth_reason is null/absent.
             let legacy = json!({

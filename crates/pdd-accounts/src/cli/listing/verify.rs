@@ -1,9 +1,9 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 use crate::cli::format::{
-    account_email_metadata, account_provider_email, extract_effective_reauth_reason,
-    humanize_reauth_reason, insert_reauth_json_fields, reauth_reason_action_hint,
-    sanitize_status_text, with_left_percent_fields, SeatCheckAges,
+    account_email_metadata, extract_effective_reauth_reason, humanize_reauth_reason,
+    insert_reauth_json_fields, reauth_reason_action_hint, sanitize_status_text,
+    with_left_percent_fields, SeatCheckAges,
 };
 use crate::cli::share::is_owned_account;
 use crate::cli::{opt_flag, AccountsCliInput, AccountsCliResult};
@@ -160,8 +160,7 @@ impl<'a> VerifiedSeat<'a> {
             line.push_str(" · cached quota");
         }
         if self.outcome == "sign in" {
-            let owned = is_owned_account(self.account)
-                || account_provider_email(self.account).is_some();
+            let owned = is_owned_account(self.account);
             if let Some(raw_reason) = extract_effective_reauth_reason(self.account, owned) {
                 let human = humanize_reauth_reason(&raw_reason);
                 if !human.is_empty() {
