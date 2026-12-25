@@ -1709,3 +1709,93 @@ fn astra_and_opus_r10_regressions() {
         "direct simulation validator must still reject wrong container type in $seed.set override: {refusals:?}"
     );
 }
+
+/// Astra R11 regressions:
+/// 1. Chained nested `$seed` wrapper with an impossible `set` pointer (`/missing/child`)
+///    against the resolved inner leaf payload emits `invalid-pointer` instead of silently passing.
+/// 2. Chained nested `$seed` wrapper whose inner `set` creates `/section: {}` and outer `set`
+///    writes `/section/child: 1` passes cleanly with zero seed/pointer errors.
+#[test]
+fn astra_r11_chained_nested_seed_set_pointer_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pdd.json", r#"{ "version": 1 }"#);
+    write(
+        dir.path(),
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. **ok-main** Works.\n",
+    );
+    write(
+        dir.path(),
+        "prompts/audit.prompt.md",
+        "# Audit\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| log | `{ msg: text }` | `{ ok: bool }` | - |\n",
+    );
+    write(dir.path(), "contracts/leaf.json", r#"{}"#);
+    write(
+        dir.path(),
+        "contracts/chain-bad-outer.json",
+        r#"{"$seed": "contracts/leaf.json"}"#,
+    );
+    write(
+        dir.path(),
+        "contracts/chain-good-outer.json",
+        r#"{"$seed": "contracts/leaf.json", "set": {"/section": {}}}"#,
+    );
+    write(
+        dir.path(),
+        "tests/app.bad.json",
+        &serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {
+                "profile": {
+                    "$seed": "contracts/chain-bad-outer.json",
+                    "set": { "/missing/child": 1 }
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/app.good.json",
+        &serde_json::to_string_pretty(&json!({
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {
+                "profile": {
+                    "$seed": "contracts/chain-good-outer.json",
+                    "set": { "/section/child": 1 }
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/app.bad.json"
+                && f["code"] == "invalid-pointer"
+                && f["message"].as_str().unwrap_or("").contains("/missing/child")
+        }),
+        "chained nested $seed with impossible /missing/child set pointer must emit invalid-pointer: {findings:#?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["path"] == "tests/app.good.json" && f["severity"] == "error"),
+        "chained nested $seed where inner set creates /section and outer sets /section/child must pass: {findings:#?}"
+    );
+}

@@ -755,6 +755,7 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
         }
         CheckOp::OneOf => {
             let passed = present
+                && ref_found
                 && value.as_ref().is_some_and(|v| {
                     expected
                         .as_array()
@@ -770,6 +771,7 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
         }
         CheckOp::AllIn => {
             let passed = present
+                && ref_found
                 && value
                     .as_ref()
                     .and_then(ExactValue::as_array)
@@ -837,10 +839,11 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
         }
         CheckOp::Count => {
             let counted = value.as_ref().and_then(|v| count_value(v, target));
-            let passed = counted.as_ref().is_some_and(|c| {
-                expected.as_exact_bigint().is_some()
-                    && compare_exact_numbers(c, &expected) == Some(Ordering::Equal)
-            });
+            let passed = ref_found
+                && counted.as_ref().is_some_and(|c| {
+                    expected.as_exact_bigint().is_some()
+                        && compare_exact_numbers(c, &expected) == Some(Ordering::Equal)
+                });
             let actual = counted.or(value).unwrap_or_else(missing_actual);
             build_result(
                 check,
@@ -1355,10 +1358,12 @@ pub fn evaluate_world_check_static(
         return StaticVerdict::Unknown;
     }
 
-    // Hosted `grade_check` and `agent-judge.mjs` accept arrays/objects for `contains` and
-    // `not_contains` (and missing/empty containers for `not_contains`). Fail open (`Unknown`)
-    // whenever the resolved unchanged world value is not a plain string so static analysis
-    // never raises false `CannotHold` contradictions against hosted semantics.
+    // Per `prompts/cli/code-checks.prompt.md`, local compiled `evaluate_code_check` accepts
+    // strings only for `contains` and `not_contains`, whereas hosted Prompt Space `grade_check`
+    // and `agent-judge.mjs` also accept arrays/objects (and missing/empty containers for
+    // `not_contains`). Offline `evaluate_world_check_static` therefore fails open (`Unknown`)
+    // whenever the resolved unchanged world value is not a plain string so Prompt Space
+    // scenarios never receive false `CannotHold` warnings against hosted semantics.
     let op = check
         .get("op")
         .and_then(ExactValue::as_str)
@@ -1456,6 +1461,39 @@ mod tests {
         assert!(pointers_overlap("/a~1b", "/a~1b/id"));
         assert!(!pointers_overlap("/a~1b", "/a/b"));
         assert!(!pointers_overlap("invalid", "/a"));
+    }
+
+    #[test]
+    fn missing_ref_fails_one_of_all_in_and_count_even_when_literal_value_matches() {
+        let world = parse_exact_json(r#"{"status":"ready","tags":["a"],"items":[1,2]}"#).unwrap();
+        let empty_input = ExactValue::Object(Vec::new());
+        let obs = StepObservation {
+            result: None,
+            error: None,
+            has_error: false,
+            input: &empty_input,
+            world: Some(&world),
+            calls: None,
+            world_available: true,
+            calls_available: false,
+        };
+        let cases = [
+            r#"{"criterion_id":"c1","target":"world","path":"/status","op":"one_of","value":["ready"],"ref_target":"world","ref_path":"/missing"}"#,
+            r#"{"criterion_id":"c2","target":"world","path":"/tags","op":"all_in","value":["a"],"ref_target":"world","ref_path":"/missing"}"#,
+            r#"{"criterion_id":"c3","target":"world","path":"/items","op":"count","value":2,"ref_target":"world","ref_path":"/missing"}"#,
+        ];
+        for raw in cases {
+            let check = parse_exact_json(raw).unwrap();
+            let res = evaluate_code_check(&check, &obs);
+            assert_eq!(res.status, "failed", "missing ref must fail check: {raw}");
+            assert!(
+                matches!(
+                    evaluate_world_check_static(&check, &world, None),
+                    StaticVerdict::CannotHold { .. }
+                ),
+                "missing ref must not return Holds in static check: {raw}"
+            );
+        }
     }
 
     #[test]

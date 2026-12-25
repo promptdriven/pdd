@@ -311,6 +311,71 @@ where
     read_file(raw_seed).map(|text| (raw_seed.to_string(), text))
 }
 
+/// Unwind any chained `$seed` wrappers starting from `seed_exact` (applying inner `set`
+/// overrides in reverse order) so outer `set` pointers can be validated against the real
+/// target payload. Returns `None` if an inner hop is missing, malformed, cyclic, or fails
+/// an inner `set` (the BFS queue reports those inner errors directly).
+fn resolve_seed_chain_for_set_check<F>(
+    seed_exact: &ExactValue,
+    seed_path: &str,
+    rel_path: &str,
+    is_world_seed: bool,
+    ancestors: &[String],
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+) -> Option<ExactValue>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut cur = seed_exact.clone();
+    let mut cur_base = seed_path.to_string();
+    let mut chain_visited: HashSet<String> = ancestors.iter().cloned().collect();
+    chain_visited.insert(seed_path.to_string());
+    let mut inner_sets: Vec<Vec<(String, ExactValue)>> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(raw_val) = cur.get("$seed") {
+        if hops >= 32 {
+            return None;
+        }
+        let only_allowed = cur
+            .as_object()
+            .is_some_and(|entries| entries.iter().all(|(k, _)| k == "$seed" || k == "set"));
+        if !only_allowed {
+            return None;
+        }
+        let raw = raw_val.as_str()?;
+        let (next_path, next_text) = if is_world_seed {
+            read_repo_root_seed(raw, visible_set, read_file)?
+        } else {
+            read_seed_repo_file(&cur_base, raw, visible_set, read_file).or_else(|| {
+                if cur_base != rel_path {
+                    read_seed_repo_file(rel_path, raw, visible_set, read_file)
+                } else {
+                    None
+                }
+            })?
+        };
+        if !chain_visited.insert(next_path.clone()) {
+            return None;
+        }
+        if let Some(set_val) = cur.get("set") {
+            let set_entries = set_val.as_object()?;
+            inner_sets.push(set_entries.to_vec());
+        }
+        cur = parse_exact_json(&next_text).ok()?;
+        cur_base = next_path;
+        hops += 1;
+    }
+
+    for set_entries in inner_sets.into_iter().rev() {
+        for (ptr, val) in set_entries {
+            set_exact_seed_pointer(&mut cur, &ptr, val)?;
+        }
+    }
+    Some(cur)
+}
+
 fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<FileSeedRef>) {
     match val {
         Value::Object(map) => {
@@ -524,7 +589,7 @@ where
             }
             let exact_parsed = parse_exact_json(&seed_text);
             let value_parsed = serde_json::from_str::<Value>(&seed_text);
-            let (mut exact_seed_val, seed_val) = match (exact_parsed, value_parsed) {
+            let (exact_seed_val, seed_val) = match (exact_parsed, value_parsed) {
                 (Ok(ev), Ok(sv)) => (ev, sv),
                 (Err(err), _) => {
                     if !is_top_initial_world_seed
@@ -610,14 +675,32 @@ where
                             }
                         }
                         Some(set_map) => {
+                            let mut target_for_set = if seed_val.get("$seed").is_some() {
+                                resolve_seed_chain_for_set_check(
+                                    &exact_seed_val,
+                                    &resolved_seed_path,
+                                    rel_path,
+                                    is_world_seed,
+                                    &ancestors,
+                                    visible_set,
+                                    read_file,
+                                )
+                            } else {
+                                Some(exact_seed_val)
+                            };
                             for (ptr, val) in set_map {
                                 let ptr_syntax_ok = ptr.is_empty() || is_valid_json_pointer(ptr);
                                 let applied_ok = ptr_syntax_ok
-                                    && parse_exact_json(&val.to_string()).ok().is_some_and(|ev| {
-                                        seed_val.get("$seed").is_some()
-                                            || set_exact_seed_pointer(&mut exact_seed_val, ptr, ev)
-                                                .is_some()
-                                    });
+                                    && match target_for_set.as_mut() {
+                                        Some(target_exact) => parse_exact_json(&val.to_string())
+                                            .ok()
+                                            .is_some_and(|ev| {
+                                                set_exact_seed_pointer(target_exact, ptr, ev)
+                                                    .is_some()
+                                            }),
+                                        // Inner chain is broken/missing/cyclic; BFS reports the inner error.
+                                        None => true,
+                                    };
                                 if !applied_ok
                                     && seen.insert((
                                         "invalid-pointer".to_string(),
