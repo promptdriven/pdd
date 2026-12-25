@@ -125,6 +125,8 @@ When paths are excluded, print an informational `Sparse checkout` note with the 
 
 The summary is `Lint OK: ...` on a pass and `Lint FAILED: ...` on a failed check. Errors always fail with exit `1`. Warnings allow exit `0` by default. With `--max-warnings <N>`, the command exits `1` once the count of non-advisory offline warnings exceeds the nonnegative integer `N`. `--fail-on-warning` sets a limit of `0`. When both flags are supplied, the stricter limit applies. Warnings retain their severity, and the limit applies before AI review starts. Hidden `--metrics --json` adds per-prompt byte and line counts.
 
+A central rule registry records each rule's `code`, `proof_class` (`schema | proven_contradiction | heuristic`), `stage` (`preview | warn | error`), `docs_anchor`, `default_severity`, and whether warnings count toward `--max-warnings` / `--fail-on-warning`. Heuristic rules must never default to `error`, and `preview` rules (alongside `legacy-criteria`) remain uncounted advisory warnings so they never fail `--fail-on-warning` or `--max-warnings`. `--diff` scope also indexes external `$seed` file dependencies so editing a shared seed file selects dependent scenarios.
+
 The `legacy-criteria` warning follows the same `pdd.json` rule suppression as other lint warnings. Suppressing it leaves coverage errors visible.
 
 For example, one offline warning passes with `--max-warnings 1` and fails with `--fail-on-warning`. With `--json`, the failed gate reports `ok: false` in the `pdd.local-lint.v1` object alongside the warning count.

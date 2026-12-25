@@ -7,7 +7,10 @@ pub mod test_check;
 pub(crate) use test_check::exact_check;
 
 pub use crate::discovery::operations::extract_prose_operations;
-pub use calls::{parse_plain_markdown_calls, parse_plain_markdown_operations, PlainMarkdownCall};
+pub use calls::{
+    parse_plain_markdown_calls, parse_plain_markdown_operations, parse_plain_markdown_ports,
+    PlainMarkdownCall, DEFAULT_STATE_PORTS,
+};
 pub use schema::{
     interface_kind_problems, interface_schema_problems, limit_problems, schema_rules,
     valid_local_implementation, SchemaProblem,
@@ -24,7 +27,7 @@ use crate::discovery::markdown_refs::{
 use crate::discovery::{prompt_markdown_targets, read_prompt, PreflightProblem, PromptRead};
 use crate::scenario::extract_story_criteria;
 use crate::workspace::WorkspacePolicy;
-use calls::{parse_plain_markdown_ports, BUILTIN_STDLIB_PORTS, DEFAULT_STATE_PORTS};
+pub use calls::BUILTIN_STDLIB_PORTS;
 use pdd_infra::path::{posix_basename, posix_dirname};
 use schema::{show_str, show_value};
 use serde_json::{Map, Value};
@@ -465,7 +468,7 @@ fn normalize_module_key(raw: &str) -> String {
     raw.replace('-', "_")
 }
 
-fn resolve_plain_markdown_call_target(
+pub fn resolve_plain_markdown_call_target(
     module_name: &str,
     caller_path: &str,
     caller_text: &str,

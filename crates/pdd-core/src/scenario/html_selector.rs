@@ -12,6 +12,19 @@ pub fn validate_html_selector(selector: &Value) -> Result<(), String> {
     parse_html_selector(&from_serde_value(selector)).map(|_| ())
 }
 
+/// Extract the element `id` from a compiled HTML selector object or selector string using
+/// the canonical single-element selector parser (handling `.class`, `[id=...]`, and non-letter IDs).
+pub fn extract_html_selector_id(selector: &Value) -> Option<String> {
+    let parsed = parse_html_selector(&from_serde_value(selector)).ok()?;
+    parsed
+        .as_object()?
+        .get("attributes")?
+        .as_object()?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
 pub(super) fn parse_html_selector(spec: &ExactJson) -> Result<ExactJson, String> {
     static TAG_OBJ_RE: OnceLock<Regex> = OnceLock::new();
     static TAG_STR_RE: OnceLock<Regex> = OnceLock::new();

@@ -11,29 +11,11 @@
 //! - Port-prefix resource kind collisions (`port-kind-collision`), such as
 //!   mixing `port` and `fixture` or `kv` under one `<prefix>`.
 
+use crate::rules::directives::markdown_suppresses_code as is_suppressed_in_markdown;
 use crate::rules::RawFinding;
 use pdd_core::discovery::slice_plan::plan_slices;
 use pdd_core::graph::product::PLAN_PATH;
 use std::collections::{BTreeMap, HashSet};
-
-fn is_suppressed_in_markdown(text: &str, code: &str) -> bool {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("<!--") {
-            if let Some(inner) = rest.strip_suffix("-->") {
-                let inner = inner.trim();
-                if let Some(codes) = inner.strip_prefix("pdd-lint-disable") {
-                    for tok in codes.split(|c: char| c.is_whitespace() || c == ',' || c == ':') {
-                        if tok.eq_ignore_ascii_case(code) || tok.eq_ignore_ascii_case("all") {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
 
 fn split_pipe_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();

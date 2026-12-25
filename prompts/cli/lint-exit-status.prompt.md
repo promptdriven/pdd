@@ -32,6 +32,6 @@ Maya sees two offline warnings and zero errors. Her usual `pdd lint` exits `0` b
 
 **An exact match to the warning limit passes when there are zero errors.**
 
-Count ordinary warnings in `warnings`. A migration reminder for numbered Story criteria goes in `advisory_warnings` and never affects the limit. With `0` errors, `0` ordinary warnings and `1` advisory warning, strict lint exits `0`. Given nonnegative counts of errors and ordinary warnings, return `ok: false` and `exit_code: 1` when there is at least one error or the warning count exceeds the limit. Return `ok: true` and `exit_code: 0` otherwise.
+Count ordinary warnings in `warnings`. Uncounted advisory warnings — including the migration reminder for numbered Story criteria (`legacy-criteria`) and `preview`-stage runtime-parity warnings — go in `advisory_warnings` and never affect the limit unless explicitly promoted to `error`. With `0` errors, `0` ordinary warnings and `1` advisory warning, strict lint exits `0`. Given nonnegative counts of errors and ordinary warnings, return `ok: false` and `exit_code: 1` when there is at least one error or the warning count exceeds the limit. Return `ok: true` and `exit_code: 0` otherwise.
 
 When `fail_on_warning` is true, the limit is `0` even if the caller supplied a higher `max_warnings`. Otherwise use the supplied nonnegative `max_warnings`. When that field is absent, warnings are unlimited. With zero errors and zero warnings, strict lint passes.

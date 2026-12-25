@@ -3,14 +3,18 @@
 pub use crate::rules::negative_probes::{
     check_negative_probe_retention, DROPPED_NEGATIVE_PROBES_CODE,
 };
-use crate::rules::scenario_parity::collect_scenario_parity_findings;
+use crate::rules::scenario_parity::{
+    collect_scenario_parity_findings, CompiledScenarioParityInput,
+};
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::extract_prose_operations;
 use pdd_core::discovery::story_plan::PlannedFile;
-use pdd_core::scenario::simulation::{
-    is_valid_rfc6901_pointer, validate_scenario_simulation_with_context,
+use pdd_core::scenario::exact_json::{is_valid_json_pointer, parse_exact_json, ExactValue};
+use pdd_core::scenario::simulation::validate_scenario_simulation_with_context;
+use pdd_core::scenario::world_seed::{
+    is_valid_external_seed_path, resolve_initial_world_exact, set_exact_seed_pointer, ResolvedWorld,
 };
 use pdd_core::scenario::{
     validate_html_selector, validate_scenario_integer_relations, V1_SCENARIO_SCHEMA,
@@ -109,9 +113,14 @@ where
     declared
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_simulation_findings<F>(
     doc: &Value,
-    authored_doc: Option<&Value>,
+    compiled_exact: &ExactValue,
+    authored_exact: Option<&ExactValue>,
+    lint_suppress: &[String],
+    explicit_rule_overrides: &HashSet<String>,
+    unbacked_seed_enabled: bool,
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -119,52 +128,79 @@ fn push_simulation_findings<F>(
 ) where
     F: FnMut(&str) -> Option<String>,
 {
+    let authored_local_seed_names: HashSet<String> = authored_exact
+        .and_then(|a| a.get("seeds"))
+        .and_then(ExactValue::as_object)
+        .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    let empty_obj = ExactValue::Object(Vec::new());
+    let compiled_world = compiled_exact.get("initial_world").unwrap_or(&empty_obj);
+    let authored_world = authored_exact.and_then(|a| a.get("initial_world"));
+
     let resolved_doc;
-    let doc = if let Some(world) = doc
-        .get("initial_world")
-        .filter(|world| world.get("$seed").is_some())
-    {
-        match resolve_initial_world(world.clone(), |raw| {
+    let mut initial_world_seed_ok = true;
+    let mut resolved_world = resolve_initial_world_exact(
+        compiled_world,
+        authored_world,
+        &authored_local_seed_names,
+        |raw| {
             if is_secret_path(raw)
                 || (!visible_set.is_empty() && !is_fixture_dir(raw) && !visible_set.contains(raw))
             {
                 return None;
             }
             read_file(raw)
-        }) {
-            Ok(world) => {
-                let mut resolved = doc.clone();
-                resolved["initial_world"] = world;
-                resolved_doc = resolved;
-                &resolved_doc
-            }
-            Err((code, detail)) => {
-                findings.push(
-                    RawFinding::new(
-                        rel_path,
-                        1,
-                        10,
-                        code,
-                        "scenario",
-                        "error",
-                        format!("(initial_world.$seed) {detail}"),
-                        Some("Provide a readable seed object and valid set overrides.".into()),
-                    )
-                    .with_rerun("pdd lint"),
-                );
-                doc
-            }
-        }
+        },
+    );
+    let doc_for_sim = if let Some((code, detail)) = &resolved_world.error {
+        initial_world_seed_ok = false;
+        findings.push(
+            RawFinding::new(
+                rel_path,
+                1,
+                10,
+                *code,
+                "scenario",
+                crate::rules::registry::rule_default_severity(code),
+                format!("(initial_world.$seed) {detail}"),
+                Some("Provide a readable seed object and valid set overrides.".into()),
+            )
+            .with_rerun("pdd lint"),
+        );
+        doc
+    } else if compiled_world.get("$seed").is_some()
+        || !resolved_world.provenance.seed_files.is_empty()
+    {
+        let mut cloned = doc.clone();
+        cloned["initial_world"] = resolved_world.value.clone();
+        resolved_doc = cloned;
+        &resolved_doc
     } else {
         doc
     };
+
+    if push_file_seed_findings(
+        doc,
+        rel_path,
+        initial_world_seed_ok,
+        visible_set,
+        read_file,
+        findings,
+    ) {
+        resolved_world = ResolvedWorld::unavailable(compiled_world.clone());
+    }
+
     let declared_deps = if visible_set.is_empty() {
         None
     } else {
-        Some(collect_declared_dependencies(doc, visible_set, read_file))
+        Some(collect_declared_dependencies(
+            doc_for_sim,
+            visible_set,
+            read_file,
+        ))
     };
-    for r in validate_scenario_simulation_with_context(
-        doc,
+    let sim_refusals = validate_scenario_simulation_with_context(
+        doc_for_sim,
         |p| {
             if visible_set.is_empty() || visible_set.contains(p) {
                 read_file(p)
@@ -174,7 +210,9 @@ fn push_simulation_findings<F>(
         },
         extract_prose_operations,
         declared_deps.as_ref(),
-    ) {
+    );
+    let simulation_valid = sim_refusals.is_empty();
+    for r in sim_refusals {
         let loc = if r.section().is_empty() {
             String::new()
         } else {
@@ -188,41 +226,28 @@ fn push_simulation_findings<F>(
                 10,
                 r.code(),
                 "scenario",
-                "error",
+                crate::rules::registry::rule_default_severity(r.code()),
                 format!("{loc}{}", r.message()),
                 fix,
             )
             .with_rerun("pdd lint"),
         );
     }
-    let parity_doc;
-    let doc_for_parity = if let Some(auth) = authored_doc {
-        let mut merged = doc.clone();
-        if let (Some(mo), Some(ao)) = (merged.as_object_mut(), auth.as_object()) {
-            for k in ["lint_suppress", "pdd_lint_suppress"] {
-                if let Some(v) = ao.get(k) {
-                    mo.insert(k.to_string(), v.clone());
-                }
-            }
-            if !mo.contains_key("entry_path") {
-                if let Some(ep) = ao.get("entry_path") {
-                    mo.insert("entry_path".to_string(), ep.clone());
-                }
-            }
-        }
-        parity_doc = merged;
-        &parity_doc
-    } else {
-        doc
-    };
-    collect_scenario_parity_findings(
-        doc_for_parity,
+
+    let parity_input = CompiledScenarioParityInput {
         rel_path,
+        compiled_exact,
+        compiled_value: doc_for_sim,
+        resolved_world: &resolved_world,
+        lint_suppress,
+        explicit_rule_overrides,
+        unbacked_seed_enabled,
+        simulation_valid,
+        has_dollar_simulation: doc_for_sim.get("$simulation").is_some(),
         visible_set,
-        declared_deps.as_ref(),
-        read_file,
-        findings,
-    );
+        declared_deps: declared_deps.as_ref(),
+    };
+    collect_scenario_parity_findings(&parity_input, read_file, findings);
 }
 
 fn read_seed_repo_file<F>(
@@ -260,7 +285,98 @@ where
     None
 }
 
-fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<(String, Option<String>)>) {
+struct FileSeedRef {
+    section: String,
+    raw_path: Option<String>,
+    set_val: Option<Value>,
+    has_extra_keys: bool,
+}
+
+fn read_repo_root_seed<F>(
+    raw_seed: &str,
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+) -> Option<(String, String)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !is_valid_external_seed_path(raw_seed) {
+        return None;
+    }
+    if is_secret_path(raw_seed)
+        || (!visible_set.is_empty() && !is_fixture_dir(raw_seed) && !visible_set.contains(raw_seed))
+    {
+        return None;
+    }
+    read_file(raw_seed).map(|text| (raw_seed.to_string(), text))
+}
+
+/// Unwind any chained `$seed` wrappers starting from `seed_exact` (applying inner `set`
+/// overrides in reverse order) so outer `set` pointers can be validated against the real
+/// target payload. Returns `None` if an inner hop is missing, malformed, cyclic, or fails
+/// an inner `set` (the BFS queue reports those inner errors directly).
+fn resolve_seed_chain_for_set_check<F>(
+    seed_exact: &ExactValue,
+    seed_path: &str,
+    rel_path: &str,
+    is_world_seed: bool,
+    ancestors: &[String],
+    visible_set: &HashSet<String>,
+    read_file: &mut F,
+) -> Option<ExactValue>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut cur = seed_exact.clone();
+    let mut cur_base = seed_path.to_string();
+    let mut chain_visited: HashSet<String> = ancestors.iter().cloned().collect();
+    chain_visited.insert(seed_path.to_string());
+    let mut inner_sets: Vec<Vec<(String, ExactValue)>> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(raw_val) = cur.get("$seed") {
+        if hops >= 32 {
+            return None;
+        }
+        let only_allowed = cur
+            .as_object()
+            .is_some_and(|entries| entries.iter().all(|(k, _)| k == "$seed" || k == "set"));
+        if !only_allowed {
+            return None;
+        }
+        let raw = raw_val.as_str()?;
+        let (next_path, next_text) = if is_world_seed {
+            read_repo_root_seed(raw, visible_set, read_file)?
+        } else {
+            read_seed_repo_file(&cur_base, raw, visible_set, read_file).or_else(|| {
+                if cur_base != rel_path {
+                    read_seed_repo_file(rel_path, raw, visible_set, read_file)
+                } else {
+                    None
+                }
+            })?
+        };
+        if !chain_visited.insert(next_path.clone()) {
+            return None;
+        }
+        if let Some(set_val) = cur.get("set") {
+            let set_entries = set_val.as_object()?;
+            inner_sets.push(set_entries.to_vec());
+        }
+        cur = parse_exact_json(&next_text).ok()?;
+        cur_base = next_path;
+        hops += 1;
+    }
+
+    for set_entries in inner_sets.into_iter().rev() {
+        for (ptr, val) in set_entries {
+            set_exact_seed_pointer(&mut cur, &ptr, val)?;
+        }
+    }
+    Some(cur)
+}
+
+fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<FileSeedRef>) {
     match val {
         Value::Object(map) => {
             if let Some(seed_val) = map.get("$seed") {
@@ -269,7 +385,12 @@ fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<(String, Opt
                 } else {
                     format!("{section}.$seed")
                 };
-                out.push((seed_section, seed_val.as_str().map(String::from)));
+                out.push(FileSeedRef {
+                    section: seed_section,
+                    raw_path: seed_val.as_str().map(String::from),
+                    set_val: map.get("set").cloned(),
+                    has_extra_keys: map.keys().any(|k| k != "$seed" && k != "set"),
+                });
             }
             for (k, v) in map {
                 if k == "$seed" {
@@ -293,58 +414,370 @@ fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<(String, Opt
     }
 }
 
+/// Recursively validate all `$seed` file references across top-level fields (`$seed`, `seeds`,
+/// `initial_world`, `patch`, `set`), step fields (`input`, `patch`, `set`), and nested `$seed`
+/// references inside external seed JSON files — verifying path legality, file existence, valid
+/// JSON syntax, cycle freedom, wrapper shape, and `set` override pointers.
+/// Returns `true` if transitive seed traversal hit the 256-file safety bound (emitting a
+/// diagnostic and signalling callers to treat world as unavailable).
 fn push_file_seed_findings<F>(
     doc: &Value,
     rel_path: &str,
+    initial_world_seed_ok: bool,
     visible_set: &HashSet<String>,
     read_file: &mut F,
     findings: &mut Vec<RawFinding>,
-) where
+) -> bool
+where
     F: FnMut(&str) -> Option<String>,
 {
+    const MAX_VISITED_SEED_FILES: usize = 256;
     let mut refs = Vec::new();
     if let Some(obj) = doc.as_object() {
         if let Some(top_seed) = obj.get("$seed") {
-            refs.push(("$seed".to_string(), top_seed.as_str().map(String::from)));
+            refs.push(FileSeedRef {
+                section: "$seed".to_string(),
+                raw_path: top_seed.as_str().map(String::from),
+                set_val: obj.get("set").cloned(),
+                has_extra_keys: false,
+            });
         }
-        if let Some(iw) = obj.get("initial_world") {
-            collect_file_seed_refs(iw, "initial_world", &mut refs);
+        for top_key in ["seeds", "initial_world", "patch", "set"] {
+            if let Some(v) = obj.get(top_key) {
+                collect_file_seed_refs(v, top_key, &mut refs);
+            }
         }
         if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
             for (idx, step) in steps.iter().enumerate() {
-                if let Some(inp) = step.get("input") {
-                    collect_file_seed_refs(inp, &format!("steps[{idx}].input"), &mut refs);
+                for field in ["input", "patch", "set"] {
+                    if let Some(v) = step.get(field) {
+                        collect_file_seed_refs(v, &format!("steps[{idx}].{field}"), &mut refs);
+                    }
                 }
             }
         }
     }
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    for (section, raw_opt) in refs {
-        if section == "initial_world.$seed" {
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut visited_seed_files: HashSet<String> = HashSet::new();
+    let mut truncated = false;
+    let mut queue: VecDeque<(String, FileSeedRef, Vec<String>)> = refs
+        .into_iter()
+        .map(|seed_ref| (rel_path.to_string(), seed_ref, Vec::new()))
+        .collect();
+    while let Some((base_file, seed_ref, ancestors)) = queue.pop_front() {
+        let section = seed_ref.section;
+        let is_top_initial_world_seed = section == "initial_world.$seed";
+        let is_world_seed = is_top_initial_world_seed || section.starts_with("initial_world.");
+        if is_top_initial_world_seed && !initial_world_seed_ok {
+            // `resolve_initial_world_exact` already reported the failure on `initial_world.$seed`.
             continue;
         }
-        let Some(raw_seed) = raw_opt else {
+        if !is_top_initial_world_seed
+            && is_world_seed
+            && seed_ref.has_extra_keys
+            && seen.insert((
+                "invalid-document".to_string(),
+                section.clone(),
+                "extra-keys".to_string(),
+            ))
+        {
             findings.push(
                 RawFinding::new(
                     rel_path,
                     1,
                     10,
-                    "seed-file-missing",
+                    "invalid-document",
                     "scenario",
-                    "error",
-                    format!("({section}) $seed must be a repository file path string."),
-                    Some(format!(
-                        "Set {section} in {rel_path} to a repository-relative seed JSON file path (for example \"contracts/seed-world.json\")."
-                    )),
+                    crate::rules::registry::rule_default_severity("invalid-document"),
+                    format!("({section}) An external seed wrapper accepts only $seed and set."),
+                    Some(
+                        "Remove extra keys from the $seed wrapper object or use set overrides."
+                            .into(),
+                    ),
                 )
                 .with_rerun("pdd lint"),
             );
+        }
+        let Some(raw_seed) = seed_ref.raw_path else {
+            if is_top_initial_world_seed {
+                continue;
+            }
+            if seen.insert((
+                "seed-file-missing".to_string(),
+                section.clone(),
+                "non-string".to_string(),
+            )) {
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        "seed-file-missing",
+                        "scenario",
+                        crate::rules::registry::rule_default_severity("seed-file-missing"),
+                        format!("({section}) $seed must be a repository file path string."),
+                        Some(format!(
+                            "Set {section} in {rel_path} to a repository-relative seed JSON file path (for example \"contracts/seed-world.json\")."
+                        )),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
             continue;
         };
-        if read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file).is_some() {
+        if is_world_seed && !is_top_initial_world_seed && !is_valid_external_seed_path(&raw_seed) {
+            if seen.insert((
+                "seed-file-missing".to_string(),
+                section.clone(),
+                raw_seed.clone(),
+            )) {
+                findings.push(
+                    RawFinding::new(
+                        rel_path,
+                        1,
+                        10,
+                        "seed-file-missing",
+                        "scenario",
+                        crate::rules::registry::rule_default_severity("seed-file-missing"),
+                        format!(
+                            "({section}) Use a repository-root JSON path without a fragment for $seed, found \"{raw_seed}\"."
+                        ),
+                        Some(format!(
+                            "Set {section} in {base_file} to a canonical repository-root JSON path (for example \"contracts/seed-world.json\")."
+                        )),
+                    )
+                    .with_rerun("pdd lint"),
+                );
+            }
             continue;
         }
-        if !seen.insert((section.clone(), raw_seed.clone())) {
+        let resolved_opt = if is_world_seed {
+            read_repo_root_seed(&raw_seed, visible_set, read_file)
+        } else {
+            read_seed_repo_file(&base_file, &raw_seed, visible_set, read_file).or_else(|| {
+                if base_file != rel_path {
+                    read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((resolved_seed_path, seed_text)) = resolved_opt {
+            if ancestors.contains(&resolved_seed_path) {
+                if seen.insert((
+                    "invalid-document".to_string(),
+                    section.clone(),
+                    resolved_seed_path.clone(),
+                )) {
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            10,
+                            "invalid-document",
+                            "scenario",
+                            crate::rules::registry::rule_default_severity("invalid-document"),
+                            format!(
+                                "({section}) Seed \"{resolved_seed_path}\" contains a reference cycle."
+                            ),
+                            Some("Break the circular $seed reference chain.".into()),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
+                }
+                continue;
+            }
+            let exact_parsed = parse_exact_json(&seed_text);
+            let value_parsed = serde_json::from_str::<Value>(&seed_text);
+            let (exact_seed_val, seed_val) = match (exact_parsed, value_parsed) {
+                (Ok(ev), Ok(sv)) => (ev, sv),
+                (Err(err), _) => {
+                    if !is_top_initial_world_seed
+                        && seen.insert((
+                            "invalid-document".to_string(),
+                            section.clone(),
+                            resolved_seed_path.clone(),
+                        ))
+                    {
+                        findings.push(
+                            RawFinding::new(
+                                rel_path,
+                                1,
+                                10,
+                                "invalid-document",
+                                "scenario",
+                                crate::rules::registry::rule_default_severity("invalid-document"),
+                                format!(
+                                    "({section}) Seed file \"{resolved_seed_path}\" contains invalid JSON: {err}."
+                                ),
+                                Some(format!(
+                                    "Fix the JSON syntax in \"{resolved_seed_path}\"."
+                                )),
+                            )
+                            .with_rerun("pdd lint"),
+                        );
+                    }
+                    continue;
+                }
+                (_, Err(err)) => {
+                    if !is_top_initial_world_seed
+                        && seen.insert((
+                            "invalid-document".to_string(),
+                            section.clone(),
+                            resolved_seed_path.clone(),
+                        ))
+                    {
+                        findings.push(
+                            RawFinding::new(
+                                rel_path,
+                                1,
+                                10,
+                                "invalid-document",
+                                "scenario",
+                                crate::rules::registry::rule_default_severity("invalid-document"),
+                                format!(
+                                    "({section}) Seed file \"{resolved_seed_path}\" contains invalid JSON: {err}."
+                                ),
+                                Some(format!(
+                                    "Fix the JSON syntax in \"{resolved_seed_path}\"."
+                                )),
+                            )
+                            .with_rerun("pdd lint"),
+                        );
+                    }
+                    continue;
+                }
+            };
+            if !is_top_initial_world_seed {
+                if let Some(set_v) = seed_ref.set_val.as_ref() {
+                    match set_v.as_object() {
+                        None => {
+                            if seen.insert((
+                                "invalid-document".to_string(),
+                                format!("{section}.set"),
+                                resolved_seed_path.clone(),
+                            )) {
+                                findings.push(
+                                    RawFinding::new(
+                                        rel_path,
+                                        1,
+                                        10,
+                                        "invalid-document",
+                                        "scenario",
+                                        crate::rules::registry::rule_default_severity("invalid-document"),
+                                        format!(
+                                            "({section}.set) Seed set overrides for \"{resolved_seed_path}\" must be a JSON object."
+                                        ),
+                                        Some("Provide a JSON object mapping RFC 6901 pointers to override values.".into()),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                            }
+                        }
+                        Some(set_map) => {
+                            let mut target_for_set = if seed_val.get("$seed").is_some() {
+                                resolve_seed_chain_for_set_check(
+                                    &exact_seed_val,
+                                    &resolved_seed_path,
+                                    rel_path,
+                                    is_world_seed,
+                                    &ancestors,
+                                    visible_set,
+                                    read_file,
+                                )
+                            } else {
+                                Some(exact_seed_val)
+                            };
+                            for (ptr, val) in set_map {
+                                let ptr_syntax_ok = ptr.is_empty() || is_valid_json_pointer(ptr);
+                                let applied_ok = ptr_syntax_ok
+                                    && match target_for_set.as_mut() {
+                                        Some(target_exact) => parse_exact_json(&val.to_string())
+                                            .ok()
+                                            .is_some_and(|ev| {
+                                                set_exact_seed_pointer(target_exact, ptr, ev)
+                                                    .is_some()
+                                            }),
+                                        // Inner chain is broken/missing/cyclic; BFS reports the inner error.
+                                        None => true,
+                                    };
+                                if !applied_ok
+                                    && seen.insert((
+                                        "invalid-pointer".to_string(),
+                                        format!("{section}.set"),
+                                        ptr.clone(),
+                                    ))
+                                {
+                                    findings.push(
+                                        RawFinding::new(
+                                            rel_path,
+                                            1,
+                                            10,
+                                            "invalid-pointer",
+                                            "scenario",
+                                            crate::rules::registry::rule_default_severity("invalid-pointer"),
+                                            format!(
+                                                "({section}.set) Invalid seed override pointer \"{ptr}\"."
+                                            ),
+                                            Some("Use a valid RFC 6901 JSON Pointer targeting an existing container in the seed.".into()),
+                                        )
+                                        .with_rerun("pdd lint"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if visited_seed_files.contains(&resolved_seed_path) {
+                continue;
+            }
+            if visited_seed_files.len() >= MAX_VISITED_SEED_FILES {
+                if !truncated {
+                    truncated = true;
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            10,
+                            "seed-file-missing",
+                            "scenario",
+                            crate::rules::registry::rule_default_severity("seed-file-missing"),
+                            format!(
+                                "({section}) Transitive $seed graph exceeded {MAX_VISITED_SEED_FILES} files at \"{raw_seed}\"; remaining seed references could not be verified."
+                            ),
+                            Some(
+                                "Flatten deeply chained or fan-out $seed files so transitive seed expansion stays within 256 files."
+                                    .into(),
+                            ),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
+                }
+                continue;
+            }
+            visited_seed_files.insert(resolved_seed_path.clone());
+            let mut next_ancestors = ancestors;
+            next_ancestors.push(resolved_seed_path.clone());
+            let mut nested = Vec::new();
+            collect_file_seed_refs(&seed_val, &section, &mut nested);
+            for nested_ref in nested {
+                queue.push_back((
+                    resolved_seed_path.clone(),
+                    nested_ref,
+                    next_ancestors.clone(),
+                ));
+            }
+            continue;
+        }
+        if is_top_initial_world_seed {
+            continue;
+        }
+        if !seen.insert((
+            "seed-file-missing".to_string(),
+            section.clone(),
+            raw_seed.clone(),
+        )) {
             continue;
         }
         findings.push(
@@ -354,123 +787,18 @@ fn push_file_seed_findings<F>(
                 10,
                 "seed-file-missing",
                 "scenario",
-                "error",
+                crate::rules::registry::rule_default_severity("seed-file-missing"),
                 format!(
                     "({section}) Referenced $seed file \"{raw_seed}\" does not exist in this repository."
                 ),
                 Some(format!(
-                    "Create \"{raw_seed}\" in the repository or update {section} in {rel_path} to point to an existing seed JSON file."
+                    "Create \"{raw_seed}\" in the repository or update {section} in {base_file} to point to an existing seed JSON file."
                 )),
             )
             .with_rerun("pdd lint"),
         );
     }
-}
-
-fn resolve_initial_world(
-    mut world: Value,
-    mut read_seed: impl FnMut(&str) -> Option<String>,
-) -> Result<Value, (&'static str, String)> {
-    let mut visited = HashSet::new();
-    let mut overrides = Vec::new();
-    while let Some(raw) = world.get("$seed") {
-        // Hosted seed wrappers accept a file reference and pointer replacements.
-        if world
-            .as_object()
-            .is_some_and(|fields| fields.keys().any(|key| key != "$seed" && key != "set"))
-        {
-            return Err((
-                "invalid-document",
-                "An external seed wrapper accepts only $seed and set.".into(),
-            ));
-        }
-        let Some(raw) = raw.as_str() else {
-            return Err((
-                "seed-file-missing",
-                "$seed must name a repository JSON file.".into(),
-            ));
-        };
-        if !is_canonical_repo_path(raw)
-            || !raw.ends_with(".json")
-            || raw.starts_with('~')
-            || raw.contains('#')
-            || raw
-                .split('/')
-                .next()
-                .is_some_and(|segment| segment.contains(':'))
-        {
-            return Err((
-                "seed-file-missing",
-                format!("Use a repository-root JSON path without a fragment for $seed, found \"{raw}\"."),
-            ));
-        }
-        let path = raw.to_owned();
-        let Some(text) = read_seed(&path) else {
-            return Err((
-                "seed-file-missing",
-                format!("Referenced $seed file \"{path}\" does not exist in this repository."),
-            ));
-        };
-        if !visited.insert(path.clone()) {
-            return Err((
-                "invalid-document",
-                format!("Seed \"{path}\" contains a reference cycle."),
-            ));
-        }
-        if let Some(set) = world.get("set") {
-            let Some(set) = set.as_object() else {
-                return Err((
-                    "invalid-document",
-                    format!("Seed set overrides for \"{path}\" must be a JSON object."),
-                ));
-            };
-            overrides.push(set.clone());
-        }
-        world = serde_json::from_str(&text).map_err(|err| {
-            (
-                "invalid-document",
-                format!("Seed file \"{path}\" contains invalid JSON: {err}."),
-            )
-        })?;
-        if !world.is_object() {
-            return Err((
-                "invalid-document",
-                format!("Seed file \"{path}\" must contain a JSON object."),
-            ));
-        }
-    }
-    for set in overrides.into_iter().rev() {
-        for (pointer, value) in set {
-            if set_seed_pointer(&mut world, &pointer, value).is_none() {
-                return Err((
-                    "invalid-pointer",
-                    format!("Invalid seed override pointer \"{pointer}\"."),
-                ));
-            }
-        }
-    }
-    Ok(world)
-}
-
-fn set_seed_pointer(world: &mut Value, pointer: &str, replacement: Value) -> Option<()> {
-    if !is_valid_rfc6901_pointer(pointer) {
-        return None;
-    }
-    if pointer.is_empty() {
-        if !replacement.is_object() {
-            return None;
-        }
-        *world = replacement;
-        return Some(());
-    }
-    let (parent, token) = pointer.rsplit_once('/')?;
-    let target = world.pointer_mut(parent)?;
-    if let Some(object) = target.as_object_mut() {
-        object.insert(token.replace("~1", "/").replace("~0", "~"), replacement);
-    } else {
-        *target.pointer_mut(&pointer[parent.len()..])? = replacement;
-    }
-    Some(())
+    truncated
 }
 
 fn push_compiled_html_selector_findings(
@@ -486,7 +814,13 @@ fn push_compiled_html_selector_findings(
             continue;
         };
         for (index, check) in checks.iter().enumerate() {
-            let Some(selector) = check.get("html").and_then(|html| html.get("selector")) else {
+            let Some(html) = check.get("html") else {
+                continue;
+            };
+            if html.get("kind").and_then(Value::as_str) == Some("layout") {
+                continue;
+            }
+            let Some(selector) = html.get("selector") else {
                 continue;
             };
             if let Err(detail) = validate_html_selector(selector) {
@@ -497,7 +831,7 @@ fn push_compiled_html_selector_findings(
                         10,
                         "invalid-check",
                         "scenario",
-                        "error",
+                        crate::rules::registry::rule_default_severity("invalid-check"),
                         format!("(steps[{step}].checks[{index}].html.selector) {detail}"),
                         Some("Use a tag-prefixed HTML selector such as button#ready.".into()),
                     )
@@ -537,7 +871,7 @@ pub(crate) fn check_scenario_size(
             12,
             "scenario-oversized",
             "scenario",
-            "warn",
+            crate::rules::registry::rule_default_severity("scenario-oversized"),
             format!("Scenario {path} has {}.", reasons.join(" and ")),
             "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
         )
@@ -548,6 +882,8 @@ pub(crate) fn check_scenario_size(
 pub(crate) fn collect_planned_scenario_findings(
     file: &PlannedFile<'_>,
     visible: &HashSet<String>,
+    explicit_rule_overrides: &HashSet<String>,
+    unbacked_seed_enabled: bool,
     mut read_file: impl FnMut(&str) -> Option<String>,
 ) -> Vec<RawFinding> {
     let path = file.test.path();
@@ -560,29 +896,31 @@ pub(crate) fn collect_planned_scenario_findings(
             11,
             warning.code(),
             "scenario",
-            "warn",
+            crate::rules::registry::rule_default_severity(warning.code()),
             detail,
             None,
         ));
     }
-    let authored_doc = file
-        .authored
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let authored_doc = file.authored.as_deref().and_then(|text| {
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
+    });
     if let Some(ref doc) = authored_doc {
         if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
             findings.push(RawFinding::with_fix(
-                path, 1, 10, "invalid-document", "scenario", "error",
+                path, 1, 10, "invalid-document", "scenario", crate::rules::registry::rule_default_severity("invalid-document"),
                 format!("Top-level \"entry_path\" is a compact Short JSON field and is not valid in \"{V1_SCENARIO_SCHEMA}\" scenarios."),
                 "Move the entry path into each step or use entry_paths.",
             ).with_rerun("pdd lint"));
         }
     }
-    if let Some(doc) = file
-        .compiled
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-    {
+    let authored_exact = file.exact_authored_document();
+    let lint_suppress = file.lint_suppress();
+    if let (Some(doc), Some(compiled_exact)) = (
+        file.compiled.as_deref().and_then(|text| {
+            serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
+        }),
+        file.exact_document(),
+    ) {
         if let Some(refusal) = validate_scenario_integer_relations(&doc) {
             findings.push(
                 RawFinding::with_fix(
@@ -591,17 +929,20 @@ pub(crate) fn collect_planned_scenario_findings(
                     10,
                     refusal.code(),
                     "scenario",
-                    "error",
+                    crate::rules::registry::rule_default_severity(refusal.code()),
                     format!("({}) {}", refusal.section(), refusal.message()),
                     refusal.hint(),
                 )
                 .with_rerun("pdd lint"),
             );
         }
-        push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_simulation_findings(
             &doc,
-            authored_doc.as_ref(),
+            &compiled_exact,
+            authored_exact.as_ref(),
+            &lint_suppress,
+            explicit_rule_overrides,
+            unbacked_seed_enabled,
             path,
             visible,
             &mut read_file,
@@ -663,8 +1004,13 @@ mod tests {
         plan.files
             .values()
             .flat_map(|file| {
-                let mut findings =
-                    collect_planned_scenario_findings(file, found.visible_set(), &mut read_file);
+                let mut findings = collect_planned_scenario_findings(
+                    file,
+                    found.visible_set(),
+                    &HashSet::new(),
+                    false,
+                    &mut read_file,
+                );
                 for problem in file
                     .inspection
                     .refusals()
@@ -677,7 +1023,7 @@ mod tests {
                         10,
                         problem.code(),
                         "scenario",
-                        "error",
+                        crate::rules::registry::rule_default_severity(problem.code()),
                         problem.message(),
                         None,
                     ));

@@ -754,6 +754,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         story: Option<String>,
         explicit_story: Option<String>,
         prompt_refs: Vec<String>,
+        seed_refs: Vec<String>,
+        seed_index_truncated: bool,
     }
 
     let mut scenario_index: Vec<ScenarioRec> = Vec::new();
@@ -762,7 +764,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
         let Some(raw) = caches.get_full(&real_root, sc) else {
             continue;
         };
-        let doc = serde_json::from_str::<Value>(&raw).ok();
+        let doc = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw)).ok();
         let explicit_story = doc
             .as_ref()
             .and_then(|d| d.get("story_path"))
@@ -775,12 +777,84 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             .map(|path| (*path).to_owned())
             .or_else(|| explicit_story.clone());
         let prompt_refs = doc.as_ref().map(scenario_prompt_refs).unwrap_or_default();
+        // Collect direct and chained external `$seed` file references so editing a shared seed
+        // JSON file selects dependent scenarios during `pdd lint --diff`.
+        let mut seed_refs: Vec<String> = Vec::new();
+        let mut seen_seeds: HashSet<String> = HashSet::new();
+        let sc_dir = posix_dirname(sc);
+        let resolve_seed_candidates = |raw: &str, base_dir: &str| -> Vec<String> {
+            let clean = raw.trim().strip_prefix("./").unwrap_or(raw.trim());
+            let mut out = Vec::new();
+            if clean.is_empty()
+                || clean.starts_with('/')
+                || clean.starts_with('~')
+                || clean.contains('\\')
+                || clean.contains('#')
+            {
+                return out;
+            }
+            // Match canonical `world_seed` / `scenario_compile_lint` resolution order:
+            // prefer repo-root path first; fall back to scenario-relative ONLY when
+            // no repo-root seed exists in `allowed_set`.
+            // Always record the canonical repo-root candidate first: deleting the repo-root
+            // seed MUST still select this scenario even if a fallback scenario-relative copy
+            // also exists in `allowed_set`.
+            if is_canonical_repo_path(clean) {
+                out.push(clean.to_string());
+                if allowed_set.contains(clean) {
+                    return out;
+                }
+            }
+            if !base_dir.is_empty() && base_dir != "." {
+                let rel_joined = normalize_posix_path(&join_posix(base_dir, clean));
+                if is_canonical_repo_path(&rel_joined) && rel_joined != clean {
+                    out.push(rel_joined);
+                }
+            }
+            out
+        };
+        let mut seed_index_truncated = false;
+        let mut seed_queue: Vec<String> = doc
+            .as_ref()
+            .map(pdd_core::graph::facts::scenario_seed_refs)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|raw| resolve_seed_candidates(&raw, sc_dir))
+            .collect();
+        while let Some(seed_path) = seed_queue.pop() {
+            if seen_seeds.contains(&seed_path) {
+                continue;
+            }
+            if seen_seeds.len() >= 1024 {
+                seed_index_truncated = true;
+                break;
+            }
+            seen_seeds.insert(seed_path.clone());
+            seed_refs.push(seed_path.clone());
+            if let Some(seed_raw) = caches.get_full(&real_root, &seed_path) {
+                if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_raw) {
+                    let seed_dir = posix_dirname(&seed_path);
+                    for next_raw in pdd_core::graph::facts::json_seed_refs(&seed_val) {
+                        for cand in resolve_seed_candidates(&next_raw, seed_dir) {
+                            seed_queue.push(cand);
+                        }
+                        if sc_dir != seed_dir {
+                            for cand in resolve_seed_candidates(&next_raw, sc_dir) {
+                                seed_queue.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let idx = scenario_index.len();
         scenario_index.push(ScenarioRec {
             path: sc.clone(),
             story,
             explicit_story,
             prompt_refs,
+            seed_refs,
+            seed_index_truncated,
         });
         scenario_by_path.insert(sc.clone(), idx);
     }
@@ -941,6 +1015,21 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
                 }
             }
+            // Shared seed JSON files may also live under `tests/` (e.g. `tests/seed-world.json`):
+            // select any scenario referencing this file via `$seed`.
+            for rec in &scenario_index {
+                if rec.seed_index_truncated || rec.seed_refs.iter().any(|s| s == seed) {
+                    if scoped_set.contains(&rec.path) {
+                        scenarios.insert(rec.path.clone());
+                    }
+                    if let Some(ref st) = rec.story {
+                        add_story(st, &mut stories);
+                    }
+                    for r in &rec.prompt_refs {
+                        add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
+                    }
+                }
+            }
             continue;
         }
         if seed.ends_with(".prompt.md") {
@@ -1002,6 +1091,26 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                 test_files.insert(seed.clone());
             }
             continue;
+        }
+        if seed.ends_with(".json") {
+            let mut matched_seed = false;
+            for rec in &scenario_index {
+                if rec.seed_index_truncated || rec.seed_refs.iter().any(|s| s == seed) {
+                    matched_seed = true;
+                    if scoped_set.contains(&rec.path) {
+                        scenarios.insert(rec.path.clone());
+                    }
+                    if let Some(ref st) = rec.story {
+                        add_story(st, &mut stories);
+                    }
+                    for r in &rec.prompt_refs {
+                        add_transitive_prompt(r, &mut caches, &mut prompts, &mut code_files);
+                    }
+                }
+            }
+            if matched_seed {
+                continue;
+            }
         }
         if is_eligible_production_code_file(seed) {
             add_code(seed, &mut code_files);
@@ -1076,6 +1185,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             if deleted_story_tests.contains(rec.path.as_str())
                 || rec.explicit_story.as_deref() == Some(old_path.as_str())
                 || rec.prompt_refs.iter().any(|r| r == old_path)
+                || rec.seed_index_truncated
+                || rec.seed_refs.iter().any(|s| s == old_path)
             {
                 if scoped_set.contains(&rec.path) {
                     scenarios.insert(rec.path.clone());

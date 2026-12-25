@@ -12,12 +12,20 @@
             "action": "fixture.lookup",
             "cases": [
               {
-                "args": {"invoiceId": "inv-1"},
-                "result": {"closed": true}
+                "args": {
+                  "invoiceId": "inv-1"
+                },
+                "result": {
+                  "closed": true
+                }
               },
               {
-                "args": {"wrong_field": "inv-2"},
-                "result": {"closed": false}
+                "args": {
+                  "wrong_field": "inv-2"
+                },
+                "result": {
+                  "closed": false
+                }
               }
             ]
           },
@@ -25,8 +33,16 @@
             "action": "fixture.lookup",
             "cases": [
               {
-                "args": {"cwd": "/repo", "paths": ["prompts/a.prompt.md"], "colour": "auto"},
-                "result": {"ok": true}
+                "args": {
+                  "cwd": "/repo",
+                  "paths": [
+                    "prompts/a.prompt.md"
+                  ],
+                  "colour": "auto"
+                },
+                "result": {
+                  "ok": true
+                }
               }
             ]
           }
@@ -37,30 +53,95 @@
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+              {
+                "name": "closeInvoice",
+                "takes_keys": [
+                  "invoice_id",
+                  "reason"
+                ]
+              }
             ]
           },
           {
             "path": "prompts/cli/prompt-draw.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "draw_paths_in", "takes_keys": ["cwd", "paths", "check", "theme", "out_dir"]}
+              {
+                "name": "draw_paths_in",
+                "takes_keys": [
+                  "cwd",
+                  "paths",
+                  "check",
+                  "theme",
+                  "out_dir"
+                ]
+              }
             ]
           }
         ]
       },
       "checks": {
         "reject-unknown-takes-arg-key": [
-          ["result", "/findings", "count", 2],
-          ["result", "/findings/0/code", "=", "mocked-port-owner-mismatch"],
-          ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/0/path", "=", "tests/checkout.json"],
-          ["result", "/findings/0/message", "contains", "invoiceId"],
-          ["result", "/findings/0/message", "contains", "prompts/billing/invoices.prompt.md#closeInvoice"],
-          ["result", "/findings/1/code", "=", "mocked-port-owner-mismatch"],
-          ["result", "/findings/1/severity", "=", "error"],
-          ["result", "/findings/1/message", "contains", "colour"],
-          ["result", "/findings/1/message", "contains", "prompts/cli/prompt-draw.prompt.md#draw_paths_in"]
+          [
+            "result",
+            "/findings",
+            "count",
+            2
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "mocked-port-owner-mismatch"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "error"
+          ],
+          [
+            "result",
+            "/findings/0/path",
+            "=",
+            "tests/checkout.json"
+          ],
+          [
+            "result",
+            "/findings/0/message",
+            "contains",
+            "invoiceId"
+          ],
+          [
+            "result",
+            "/findings/0/message",
+            "contains",
+            "prompts/billing/invoices.prompt.md#closeInvoice"
+          ],
+          [
+            "result",
+            "/findings/1/code",
+            "=",
+            "mocked-port-owner-mismatch"
+          ],
+          [
+            "result",
+            "/findings/1/severity",
+            "=",
+            "error"
+          ],
+          [
+            "result",
+            "/findings/1/message",
+            "contains",
+            "colour"
+          ],
+          [
+            "result",
+            "/findings/1/message",
+            "contains",
+            "prompts/cli/prompt-draw.prompt.md#draw_paths_in"
+          ]
         ]
       }
     },
@@ -82,8 +163,13 @@
                   "action": "fixture.lookup",
                   "cases": [
                     {
-                      "args": {"invoice_id": "inv-9", "stale_flag": true},
-                      "result": {"closed": false}
+                      "args": {
+                        "invoice_id": "inv-9",
+                        "stale_flag": true
+                      },
+                      "result": {
+                        "closed": false
+                      }
                     }
                   ]
                 }
@@ -96,18 +182,49 @@
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+              {
+                "name": "closeInvoice",
+                "takes_keys": [
+                  "invoice_id",
+                  "reason"
+                ]
+              }
             ]
           }
         ]
       },
       "checks": {
         "reject-step-override-takes-mismatch": [
-          ["result", "/findings", "count", 1],
-          ["result", "/findings/0/code", "=", "mocked-port-owner-mismatch"],
-          ["result", "/findings/0/severity", "=", "error"],
-          ["result", "/findings/0/path", "=", "tests/checkout.json"],
-          ["result", "/findings/0/message", "contains", "stale_flag"]
+          [
+            "result",
+            "/findings",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/findings/0/code",
+            "=",
+            "mocked-port-owner-mismatch"
+          ],
+          [
+            "result",
+            "/findings/0/severity",
+            "=",
+            "error"
+          ],
+          [
+            "result",
+            "/findings/0/path",
+            "=",
+            "tests/checkout.json"
+          ],
+          [
+            "result",
+            "/findings/0/message",
+            "contains",
+            "stale_flag"
+          ]
         ]
       }
     },
@@ -121,16 +238,27 @@
             "action": "fixture.lookup",
             "cases": [
               {
-                "args": {"invoice_id": "inv-1"},
-                "result": {"closed": true}
+                "args": {
+                  "invoice_id": "inv-1"
+                },
+                "result": {
+                  "closed": true
+                }
               },
               {
-                "args": {"invoice_id": "inv-2", "reason": "duplicate"},
-                "result": {"closed": true}
+                "args": {
+                  "invoice_id": "inv-2",
+                  "reason": "duplicate"
+                },
+                "result": {
+                  "closed": true
+                }
               },
               {
                 "args": {},
-                "result": {"closed": false}
+                "result": {
+                  "closed": false
+                }
               }
             ]
           },
@@ -138,8 +266,17 @@
             "action": "fixture.lookup",
             "cases": [
               {
-                "args": {"cwd": "/repo", "paths": ["prompts/a.prompt.md"], "check": false, "theme": "auto"},
-                "result": {"ok": true}
+                "args": {
+                  "cwd": "/repo",
+                  "paths": [
+                    "prompts/a.prompt.md"
+                  ],
+                  "check": false,
+                  "theme": "auto"
+                },
+                "result": {
+                  "ok": true
+                }
               }
             ]
           }
@@ -150,21 +287,41 @@
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+              {
+                "name": "closeInvoice",
+                "takes_keys": [
+                  "invoice_id",
+                  "reason"
+                ]
+              }
             ]
           },
           {
             "path": "prompts/cli/prompt-draw.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "draw_paths_in", "takes_keys": ["cwd", "paths", "check", "theme", "out_dir"]}
+              {
+                "name": "draw_paths_in",
+                "takes_keys": [
+                  "cwd",
+                  "paths",
+                  "check",
+                  "theme",
+                  "out_dir"
+                ]
+              }
             ]
           }
         ]
       },
       "checks": {
         "allow-valid-subset-and-empty-args": [
-          ["result", "/findings", "count", 0]
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
         ]
       }
     },
@@ -177,25 +334,53 @@
           "agents.run": {
             "action": "fixture.lookup",
             "cases": [
-              {"args": {"anything": 1}, "result": {"ok": true}}
+              {
+                "args": {
+                  "anything": 1
+                },
+                "result": {
+                  "ok": true
+                }
+              }
             ]
           },
           "billing.charge": {
             "action": "fixture.lookup",
             "cases": [
-              {"args": {"wrong_key": 100}, "result": {"ok": true}}
+              {
+                "args": {
+                  "wrong_key": 100
+                },
+                "result": {
+                  "ok": true
+                }
+              }
             ]
           },
           "billing.sync": {
             "action": "fixture.lookup",
             "cases": [
-              {"args": {"any_key": true}, "result": {"ok": true}}
+              {
+                "args": {
+                  "any_key": true
+                },
+                "result": {
+                  "ok": true
+                }
+              }
             ]
           },
           "clock.now": {
             "action": "fixture.lookup",
             "cases": [
-              {"args": {"tz": "UTC"}, "result": {"now": "2026-01-01T00:00:00Z"}}
+              {
+                "args": {
+                  "tz": "UTC"
+                },
+                "result": {
+                  "now": "2026-01-01T00:00:00Z"
+                }
+              }
             ]
           }
         },
@@ -204,28 +389,59 @@
           {
             "path": "prompts/agents/email.prompt.md",
             "native_only": false,
-            "operations": [{"name": "run", "takes_keys": ["account_id"]}]
+            "operations": [
+              {
+                "name": "run",
+                "takes_keys": [
+                  "account_id"
+                ]
+              }
+            ]
           },
           {
             "path": "prompts/agents/lead.prompt.md",
             "native_only": false,
-            "operations": [{"name": "run", "takes_keys": ["project_id"]}]
+            "operations": [
+              {
+                "name": "run",
+                "takes_keys": [
+                  "project_id"
+                ]
+              }
+            ]
           },
           {
             "path": "prompts/billing/native-gateway.prompt.md",
             "native_only": true,
-            "operations": [{"name": "charge", "takes_keys": ["amount_cents"]}]
+            "operations": [
+              {
+                "name": "charge",
+                "takes_keys": [
+                  "amount_cents"
+                ]
+              }
+            ]
           },
           {
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
-            "operations": [{"name": "sync", "takes_keys": []}]
+            "operations": [
+              {
+                "name": "sync",
+                "takes_keys": []
+              }
+            ]
           }
         ]
       },
       "checks": {
         "skip-ambiguous-native-and-untyped-owners": [
-          ["result", "/findings", "count", 0]
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
         ]
       }
     },
@@ -234,12 +450,21 @@
       "op": "check_mocked_port_takes_parity",
       "input": {
         "scenario_path": "tests/checkout.json",
-        "lint_suppress": ["mocked-port-owner-mismatch"],
+        "lint_suppress": [
+          "mocked-port-owner-mismatch"
+        ],
         "simulation": {
           "billing.closeInvoice": {
             "action": "fixture.lookup",
             "cases": [
-              {"args": {"invoiceId": "inv-1"}, "result": {"closed": true}}
+              {
+                "args": {
+                  "invoiceId": "inv-1"
+                },
+                "result": {
+                  "closed": true
+                }
+              }
             ]
           }
         },
@@ -249,14 +474,183 @@
             "path": "prompts/billing/invoices.prompt.md",
             "native_only": false,
             "operations": [
-              {"name": "closeInvoice", "takes_keys": ["invoice_id", "reason"]}
+              {
+                "name": "closeInvoice",
+                "takes_keys": [
+                  "invoice_id",
+                  "reason"
+                ]
+              }
             ]
           }
         ]
       },
       "checks": {
         "skip-ambiguous-native-and-untyped-owners": [
-          ["result", "/findings", "count", 0]
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-thin-wrapper-external-port",
+      "op": "check_mocked_port_takes_parity",
+      "input": {
+        "scenario_path": "tests/mail.json",
+        "simulation": {
+          "mail.send": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {
+                  "to": "alice@example.com"
+                },
+                "result": {
+                  "message_id": "m1"
+                }
+              }
+            ]
+          }
+        },
+        "steps": [],
+        "prompts": [
+          {
+            "path": "prompts/mail.prompt.md",
+            "native_only": false,
+            "external_ports": [
+              "mail.send"
+            ],
+            "operations": [
+              {
+                "name": "send",
+                "takes_keys": [
+                  "recipient"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "skip-ambiguous-native-and-untyped-owners": [
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "strip-lint-suppress-before-upload",
+      "entry_path": "prompts/cli/scenario-compile.prompt.md",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/suppressed.json",
+        "storyPath": "user_stories/work.md",
+        "storySource": "# Work\n\n## Acceptance criteria\n\n1. **done** Work completes.\n",
+        "doc": {
+          "entry_path": "prompts/work.prompt.md",
+          "lint_suppress": [
+            "unbacked-world-mutation"
+          ],
+          "steps": [
+            {
+              "id": "run",
+              "op": "run",
+              "input": {},
+              "checks": {
+                "done": [
+                  [
+                    "result",
+                    "/ok",
+                    "=",
+                    true
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "checks": {
+        "strip-local-lint-suppress-from-compiled-scenario": [
+          [
+            "result",
+            "/refusal",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/doc/lint_suppress",
+            "exists",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "strip-v1-pdd-lint-suppress-before-upload",
+      "entry_path": "prompts/cli/scenario-compile.prompt.md",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/suppressed-v1.json",
+        "storyPath": "user_stories/work.md",
+        "storySource": "# Work\n\n## Acceptance criteria\n\n1. **done** Work completes.\n",
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "story_path": "user_stories/work.md",
+          "criteria": [
+            "done"
+          ],
+          "pdd_lint_suppress": [
+            "unbacked-world-mutation"
+          ],
+          "steps": [
+            {
+              "step_id": "run",
+              "entry_path": "prompts/work.prompt.md",
+              "operation": "run",
+              "input": {},
+              "checks": [
+                {
+                  "criterion_id": "done",
+                  "target": "result",
+                  "path": "/ok",
+                  "op": "equals",
+                  "value": true
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "checks": {
+        "strip-local-lint-suppress-from-compiled-scenario": [
+          [
+            "result",
+            "/refusal",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/doc/pdd_lint_suppress",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/doc/lint_suppress",
+            "exists",
+            false
+          ]
         ]
       }
     }

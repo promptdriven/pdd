@@ -2,13 +2,19 @@
 
 pub mod checks;
 pub mod criteria;
+pub mod evaluate;
 pub mod exact_json;
 mod html_selector;
-pub use html_selector::validate_html_selector;
+pub use html_selector::{extract_html_selector_id, validate_html_selector};
 mod macros;
 pub mod simulation;
 mod step_target;
 pub(crate) mod story_criteria;
+pub mod world_seed;
+pub use world_seed::{
+    evaluate_world_check_static_against_world, resolve_initial_world, resolve_initial_world_exact,
+    ResolvedWorld, WorldAvailability, WorldProvenance,
+};
 
 use checks::{
     apply_pointer_set_in_place, expand_tuple_checks, is_numeric_or_labeled_id,
@@ -25,8 +31,9 @@ use macros::MacroCtx;
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::Value;
 pub use simulation::{
-    is_valid_rfc6901_pointer, normalize_port_write_binding, validate_scenario_simulation,
-    validate_scenario_simulation_with_files, STATE_FIELDS,
+    analyze_compiled_binding, compose_fixture_reply, is_valid_rfc6901_pointer,
+    normalize_port_write_binding, validate_scenario_simulation,
+    validate_scenario_simulation_with_files, BindingEffects, BindingKind, STATE_FIELDS,
 };
 use simulation::{
     normalize_simulation_map_exact, normalize_simulation_overrides_exact,
@@ -58,6 +65,8 @@ const ALLOWED_TOP_KEYS: &[&str] = &[
     "context_byte_budget",
     "criteria_scope",
     "prompt_mappings",
+    "lint_suppress",
+    "pdd_lint_suppress",
     "seeds",
     "entry_path",
 ];
@@ -467,11 +476,39 @@ pub(crate) fn needs_scenario_compile_with_raw_hint(doc: &Value, raw_has_dollar: 
                 return true;
             }
         }
+        if obj.contains_key("lint_suppress") || obj.contains_key("pdd_lint_suppress") {
+            return true;
+        }
         if simulation_needs_normalization_val(doc) {
             return true;
         }
     }
     false
+}
+
+fn validate_lint_suppress_fields_exact(doc: &ExactJson) -> Result<(), ScenarioRefusal> {
+    let Some(obj) = doc.as_object() else {
+        return Ok(());
+    };
+    for key in ["lint_suppress", "pdd_lint_suppress"] {
+        if let Some(val) = obj.get(key) {
+            let valid = val.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+            if !valid {
+                return Err(ScenarioRefusal::new(
+                    "invalid-document",
+                    key,
+                    format!("{key} must be a JSON array of non-empty lint rule code strings."),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn needs_scenario_compile_exact(doc: &ExactJson, raw_has_dollar: bool) -> bool {
@@ -484,6 +521,9 @@ fn needs_scenario_compile_exact(doc: &ExactJson, raw_has_dollar: bool) -> bool {
     if obj.get("schema_version").and_then(ExactJson::as_str) == Some(V1_SCENARIO_SCHEMA)
         && obj.get("steps").is_some_and(ExactJson::is_array)
     {
+        if obj.contains_key("lint_suppress") || obj.contains_key("pdd_lint_suppress") {
+            return true;
+        }
         if !obj.contains_key("criteria") {
             return true;
         }
@@ -753,6 +793,10 @@ fn normalize_v1_scenario_exact(doc: &ExactJson) -> Result<(ExactJson, bool), Sce
     let mut out_doc = ExactObj::new();
     let mut changed = false;
     for (key, val) in obj.js_ordered_entries() {
+        if matches!(key, "lint_suppress" | "pdd_lint_suppress") {
+            changed = true;
+            continue;
+        }
         if key == "simulation" {
             let (norm_sim, sim_changed) = normalize_simulation_map_exact(val)?;
             changed |= sim_changed;
@@ -828,6 +872,9 @@ pub(crate) fn compile_scenario_exact(
 ) -> ExactCompileOutput {
     if !doc.is_object() {
         return ExactCompileOutput::unchanged(doc.clone());
+    }
+    if let Err(refusal) = validate_lint_suppress_fields_exact(doc) {
+        return ExactCompileOutput::refusal(doc.clone(), refusal);
     }
     if doc.get("criteria_scope").is_some_and(|scope| {
         scope.as_array().is_none_or(|ids| {
@@ -1752,6 +1799,8 @@ fn compile_short_scenario_inner(
                 | "steps"
                 | "seeds"
                 | "entry_path"
+                | "lint_suppress"
+                | "pdd_lint_suppress"
         ) {
             continue;
         }

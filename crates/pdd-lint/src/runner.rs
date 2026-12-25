@@ -723,7 +723,11 @@ fn run_lint(
     }
     let single_scenario_target = !is_diff_requested
         && matches!(req.words, [word] if word.ends_with(".json"))
-        && scope.direct_files().len() == 1;
+        && scope.direct_files().len() == 1
+        && scope
+            .scenarios()
+            .iter()
+            .all(|sc| scope.direct_files().contains(sc));
     if !contracts_only {
         if let Err(error) = apply_runtime_findings(
             &root,
@@ -747,7 +751,10 @@ fn run_lint(
 
     let counted_warnings = findings
         .iter()
-        .filter(|f| f.severity() == "warn" && f.code() != "legacy-criteria")
+        .filter(|f| {
+            f.severity() == "warn"
+                && crate::rules::registry::rule_counts_toward_warning_limit(f.code())
+        })
         .count();
     let exit_code = lint_exit_status(problems.len(), counted_warnings, max_warnings);
     if let Some(limit) = max_warnings.filter(|&limit| counted_warnings > limit) {
@@ -894,13 +901,29 @@ fn runtime_findings(
     for file in story_plan.files.values().filter(|file| file.selected) {
         let test = file.test;
         let checked = &file.inspection;
-        let raw = collect_planned_scenario_findings(file, found.visible_set(), |path| {
-            found
-                .workspace()
-                .allows(path)
-                .then(|| read_safe_utf8(root, path, DEFAULT_MAX_FILE_BYTES))
-                .flatten()
-        });
+        let explicit_overrides: HashSet<String> =
+            project.effective_severities().keys().cloned().collect();
+        let unbacked_seed_enabled = finding_severity(
+            project,
+            crate::rules::scenario_parity::CODE_UNBACKED_WORLD_SEED,
+            crate::rules::registry::rule_default_severity(
+                crate::rules::scenario_parity::CODE_UNBACKED_WORLD_SEED,
+            ),
+        )
+        .is_some();
+        let raw = collect_planned_scenario_findings(
+            file,
+            found.visible_set(),
+            &explicit_overrides,
+            unbacked_seed_enabled,
+            |path| {
+                found
+                    .workspace()
+                    .allows(path)
+                    .then(|| read_safe_utf8(root, path, DEFAULT_MAX_FILE_BYTES))
+                    .flatten()
+            },
+        );
         for finding in &raw {
             if !project.ignores_path(finding.file_path()) {
                 if let Some(severity) =
@@ -929,10 +952,15 @@ fn runtime_findings(
         }
         for refusal in checked.refusals() {
             let code = refusal.code();
-            if raw.iter().any(|finding| finding.code() == code) {
+            let message = refusal.message();
+            if raw.iter().any(|finding| {
+                finding.code() == code
+                    && (finding.detail() == message
+                        || finding.detail().contains(message)
+                        || message.contains(finding.detail()))
+            }) {
                 continue;
             }
-            let message = refusal.message();
             let Some(severity) = runtime_severity(project, code) else {
                 continue;
             };
@@ -1194,7 +1222,9 @@ fn collect_diff_negative_probe_findings(
         let mut base_docs = Vec::new();
         for scen_path in base_by_story.get(&story_path).into_iter().flatten() {
             if let Ok(raw) = git_show(root, &format!("{base_sha}:{scen_path}")) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(&raw),
+                ) {
                     base_docs.push(val);
                 }
             }
@@ -1206,7 +1236,9 @@ fn collect_diff_negative_probe_findings(
         let mut head_docs = Vec::new();
         for scen_path in head_by_story.get(&story_path).into_iter().flatten() {
             if let Some(raw) = read_safe_utf8(root, scen_path, DEFAULT_MAX_FILE_BYTES) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(&raw),
+                ) {
                     head_docs.push(val);
                 }
             }
@@ -1252,11 +1284,23 @@ fn finding_severity<'a>(
     code: &str,
     default: &'a str,
 ) -> Option<&'a str> {
-    let severity = project
-        .effective_severities()
-        .get(code)
-        .map_or(default, String::as_str);
-    (severity != "off" && !project.effective_disabled().contains(code)).then_some(severity)
+    if project.effective_disabled().contains(code) {
+        return None;
+    }
+    if let Some(explicit) = project.effective_severities().get(code) {
+        return (explicit != "off").then_some(explicit.as_str());
+    }
+    if let Some(umbrella) = crate::rules::registry::legacy_umbrella_code(code) {
+        if project.effective_disabled().contains(umbrella)
+            || project
+                .effective_severities()
+                .get(umbrella)
+                .is_some_and(|s| s == "off")
+        {
+            return None;
+        }
+    }
+    (default != "off").then_some(default)
 }
 
 /// Result of running the unified offline lint gate (structural rules + Story coverage +

@@ -30,7 +30,32 @@ pub struct PlannedFile<'a> {
 
 impl PlannedFile<'_> {
     pub fn exact_document(&self) -> Option<ExactValue> {
-        parse_exact_json(self.compiled.as_deref()?).ok()
+        let raw = self.compiled.as_deref()?;
+        parse_exact_json(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()
+    }
+
+    pub fn exact_authored_document(&self) -> Option<ExactValue> {
+        let raw = self.authored.as_deref()?;
+        parse_exact_json(raw.strip_prefix('\u{feff}').unwrap_or(raw)).ok()
+    }
+
+    /// Scenario-level lint suppressions extracted from local authored metadata
+    /// (`lint_suppress` / `pdd_lint_suppress`), stripped before compilation and hosted upload.
+    pub fn lint_suppress(&self) -> Vec<String> {
+        let Some(doc) = self.exact_authored_document() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for key in ["lint_suppress", "pdd_lint_suppress"] {
+            if let Some(items) = doc.get(key).and_then(ExactValue::as_array) {
+                for item in items {
+                    if let Some(code) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(code.to_string());
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn hosted_document(&self) -> Option<String> {
