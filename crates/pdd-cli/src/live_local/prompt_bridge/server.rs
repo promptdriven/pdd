@@ -300,7 +300,7 @@ impl SandboxExecBridge {
     }
 
     /// Atomically snapshot and reset per-Story execution counters so each Story in a
-    /// multi-Story `pdd test --live-local` run receives strictly its own live-local evidence.
+    /// multi-Story local-proof `pdd test` run receives strictly its own live-local evidence.
     pub fn take_observation(&self) -> BridgeObservation {
         // Advance the Story epoch before resetting counters and drain any in-flight sandbox
         // execution under the runner lock so a late/aborted RPC never bleeds into the next Story.

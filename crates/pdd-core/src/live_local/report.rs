@@ -8,7 +8,7 @@ use super::schema::{LiveLocalDeclarations, NeedSpec, ProofLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const LIVE_LOCAL_HINT: &str = "Run pdd test --live-local.";
+pub const LIVE_LOCAL_HINT: &str = "Run pdd test for local proof.";
 pub const OUT_OF_SCOPE_CELL: &str = "\u{2014}";
 pub const OPTIONAL_MANIFEST_LINE: &str = "Use --command-manifest to narrow local commands.";
 pub const UBUNTU_BWRAP_APPARMOR_FIX: &str = "Enable Linux bwrap AppArmor profile: printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\\n  userns,\\n}\\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null && sudo apparmor_parser -r /etc/apparmor.d/bwrap";
@@ -322,7 +322,7 @@ pub fn build_simulated_report(
 }
 
 /// Build coverage and honest exit code (`0` = Proved, `1` = Failed, `3` = Not proved)
-/// for live-stage (`pdd test --live-local`, `pdd prove`, `pdd .`) execution.
+/// for live-stage (`pdd test`, `pdd prove`, `pdd .`) execution.
 pub fn build_live_report(
     decl: &LiveLocalDeclarations,
     sim_evidence: &[EvidenceItem],
@@ -563,8 +563,7 @@ impl LiveLocalChecklist {
 
         if !ctx.approved_or_auto {
             once.insert(
-                "Approve this repo for live-local. Run pdd test --live-local in a terminal."
-                    .to_string(),
+                "Approve this repo for local proof. Run pdd test in a terminal.".to_string(),
             );
         }
 
@@ -642,7 +641,7 @@ impl LiveLocalChecklist {
             out.push(format!("  - {item}"));
         }
         if self.once.is_empty() {
-            out.push("Next: pdd test --live-local".to_string());
+            out.push("Next: pdd test".to_string());
         }
         out
     }

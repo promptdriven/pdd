@@ -407,6 +407,90 @@ pub(super) fn attribute_prompt_space_live_evidence(
     out
 }
 
+pub(super) fn extract_calls_used_from_json(raw: &str) -> u64 {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return 0;
+    };
+    let read_calls = |obj: &serde_json::Value| -> Option<u64> {
+        obj.get("calls")
+            .or_else(|| obj.get("ai_calls"))
+            .or_else(|| obj.get("calls_used"))
+            .or_else(|| obj.get("total_calls"))
+            .or_else(|| obj.pointer("/usage/calls"))
+            .or_else(|| obj.pointer("/usage/ai_calls"))
+            .or_else(|| obj.pointer("/result/calls"))
+            .and_then(|v| v.as_u64())
+    };
+    if let Some(n) = read_calls(&val) {
+        return n;
+    }
+    val.get("rows")
+        .and_then(|v| v.as_array())
+        .map(|rows| rows.iter().filter_map(read_calls).sum())
+        .unwrap_or(0)
+}
+
+pub(super) fn merge_hosted_check_json(outputs: &[String]) -> Option<serde_json::Value> {
+    let parsed: Vec<serde_json::Map<String, serde_json::Value>> = outputs
+        .iter()
+        .filter_map(|raw| {
+            serde_json::from_str::<serde_json::Value>(raw.trim())
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+        })
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    if parsed.len() == 1 {
+        return Some(serde_json::Value::Object(
+            parsed.into_iter().next().unwrap(),
+        ));
+    }
+    let mut merged = parsed[0].clone();
+    let mut batch_ids: Vec<serde_json::Value> = Vec::new();
+    for map in &parsed {
+        if let Some(bid) = map.get("batch_id").filter(|v| !v.is_null()) {
+            if !batch_ids.contains(bid) {
+                batch_ids.push(bid.clone());
+            }
+        }
+    }
+    if let Some(first_bid) = batch_ids.first() {
+        merged.insert("batch_id".to_string(), first_bid.clone());
+    }
+    if batch_ids.len() > 1 {
+        merged.insert("batch_ids".to_string(), serde_json::Value::Array(batch_ids));
+    }
+    for array_key in ["rows", "stories", "warnings", "problems", "files"] {
+        let mut combined = Vec::new();
+        let mut saw_key = false;
+        for map in &parsed {
+            if let Some(arr) = map.get(array_key).and_then(|v| v.as_array()) {
+                saw_key = true;
+                combined.extend(arr.iter().cloned());
+            }
+        }
+        if saw_key {
+            merged.insert(array_key.to_string(), serde_json::Value::Array(combined));
+        }
+    }
+    for sum_key in ["calls_used", "total_calls"] {
+        let mut total = 0u64;
+        let mut saw_key = false;
+        for map in &parsed {
+            if let Some(n) = map.get(sum_key).and_then(|v| v.as_u64()) {
+                saw_key = true;
+                total = total.saturating_add(n);
+            }
+        }
+        if saw_key {
+            merged.insert(sum_key.to_string(), serde_json::json!(total));
+        }
+    }
+    Some(serde_json::Value::Object(merged))
+}
+
 #[cfg(test)]
 mod prompt_space_attribution_tests {
     use super::*;
@@ -521,7 +605,7 @@ mod prompt_space_attribution_tests {
             ev_multi
         );
 
-        // 3. Single-part pure Prompt Space (`parts: ["app"]`): `pdd test my-app --live-local`
+        // 3. Single-part pure Prompt Space (`parts: ["app"]`): default local proof `pdd test my-app`
         //    proves `sync:app` cleanly!
         let single_part_decl = parse_live_local_declarations(
             r#"{
@@ -579,7 +663,7 @@ mod prompt_space_attribution_tests {
             vec![("story-a", "app", false), ("story-b", "app", true)]
         );
 
-        // 5. P1-2: Explicitly selecting an unrelated app Story (`pdd test my-app --live-local`)
+        // 5. P1-2: Explicitly selecting an unrelated app Story (`pdd test my-app`)
         //    when multiple clauses share the same need (`checkout` and `notify`) MUST NOT credit
         //    either unrelated clause!
         let dual_clause_decl = parse_live_local_declarations(

@@ -52,7 +52,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--sandbox",
           "vm",
           "--json"
@@ -238,7 +237,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {

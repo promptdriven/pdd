@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal};
 use std::path::Path;
 
-pub const NOT_READY_LINE: &str = "Live-local is not ready. Run pdd doctor.";
+pub const NOT_READY_LINE: &str =
+    "Local proof is not ready. Run pdd doctor, or pass --mock for simulated-only runs.";
 pub const BLOCKED_BY_SANDBOX_LINE: &str = "Blocked by sandbox. Run pdd doctor.";
 pub const BLOCKED_BY_VM_SANDBOX_LINE: &str = "Blocked by VM sandbox. Run pdd doctor.";
 pub const QUEUED_FOR_APPROVAL_LINE: &str = "Queued for approval. Run pdd approvals.";
@@ -156,14 +157,24 @@ pub fn validate_unsafe_no_sandbox(
     )
 }
 
-/// Check if stdin is an interactive terminal (test override compiled ONLY in test/debug builds).
+/// True when a standard CI environment variable marks this run as non-interactive.
+pub fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
+    env.get("CI").is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Check if stdin is an interactive terminal (CI always suppresses prompting; test override
+/// `PDD_LIVE_LOCAL_INTERACTIVE` is compiled ONLY in test/debug builds).
 pub fn is_interactive_terminal(env: &BTreeMap<String, String>) -> bool {
+    if is_ci_env(env) {
+        return false;
+    }
     #[cfg(any(test, debug_assertions))]
     if let Some(val) = env.get("PDD_LIVE_LOCAL_INTERACTIVE") {
         return val == "1" || val.eq_ignore_ascii_case("true");
     }
-    #[cfg(not(any(test, debug_assertions)))]
-    let _ = env;
     io::stdin().is_terminal()
 }
 

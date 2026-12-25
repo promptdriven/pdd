@@ -5,7 +5,7 @@
 //! 2. 3/3 consecutive `postgres` spawns verifying zero `initdb` readiness race.
 //! 3. Ubuntu 24.04 Linux AppArmor `bwrap` vs `LockedDocker` `pdd doctor` honesty + clean
 //!    read-only `/pdd-tools/git` execution inside `LockedDocker`.
-//! 4. Pure Prompt-Space `pdd test --live-local` E2E (ZERO `src/`, ZERO `verify.checks`,
+//! 4. Pure Prompt-Space `pdd test` E2E (ZERO `src/`, ZERO `verify.checks`,
 //!    ZERO manual `--command-manifest`) driving the real `pdd` binary -> `runtime-runner.mjs`
 //!    -> `@promptdriven/runtime-client` `live-local-bridge.mjs` -> `SandboxExecBridge`
 //!    -> throwaway sandbox + real `git` + spawned Docker `postgres` & `redis`!
@@ -1304,11 +1304,12 @@ Live-local check of git, Postgres, and Redis in pure Prompt Space.
         .collect();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdd"));
-    cmd.args(["test", "user_stories/workspace-health.md", "--live-local"])
+    cmd.args(["test", "user_stories/workspace-health.md"])
         .current_dir(&repo)
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state_dir)
         .env("PDD_LIVE_LOCAL_INTERACTIVE", "1")
+        .env_remove("CI")
         .env("PDD_RUNTIME_URL", &mock_url)
         .env("PDD_RUNTIME_TOKEN", "test-live-local-token")
         .env("PDD_RUNTIME_CLIENT_PATH", &runtime_client_dir)
@@ -1333,7 +1334,7 @@ Live-local check of git, Postgres, and Redis in pure Prompt Space.
 
     assert_eq!(
         rc, 0,
-        "pure Prompt-Space `pdd test --live-local` must exit 0 (Proved)!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "pure Prompt-Space `pdd test` must exit 0 (Proved)!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         stdout.contains("Proved") && !stdout.contains("Not proved"),

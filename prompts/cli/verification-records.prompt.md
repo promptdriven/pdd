@@ -48,7 +48,7 @@ A run provides its prompt, scope, outcome, and file snapshots from before and af
 
 Relate each Story to its prompt entries, including per-step entries and all scenario companions. Use the same fixture discovery rules before and after the run. One passing Story leaves the record unchanged when another Story for the prompt is unrun. A selected companion that yields a `partial` run and a code run with skipped steps also leave the affected record unchanged. Each verified scenario must execute its steps and have at least one passing check. Collect owned code via the shared owner rules and include linked contract files and related Story files once each. Hash files according to the snapshot contract so LF and CRLF checkouts agree.
 
-Plans, report lookups (including `--request` and `--read`), `--scenario-only` partial runs, `--step` diagnostic subsets, `--lf`, retries of unstarted work, `--live-local`, blind builds, and Client JIT runs leave verification records alone.
+Plans, report lookups (including `--request` and `--read`), `--scenario-only` partial runs, `--step` diagnostic subsets, `--lf`, retries of unstarted work, blind builds, and Client JIT runs leave verification records alone. Full passing default `pdd test` runs (including repos with local proof clauses) save eligible `prompt` verification records once all Story checks and local proof pass.
 
 Before a record write, make records visible to Git in a missing or earlier PDD-generated `.pdd/.gitignore`. Preserve custom ignore rules and warn if they hide records. Leave records from newer schema versions and files with Git conflict markers intact.
 

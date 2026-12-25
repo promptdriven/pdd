@@ -1369,14 +1369,10 @@ fn blind_build_refuses_bad_agents_options_and_resume_ids_before_any_agent_runs()
         ),
         (&["--lint", "--blind-build"], "--lint"),
         (
-            &[
-                "--live-local",
-                "--command-manifest",
-                "manifest.json",
-                "--blind-build",
-            ],
-            "--live-local",
+            &["--command-manifest", "manifest.json", "--blind-build"],
+            "local proof",
         ),
+        (&["--live-local"], "--live-local was removed"),
         (
             &["--blind-build", "--resume", "missing"],
             "Unknown blind build run: missing",

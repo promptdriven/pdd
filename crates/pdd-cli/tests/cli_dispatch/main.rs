@@ -397,7 +397,6 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
         &[
             "test".to_string(),
             "calc".to_string(),
-            "--live-local".to_string(),
             "--command-manifest".to_string(),
             "manifest.json".to_string(),
             "--allow-live-writes".to_string(),
@@ -406,12 +405,31 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     )
     .unwrap();
     assert_eq!(live_test_plan.local, "runtime-check");
-    assert!(live_test_plan.options["--live-local"].is_flag());
     assert_eq!(
         live_test_plan.options["--command-manifest"].as_str(),
         Some("manifest.json")
     );
     assert!(live_test_plan.options["--allow-live-writes"].is_flag());
+
+    let mock_test_plan = parse_argv(
+        &["test".to_string(), "calc".to_string(), "--mock".to_string()],
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(mock_test_plan.local, "runtime-check");
+    assert!(mock_test_plan.options["--mock"].is_flag());
+
+    let retired_err = parse_argv(
+        &[
+            "test".to_string(),
+            "calc".to_string(),
+            "--live-local".to_string(),
+        ],
+        |_| None,
+    )
+    .expect_err("retired --live-local must exit 2");
+    assert_eq!(retired_err.exit_code, 2);
+    assert!(retired_err.message.contains("--live-local was removed"));
 
     let serve_plan = parse_argv(
         &[
@@ -517,24 +535,32 @@ fn wave2_0154_cli_wiring_vector_export_live_local_serve_and_autopilot() {
     let aff_json: Value = serde_json::from_slice(&aff.stdout).unwrap();
     assert!(aff_json.get("files").is_some());
 
-    // 4. `--live-local` CLI guardrails: manifest without --live-local exits 2;
-    //    bare --live-local with no declared live clauses or manifest reports Not proved (exit 3).
+    // 4. Local-proof & `--mock` CLI guardrails:
+    //    - retired `--live-local` exits 2 with guidance;
+    //    - missing manifest exits 2;
+    //    - explicit `--sandbox os` with no declared live clauses or manifest reports Not proved (exit 3);
+    //    - contradictory `--mock --sandbox os` exits 2;
+    //    - standalone .prompt.md with `--command-manifest` exits 2.
+    let retired_out = run_pdd(&["test", "--live-local"]);
+    assert_eq!(retired_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&retired_out.stderr).contains("--live-local was removed"));
     assert_eq!(
         run_pdd(&["test", "--command-manifest", "m.json"])
             .status
             .code(),
         Some(2)
     );
-    assert_eq!(run_pdd(&["test", "--live-local"]).status.code(), Some(3));
+    assert_eq!(run_pdd(&["test", "--sandbox", "os"]).status.code(), Some(3));
     assert_eq!(
-        run_pdd(&[
-            "prompts/calc.prompt.md",
-            "--live-local",
-            "--command-manifest",
-            "m.json"
-        ])
-        .status
-        .code(),
+        run_pdd(&["test", "--mock", "--sandbox", "os"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_pdd(&["prompts/calc.prompt.md", "--command-manifest", "m.json"])
+            .status
+            .code(),
         Some(2)
     );
 
@@ -988,7 +1014,6 @@ fn test_request_uuid_performs_read_only_lookup_and_never_sends_paid_checks() {
             "test",
             "--request",
             missing_req_id,
-            "--live-local",
             "--command-manifest",
             "m.json",
         ][..],
@@ -1290,10 +1315,9 @@ fn autopilot_pr_rejected_and_start_checks_and_try_no_open_wired() {
     let open_plan = parse_argv(&[".".to_string()], |_| None).unwrap();
     assert!(!build_try_options(&open_plan).no_open);
 
-    // 4. `--live-local` on direct try rejects serve-security flags matching runtime-seam.mjs.
+    // 4. Local-proof flags on direct try reject serve-security flags matching runtime-seam.mjs.
     let bad_live_try = run_pdd(&[
         "calc",
-        "--live-local",
         "--command-manifest",
         "m.json",
         "--serve-token",
@@ -1679,7 +1703,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
     fs::create_dir_all(&empty_bin).unwrap();
     let pdd_bin = env!("CARGO_BIN_EXE_pdd");
 
-    // 1. Solo prompt repo: BOTH `pdd . --live-local ...` and `pdd --live-local ...` exit 2 with Story-only message.
+    // 1. Solo prompt repo: BOTH `pdd . --command-manifest ...` and `pdd --command-manifest ...` exit 2 with Story-only message.
     let solo = tmp.path().join("solo");
     fs::create_dir_all(solo.join("prompts")).unwrap();
     init_git_repo(&solo);
@@ -1688,17 +1712,11 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
     for args in [
         &[
             ".",
-            "--live-local",
             "--command-manifest",
             "/does/not/exist/m.json",
             "--no-open",
         ][..],
-        &[
-            "--live-local",
-            "--command-manifest",
-            "/does/not/exist/m.json",
-            "--no-open",
-        ][..],
+        &["--command-manifest", "/does/not/exist/m.json", "--no-open"][..],
     ] {
         let out = Command::new(pdd_bin)
             .args(args)
@@ -1711,7 +1729,7 @@ fn wave_c_cli_live_local_solo_prompt_and_offline_reconcile_and_lint_local() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "args={args:?} stderr={stderr}");
         assert!(
-            stderr.contains("--live-local applies to Story runs"),
+            stderr.contains("Local proof applies to Story runs"),
             "args={args:?} stderr={stderr}"
         );
     }

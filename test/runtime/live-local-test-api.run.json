@@ -110,7 +110,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {
@@ -201,7 +200,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {
@@ -309,7 +307,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {

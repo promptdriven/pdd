@@ -59,5 +59,5 @@ Before committing, inspect `git status` and diff; pause on unrelated staged or m
 - [Product](references/product.md) for part boundaries, contracts, maps, and plans.
 - [UI and screens](references/ui-and-screens.md) for `.ui.svg` mockups, responsive layout, events, and browser checks.
 - [Ports and native code](references/ports-and-native.md) for CLI boundaries, external effects, adapters, and brownfield changes.
-- [Story harnesses](references/story-harnesses.md) for seed worlds, simulation, faults, `--live-local`, and cross-space checks.
+- [Story harnesses](references/story-harnesses.md) for seed worlds, simulation, faults, local proof (`--mock` to skip), and cross-space checks.
 - [Verification](references/verification.md) for Code Space and [Review](references/review.md) for reader, premise, and blind checks.

@@ -19,7 +19,13 @@
     }
   },
   "simulation": {
-    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
     "sandbox.prepare": "world.read(/prepare)",
     "sandbox.run": "world.read(/run)",
     "sandbox.release": "world.read(/release)"
@@ -32,7 +38,6 @@
         "argv": [
           "test",
           "my-app",
-          "--live-local",
           "--json"
         ],
         "project": {

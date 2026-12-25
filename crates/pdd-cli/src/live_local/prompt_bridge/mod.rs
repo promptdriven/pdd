@@ -24,9 +24,30 @@ pub enum PromptSpaceLiveKind {
     Try,
 }
 
+/// Outcome returned from invoking the Hosted Prompt Interpreter inside `execute_live_local`.
+pub struct PromptBridgeRunOutput {
+    pub exit_code: i32,
+    pub stdout_json: Option<String>,
+    pub passed_tests: BTreeSet<String>,
+    pub verification: Option<pdd_core::verification_records::VerificationRun>,
+}
+
+impl PromptBridgeRunOutput {
+    pub fn from_exit(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            stdout_json: None,
+            passed_tests: BTreeSet::new(),
+            verification: None,
+        }
+    }
+}
+
 /// Callback descriptor passed by `authoring.rs` so `execute_live_local` can run the Hosted
-/// Prompt Interpreter inside its verified sandbox without circular crate dependencies.
-pub type PromptBridgeRunFn<'a> = dyn Fn(&Path, &[String], &BTreeMap<String, String>) -> i32 + 'a;
+/// Prompt Interpreter inside its verified sandbox (or alongside `verify.checks`) without
+/// circular crate dependencies.
+pub type PromptBridgeRunFn<'a> = dyn Fn(Option<&Path>, &[String], &BTreeMap<String, String>, Option<u64>) -> PromptBridgeRunOutput
+    + 'a;
 
 pub struct PromptSpaceBridgeConfig<'a> {
     pub kind: PromptSpaceLiveKind,

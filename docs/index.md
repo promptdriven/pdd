@@ -31,7 +31,7 @@ Your coding agent reads these canonical guides. They are the full rules.
 - Module ownership, prompt layout, and approvals. [Prompting guide](../skills/pdd/references/prompting.md)
 - Stories and compact scenario JSON. [Story guide](../skills/pdd/references/stories.md)
 - External ports, CLI boundaries, native adapters, and brownfield adoption. [Ports and native code](../skills/pdd/references/ports-and-native.md)
-- Shared worlds, fault simulation, and `--live-local`. [Story harnesses](../skills/pdd/references/story-harnesses.md)
+- Shared worlds, fault simulation, and local proof (real local execution by default; `--mock` for simulated-only). [Story harnesses](../skills/pdd/references/story-harnesses.md)
 - [Product roadmaps](../skills/pdd/references/product.md): maps, plans, topic contracts, and `product/architecture.md`.
 - [UI and screens](../skills/pdd/references/ui-and-screens.md): screens in prose, `.ui.svg` mockups, timers, keys, and live runs.
 - [Verification](../skills/pdd/references/verification.md): real-path tests, property checks, Deliberate-Break Probe, and `pdd prove`.

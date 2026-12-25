@@ -488,7 +488,6 @@ Read current branch from the workspace port.
         .args([
             "test",
             "user_stories/ws.md",
-            "--live-local",
             "--command-manifest",
             manifest_path.to_str().unwrap(),
             "--json",
