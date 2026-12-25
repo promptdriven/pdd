@@ -96,6 +96,11 @@ fn is_own_declaration_line(trimmed: &str) -> bool {
     subject.starts_with("Own ") || subject.starts_with("Own:")
 }
 
+fn is_clean_path_segment(seg: &str) -> bool {
+    !seg.chars()
+        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+}
+
 fn has_uri_scheme(raw: &str) -> bool {
     let Some((scheme, _rest)) = raw.split_once(':') else {
         return false;
@@ -275,10 +280,7 @@ impl<'a> RepoIndex<'a> {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    let needs_dir_check = stack
-                        .last()?
-                        .chars()
-                        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c));
+                    let needs_dir_check = !is_clean_path_segment(stack.last()?);
                     if needs_dir_check && !self.ci_has_dir(&stack.join("/")) {
                         return None;
                     }
@@ -290,16 +292,35 @@ impl<'a> RepoIndex<'a> {
         resolve_repo_path(trimmed)
     }
 
+    /// True when every segment of `resolved` is clean, except directory
+    /// segments whose prefix matches an indexed visible directory (so deleted
+    /// ordinary files inside `app/@modal/` or `src/R&D/` still warn while
+    /// unindexed `@scope/provider` or `app/@modal/foo?bar=1` stay skipped).
+    fn has_valid_own_path_segments(&self, resolved: &str) -> bool {
+        let mut prefix = String::with_capacity(resolved.len());
+        let mut parts = resolved.split('/').peekable();
+        while let Some(seg) = parts.next() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if !is_clean_path_segment(seg) {
+                let is_dir = parts.peek().is_some();
+                if !is_dir || !self.ci_has_dir(&prefix) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn is_own_span_path_candidate(&self, raw_path: &str, resolved: &str) -> bool {
         // Check normalized visible workspace artifacts first regardless of case or
         // punctuation (such as `R&D.custom` cited as `r&d.custom` or `./r&d.custom`).
         if self.ci_match(resolved).is_some() {
             return true;
         }
-        if raw_path
-            .chars()
-            .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
-        {
+        if !self.has_valid_own_path_segments(resolved) {
             return false;
         }
         // A bare dot also occurs in versions, hostnames and qualified names.
@@ -656,6 +677,7 @@ mod tests {
         std::fs::write(root.path().join("src/provider.py"), "").unwrap();
         std::fs::write(root.path().join("src/R&D/README.md"), "").unwrap();
         std::fs::write(root.path().join("app/@modal/page.tsx"), "").unwrap();
+        std::fs::write(root.path().join("app/@modal/other.tsx"), "").unwrap();
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
@@ -667,6 +689,7 @@ mod tests {
             "src/provider.py".into(),
             "src/R&D/README.md".into(),
             "app/@modal/page.tsx".into(),
+            "app/@modal/other.tsx".into(),
             "Manifest.custom".into(),
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
@@ -679,11 +702,11 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
-Own `src/R&D/../Provider.py` and `app/@modal/Page.tsx`.
+Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, and `src/R&D/gone.rs`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -696,7 +719,7 @@ Own `src/R&D/../Provider.py` and `app/@modal/Page.tsx`.
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
         assert_eq!(
             lines,
-            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11]
+            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 11]
         );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
@@ -720,6 +743,8 @@ Own `src/R&D/../Provider.py` and `app/@modal/Page.tsx`.
             "src/provider.py",
             "src/provider.py",
             "app/@modal/page.tsx",
+            "app/@modal/deleted.tsx",
+            "src/R&D/gone.rs",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
