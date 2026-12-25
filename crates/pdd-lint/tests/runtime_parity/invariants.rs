@@ -530,8 +530,9 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
         "expected 0 non-legacy findings on docs/skills/vector-export fixtures: {non_legacy:#?}"
     );
 
-    // 2d. Parse real JSON scenario blocks straight out of `skills/pdd/references/story-harnesses.md`
-    //     so live documentation drifts cannot silently break scenario parsing/linting.
+    // 2d. Parse, compile, AND lint EVERY real scenario JSON block straight out of
+    //     `skills/pdd/references/story-harnesses.md` so live documentation drifts cannot
+    //     silently introduce malformed JSON, invalid operators, or blocking parity regressions.
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -540,7 +541,7 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
     let harnesses_doc =
         std::fs::read_to_string(repo_root.join("skills/pdd/references/story-harnesses.md"))
             .expect("read story-harnesses.md");
-    let mut parsed_scenario_blocks = 0usize;
+    let mut linted_scenario_blocks = 0usize;
     let mut in_json_fence = false;
     let mut buf = String::new();
     for line in harnesses_doc.lines() {
@@ -552,13 +553,77 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
             }
         } else if trimmed == "```" {
             in_json_fence = false;
-            if let Ok(val) = serde_json::from_str::<Value>(&buf) {
-                if val.get("steps").and_then(Value::as_array).is_some()
-                    || val.get("schema_version").and_then(Value::as_str)
-                        == Some("prompt-runtime.program-scenario.v1")
-                {
-                    parsed_scenario_blocks += 1;
+            let val: Value = serde_json::from_str(&buf).unwrap_or_else(|err| {
+                panic!(
+                    "malformed ```json block in skills/pdd/references/story-harnesses.md: {err}\n{buf}"
+                )
+            });
+            if val.get("steps").and_then(Value::as_array).is_some()
+                || val.get("schema_version").and_then(Value::as_str)
+                    == Some("prompt-runtime.program-scenario.v1")
+            {
+                linted_scenario_blocks += 1;
+                let doc_dir = tempfile::tempdir().unwrap();
+                let dr = doc_dir.path();
+                let entry_path = val
+                    .get("entry_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("prompts/app.prompt.md");
+                // Synthesize matching prompt & Story from the real doc block's steps/criteria/ports.
+                let mut ops = std::collections::BTreeSet::new();
+                let mut criteria = std::collections::BTreeSet::new();
+                if let Some(steps) = val.get("steps").and_then(Value::as_array) {
+                    for s in steps {
+                        if let Some(op) = s
+                            .get("op")
+                            .or_else(|| s.get("operation"))
+                            .and_then(Value::as_str)
+                        {
+                            ops.insert(op.to_string());
+                        }
+                        if let Some(chk_map) = s.get("checks").and_then(Value::as_object) {
+                            for k in chk_map.keys() {
+                                criteria.insert(k.clone());
+                            }
+                        }
+                    }
                 }
+                let mut ports = Vec::new();
+                if let Some(sim) = val.get("simulation").and_then(Value::as_object) {
+                    for k in sim.keys() {
+                        ports.push(format!("`{k}`"));
+                    }
+                }
+                let calls_cell = if ports.is_empty() {
+                    "—".to_string()
+                } else {
+                    ports.join(", ")
+                };
+                let mut prompt_md = String::from(
+                    "# Doc Example\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n",
+                );
+                for op in &ops {
+                    prompt_md.push_str(&format!("| `{op}` | Object | Object | {calls_cell} |\n"));
+                }
+                if !ports.is_empty() {
+                    prompt_md.push_str("\n## External ports\n\n");
+                    for p in &ports {
+                        prompt_md.push_str(&format!("- {p}\n"));
+                    }
+                }
+                let mut story_md =
+                    String::from("# Doc Example Story\n\n## Acceptance criteria\n\n");
+                for (i, cid) in criteria.iter().enumerate() {
+                    story_md.push_str(&format!("{}. **{cid}** Passes doc check.\n", i + 1));
+                }
+                write(dr, entry_path, &prompt_md);
+                write(dr, "user_stories/doc-example.md", &story_md);
+                write(dr, "tests/doc-example.json", &buf);
+                let (doc_status, doc_json) = run_lint(dr, Some(0));
+                assert_eq!(
+                    doc_status, 0,
+                    "published doc scenario block #{linted_scenario_blocks} from story-harnesses.md must compile & pass offline lint with --fail-on-warning: {doc_json:#}"
+                );
             }
         } else {
             buf.push_str(line);
@@ -566,8 +631,8 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
         }
     }
     assert!(
-        parsed_scenario_blocks >= 1,
-        "expected >= 1 real scenario JSON block parsed from skills/pdd/references/story-harnesses.md"
+        linted_scenario_blocks >= 2,
+        "expected >= 2 real scenario JSON blocks compiled & linted from skills/pdd/references/story-harnesses.md, got {linted_scenario_blocks}"
     );
 }
 

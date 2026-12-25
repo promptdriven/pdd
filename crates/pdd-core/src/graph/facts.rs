@@ -71,6 +71,39 @@ pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {
 /// Extract external `$seed` file references from `seeds`, `initial_world`, and step inputs.
 /// Preserves clean repo-relative or scenario-relative paths (caller resolves relative to repo root
 /// or scenario directory).
+fn collect_json_seed_refs_inner(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(raw) = map.get("$seed").and_then(Value::as_str) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            for (k, v) in map {
+                if k != "$seed" {
+                    collect_json_seed_refs_inner(v, seen, out);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_seed_refs_inner(item, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively collect every `$seed` file reference anywhere inside an arbitrary JSON value
+/// (used when tracing nested `$seed` links inside external seed files).
+pub fn json_seed_refs(val: &Value) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    collect_json_seed_refs_inner(val, &mut seen, &mut out);
+    out
+}
+
 pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
     fn visit(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         match val {

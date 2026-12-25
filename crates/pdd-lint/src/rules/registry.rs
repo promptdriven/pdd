@@ -60,7 +60,7 @@ const REGISTRY: &[RuleSpec] = &[
     },
     RuleSpec {
         code: CODE_UNBACKED_WORLD_MUTATION,
-        proof_class: ProofClass::ProvenContradiction,
+        proof_class: ProofClass::Heuristic,
         stage: RuleStage::Preview,
         docs_anchor: "docs/cli-internals.md#scenario-runtime-parity-rules",
         default_severity: "warn",
@@ -68,7 +68,7 @@ const REGISTRY: &[RuleSpec] = &[
     },
     RuleSpec {
         code: CODE_SELF_BOUND_PORT_PROMPT,
-        proof_class: ProofClass::ProvenContradiction,
+        proof_class: ProofClass::Heuristic,
         stage: RuleStage::Preview,
         docs_anchor: "docs/cli-internals.md#scenario-runtime-parity-rules",
         default_severity: "warn",
@@ -258,6 +258,359 @@ const REGISTRY: &[RuleSpec] = &[
         stage: RuleStage::Error,
         docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
         default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "duplicate-criterion",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-criterion",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-seed",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-step",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "missing-steps",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    // Repo hygiene, boundary, ownership, prompt, UI, config, and diff-spotlight rules
+    RuleSpec {
+        code: "boundary-unlinked-prompts",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "product-boundary-violation",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "product-prompt-inventory-drift",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "deprecated-source-config",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "pdd-config-invalid",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "retired-verify-key",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "contract-owner-collision",
+        proof_class: ProofClass::ProvenContradiction,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "port-kind-collision",
+        proof_class: ProofClass::ProvenContradiction,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "diff-gitattributes-tamper",
+        proof_class: ProofClass::ProvenContradiction,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "diff-binary-entry",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "broken-prompt-header",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "duplicate-owner",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "file-not-utf8",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "source-missing",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "native-only-stale-path",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "broken-dependency-link",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "broken-relative-link",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "conflict-marker",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "contract-anchor-missing",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "prompt-card-missing",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "truncated-markdown-fence",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "unresolved-markdown-fragment",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "inverted-native-only-dependency",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "prompt-dependency-cycle",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "ui-missing-fresh-open",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "ui-dead-end-screen",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "ui-one-way-screen",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "ui-unreachable-screen",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "sparse-checkout-dependency",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "cli-version-drift",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "invalid-cli-version-constraint",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-duplicate-run",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-unknown-need",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-owns-empty",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-owns-invalid",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-claims-frozen-stage0",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-dependency-cycle",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-owns-overlap",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-overloaded",
+        proof_class: ProofClass::Heuristic,
+        stage: RuleStage::Warn,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "warn",
         counts_toward_warning_limit: true,
     },
 ];
@@ -461,8 +814,35 @@ mod tests {
             .parent()
             .unwrap()
             .join("pdd-core/src/scenario");
+        // Verify every literal finding code constructed via `RawFinding::new` / `RawFinding::with_fix`
+        // across ALL files in `crates/pdd-lint/src/rules/` is registered in `REGISTRY`.
+        let raw_lit_re = regex::Regex::new(
+            r#"(?s)RawFinding::(?:new|with_fix)\s*\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*"([a-z][a-z0-9-]+)""#,
+        )
+        .expect("raw_lit_re");
+        let mut rules_stack = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/rules")];
+        while let Some(dir) = rules_stack.pop() {
+            for entry in std::fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    rules_stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let src = std::fs::read_to_string(&path).expect("read");
+                    let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                    for cap in raw_lit_re.captures_iter(prod) {
+                        let code = &cap[1];
+                        assert!(
+                            lookup_rule(code).is_some(),
+                            "pdd-lint rule `{code}` in {} MUST be registered in REGISTRY",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+
         let refusal_re = regex::Regex::new(
-            r#"(?s)(?:ScenarioRefusal::new|Err\s*\(\s*\()\s*"([a-z][a-z0-9-]+)""#,
+            r#"(?s)(?:ScenarioRefusal::new\s*\(|Err\s*\(\s*\()\s*"([a-z][a-z0-9-]+)""#,
         )
         .expect("re");
         let mut stack = vec![core_scen_dir];

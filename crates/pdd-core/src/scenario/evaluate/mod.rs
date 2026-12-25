@@ -386,35 +386,38 @@ struct RefSpec<'a> {
     target: &'a str,
     path: &'a str,
     json_path: Option<&'a str>,
+    malformed: bool,
+}
+
+fn extract_ref_from_obj(obj: &ExactValue) -> Option<RefSpec<'_>> {
+    let has_t = obj.has_key("ref_target");
+    let has_p = obj.has_key("ref_path");
+    let has_jp = obj.has_key("ref_json_path");
+    if !has_t && !has_p && !has_jp {
+        return None;
+    }
+    let t_str = obj.get("ref_target").and_then(ExactValue::as_str);
+    let p_str = obj.get("ref_path").and_then(ExactValue::as_str);
+    let jp_str = obj.get("ref_json_path").and_then(ExactValue::as_str);
+    let malformed = (has_t && t_str.is_none())
+        || (has_p && p_str.is_none())
+        || (has_jp && jp_str.is_none())
+        || (has_jp && !has_t && !has_p);
+    Some(RefSpec {
+        target: t_str.unwrap_or(""),
+        path: p_str.unwrap_or(""),
+        json_path: jp_str,
+        malformed,
+    })
 }
 
 fn extract_ref_spec(check: &ExactValue) -> Option<RefSpec<'_>> {
-    if check.has_key("ref_target") || check.has_key("ref_path") {
-        return Some(RefSpec {
-            target: check
-                .get("ref_target")
-                .and_then(ExactValue::as_str)
-                .unwrap_or(""),
-            path: check
-                .get("ref_path")
-                .and_then(ExactValue::as_str)
-                .unwrap_or(""),
-            json_path: check.get("ref_json_path").and_then(ExactValue::as_str),
-        });
+    if let Some(rs) = extract_ref_from_obj(check) {
+        return Some(rs);
     }
     if let Some(val) = check.get("value").filter(|v| v.is_object()) {
-        if val.has_key("ref_target") || val.has_key("ref_path") {
-            return Some(RefSpec {
-                target: val
-                    .get("ref_target")
-                    .and_then(ExactValue::as_str)
-                    .unwrap_or(""),
-                path: val
-                    .get("ref_path")
-                    .and_then(ExactValue::as_str)
-                    .unwrap_or(""),
-                json_path: val.get("ref_json_path").and_then(ExactValue::as_str),
-            });
+        if let Some(rs) = extract_ref_from_obj(val) {
+            return Some(rs);
         }
     }
     None
@@ -464,7 +467,11 @@ enum IntRelEval {
     Unavailable(String),
 }
 
-fn eval_int_expr(expr: &ExactValue, value: &ExactValue, obs: &StepObservation<'_>) -> IntRelEval {
+fn eval_int_expr(
+    expr: &ExactValue,
+    value: Option<&ExactValue>,
+    obs: &StepObservation<'_>,
+) -> IntRelEval {
     if !expr.is_object() {
         return IntRelEval::Invalid;
     }
@@ -496,7 +503,10 @@ fn eval_int_expr(expr: &ExactValue, value: &ExactValue, obs: &StepObservation<'_
         };
     }
     if let Some(field) = expr.get("field").and_then(ExactValue::as_str) {
-        return match resolve_json_pointer(value, field) {
+        let Some(base) = value else {
+            return IntRelEval::Invalid;
+        };
+        return match resolve_json_pointer(base, field) {
             PointerLookup::Found(v) => match v.as_exact_bigint() {
                 Some(bi) => IntRelEval::Value(bi),
                 None => IntRelEval::Invalid,
@@ -548,7 +558,7 @@ fn eval_int_expr(expr: &ExactValue, value: &ExactValue, obs: &StepObservation<'_
 }
 
 fn evaluate_integer_relation(
-    value: &ExactValue,
+    value: Option<&ExactValue>,
     relation: &ExactValue,
     obs: &StepObservation<'_>,
 ) -> Result<bool, Option<String>> {
@@ -571,6 +581,9 @@ fn evaluate_integer_relation(
     }
     if let IntRelEval::Unavailable(reason) = right_eval {
         return Err(Some(reason));
+    }
+    if value.is_none() {
+        return Ok(false);
     }
     let (IntRelEval::Value(left), IntRelEval::Value(right)) = (left_eval, right_eval) else {
         return Ok(false);
@@ -868,15 +881,12 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
             )
         }
         CheckOp::IntegerRelation => {
-            let Some(val) = value else {
-                return build_result(check, "failed", expected, Some(missing_actual()), None);
-            };
-            match evaluate_integer_relation(&val, &expected, obs) {
+            match evaluate_integer_relation(value.as_ref(), &expected, obs) {
                 Ok(passed) => build_result(
                     check,
                     if passed { "passed" } else { "failed" },
                     expected,
-                    Some(val),
+                    Some(value.unwrap_or_else(missing_actual)),
                     None,
                 ),
                 Err(reason) => build_result(check, "not run", expected, None, reason),
@@ -1200,7 +1210,7 @@ pub fn collect_world_check_dependencies(
     deps.world_pointers.push(path.to_string());
 
     if let Some(rs) = extract_ref_spec(check) {
-        if op == CheckOp::IntegerRelation {
+        if rs.malformed || op == CheckOp::IntegerRelation {
             return None;
         }
         if !SUPPORTED_TARGETS.contains(&rs.target) || !is_valid_json_pointer(rs.path) {
@@ -1646,6 +1656,47 @@ mod tests {
         assert_eq!(casefold_unicode("և"), casefold_unicode("եւ"));
         assert_eq!(casefold_unicode("ŉ"), casefold_unicode("ʼn"));
         assert_eq!(casefold_unicode("ǰ"), casefold_unicode("j\u{030c}"));
+
+        // Malformed ref_json_path / ref_path must fail open (`Unknown`)!
+        let bad_ref_world = parse_exact_json(r#"{"a":1,"b":2}"#).unwrap();
+        let bad_ref_jp = parse_exact_json(
+            r#"{"target":"world","path":"/a","op":"equals","ref_target":"world","ref_path":"/b","ref_json_path":42}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_world_check_static(&bad_ref_jp, &bad_ref_world, None),
+            StaticVerdict::Unknown
+        ));
+        let bad_ref_p = parse_exact_json(
+            r#"{"target":"world","path":"/a","op":"equals","ref_target":"world","ref_path":123}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_world_check_static(&bad_ref_p, &bad_ref_world, None),
+            StaticVerdict::Unknown
+        ));
+
+        // Missing primary value must NOT hide unavailable observation in integer_relation!
+        let rel_missing_primary_unavail = parse_exact_json(
+            r#"{"target":"result","path":"/missing","op":"integer_relation","value":{"compare":"eq","left":{"ref_target":"world","ref_path":"/x"},"right":{"integer":"1"}}}"#,
+        )
+        .unwrap();
+        let empty_in_m = ExactValue::Object(Vec::new());
+        let res_obj_m = parse_exact_json(r#"{}"#).unwrap();
+        let obs_no_world_m = StepObservation {
+            result: Some(&res_obj_m),
+            error: None,
+            has_error: false,
+            input: &empty_in_m,
+            world: None,
+            calls: None,
+            world_available: false,
+            calls_available: false,
+        };
+        assert_eq!(
+            evaluate_code_check(&rel_missing_primary_unavail, &obs_no_world_m).status,
+            "not run"
+        );
 
         // Operand-order-independent `integer_relation` observation availability:
         let empty_in = ExactValue::Object(Vec::new());

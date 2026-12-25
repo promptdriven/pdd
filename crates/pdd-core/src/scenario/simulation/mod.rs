@@ -451,7 +451,8 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
     let mut is_mock = false;
     let mut is_fixture_lookup = false;
     let mut is_port_write = false;
-    let mut has_unknown_effects = false;
+    let mut has_unknown_effects = (obj.get("world_pointer").is_some() && wp.is_none())
+        || (obj.get("log_world_pointer").is_some() && lp.is_none());
 
     match kind {
         BindingKind::Clock => {
@@ -476,6 +477,9 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                     adapter_target = Some((norm_target.to_string(), op.trim().to_string()));
                 }
             }
+            if adapter_target.is_none() {
+                has_unknown_effects = true;
+            }
         }
         BindingKind::World => {
             if let Some(p) = wp {
@@ -483,6 +487,8 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                 if action == "world.write" {
                     write_pointers.push(p);
                 }
+            } else {
+                has_unknown_effects = true;
             }
         }
         BindingKind::KeyValue => {
@@ -491,6 +497,8 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                 if action == "key-value.put" {
                     write_pointers.push(p);
                 }
+            } else {
+                has_unknown_effects = true;
             }
         }
         BindingKind::Collection => {
@@ -499,6 +507,8 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                 if action == "collection.merge" {
                     write_pointers.push(p);
                 }
+            } else {
+                has_unknown_effects = true;
             }
         }
         BindingKind::Blob => {
@@ -507,19 +517,30 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                 if action == "blob.write" {
                     write_pointers.push(p);
                 }
+            } else {
+                has_unknown_effects = true;
             }
         }
         BindingKind::Sql => {
             if let Some(p) = wp {
                 read_pointers.push(p.clone());
                 write_pointers.push(p);
+            } else {
+                has_unknown_effects = true;
             }
         }
         BindingKind::Port => {
             is_port_write = true;
+            if wp.is_none() && lp.is_none() {
+                has_unknown_effects = true;
+            }
             if let Some(p) = wp {
                 read_pointers.push(p.clone());
                 write_pointers.push(p);
+            }
+            if let Some(log_p) = lp {
+                read_pointers.push(log_p.clone());
+                write_pointers.push(log_p);
             }
         }
         BindingKind::Fixture => {

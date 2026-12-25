@@ -723,7 +723,11 @@ fn run_lint(
     }
     let single_scenario_target = !is_diff_requested
         && matches!(req.words, [word] if word.ends_with(".json"))
-        && scope.direct_files().len() == 1;
+        && scope.direct_files().len() == 1
+        && scope
+            .scenarios()
+            .iter()
+            .all(|sc| scope.direct_files().contains(sc));
     if !contracts_only {
         if let Err(error) = apply_runtime_findings(
             &root,

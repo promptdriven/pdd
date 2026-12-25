@@ -99,11 +99,22 @@ fn compile_template_id_regex(raw: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
+const MAX_RANGE_DIGIT_LEN: usize = 32;
+
 fn format_padded(n: usize, sample_raw: &str) -> String {
-    if sample_raw.starts_with('0') && sample_raw.len() > 1 {
-        format!("{n:0width$}", width = sample_raw.len())
+    let digits = n.to_string();
+    if sample_raw.starts_with('0')
+        && sample_raw.len() > digits.len()
+        && sample_raw.len() <= MAX_RANGE_DIGIT_LEN
+    {
+        let mut out = String::with_capacity(sample_raw.len());
+        for _ in 0..(sample_raw.len() - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        out
     } else {
-        n.to_string()
+        digits
     }
 }
 
@@ -184,16 +195,17 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         )
         .expect("re")
     });
-    // Allow literal dots in HTML `id="save.v2"` and `[id="save.v2"]`; require leading
-    // start-of-line/whitespace/`<` so `data-id="foo"` never matches.
+    // Match any valid HTML5 id attribute value (including `@`, `/`, `+`, `.`, and `<...>` / `{...}`
+    // templates) in `id="..."`, `id='...'`, and `[id=...]`; require leading start-of-line/whitespace/`<`
+    // so `data-id="foo"` never matches.
     let html_id_re = HTML_ID_ATTR_RE.get_or_init(|| {
         Regex::new(
-            r#"(?:^|[\s<])id\s*=\s*["']((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_.:*\-])+)["']"#,
+            r#"(?:^|[\s<])id\s*=\s*(?:"((?:<[^"<>]+>|\{[^"{}]+\}|[^\s"'<>])+)"|'((?:<[^'<>]+>|\{[^'{}]+\}|[^\s"'<>])+)')"#,
         )
         .expect("re")
     });
     let bracket_id_re = BRACKET_ID_RE.get_or_init(|| {
-        Regex::new(r#"\[\s*id\s*=\s*["']?([A-Za-z0-9_.:/@-]+)["']?\s*\]"#).expect("re")
+        Regex::new(r#"\[\s*id\s*=\s*(?:"([^"\s]+)"|'([^'\s]+)'|([^\s\]"']+))\s*\]"#).expect("re")
     });
     // 2D documented grid range forms (never split on bare `-`):
     let range_2d_re = NUMERIC_RANGE_2D_RE.get_or_init(|| {
@@ -241,7 +253,12 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         for cap in range_2d_re.captures_iter(&line) {
             let p1 = &cap[1];
             let p2 = &cap[4];
-            if p1 == p2 || p2.is_empty() {
+            if (p1 == p2 || p2.is_empty())
+                && cap[2].len() <= MAX_RANGE_DIGIT_LEN
+                && cap[3].len() <= MAX_RANGE_DIGIT_LEN
+                && cap[5].len() <= MAX_RANGE_DIGIT_LEN
+                && cap[6].len() <= MAX_RANGE_DIGIT_LEN
+            {
                 if let (Ok(r1), Ok(c1), Ok(r2), Ok(c2)) = (
                     cap[2].parse::<usize>(),
                     cap[3].parse::<usize>(),
@@ -269,7 +286,10 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         for cap in range_1d_re.captures_iter(&line) {
             let p1 = &cap[1];
             let p2 = &cap[3];
-            if p1 == p2 || p2.is_empty() {
+            if (p1 == p2 || p2.is_empty())
+                && cap[2].len() <= MAX_RANGE_DIGIT_LEN
+                && cap[4].len() <= MAX_RANGE_DIGIT_LEN
+            {
                 if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
                     if end.checked_sub(start).is_some_and(|d| d <= 256) {
                         for n in start..=end {
@@ -300,10 +320,14 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             out.add_literal_or_template_id(&cap[1]);
         }
         for cap in html_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
+            if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                out.add_literal_or_template_id(m.as_str());
+            }
         }
         for cap in bracket_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
+            if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
+                out.add_literal_or_template_id(m.as_str());
+            }
         }
         // Under `## Controls` / `## Screen` / `## Layout` / `## Views` / `## Appearance`,
         // extract single backticked control identifiers from RAW table column 0 (before
@@ -372,12 +396,19 @@ where
     Some(out)
 }
 
-pub(super) fn strip_target_id(raw: &str) -> String {
+/// Return `(raw_id, css_class_stripped_id)` for a screen event target such as
+/// `button#save.v2` (`("save.v2", "save")`) so BOTH literal dotted IDs (`id="save.v2"`)
+/// and CSS class selectors (`button#save.primary`) match declared screen controls.
+pub(super) fn extract_target_id_candidates(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
     if let Some((_tag, id)) = trimmed.split_once('#') {
-        id.trim().split('.').next().unwrap_or("").trim().to_string()
+        let full = id.trim().to_string();
+        let stripped = full.split('.').next().unwrap_or("").trim().to_string();
+        (full, stripped)
     } else {
-        trimmed.trim_start_matches('#').to_string()
+        let full = trimmed.trim_start_matches('#').trim().to_string();
+        let stripped = full.split('.').next().unwrap_or("").trim().to_string();
+        (full, stripped)
     }
 }
 
@@ -386,11 +417,13 @@ pub(super) fn is_negative_html_check(check: &Value, html_obj: &Map<String, Value
     let kind = html_obj.get("kind").and_then(Value::as_str).unwrap_or("");
     let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
     let val = check.get("value");
+    // `exists: false` on ANY non-layout HTML check (`html_exists`, `html_text`, `html_attr`,
+    // `html_count`) asserts element/property absence.
+    if kind != "layout" && op == "exists" && val == Some(&Value::Bool(false)) {
+        return true;
+    }
     let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
     if matches!(kind, "element" | "exists" | "count") {
-        if op == "exists" && val == Some(&Value::Bool(false)) {
-            return true;
-        }
         if (op == "equals" && val == Some(&Value::Bool(false)))
             || (op == "not_equals" && val == Some(&Value::Bool(true)))
         {

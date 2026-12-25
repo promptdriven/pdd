@@ -111,17 +111,85 @@ pub(crate) struct FixtureArgCheck {
     pub(crate) arg_objects: Vec<serde_json::Map<String, Value>>,
 }
 
-/// Validate that the RHS of a `key: Type` field (braced or unbraced) looks like a type
-/// expression rather than multi-word natural-language prose or semicolon-separated fields
-/// (such as `{ id: text; name: text }` or `example: send the full name`).
-fn is_plausible_type_expr(raw: &str) -> bool {
+/// Strip repeated trailing array/optional type suffixes (`[]`, `?`).
+fn strip_type_suffixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if let Some(r) = trimmed.strip_suffix("[]") {
+            s = r;
+        } else if let Some(r) = trimmed.strip_suffix('?') {
+            s = r;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Validate that the RHS of a braced `{ key: Type }` field is non-empty and does not conceal
+/// a second unseparated field (such as `{ a: text; b: int }` or `{ a: text b: int }`), while
+/// permitting descriptive braced types (`ISO 8601 text`, `int >= 1`, `{ id: text }[]`, `Map<text, text>`).
+fn is_plausible_braced_type_expr(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('`').trim();
     if trimmed.is_empty() {
         return false;
     }
-    // Split top-level union branches on `|` (or escaped `\|`) outside quotes/brackets.
+    let mut depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let bytes = trimmed.as_bytes();
+    for (i, ch) in trimmed.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            '<' => {
+                let next_eq = bytes.get(i + 1) == Some(&b'=');
+                let prev_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                if !next_eq && prev_ident {
+                    angle_depth += 1;
+                }
+            }
+            '>' => {
+                let prev_eq = i > 0 && bytes[i - 1] == b'=';
+                let next_eq = bytes.get(i + 1) == Some(&b'=');
+                if !prev_eq && !next_eq && angle_depth > 0 {
+                    angle_depth -= 1;
+                }
+            }
+            ';' | ':' if depth == 0 && angle_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    in_quote.is_none() && depth == 0 && angle_depth == 0
+}
+
+/// Validate that the RHS of an UNBRACED `key: Type, key2: Type` cell looks like a compact type
+/// expression (including `{ id: text }[]`, `Map<text, text>`, union literals) rather than
+/// multi-word natural-language prose (`example: send the full name`, `Options: fast, safe`).
+fn is_plausible_unbraced_type_expr(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('`').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
     let mut branches = Vec::new();
     let mut depth = 0usize;
+    let mut angle_depth = 0usize;
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
     let mut start = 0usize;
@@ -139,14 +207,21 @@ fn is_plausible_type_expr(raw: &str) -> bool {
         }
         match ch {
             '"' | '\'' => in_quote = Some(ch),
-            '{' | '[' | '(' | '<' => depth += 1,
-            '}' | ']' | ')' | '>' => {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => {
                 if depth == 0 {
                     return false;
                 }
                 depth -= 1;
             }
-            '|' if depth == 0 => {
+            '<' => angle_depth += 1,
+            '>' => {
+                if angle_depth == 0 {
+                    return false;
+                }
+                angle_depth -= 1;
+            }
+            '|' if depth == 0 && angle_depth == 0 => {
                 let end = if i > start && bytes[i - 1] == b'\\' {
                     i - 1
                 } else {
@@ -158,17 +233,16 @@ fn is_plausible_type_expr(raw: &str) -> bool {
             _ => {}
         }
     }
-    if in_quote.is_some() || depth != 0 {
+    if in_quote.is_some() || depth != 0 || angle_depth != 0 {
         return false;
     }
     branches.push(&trimmed[start..]);
 
     branches.into_iter().all(|b| {
-        let bt = b.trim().trim_matches('`').trim();
+        let bt = strip_type_suffixes(b.trim().trim_matches('`').trim());
         if bt.is_empty() {
             return false;
         }
-        // Quoted literal (`"soft"`, `'hard'`) or structured type (`{...}`, `[...]`, `(...)`)
         if (bt.starts_with('"') && bt.ends_with('"') && bt.len() >= 2)
             || (bt.starts_with('\'') && bt.ends_with('\'') && bt.len() >= 2)
             || (bt.starts_with('{') && bt.ends_with('}'))
@@ -177,8 +251,16 @@ fn is_plausible_type_expr(raw: &str) -> bool {
         {
             return true;
         }
-        // Otherwise must be a single compact type token (e.g. `text`, `int`, `text[]`,
-        // `Option<text>`, `LintFinding[]`, `text?`), never multi-word English prose.
+        if let Some((head, tail)) = bt.split_once('<') {
+            if tail.ends_with('>')
+                && !head.is_empty()
+                && head
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return true;
+            }
+        }
         !bt.contains(char::is_whitespace)
             && bt.chars().all(|c| {
                 c.is_ascii_alphanumeric()
@@ -240,6 +322,20 @@ pub(crate) fn parse_structured_object_keys(
                     return None;
                 }
             }
+            '<' => {
+                let next_eq = bytes.get(i + 1) == Some(&b'=');
+                let prev_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                if !next_eq && prev_ident {
+                    stack.push('<');
+                }
+            }
+            '>' => {
+                let prev_eq = i > 0 && bytes[i - 1] == b'=';
+                let next_eq = bytes.get(i + 1) == Some(&b'=');
+                if !prev_eq && !next_eq && stack.last() == Some(&'<') {
+                    stack.pop();
+                }
+            }
             '…' if stack.is_empty() => return None,
             '.' if stack.is_empty() && bytes[i..].starts_with(b"...") => return None,
             ';' if stack.is_empty() => return None,
@@ -264,7 +360,7 @@ pub(crate) fn parse_structured_object_keys(
         }
         let raw_key = if is_braced {
             if let Some((lhs, rhs)) = p.split_once(':') {
-                if !is_plausible_type_expr(rhs) {
+                if !is_plausible_braced_type_expr(rhs) {
                     return None;
                 }
                 lhs.trim().trim_matches('`')
@@ -273,7 +369,7 @@ pub(crate) fn parse_structured_object_keys(
             }
         } else {
             let (lhs, rhs) = p.split_once(':')?;
-            if !is_plausible_type_expr(rhs) {
+            if !is_plausible_unbraced_type_expr(rhs) {
                 return None;
             }
             lhs.trim().trim_matches('`')
@@ -326,13 +422,27 @@ pub(crate) fn extract_interface_required_return_keys(
         let trimmed = item.text().trim();
         if trimmed.starts_with("## ") {
             let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_table_section =
-                h.starts_with("interface") || h.starts_with("commands") || h.starts_with("routes");
+            in_table_section = matches!(
+                h.as_str(),
+                "interface" | "public interface" | "commands" | "routes" | "operations"
+            );
             in_table = false;
             header_cols = None;
             continue;
         }
         if !in_table_section {
+            continue;
+        }
+        if trimmed.starts_with("### ") {
+            let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            if !matches!(
+                sub.as_str(),
+                "operations" | "operation" | "commands" | "command" | "routes" | "route"
+            ) {
+                in_table_section = false;
+            }
+            in_table = false;
+            header_cols = None;
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
@@ -390,13 +500,27 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
         let trimmed = item.text().trim();
         if trimmed.starts_with("## ") {
             let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_table_section =
-                h.starts_with("interface") || h.starts_with("commands") || h.starts_with("routes");
+            in_table_section = matches!(
+                h.as_str(),
+                "interface" | "public interface" | "commands" | "routes" | "operations"
+            );
             in_table = false;
             header_cols = None;
             continue;
         }
         if !in_table_section {
+            continue;
+        }
+        if trimmed.starts_with("### ") {
+            let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+            if !matches!(
+                sub.as_str(),
+                "operations" | "operation" | "commands" | "command" | "routes" | "route"
+            ) {
+                in_table_section = false;
+            }
+            in_table = false;
+            header_cols = None;
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
@@ -538,10 +662,12 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             if is_native_only_prompt(text) {
                 continue;
             }
-            // Any prompt matching `<prefix>` that declares `port_name` in `## External ports`
-            // (same-part caller, thin wrapper, or linked wrapper — regardless of its own
-            // operation name) marks `port_name` as an external boundary for this prefix.
-            if parse_plain_markdown_ports(text).contains(port_name.as_str()) {
+            let ext_ports = parse_plain_markdown_ports(text);
+            // A current scenario entry prompt matching `<prefix>` that declares `port_name`
+            // in `## External ports` explicitly marks `port_name` as an external boundary for
+            // this scenario (without letting an unrelated non-entry sibling prompt globally
+            // turn off Guard 4c for other scenarios!).
+            if entry_prompts.contains(cand) && ext_ports.contains(port_name.as_str()) {
                 wrapper_exempts_port = true;
                 break;
             }
@@ -549,12 +675,13 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             if !ops.contains(op) && extract_interface_takes_keys(text, op).is_none() {
                 continue;
             }
-            // Any matching prompt (entry or linked) owning `<op>` that explicitly calls
-            // `port_name` wraps an external boundary of the same name — exempt `port_name`
-            // cleanly without dropping the wrapper to manufacture a bogus unique owner.
-            if parse_plain_markdown_calls(text)
-                .into_iter()
-                .any(|c| c.valid && c.full == port_name)
+            // Any matching prompt (entry or linked) owning `<op>` that declares `port_name` in
+            // `## External ports` or explicitly calls `port_name` wraps an external boundary of
+            // the same name — exempt `port_name` cleanly without manufacturing a bogus owner.
+            if ext_ports.contains(port_name.as_str())
+                || parse_plain_markdown_calls(text)
+                    .into_iter()
+                    .any(|c| c.valid && c.full == port_name)
             {
                 wrapper_exempts_port = true;
                 break;

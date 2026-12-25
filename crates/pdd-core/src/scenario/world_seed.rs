@@ -44,6 +44,13 @@ impl WorldProvenance {
             for key in &self.explicit_inline_top_keys {
                 out.push((key.clone(), encode_root_key_pointer(key)));
             }
+            for ptr in &self.explicit_override_pointers {
+                if ptr.is_empty() {
+                    continue;
+                }
+                let label = ptr.trim_start_matches('/').to_string();
+                out.push((label, ptr.clone()));
+            }
             return out;
         }
         if self.explicit_root_replaced {
@@ -194,6 +201,7 @@ fn escape_pointer_token(token: &str) -> String {
 fn collect_merge_patch_explicit_pointers(
     patch_val: &ExactValue,
     prefix: &str,
+    resolved_root: &ExactValue,
     out: &mut Vec<String>,
 ) {
     let Some(entries) = patch_val.as_object() else {
@@ -206,10 +214,16 @@ fn collect_merge_patch_explicit_pointers(
         let child_ptr = format!("{prefix}/{}", escape_pointer_token(k));
         if let Some(sub) = v.as_object() {
             if !sub.is_empty() {
-                collect_merge_patch_explicit_pointers(v, &child_ptr, out);
+                collect_merge_patch_explicit_pointers(v, &child_ptr, resolved_root, out);
+            } else if let super::exact_json::PointerLookup::Found(ExactValue::Object(res_entries)) =
+                super::exact_json::resolve_json_pointer(resolved_root, &child_ptr)
+            {
+                // RFC 7396 §2: `{}` creates an empty object when target was absent or non-object,
+                // while leaving any populated inherited object unchanged.
+                if res_entries.is_empty() {
+                    out.push(child_ptr);
+                }
             }
-            // An empty RFC 7396 merge-patch object `{}` leaves any inherited object unchanged;
-            // never claim inherited keys as scenario-authored.
             continue;
         }
         out.push(child_ptr);
@@ -242,13 +256,8 @@ pub fn resolve_initial_world_exact(
                     }
                 }
             }
-            if let Some(patch_val) = aw.get("patch") {
-                collect_merge_patch_explicit_pointers(
-                    patch_val,
-                    "",
-                    &mut provenance.explicit_override_pointers,
-                );
-            }
+            // Deferred until after `world` resolution so empty RFC 7396 `{}` patches can
+            // distinguish newly created empty objects from preserved inherited objects.
         }
     }
 
@@ -351,15 +360,48 @@ pub fn resolve_initial_world_exact(
         }
     }
 
+    if provenance.inherited_local_macro {
+        if let Some(patch_val) = authored_world.and_then(|aw| aw.get("patch")) {
+            collect_merge_patch_explicit_pointers(
+                patch_val,
+                "",
+                &world,
+                &mut provenance.explicit_override_pointers,
+            );
+        }
+    }
+
     if !provenance.inherited_external && !provenance.inherited_local_macro {
         if let Some(entries) = world.as_object() {
             for (k, _) in entries {
-                let nested_inherited = authored_world.and_then(|aw| aw.get(k)).is_some_and(|av| {
+                let authored_child = authored_world.and_then(|aw| aw.get(k));
+                let nested_inherited = authored_child.is_some_and(|av| {
                     authored_world_uses_local_macro(av, authored_local_seed_names)
                         || av.get("$seed").is_some()
                 });
                 if !nested_inherited {
                     provenance.explicit_inline_top_keys.insert(k.clone());
+                } else if let Some(av) = authored_child {
+                    let key_ptr = encode_root_key_pointer(k);
+                    if let Some(set_entries) = av.get("set").and_then(ExactValue::as_object) {
+                        for (ptr, _) in set_entries {
+                            if ptr.is_empty() {
+                                provenance.explicit_inline_top_keys.insert(k.clone());
+                            } else if is_valid_json_pointer(ptr) {
+                                provenance
+                                    .explicit_override_pointers
+                                    .push(format!("{key_ptr}{ptr}"));
+                            }
+                        }
+                    }
+                    if let Some(patch_val) = av.get("patch") {
+                        collect_merge_patch_explicit_pointers(
+                            patch_val,
+                            &key_ptr,
+                            &world,
+                            &mut provenance.explicit_override_pointers,
+                        );
+                    }
                 }
             }
         }
@@ -494,6 +536,47 @@ mod tests {
                 .map(|b| b.to_decimal_string()),
             Some("18446744073709551616".to_string())
         );
+    }
+
+    #[test]
+    fn nested_macro_overrides_and_empty_merge_patch_preserve_explicit_provenance() {
+        let local_names: HashSet<String> = ["base".to_string()].into();
+        let compiled_nested =
+            parse_exact_json(r#"{"settings":{"inherited":1,"orphan":2}}"#).unwrap();
+        let authored_nested =
+            parse_exact_json(r#"{"settings":{"$use":"base","set":{"/orphan":2}}}"#).unwrap();
+        let res_nested = resolve_initial_world_exact(
+            &compiled_nested,
+            Some(&authored_nested),
+            &local_names,
+            |_| None,
+        )
+        .unwrap();
+        let ptrs_nested: Vec<String> = res_nested
+            .provenance
+            .explicit_authored_pointers(&res_nested.exact)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(ptrs_nested, vec!["/settings/orphan"]);
+
+        let compiled_patch = parse_exact_json(r#"{"unused":{},"kept":{"a":1}}"#).unwrap();
+        let authored_patch =
+            parse_exact_json(r#"{"$use":"base","patch":{"unused":{},"kept":{}}}"#).unwrap();
+        let res_patch = resolve_initial_world_exact(
+            &compiled_patch,
+            Some(&authored_patch),
+            &local_names,
+            |_| None,
+        )
+        .unwrap();
+        let ptrs_patch: Vec<String> = res_patch
+            .provenance
+            .explicit_authored_pointers(&res_patch.exact)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(ptrs_patch, vec!["/unused"]);
     }
 
     #[test]

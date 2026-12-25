@@ -19,8 +19,8 @@ pub use crate::rules::registry::{
 };
 use crate::rules::RawFinding;
 use html_controls::{
-    collect_declared_ui_ids, is_negative_html_check, reply_looks_like_error_envelope,
-    step_expects_error, strip_target_id, DeclaredUiIds,
+    collect_declared_ui_ids, extract_target_id_candidates, is_negative_html_check,
+    reply_looks_like_error_envelope, step_expects_error, DeclaredUiIds,
 };
 use pdd_core::discovery::preflight::{
     extract_prose_operations, parse_plain_markdown_calls, parse_plain_markdown_ports,
@@ -296,6 +296,49 @@ where
         }
     }
     false
+}
+
+/// Collect every reachable prompt `(cur_prompt)` whose reachable operation declares a call to
+/// `target_port`. Used by Guard 4a to recognize when an entry delegates `target_port` to a
+/// downstream callee that explicitly declares `target_port` in `## External ports`.
+fn collect_port_callers<F>(
+    entry_prompt: &str,
+    entry_op: &str,
+    target_port: &str,
+    eff_bindings: &EffectiveStepBindings<'_>,
+    visible_set: &HashSet<String>,
+    cache: &mut PromptTextCache<'_, F>,
+    preflight_cache: &mut PreflightCache,
+) -> BTreeSet<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const MAX_VISITED: usize = 4096;
+    let mut visited: HashSet<NodeKey> = HashSet::new();
+    let mut callers: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<NodeKey> = vec![(entry_prompt.to_string(), entry_op.to_string())];
+    while let Some((cur_prompt, cur_op)) = stack.pop() {
+        if !visited.insert((cur_prompt.clone(), cur_op.clone())) || visited.len() > MAX_VISITED {
+            continue;
+        }
+        let (declared_ports, edges) = reachable_call_edges(
+            &cur_prompt,
+            &cur_op,
+            eff_bindings,
+            visible_set,
+            cache,
+            preflight_cache,
+        );
+        if declared_ports.iter().any(|p| p == target_port) {
+            callers.insert(cur_prompt);
+        }
+        for (next_node, _) in edges {
+            if !visited.contains(&next_node) {
+                stack.push(next_node);
+            }
+        }
+    }
+    callers
 }
 
 /// Collect all prompts reachable from `(entry_prompt, entry_op)` via local calls,
@@ -818,7 +861,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             .exact
             .as_object()
             .is_some_and(|entries| !entries.is_empty());
-        let mut prior_writes: Vec<String> = Vec::new();
+        let mut prior_writes: BTreeSet<String> = BTreeSet::new();
         let mut reported_mut: HashSet<(String, String, Option<String>)> = HashSet::new();
 
         for (idx, step) in steps.iter().enumerate() {
@@ -859,13 +902,12 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 break;
             }
 
-            let step_writes: Vec<String> = eff
-                .iter_effects()
-                .into_iter()
-                .flat_map(|(_, b)| b.write_pointers.iter().cloned())
-                .collect();
-            let mut covered_writes = prior_writes.clone();
-            covered_writes.extend(step_writes.iter().cloned());
+            for (_, b) in eff.iter_effects() {
+                for wp in &b.write_pointers {
+                    prior_writes.insert(wp.clone());
+                }
+            }
+            let covered_writes: Vec<String> = prior_writes.iter().cloned().collect();
 
             if !step_suppressed(CODE_UNBACKED_WORLD_MUTATION, Some(ep), &mut cache) {
                 if let Some(exact_step) = exact_steps.get(idx) {
@@ -922,8 +964,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                     }
                 }
             }
-
-            prior_writes = covered_writes;
         }
     }
 
@@ -1173,9 +1213,16 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                             .or_else(|| ev.get("id"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let target_id = strip_target_id(raw_target);
+                        let (raw_id, stripped_id) = extract_target_id_candidates(raw_target);
+                        let target_id = if !raw_id.is_empty() {
+                            raw_id.clone()
+                        } else {
+                            stripped_id.clone()
+                        };
+                        let matched = (!raw_id.is_empty() && ui_ids.matches(&raw_id))
+                            || (!stripped_id.is_empty() && ui_ids.matches(&stripped_id));
                         if !target_id.is_empty()
-                            && !ui_ids.matches(&target_id)
+                            && !matched
                             && reported_actions.insert((step_entry.to_string(), target_id.clone()))
                         {
                             findings.push(
@@ -1251,24 +1298,21 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             })
             .unwrap_or_default();
 
-        // Per-entry parsed port declarations & calls (never merged across unrelated steps).
-        let mut declared_ports_by_entry: HashMap<String, HashSet<String>> = HashMap::new();
+        // Per-entry explicit `## External ports` declarations (strictly NOT mixed with
+        // prompt-wide `Calls` so an unrelated operation in another entry never contaminates
+        // per-step mock scoping or suppression).
+        let mut ext_ports_by_entry: HashMap<String, HashSet<String>> = HashMap::new();
         for ep in &entry_prompts {
-            let mut ports = HashSet::new();
-            if let Some(text) = cache.get(ep) {
-                ports.extend(parse_plain_markdown_ports(&text));
-                for call in parse_plain_markdown_calls(&text) {
-                    if call.valid && !call.full.is_empty() {
-                        ports.insert(call.full);
-                    }
-                }
-            }
-            declared_ports_by_entry.insert(ep.clone(), ports);
+            let ports = cache
+                .get(ep)
+                .map(|text| parse_plain_markdown_ports(&text))
+                .unwrap_or_default();
+            ext_ports_by_entry.insert(ep.clone(), ports);
         }
 
         // Preload non-`native-only` candidate owners with their operations, declared external
-        // ports, and declared calls (so thin, linked, and same-part wrappers are handled
-        // uniformly across Guards 4a, 4b, and 4c).
+        // ports, and declared calls (also recording unreadable candidates so Guard 4b never
+        // manufactures a unique owner when another matching candidate is unreadable).
         let mut shadow_candidates: BTreeSet<String> = linked_prompts.iter().cloned().collect();
         for ep in &entry_prompts {
             shadow_candidates.insert(ep.clone());
@@ -1281,6 +1325,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             String,
         );
         let mut shadow_owner_info: Vec<OwnerRec> = Vec::new();
+        let mut unreadable_candidates: Vec<String> = Vec::new();
         for lp in &shadow_candidates {
             if let Some(text) = cache.get(lp) {
                 if is_native_only_prompt(&text) {
@@ -1294,32 +1339,74 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                     .map(|c| c.full)
                     .collect();
                 shadow_owner_info.push((lp.clone(), ops, ext_ports, called_ports, text));
+            } else {
+                unreadable_candidates.push(lp.clone());
             }
         }
-
-        let linked_set: HashSet<&str> = linked_prompts.iter().map(String::as_str).collect();
-        let linked_only_owners: Vec<&OwnerRec> = shadow_owner_info
+        let ops_by_prompt: HashMap<&str, &BTreeSet<String>> = shadow_owner_info
             .iter()
-            .filter(|(lp, _, _, _, _)| {
-                linked_set.contains(lp.as_str()) && !entry_prompts.contains(lp)
-            })
+            .map(|(lp, ops, _, _, _)| (lp.as_str(), ops))
             .collect();
+        let ext_ports_by_prompt: HashMap<&str, &HashSet<String>> = shadow_owner_info
+            .iter()
+            .map(|(lp, _, ext, _, _)| (lp.as_str(), ext))
+            .collect();
+        let linked_set: HashSet<&str> = linked_prompts.iter().map(String::as_str).collect();
 
-        // Determine the relevant entry prompts for a mock binding:
-        // - Step override: strictly that step's entry prompt.
-        // - Top-level `simulation.<port>`: inheriting steps whose entry reaches or declares
-        //   `<port>` (so unrelated steps in a multi-entry journey do not block per-prompt
-        //   suppression or distort shadow checks!), falling back to all inheriting steps' entries
-        //   only when no step explicitly calls/declares `<port>`.
+        // Determine the relevant entry prompts and per-entry actual port callers for each mock:
+        // - Step override: strictly that step's entry prompt (and callers from that step).
+        // - Top-level `simulation.<port>`: inheriting steps whose EXECUTED operation reaches
+        //   `<port>` OR directly enters a prompt owning `<prefix>.<op>` (so an unrelated op
+        //   on Entry B never defeats Entry A's suppression, while direct entry into an owner
+        //   still triggers Guard 4a!). Falls back to entries declaring `<port>` in `## External
+        //   ports`, then all inheriting entries, only when no step reaches/enters `<port>`.
         let mut scope_entries_per_mock: Vec<Vec<String>> = Vec::with_capacity(mock_entries.len());
-        for (_, port_name, _, _, origin) in &mock_entries {
+        let mut callers_by_mock_entry: Vec<HashMap<String, BTreeSet<String>>> =
+            Vec::with_capacity(mock_entries.len());
+        let mut step_override_idx_cursor: HashMap<(String, String), usize> = HashMap::new();
+        for (scope_label, port_name, _, _, origin) in &mock_entries {
+            let mut ep_callers: HashMap<String, BTreeSet<String>> = HashMap::new();
             let entries = match origin {
-                MockOrigin::Step { step_entry } => step_entry.iter().cloned().collect(),
+                MockOrigin::Step { step_entry } => {
+                    if let Some(ep) = step_entry.as_deref() {
+                        // Match the originating step index for this override scope label.
+                        let cur = step_override_idx_cursor
+                            .entry((scope_label.clone(), port_name.clone()))
+                            .or_insert(0);
+                        for idx in *cur..steps.len() {
+                            if step_entries[idx].as_deref() == Some(ep)
+                                && step_overrides[idx].iter().any(|(p, _, _)| p == port_name)
+                            {
+                                *cur = idx + 1;
+                                if let Some(op) = step_op_of(&steps[idx]).as_deref() {
+                                    let eff = EffectiveStepBindings {
+                                        top: &top_bindings,
+                                        overrides: &step_overrides[idx],
+                                    };
+                                    let found = collect_port_callers(
+                                        ep,
+                                        op,
+                                        port_name,
+                                        &eff,
+                                        visible_set,
+                                        &mut cache,
+                                        &mut preflight_cache,
+                                    );
+                                    ep_callers.entry(ep.to_string()).or_default().extend(found);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    step_entry.iter().cloned().collect()
+                }
                 MockOrigin::TopLevel => {
                     if steps.is_empty() {
                         all_entries_vec.clone()
                     } else {
+                        let port_parts = port_name.split_once('.');
                         let mut relevant: BTreeSet<String> = BTreeSet::new();
+                        let mut ext_declared_entries: BTreeSet<String> = BTreeSet::new();
                         let mut all_inheriting: BTreeSet<String> = BTreeSet::new();
                         for (idx, ovs) in step_overrides.iter().enumerate() {
                             if ovs.iter().any(|(p, _, _)| p == port_name) {
@@ -1329,16 +1416,26 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                                 continue;
                             };
                             all_inheriting.insert(ep.to_string());
-                            let declared = declared_ports_by_entry
+                            if ext_ports_by_entry
                                 .get(ep)
-                                .is_some_and(|s| s.contains(port_name.as_str()));
-                            let reaches = declared
-                                || step_op_of(&steps[idx]).as_deref().is_some_and(|op| {
+                                .is_some_and(|s| s.contains(port_name.as_str()))
+                            {
+                                ext_declared_entries.insert(ep.to_string());
+                            }
+                            let directly_enters_owner = port_parts.is_some_and(|(pfx, op_name)| {
+                                prompt_matches_port_prefix(ep, pfx)
+                                    && ops_by_prompt
+                                        .get(ep)
+                                        .is_some_and(|ops| ops.contains(op_name))
+                            });
+                            let step_callers = step_op_of(&steps[idx])
+                                .as_deref()
+                                .map(|op| {
                                     let eff = EffectiveStepBindings {
                                         top: &top_bindings,
                                         overrides: &step_overrides[idx],
                                     };
-                                    operation_reaches_port(
+                                    collect_port_callers(
                                         ep,
                                         op,
                                         port_name,
@@ -1347,13 +1444,22 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                                         &mut cache,
                                         &mut preflight_cache,
                                     )
-                                });
-                            if reaches {
+                                })
+                                .unwrap_or_default();
+                            if !step_callers.is_empty() {
+                                ep_callers
+                                    .entry(ep.to_string())
+                                    .or_default()
+                                    .extend(step_callers);
+                                relevant.insert(ep.to_string());
+                            } else if directly_enters_owner {
                                 relevant.insert(ep.to_string());
                             }
                         }
                         if !relevant.is_empty() {
                             relevant.into_iter().collect()
+                        } else if !ext_declared_entries.is_empty() {
+                            ext_declared_entries.into_iter().collect()
                         } else if !all_inheriting.is_empty() {
                             all_inheriting.into_iter().collect()
                         } else {
@@ -1363,6 +1469,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 }
             };
             scope_entries_per_mock.push(entries);
+            callers_by_mock_entry.push(ep_callers);
         }
 
         // PASS 1 (Guard 4a) + Per-Entry Eligibility:
@@ -1388,15 +1495,23 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 .filter(|(_, ops, _, _, _)| ops.contains(op))
                 .collect();
 
-            // A prompt matching `<prefix>` declaring `port_name` in `## External ports`, or a
-            // matching owner of `<op>` calling `port_name`, marks `port_name` as a wrapped
+            // A prompt owning `<prefix>.<op>` that declares `port_name` in `## External ports`
+            // or explicitly calls `port_name`, OR an entry in `scope_entries` matching `<prefix>`
+            // that declares `port_name` in `## External ports`, marks `port_name` as a wrapped
             // external boundary (never shadowed by Guard 4a!).
-            let wrapped_external = matching_prefix
-                .iter()
-                .any(|(_, _, ext_ports, _, _)| ext_ports.contains(port_name.as_str()))
-                || matching_shadow
+            let wrapped_external =
+                matching_shadow
                     .iter()
-                    .any(|(_, _, _, called_ports, _)| called_ports.contains(port_name.as_str()));
+                    .any(|(_, _, ext_ports, called_ports, _)| {
+                        ext_ports.contains(port_name.as_str())
+                            || called_ports.contains(port_name.as_str())
+                    })
+                    || scope_entries.iter().any(|ep| {
+                        prompt_matches_port_prefix(ep, prefix)
+                            && ext_ports_by_entry
+                                .get(ep)
+                                .is_some_and(|s| s.contains(port_name.as_str()))
+                    });
 
             let list_sup_4a = scenario_list_suppresses_code_with_overrides(
                 input.lint_suppress,
@@ -1423,15 +1538,33 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             let mut any_eligible_4b = false;
             let mut any_eligible_4c = false;
             for ep in scope_entries {
-                let ep_declares = declared_ports_by_entry
+                let ep_declares_ext = ext_ports_by_entry
                     .get(ep)
                     .is_some_and(|set| set.contains(port_name.as_str()));
+                // If `ep` does not directly call `port_name` and EVERY reachable prompt that
+                // actually calls `port_name` declares it in `## External ports`, respect the
+                // callee's boundary declaration instead of falsely flagging `ep` for shadowing.
+                let callers_for_ep = callers_by_mock_entry[entry_idx].get(ep);
+                let ep_op_calls_port = callers_for_ep.is_some_and(|callers| callers.contains(ep));
+                let delegated_to_declared_callee = callers_for_ep.is_some_and(|callers| {
+                    !callers.is_empty()
+                        && !callers.contains(ep)
+                        && callers.iter().all(|caller| {
+                            ext_ports_by_prompt
+                                .get(caller.as_str())
+                                .is_some_and(|s| s.contains(port_name.as_str()))
+                        })
+                });
                 let mut ep_shadow_owner: Option<&str> = None;
-                if !wrapped_external && !ep_declares && !matching_shadow.is_empty() {
+                if !wrapped_external && !ep_declares_ext && !matching_shadow.is_empty() {
                     let ep_part = prompt_part_dir(ep);
                     for (lp, _, _, _, _) in &matching_shadow {
+                        if lp == ep {
+                            ep_shadow_owner = Some(lp.as_str());
+                            break;
+                        }
                         let same_part = ep_part.is_some() && prompt_part_dir(lp) == ep_part;
-                        if lp == ep || same_part {
+                        if same_part && !ep_op_calls_port && !delegated_to_declared_callee {
                             ep_shadow_owner = Some(lp.as_str());
                             break;
                         }
@@ -1497,7 +1630,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         }
 
         // PASS 2 (Guard 4b): Return shape check on eligible fixture bindings with a unique
-        // linked (non-entry, non-native, non-wrapper) owner.
+        // linked (non-entry, non-native, non-wrapper) owner across ALL candidate owners.
         let mut reported_return_ports: HashSet<String> = HashSet::new();
         if input.simulation_valid {
             for (entry_idx, (scope_label, port_name, pb, raw_val, _)) in
@@ -1512,25 +1645,45 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 let Some((prefix, op)) = port_name.split_once('.') else {
                     continue;
                 };
-                // Skip if any prompt matching `<prefix>` declares `port_name` as an external port.
-                if shadow_owner_info.iter().any(|(lp, _, ext_ports, _, _)| {
-                    prompt_matches_port_prefix(lp, prefix) && ext_ports.contains(port_name.as_str())
+                // Skip if any unreadable candidate matches `<prefix>` (cannot prove uniqueness).
+                if unreadable_candidates
+                    .iter()
+                    .any(|lp| prompt_matches_port_prefix(lp, prefix))
+                {
+                    continue;
+                }
+                let scope_entries = &scope_entries_per_mock[entry_idx];
+                // Skip if any current scope entry matching `<prefix>` declares `port_name` in
+                // `## External ports`, or any matching owner of `<op>` (including entry prompts!)
+                // declares or calls `port_name`.
+                if scope_entries.iter().any(|ep| {
+                    prompt_matches_port_prefix(ep, prefix)
+                        && ext_ports_by_entry
+                            .get(ep)
+                            .is_some_and(|s| s.contains(port_name.as_str()))
                 }) {
                     continue;
                 }
-                let linked_matching: Vec<&&OwnerRec> = linked_only_owners
+                let all_matching: Vec<&OwnerRec> = shadow_owner_info
                     .iter()
                     .filter(|(lp, ops, _, _, _)| {
                         prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
                     })
                     .collect();
-                if linked_matching.len() != 1 {
+                if all_matching
+                    .iter()
+                    .any(|(_, _, ext_ports, called_ports, _)| {
+                        ext_ports.contains(port_name.as_str())
+                            || called_ports.contains(port_name.as_str())
+                    })
+                {
                     continue;
                 }
-                let (lp, _, ext_ports, called_ports, text) = linked_matching[0];
-                if ext_ports.contains(port_name.as_str())
-                    || called_ports.contains(port_name.as_str())
-                {
+                if all_matching.len() != 1 {
+                    continue;
+                }
+                let (lp, _, _, _, text) = all_matching[0];
+                if !linked_set.contains(lp.as_str()) || scope_entries.iter().any(|ep| ep == lp) {
                     continue;
                 }
                 if let Some(req_keys) = extract_interface_required_return_keys(text, op) {

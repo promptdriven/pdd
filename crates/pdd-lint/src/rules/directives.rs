@@ -30,21 +30,6 @@ fn token_matches_code(
     false
 }
 
-/// Strip leading indentation and blockquote `>` markers, returning `(bq_depth, rest)`.
-fn strip_blockquotes(mut line: &str) -> (usize, &str) {
-    let mut bq_depth = 0usize;
-    loop {
-        line = line.trim_start_matches([' ', '\t']);
-        if let Some(rest) = line.strip_prefix('>') {
-            bq_depth += 1;
-            line = rest;
-            continue;
-        }
-        break;
-    }
-    (bq_depth, line)
-}
-
 /// Strip an optional single Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `).
 fn strip_optional_list_marker(line: &str) -> (bool, &str) {
     let bytes = line.as_bytes();
@@ -66,11 +51,57 @@ fn strip_optional_list_marker(line: &str) -> (bool, &str) {
     (false, line)
 }
 
+/// Count leading indentation width (spaces = 1, tabs = 4) and return `(indent, rest, has_tab)`.
+fn measure_indent(s: &str) -> (usize, &str, bool) {
+    let mut cols = 0usize;
+    let mut byte_idx = 0usize;
+    let mut has_tab = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            ' ' => {
+                cols += 1;
+                byte_idx = i + 1;
+            }
+            '\t' => {
+                cols += 4 - (cols % 4);
+                has_tab = true;
+                byte_idx = i + 1;
+            }
+            _ => break,
+        }
+    }
+    (cols, &s[byte_idx..], has_tab)
+}
+
+/// Strip leading blockquote `>` markers WITHOUT consuming trailing spaces after the final `>`
+/// so indentation relative to the blockquote container stays measurable.
+fn strip_blockquotes_keep_indent(mut line: &str) -> (usize, &str) {
+    let mut bq_depth = 0usize;
+    loop {
+        let (indent, rest, has_tab) = measure_indent(line);
+        if indent <= 3 && !has_tab {
+            if let Some(after) = rest.strip_prefix('>') {
+                bq_depth += 1;
+                line = after.strip_prefix(' ').unwrap_or(after);
+                continue;
+            }
+        }
+        break;
+    }
+    (bq_depth, line)
+}
+
 /// Detect an opening Markdown code fence (` ``` ` or `~~~`), returning
-/// `(fence_char, fence_len, bq_depth, info_tail)`.
-fn opening_fence_run(line: &str) -> Option<(char, usize, usize, &str)> {
-    let (bq_depth, after_bq) = strip_blockquotes(line);
-    let (_, rest) = strip_optional_list_marker(after_bq);
+/// `(fence_char, fence_len, bq_depth, open_indent, info_tail)`.
+fn opening_fence_run(line: &str) -> Option<(char, usize, usize, usize, &str)> {
+    let (bq_depth, after_bq) = strip_blockquotes_keep_indent(line);
+    let (indent, no_indent, _) = measure_indent(after_bq);
+    let (had_list, rest) = strip_optional_list_marker(no_indent);
+    let open_indent = if had_list {
+        indent + (no_indent.len() - rest.len())
+    } else {
+        indent
+    };
     let first = rest.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -79,18 +110,30 @@ fn opening_fence_run(line: &str) -> Option<(char, usize, usize, &str)> {
     if len < 3 {
         return None;
     }
-    Some((first, len, bq_depth, &rest[len..]))
+    Some((first, len, bq_depth, open_indent, &rest[len..]))
 }
 
-/// Detect a closing Markdown code fence matching the opening fence's blockquote depth.
-/// A nested `> ~~~` inside a top-level `~~~markdown` fence has `bq_depth == 1 != 0`
-/// and therefore does NOT close the outer fence!
-fn closes_open_fence(line: &str, fch: char, flen: usize, open_bq_depth: usize) -> bool {
-    let (bq_depth, after_bq) = strip_blockquotes(line);
+/// Detect a closing Markdown code fence matching the opening fence's blockquote depth AND
+/// respecting CommonMark's max 3-space closing-fence indentation rule relative to the opening
+/// container (`~~~markdown\n    ~~~\n` stays fence content rather than closing the outer fence).
+fn closes_open_fence(
+    line: &str,
+    fch: char,
+    flen: usize,
+    open_bq_depth: usize,
+    open_indent: usize,
+) -> bool {
+    let (bq_depth, after_bq) = strip_blockquotes_keep_indent(line);
     if bq_depth != open_bq_depth {
         return false;
     }
-    let rest = after_bq.trim_start_matches([' ', '\t']);
+    let (close_indent, rest, has_tab) = measure_indent(after_bq);
+    if open_indent < 4 && (close_indent > 3 || has_tab) {
+        return false;
+    }
+    if close_indent > open_indent + 3 {
+        return false;
+    }
     let Some(first) = rest.chars().next() else {
         return false;
     };
@@ -151,18 +194,18 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
     code: &str,
     explicit_rule_overrides: Option<&HashSet<String>>,
 ) -> bool {
-    let mut open_fence: Option<(char, usize, usize)> = None;
+    let mut open_fence: Option<(char, usize, usize, usize)> = None;
     for raw_line in markdown_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((fch, flen, open_bq_depth)) = open_fence {
-            if closes_open_fence(line, fch, flen, open_bq_depth) {
+        if let Some((fch, flen, open_bq_depth, open_indent)) = open_fence {
+            if closes_open_fence(line, fch, flen, open_bq_depth, open_indent) {
                 open_fence = None;
             }
             continue;
         }
-        if let Some((c, l, bq_depth, tail)) = opening_fence_run(line) {
+        if let Some((c, l, bq_depth, open_indent, tail)) = opening_fence_run(line) {
             if c == '~' || !tail.contains('`') {
-                open_fence = Some((c, l, bq_depth));
+                open_fence = Some((c, l, bq_depth, open_indent));
                 continue;
             }
         }
@@ -217,6 +260,12 @@ mod tests {
         assert!(!markdown_suppresses_code(
             tilde_fenced,
             "unbacked-world-mutation"
+        ));
+
+        let four_space_inner_fence = "~~~markdown\n    ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";
+        assert!(!markdown_suppresses_code(
+            four_space_inner_fence,
+            "mocked-port-owner-mismatch"
         ));
 
         let nested_bq_fence = "~~~markdown\n> ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";

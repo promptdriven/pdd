@@ -807,8 +807,17 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     return out;
                 }
             }
+            // When a referenced seed file was deleted or renamed, it is absent from
+            // `allowed_set`; record BOTH repo-root and scenario-relative candidates so
+            // `--diff` deleted/renamed selection matches whichever path was removed.
             if is_canonical_repo_path(clean) {
                 out.push(clean.to_string());
+            }
+            if !base_dir.is_empty() && base_dir != "." {
+                let rel_joined = normalize_posix_path(&join_posix(base_dir, clean));
+                if is_canonical_repo_path(&rel_joined) && rel_joined != clean {
+                    out.push(rel_joined);
+                }
             }
             out
         };
@@ -833,15 +842,7 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             if let Some(seed_raw) = caches.get_full(&real_root, &seed_path) {
                 if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_raw) {
                     let seed_dir = posix_dirname(&seed_path);
-                    for next_raw in pdd_core::graph::facts::scenario_seed_refs(&seed_val)
-                        .into_iter()
-                        .chain(
-                            seed_val
-                                .get("$seed")
-                                .and_then(Value::as_str)
-                                .map(String::from),
-                        )
-                    {
+                    for next_raw in pdd_core::graph::facts::json_seed_refs(&seed_val) {
                         for cand in resolve_seed_candidates(&next_raw, seed_dir) {
                             seed_queue.push(cand);
                         }
@@ -1187,6 +1188,8 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             if deleted_story_tests.contains(rec.path.as_str())
                 || rec.explicit_story.as_deref() == Some(old_path.as_str())
                 || rec.prompt_refs.iter().any(|r| r == old_path)
+                || rec.seed_index_truncated
+                || rec.seed_refs.iter().any(|s| s == old_path)
             {
                 if scoped_set.contains(&rec.path) {
                     scenarios.insert(rec.path.clone());

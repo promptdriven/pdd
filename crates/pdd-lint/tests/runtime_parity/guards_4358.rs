@@ -1353,7 +1353,7 @@ fn round4_svg_selector_error_exists_false_and_top_level_per_entry_suppression() 
     );
     write(
         r4,
-        "tests/outer-seed.json",
+        "contracts/outer-seed.json",
         r#"{"nested": {"$seed": "missing-inner-seed.json"}}"#,
     );
     write(
@@ -1361,7 +1361,7 @@ fn round4_svg_selector_error_exists_false_and_top_level_per_entry_suppression() 
         "tests/app.json",
         &json!({
             "entry_path": "prompts/app.prompt.md",
-            "initial_world": {"$seed": "outer-seed.json"},
+            "initial_world": {"$seed": "contracts/outer-seed.json"},
             "simulation": {"clock.now": "clock.now"},
             "steps": [{
                 "id": "s1",
@@ -1374,13 +1374,18 @@ fn round4_svg_selector_error_exists_false_and_top_level_per_entry_suppression() 
     );
     let (s4, d4) = lint(r4);
     assert_eq!(s4, 1, "missing nested seed file must fail lint: {d4:#}");
+    let nested_seed_msgs: Vec<&str> = d4["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "seed-file-missing")
+        .filter_map(|f| f["message"].as_str())
+        .collect();
     assert!(
-        d4["findings"]
-            .as_array()
-            .unwrap()
+        nested_seed_msgs
             .iter()
-            .any(|f| f["code"] == "seed-file-missing"),
-        "nested missing $seed inside external seed file must emit seed-file-missing: {d4:#}"
+            .any(|m| m.contains("missing-inner-seed.json") && !m.contains("outer-seed.json")),
+        "nested missing $seed must specifically report missing-inner-seed.json (not outer-seed.json): {nested_seed_msgs:?}"
     );
     assert!(
         !d4["findings"]
@@ -1486,4 +1491,459 @@ fn valid_initial_world_seed_with_missing_step_input_seed_emits_exactly_once() {
         1,
         "missing step input $seed must be reported exactly once when initial_world also uses $seed: {seed_missing:#?}"
     );
+}
+
+#[test]
+fn round5_all_p0_p1_regressions_padding_panic_example_table_scoping_types_diff_and_single_seed() {
+    use pdd_core::scenario::analyze_compiled_binding;
+    use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
+
+    // 1. Astra P0 #1: 65,536-digit leading-zero Controls range must NEVER panic!
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let huge_zero = format!("{}0", "0".repeat(65_540));
+        let huge_two = format!("{}2", "0".repeat(65_540));
+        write(
+            root,
+            "prompts/screen.prompt.md",
+            &format!(
+                "# Screen\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{{}}` | `{{ html: text }}` |\n| `handle_event` | `{{ event: object }}` | `{{ html: text }}` |\n\n## Controls\n\n- `button#cell-{huge_zero}` .. `button#cell-{huge_two}`\n- `<button id=\"save@home\">Save</button>`\n- `button#save.v2`\n"
+            ),
+        );
+        write(
+            root,
+            "user_stories/screen.md",
+            "# Screen\n\n## Acceptance criteria\n\n1. **ok** Controls work.\n",
+        );
+        write(
+            root,
+            "tests/screen.json",
+            &json!({
+                "entry_path": "prompts/screen.prompt.md",
+                "steps": [
+                    {
+                        "id": "r1",
+                        "op": "render",
+                        "input": {},
+                        "checks": {
+                            "ok": [
+                                ["html_exists", "button[id='save@home']", true],
+                                ["html_text", "div#never-declared-err", "exists", false]
+                            ]
+                        }
+                    },
+                    {
+                        "id": "e1",
+                        "op": "handle_event",
+                        "input": {"event": {"kind": "click", "target": "button#save.v2"}},
+                        "checks": {"ok": [["html_exists", "button[id='save@home']", true]]}
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(code, 0, "huge padding + id=save@home + html_text exists false + button#save.v2 must pass cleanly: {doc:#}");
+        let ui_warns: Vec<&Value> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f["code"].as_str(),
+                    Some("undeclared-html-selector" | "undeclared-screen-action")
+                )
+            })
+            .collect();
+        assert!(
+            ui_warns.is_empty(),
+            "expected 0 UI false-positive warnings: {ui_warns:#?}"
+        );
+    }
+
+    // 2. Astra P0 #2: `## Interfaces we do not implement` example table must NOT manufacture Guard 4c owner.
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/mail.prompt.md",
+            "# Mail\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `list` | `{}` | `{ items: text[] }` |\n\n## Interfaces we do not implement\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `send` | `{ recipient: text }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "prompts/checkout.prompt.md",
+            "# Checkout\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | `{}` | `{ ok: bool }` | `mail.send` |\n",
+        );
+        write(
+            root,
+            "user_stories/checkout.md",
+            "# Checkout\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(
+            root,
+            "tests/checkout.json",
+            &json!({
+                "entry_path": "prompts/checkout.prompt.md",
+                "simulation": {
+                    "mail.send": {
+                        "action": "fixture.lookup",
+                        "cases": [{"args": {"to": "alice@example.com"}, "result": {"ok": true}}]
+                    }
+                },
+                "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(
+            code, 0,
+            "example table under non-interface heading must not trigger Guard 4c: {doc:#}"
+        );
+    }
+
+    // 3. Astra P0 #3: unrelated operation (`idle`) in Entry B must NOT defeat Entry A's top-level suppression.
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/billing/invoices.prompt.md",
+            "# Invoices\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text, closed_at: ISO 8601 text, limit?: int >= 1, meta?: Map<text, text>, rows?: { id: text }[] }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "prompts/web/entry_a.prompt.md",
+            "<!-- pdd-lint-disable mocked-port-owner-mismatch -->\n# Entry A\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `pay` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n",
+        );
+        write(
+            root,
+            "prompts/web/entry_b.prompt.md",
+            "# Entry B\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `idle` | `{}` | `{ ok: bool }` | — |\n| `issue` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n",
+        );
+        write(
+            root,
+            "user_stories/journey.md",
+            "# Journey\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(
+            root,
+            "tests/journey.json",
+            &json!({
+                "entry_path": "prompts/web/entry_a.prompt.md",
+                "simulation": {
+                    "billing.closeInvoice": {
+                        "action": "fixture.lookup",
+                        "cases": [{"args": {"invoiceId": "inv-1"}, "result": {"ok": true}}]
+                    }
+                },
+                "steps": [
+                    {"id": "s1", "entry_path": "prompts/web/entry_a.prompt.md", "op": "pay", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}},
+                    {"id": "s2", "entry_path": "prompts/web/entry_b.prompt.md", "op": "idle", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}
+                ]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(
+            code, 0,
+            "unrelated `idle` op in Entry B must not defeat Entry A suppression: {doc:#}"
+        );
+    }
+
+    // 4. Opus P1-1 + Opus P1-2 + Astra P1 #12: unrelated same-part caller with `## External ports`
+    //    must NOT turn off Guard 4c, and descriptive braced types (`ISO 8601 text`, `int >= 1`,
+    //    `Map<text, text>`, `{ id: text }[]`) must STILL catch unknown arg keys!
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/billing/invoices.prompt.md",
+            "# Invoices\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text, closed_at: ISO 8601 text, limit?: int >= 1, labels?: Map<text, text>, rows?: { id: text }[] }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "prompts/billing/reminders.prompt.md",
+            "# Reminders\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `remind` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n\n## External ports\n\n- `billing.closeInvoice`\n",
+        );
+        write(
+            root,
+            "prompts/web/checkout.prompt.md",
+            "# Checkout\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `submit` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n",
+        );
+        write(
+            root,
+            "user_stories/checkout.md",
+            "# Checkout\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(
+            root,
+            "tests/checkout.json",
+            &json!({
+                "entry_path": "prompts/web/checkout.prompt.md",
+                "simulation": {
+                    "billing.closeInvoice": {
+                        "action": "fixture.lookup",
+                        "cases": [{"args": {"invoiceId": "inv-1"}, "result": {"ok": true}}]
+                    }
+                },
+                "steps": [{"id": "s1", "op": "submit", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(
+            code, 1,
+            "unrelated same-part caller must not disable Guard 4c: {doc:#}"
+        );
+        assert!(
+            doc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "mocked-port-owner-mismatch" && f["severity"] == "error"),
+            "expected blocking mocked-port-owner-mismatch: {doc:#}"
+        );
+    }
+
+    // 5. Opus P1-5: Guard 4a must respect cross-part callee `## External ports` declaration so Guard 4c still runs!
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/billing/invoices.prompt.md",
+            "# Invoices\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `closeInvoice` | `{ invoice_id: text }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "prompts/payments/pay.prompt.md",
+            "# Pay\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `process` | `{}` | `{ ok: bool }` | `billing.closeInvoice` |\n\n## External ports\n\n- `billing.closeInvoice`\n\n## Dependencies\n\n- [Invoices](../billing/invoices.prompt.md)\n",
+        );
+        write(
+            root,
+            "prompts/billing/checkout.prompt.md",
+            "# Checkout\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | `{}` | `{ ok: bool }` | `pay.process` |\n\n## Dependencies\n\n- [Pay](../payments/pay.prompt.md)\n",
+        );
+        write(
+            root,
+            "user_stories/checkout.md",
+            "# Checkout\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(
+            root,
+            "tests/checkout.json",
+            &json!({
+                "entry_path": "prompts/billing/checkout.prompt.md",
+                "simulation": {
+                    "pay.process": {"action": "port.prompt", "target": "prompts/payments/pay.prompt.md#process"},
+                    "billing.closeInvoice": {
+                        "action": "fixture.lookup",
+                        "cases": [{"args": {"invoiceId": "inv-1"}, "result": {"ok": true}}]
+                    }
+                },
+                "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(
+            code, 1,
+            "cross-part callee declaration must let Guard 4c catch bad key: {doc:#}"
+        );
+        let codes: Vec<&str> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["code"].as_str())
+            .collect();
+        assert!(codes.contains(&"mocked-port-owner-mismatch"), "{codes:?}");
+        assert!(!codes.contains(&"mocked-port-owner-shadow"), "{codes:?}");
+    }
+
+    // 6. Astra P1 #11 + Opus P1-6: Guard 4b respects entry-prompt wrapper calling port AND
+    //    never manufactures a unique linked owner by dropping another step's entry prompt.
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/mail/gateway.prompt.md",
+            "# Gateway\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ recipient: text }` | `{ message_id: text }` | `mail.send` |\n\n## Dependencies\n\n- [Staff](staff.prompt.md)\n",
+        );
+        write(
+            root,
+            "prompts/mail/staff.prompt.md",
+            "# Staff\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `send` | `{ recipient: text }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "user_stories/mail.md",
+            "# Mail\n\n## Acceptance criteria\n\n1. **ok** Sends.\n",
+        );
+        write(
+            root,
+            "tests/mail.json",
+            &json!({
+                "entry_path": "prompts/mail/gateway.prompt.md",
+                "simulation": {
+                    "mail.send": {
+                        "action": "fixture.lookup",
+                        "cases": [{"args": {"to": "a@b.com"}, "result": {"message_id": "m1"}}]
+                    }
+                },
+                "steps": [{"id": "s1", "op": "send", "input": {}, "checks": {"ok": [["result", "/message_id", "=", "m1"]]}}]
+            })
+            .to_string(),
+        );
+        let (code, doc) = lint(root);
+        assert_eq!(code, 0, "{doc:#}");
+        assert!(
+            !doc["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "mocked-port-return-shape"),
+            "entry wrapper calling mail.send must not get false Guard 4b warning: {doc:#}"
+        );
+    }
+
+    // 7. Astra P1 #7: malformed world.write sets `has_unknown_effects = true` in core binding analyzer.
+    let bad_write = analyze_compiled_binding(
+        &json!({"action": "world.write", "world_pointer": "not-a-pointer"}),
+    )
+    .unwrap();
+    assert!(
+        bad_write.has_unknown_effects,
+        "malformed write pointer must fail open: {bad_write:?}"
+    );
+
+    // 8. Opus P1-4: `pdd lint contracts/seed.json` MUST actually lint its dependent scenario (not count 1 and skip!).
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "prompts/app.prompt.md",
+            "# App\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{}` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "user_stories/app.md",
+            "# App\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(root, "contracts/seed.json", "{ broken json");
+        write(
+            root,
+            "tests/app.json",
+            &json!({
+                "entry_path": "prompts/app.prompt.md",
+                "initial_world": {"$seed": "contracts/seed.json"},
+                "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"ok": [["result", "/ok", "=", true]]}}]
+            })
+            .to_string(),
+        );
+        let words = ["contracts/seed.json".to_string()];
+        let mut req = LocalLintRequest::new(root, &words);
+        req.json = true;
+        let mut out = String::new();
+        let mut err = String::new();
+        let code = run_local_lint_buffered(&req, &mut out, &mut err);
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(code, 1, "pdd lint contracts/seed.json must fail on broken seed JSON via dependent test: {doc:#}");
+    }
+
+    // 9. Astra P1 #10 + Opus P1-3: `--diff` selects dependent scenarios when EITHER a nested
+    //    seed inside an external seed file changes OR a scenario-relative seed file is deleted!
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        write(
+            root,
+            "prompts/ledger.prompt.md",
+            "# Ledger\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `run` | `{ x: int }` | `{ ok: bool }` |\n",
+        );
+        write(
+            root,
+            "user_stories/ledger.md",
+            "# Ledger\n\n## Acceptance criteria\n\n1. **ok** Runs.\n",
+        );
+        write(root, "contracts/inner.json", r#"{"v": 1}"#);
+        write(
+            root,
+            "contracts/outer.json",
+            r#"{"nested": {"$seed": "contracts/inner.json"}}"#,
+        );
+        write(root, "tests/ledger/seeds/x.json", r#"{"x": 1}"#);
+        write(
+            root,
+            "tests/ledger/flow.json",
+            &json!({
+                "story_path": "user_stories/ledger.md",
+                "entry_path": "prompts/ledger.prompt.md",
+                "initial_world": {"$seed": "contracts/outer.json"},
+                "steps": [{
+                    "id": "s1",
+                    "op": "run",
+                    "input": {"$seed": "seeds/x.json"},
+                    "checks": {"ok": [["result", "/ok", "=", true]]}
+                }]
+            })
+            .to_string(),
+        );
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+
+        // 9a. Delete the nested seed `contracts/inner.json` -> `--diff` must select tests/ledger/flow.json and fail!
+        std::fs::remove_file(root.join("contracts/inner.json")).unwrap();
+        let mut req_a = LocalLintRequest::new(root, &[]);
+        req_a.json = true;
+        req_a.diff = Some(Some("HEAD"));
+        req_a.base_ref = Some("HEAD");
+        let (mut out_a, mut err_a) = (String::new(), String::new());
+        let code_a = run_local_lint_buffered(&req_a, &mut out_a, &mut err_a);
+        let doc_a: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(
+            code_a, 1,
+            "deleting nested seed inside external seed must fail --diff: {doc_a:#}"
+        );
+
+        // Restore inner.json, now delete scenario-relative `tests/ledger/seeds/x.json`!
+        write(root, "contracts/inner.json", r#"{"v": 1}"#);
+        std::fs::remove_file(root.join("tests/ledger/seeds/x.json")).unwrap();
+        let mut req_b = LocalLintRequest::new(root, &[]);
+        req_b.json = true;
+        req_b.diff = Some(Some("HEAD"));
+        req_b.base_ref = Some("HEAD");
+        let (mut out_b, mut err_b) = (String::new(), String::new());
+        let code_b = run_local_lint_buffered(&req_b, &mut out_b, &mut err_b);
+        let doc_b: Value = serde_json::from_str(&out_b).unwrap();
+        assert_eq!(
+            code_b, 1,
+            "deleting scenario-relative seed file must fail --diff: {doc_b:#}"
+        );
+        assert!(
+            doc_b["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "seed-file-missing"),
+            "expected seed-file-missing on deleted relative seed: {doc_b:#}"
+        );
+    }
 }

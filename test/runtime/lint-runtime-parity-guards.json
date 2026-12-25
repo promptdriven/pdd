@@ -594,6 +594,62 @@
           ]
         ]
       }
+    },
+    {
+      "id": "strip-v1-pdd-lint-suppress-before-upload",
+      "entry_path": "prompts/cli/scenario-compile.prompt.md",
+      "op": "compileScenario",
+      "input": {
+        "path": "tests/suppressed-v1.json",
+        "storyPath": "user_stories/work.md",
+        "storySource": "# Work\n\n## Acceptance criteria\n\n1. **done** Work completes.\n",
+        "doc": {
+          "schema_version": "prompt-runtime.program-scenario.v1",
+          "story_path": "user_stories/work.md",
+          "pdd_lint_suppress": [
+            "unbacked-world-mutation"
+          ],
+          "steps": [
+            {
+              "id": "run",
+              "entry_path": "prompts/work.prompt.md",
+              "operation": "run",
+              "input": {},
+              "checks": [
+                {
+                  "criterion_id": "done",
+                  "target": "result",
+                  "path": "/ok",
+                  "op": "equals",
+                  "value": true
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "checks": {
+        "strip-local-lint-suppress-from-compiled-scenario": [
+          [
+            "result",
+            "/refusal",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/doc/pdd_lint_suppress",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/doc/lint_suppress",
+            "exists",
+            false
+          ]
+        ]
+      }
     }
   ]
 }
