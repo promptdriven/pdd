@@ -240,40 +240,39 @@ impl<'a> RepoIndex<'a> {
             .map(String::as_str)
     }
 
-    fn is_own_span_path_candidate(&self, span: &str) -> bool {
-        if span.is_empty() || span.len() > 1000 {
-            return false;
-        }
-        // Check visible workspace artifacts first regardless of case or punctuation
-        // (such as `R&D.custom` cited as `r&d.custom`).
-        if self.ci_match(span).is_some() {
+    fn is_own_span_path_candidate(&self, raw_path: &str, resolved: &str) -> bool {
+        // Check normalized visible workspace artifacts first regardless of case or
+        // punctuation (such as `R&D.custom` cited as `r&d.custom` or `./r&d.custom`).
+        if self.ci_match(resolved).is_some() {
             return true;
         }
-        if span
+        if raw_path
             .chars()
             .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
         {
             return false;
         }
         // A bare dot also occurs in versions, hostnames and qualified names.
-        // Keep arbitrary suffixes for explicit relative paths.
-        if span.contains('/') {
+        // Keep arbitrary suffixes for explicit relative paths (check `raw_path`
+        // so `./gone.custom` keeps its leading slash marker after normalization).
+        if raw_path.contains('/') {
             return true;
         }
         // Bare leading-dot tokens not in the workspace index (such as `.app`,
         // `.prompt.md`, `.ui.svg`, `.d.ts`) are extension literals, not repo files.
-        if span.starts_with('.') {
+        if raw_path.starts_with('.') {
             return false;
         }
         const MANIFEST_PREFIXES: &[&str] =
             &["Dockerfile.", "Caddyfile.", "Containerfile.", "Makefile."];
         if MANIFEST_PREFIXES.iter().any(|prefix| {
-            span.strip_prefix(prefix)
+            raw_path
+                .strip_prefix(prefix)
                 .is_some_and(|rest| !rest.is_empty())
         }) {
             return true;
         }
-        let Some(ext) = Path::new(span).extension().and_then(|e| e.to_str()) else {
+        let Some(ext) = Path::new(raw_path).extension().and_then(|e| e.to_str()) else {
             return false;
         };
         // Match recognized lowercase file extensions exactly so uppercase or
@@ -508,12 +507,12 @@ where
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
                 let path = span.split('#').next().unwrap_or(span).trim();
-                if !index.is_own_span_path_candidate(path) {
-                    continue;
-                }
                 let Some(resolved) = resolve_repo_path(path) else {
                     continue;
                 };
+                if !index.is_own_span_path_candidate(path, &resolved) {
+                    continue;
+                }
                 check_declared_path(
                     prompt_path,
                     item.line_no(),
@@ -628,6 +627,7 @@ owns: ../outside.rs
 Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
+Own `./r&d.custom`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -638,7 +638,10 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
+        assert_eq!(
+            lines,
+            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10]
+        );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
             "src/gone.rs",
@@ -657,6 +660,7 @@ Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE
             "schema.proto",
             "favicon.ico",
             "Dockerfile.prod",
+            "R&D.custom",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
