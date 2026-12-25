@@ -1,8 +1,14 @@
 blank_issues_enabled: true
 contact_links:
-  - name: How to report a problem (for people and agents)
+  - name: Report a security vulnerability privately
+    url: https://github.com/promptdriven/pdd/security/advisories/new
+    about: Keep suspected vulnerabilities, credential leaks, and security-gate issues out of public issues (see SECURITY.md).
+  - name: How to file a bug or feature request (for people and agents)
     url: https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md
-    about: The steps, the fields and a good example. Agents file issues with gh and the same guide.
-  - name: PDD runtime access
+    about: Exact steps, required facts, verification criteria, and examples. Coding agents follow the same guide with gh.
+  - name: Contributing & claiming an issue (target date required)
+    url: https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required
+    about: Comment with your target date and brief plan before starting work on an issue.
+  - name: PDD Cloud & Prompt Interpreter access
     url: https://github.com/promptdriven/pdd#access
-    about: Sign up at promptdriven.ai/login with the GitHub account that gh uses.
+    about: Sign in at promptdriven.ai/login with the GitHub account that gh uses, or run pdd request-access.
