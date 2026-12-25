@@ -59,7 +59,7 @@ body:
     id: link
     attributes:
       label: Runtime link or run ID
-      description: Report link printed by `pdd test` (`.../r/...`, include only when you agree — anyone with the link can view it), request ID, or `pdd autopilot --json` (scrub home paths containing a username to `~/...`) / `pdd metrics --window 24h --json` output. Never paste a Prompt Interpreter session link (`.../s/...`).
+      description: Report link printed by `pdd test` (`.../r/...`, include only when you agree — anyone with the link can view it) or request ID. For an Autopilot or metrics issue, include the issue number, `pdd autopilot --json` (scrub home paths containing a username to `~/...`), `pdd metrics --window 24h --json`, and `git --version`. Never paste a Prompt Interpreter session link (`.../s/...`).
     validations:
       required: false
   - type: textarea

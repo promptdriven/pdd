@@ -136,7 +136,7 @@ Exit code: N
 What should happen instead, and the exact command, Story, or test that proves the fix works.
 
 ### Runtime link or run ID
-Report link (`.../r/...`, only with consent), request ID, or `pdd autopilot --json` / `pdd metrics --window 24h --json` output. Write "none" if none.
+Report link (`.../r/...`, only with consent) or request ID. For an Autopilot or metrics issue, include the issue number, `pdd autopilot --json` (scrub home paths containing a username to `~/...`), `pdd metrics --window 24h --json`, and `git --version`. Write "none" if none.
 
 ### Smallest reproducible example
 Smallest repo or file shape that reproduces the problem.
@@ -286,7 +286,7 @@ Aligns with `product/plan.md` (`## Product Decisions`): extends the existing off
 - `pdd doctor --quiet` prints only the existing final status line on exit `0` (for example `Healthy: no actionable issues found.` or `Setup incomplete: ...`), or prints only actionable issue lines and the final status line on exit `1`, leaving default `pdd doctor` and `pdd doctor --json` unchanged.
 - Verify with:
   1. `cargo test --locked -p pdd-setup` covering healthy (exit `0`), incomplete-setup/advisory (exit `0`), and unhealthy (exit `1`) `pdd doctor --quiet` outputs.
-  2. Building `pdd-cli` (`cargo build --locked -p pdd-cli`), verifying `./target/debug/pdd doctor --quiet` preserves the same exit code as `./target/debug/pdd doctor` on the same machine while printing only the compact summary (or actionable issues), and running `cargo test --locked -p pdd-cli --test docs` (confirming `docs/cli.md` includes the flag).
+  2. Building `pdd-cli` (`cargo build --locked -p pdd-cli`), verifying `./target/debug/pdd doctor --quiet` preserves the same exit code as `./target/debug/pdd doctor` on the same machine while printing only the compact summary (or actionable issues), confirming `--quiet` appears in `./target/debug/pdd doctor --help` and `docs/cli.md`, and running `cargo test --locked -p pdd-cli --test docs` to verify help-catalog and `docs/cli.md` parity.
 
 ### Proposed direction / scope (optional)
 Update `product/plan.md` first, then update `prompts/cli/doctor.prompt.md` and its Story/tests in Prompt Space before wiring `--quiet` alongside `--json` in `crates/pdd-cli` and `crates/pdd-setup`. Non-goal: changing the `pdd doctor --json` schema or default human output.
