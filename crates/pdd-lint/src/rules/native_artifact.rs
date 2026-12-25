@@ -119,35 +119,6 @@ fn resolve_repo_path(raw: &str) -> Option<String> {
     Some(resolved)
 }
 
-/// Resolve an `Own`-line inline-code span to a canonical repo-relative path,
-/// skipping RFC 3986 URI schemes (`https://...`, `file:/...`, `mailto:...`) and
-/// `..` traversals that would cancel a segment containing whitespace or
-/// shell/URL/glob punctuation (`date;tools/../src/Provider.py`,
-/// `127.0.0.1:8080/../src/Provider.py`).
-fn resolve_own_span_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || has_uri_scheme(trimmed) {
-        return None;
-    }
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in trimmed.trim_end_matches('/').split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let popped = stack.pop()?;
-                if popped
-                    .chars()
-                    .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
-                {
-                    return None;
-                }
-            }
-            other => stack.push(other),
-        }
-    }
-    resolve_repo_path(trimmed)
-}
-
 fn is_link_owned_by_prompt_rules(
     prompt_path: &str,
     target_clean: &str,
@@ -276,6 +247,42 @@ impl<'a> RepoIndex<'a> {
             .get(&lower)
             .or_else(|| self.lower_dir_map.get(&lower))
             .map(String::as_str)
+    }
+
+    fn ci_has_dir(&self, path: &str) -> bool {
+        self.lower_dir_map.contains_key(&case_fold_key(path))
+    }
+
+    /// Resolve an `Own`-line inline-code span to a canonical repo-relative path,
+    /// skipping RFC 3986 URI schemes (`https://...`, `file:/...`, `mailto:...`)
+    /// and `..` traversals that would cancel a non-indexed segment containing
+    /// whitespace or shell/URL/glob punctuation (`date;tools/../src/Provider.py`,
+    /// `127.0.0.1:8080/../src/Provider.py`), while preserving legitimate `..`
+    /// traversals through indexed punctuated directories (`src/R&D/../Provider.py`).
+    fn resolve_own_span_path(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') || has_uri_scheme(trimmed) {
+            return None;
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in trimmed.trim_end_matches('/').split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let prefix = stack.join("/");
+                    let popped = stack.pop()?;
+                    if popped
+                        .chars()
+                        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+                        && !self.ci_has_dir(&prefix)
+                    {
+                        return None;
+                    }
+                }
+                other => stack.push(other),
+            }
+        }
+        resolve_repo_path(trimmed)
     }
 
     fn is_own_span_path_candidate(&self, raw_path: &str, resolved: &str) -> bool {
@@ -545,7 +552,7 @@ where
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
                 let path = span.split('#').next().unwrap_or(span).trim();
-                let Some(resolved) = resolve_own_span_path(path) else {
+                let Some(resolved) = index.resolve_own_span_path(path) else {
                     continue;
                 };
                 if !index.is_own_span_path_candidate(path, &resolved) {
@@ -639,8 +646,9 @@ mod tests {
     #[test]
     fn own_prose_checks_repository_references_and_keeps_frontmatter_strict() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/R&D")).unwrap();
         std::fs::write(root.path().join("src/provider.py"), "").unwrap();
+        std::fs::write(root.path().join("src/R&D/README.md"), "").unwrap();
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
         std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
@@ -650,6 +658,7 @@ mod tests {
         let files = [
             prompt.clone(),
             "src/provider.py".into(),
+            "src/R&D/README.md".into(),
             "Manifest.custom".into(),
             ".eslintrc.json".into(),
             "Équipe.custom".into(),
@@ -666,6 +675,7 @@ Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, 
 - Own `src/gone.rs` with `transport.AdapterRequest`.
 Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 Own `./r&d.custom` and `docs/../src/Provider.py`.
+Own `src/R&D/../Provider.py`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -678,7 +688,7 @@ Own `./r&d.custom` and `docs/../src/Provider.py`.
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
         assert_eq!(
             lines,
-            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10]
+            [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11]
         );
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
@@ -699,6 +709,7 @@ Own `./r&d.custom` and `docs/../src/Provider.py`.
             "favicon.ico",
             "Dockerfile.prod",
             "R&D.custom",
+            "src/provider.py",
             "src/provider.py",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
@@ -743,27 +754,46 @@ Own `./r&d.custom` and `docs/../src/Provider.py`.
         assert_eq!(resolve_repo_path("test/../../etc/passwd"), None);
         assert_eq!(resolve_repo_path("/etc/passwd"), None);
         assert_eq!(resolve_repo_path(".git/config"), None);
+        let indexed = [
+            "src/provider.py".to_string(),
+            "src/R&D/README.md".to_string(),
+        ];
+        let index = RepoIndex::build(&indexed);
         assert_eq!(
-            resolve_own_span_path("https://docs.rs/../../src/Provider.py"),
+            index.resolve_own_span_path("https://docs.rs/../../src/Provider.py"),
             None
         );
         assert_eq!(
-            resolve_own_span_path("file:/tmp/../../src/Provider.py"),
+            index.resolve_own_span_path("file:/tmp/../../src/Provider.py"),
             None
         );
-        assert_eq!(resolve_own_span_path("mailto:ops@example.com"), None);
-        assert_eq!(resolve_own_span_path("date;tools/../src/Provider.py"), None);
+        assert_eq!(index.resolve_own_span_path("mailto:ops@example.com"), None);
         assert_eq!(
-            resolve_own_span_path("127.0.0.1:8080/../src/Provider.py"),
+            index.resolve_own_span_path("date;tools/../src/Provider.py"),
             None
         );
-        assert_eq!(resolve_own_span_path("echo x/../src/Provider.py"), None);
         assert_eq!(
-            resolve_own_span_path("docs/../r&d.custom"),
+            index.resolve_own_span_path("127.0.0.1:8080/../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("echo x/../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("docs/../r&d.custom"),
             Some("r&d.custom".to_string())
         );
         assert_eq!(
-            resolve_own_span_path("docs/../src/Provider.py"),
+            index.resolve_own_span_path("docs/../src/Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
+        assert_eq!(
+            index.resolve_own_span_path("src/R&D/../Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
+        assert_eq!(
+            index.resolve_own_span_path("src/r&d/../Provider.py"),
             Some("src/Provider.py".to_string())
         );
     }
