@@ -215,7 +215,8 @@ fn sign_in(
     env: &BTreeMap<String, String>,
     home: &Path,
 ) -> Result<Result<Value, i32>, CloudAccountsError> {
-    let child_env = isolated_agy_env(env, home, true);
+    let mut child_env = isolated_agy_env(env, home, true);
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)

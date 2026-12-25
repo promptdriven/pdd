@@ -143,6 +143,8 @@ fn install_missing_or_unknown_tool_exits_2_plain_and_json() {
     assert_eq!(unknown_json.stderr, "");
     let parsed_unknown: Value = serde_json::from_str(&unknown_json.stdout).unwrap();
     assert_eq!(parsed_unknown["ok"], false);
+    assert_eq!(parsed_unknown["installed"], false);
+    assert_eq!(parsed_unknown["executed"], false);
     assert_eq!(parsed_unknown["tool"], "not-a-tool");
     assert_eq!(
         parsed_unknown["supported_tools"],
@@ -162,10 +164,18 @@ fn install_herdr_dry_run_plain_and_json_never_executes_installer() {
     let path_str = empty_bin.to_string_lossy().into_owned();
 
     let expected_cmd = if cfg!(target_os = "windows") {
-        HERDR_WINDOWS_INSTALL_COMMAND
+        r#"powershell -NoProfile -ExecutionPolicy Bypass -c "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), \"herdr-install-$([guid]::NewGuid()).ps1\"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }""#
     } else {
-        HERDR_UNIX_INSTALL_COMMAND
+        r#"(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp")"#
     };
+    assert_eq!(
+        expected_cmd,
+        if cfg!(target_os = "windows") {
+            HERDR_WINDOWS_INSTALL_COMMAND
+        } else {
+            HERDR_UNIX_INSTALL_COMMAND
+        }
+    );
     assert!(!expected_cmd.contains("| sh"), "{expected_cmd}");
     assert!(!expected_cmd.contains("| iex"), "{expected_cmd}");
     let expected_platform = if cfg!(target_os = "macos") {
@@ -1133,4 +1143,48 @@ env:
             }
         }
     }
+}
+
+#[test]
+fn install_herdr_non_tty_and_json_without_yes_fail_closed_with_zero_execution() {
+    let tmp = tempdir().unwrap();
+    let empty_bin = tmp.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let path_str = empty_bin.to_string_lossy().into_owned();
+
+    // 1. Non-TTY plain without --yes -> exit 2, empty stdout, actionable stderr.
+    let plain = run_pdd_isolated(tmp.path(), tmp.path(), &path_str, &["install", "herdr"]);
+    assert_eq!(
+        plain.code, 2,
+        "stdout={} stderr={}",
+        plain.stdout, plain.stderr
+    );
+    assert_eq!(plain.stdout, "");
+    assert!(plain.stderr.contains("--yes"), "stderr={}", plain.stderr);
+    assert!(
+        plain.stderr.contains("--dry-run"),
+        "stderr={}",
+        plain.stderr
+    );
+
+    // 2. --json without --yes -> exit 2, empty stderr, structured JSON with executed=false.
+    let as_json = run_pdd_isolated(
+        tmp.path(),
+        tmp.path(),
+        &path_str,
+        &["install", "herdr", "--json"],
+    );
+    assert_eq!(
+        as_json.code, 2,
+        "stdout={} stderr={}",
+        as_json.stdout, as_json.stderr
+    );
+    assert_eq!(as_json.stderr, "");
+    let parsed: Value = serde_json::from_str(&as_json.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["tool"], "herdr");
+    assert_eq!(parsed["installed"], false);
+    assert_eq!(parsed["executed"], false);
+    assert!(parsed["error"].as_str().unwrap().contains("--yes"));
+    assert!(parsed["error"].as_str().unwrap().contains("--dry-run"));
 }

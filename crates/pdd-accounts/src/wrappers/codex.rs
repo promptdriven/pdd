@@ -28,7 +28,10 @@ use super::codex_session::{
     repair_and_sweep_codex_panes, run_pdd_codex_logout, start_codex_heartbeat,
     LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
-use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
+use super::seat_visibility::{
+    is_non_interactive_codex_subcommand, resolve_codex_seat_notice, CodexSeatMeta,
+    CodexSeatNoticeInput,
+};
 use super::session::resolve_launch_pin;
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
@@ -543,9 +546,11 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 env,
             ),
         };
+        let allow_herdr_session = !is_non_interactive_codex_subcommand(invocation.subcommand());
         #[cfg(unix)]
-        let herdr_active =
-            super::herdr::Pane::from_env(env).is_some() && activate_stable_herdr_hooks(&session);
+        let herdr_active = allow_herdr_session
+            && super::herdr::Pane::from_env(env)
+                .is_some_and(|pane| activate_stable_herdr_hooks(&session, Some(pane.id)));
         #[cfg(not(unix))]
         let herdr_active = false;
         let home = session.runtime_dir();
@@ -641,8 +646,10 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         if herdr_active {
             child_env.insert("HERDR_PDD_WRAPPER".into(), "codex".into());
         }
-        if let Some(id) = invocation.resume_id() {
-            super::herdr_socket::report_resume(env, "codex", id);
+        if allow_herdr_session {
+            if let Some(id) = invocation.resume_id() {
+                super::herdr_socket::report_resume(env, "codex", id);
+            }
         }
         let active_runtime_dirs = vec![session.runtime_dir().to_path_buf()];
         repair_and_sweep_codex_panes(&history, &active_runtime_dirs, None, env, codex_bin);

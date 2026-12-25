@@ -3,6 +3,8 @@
 //! (porting `test/pdd-codex.test.mjs`, `test/pdd-claude.test.mjs`, and `scripts/verify-accounts-pty.mjs`)
 //! with 100% pure Rust PTY (`core::pty::PtyHandle`, ZERO Python/Node runtime delegation).
 
+#![cfg(unix)]
+
 use pdd_accounts::cli::auto_switch::run_auto_command;
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput, AccountsOptionValue};
 use pdd_accounts::core::pty::PtyHandle;
@@ -1188,6 +1190,187 @@ esac
         assert!(listener.accept().is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn herdr_ephemeral_claude_runs_skip_hooks_strip_wrapper_env_and_never_report() {
+    use std::os::unix::net::UnixListener;
+
+    let server = MockWrapperServer::start(vec![
+        json!({"account_id":"fixture","label":"fixture","provider":"claude","state":"ready"}),
+    ]);
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    let fixture = write_script(
+        dir.path(),
+        "claude-ephemeral-check",
+        r#"#!/bin/sh
+set -eu
+test -z "${HERDR_PDD_WRAPPER:-}"
+settings=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--settings" ]; then
+    settings="$2"
+    break
+  fi
+  shift
+done
+test -n "$settings"
+! grep -q 'pdd-herdr-session-start' "$settings" || exit 42
+"#,
+    );
+    let socket = dir.path().join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    for args in [
+        &[
+            "-p",
+            "--no-session-persistence",
+            "--resume",
+            "claude-ephemeral-1",
+            "hi",
+        ][..],
+        &["--print", "hi"][..],
+        &["--no-session-persistence", "--resume", "claude-ephemeral-2"][..],
+        &["--bare", "--resume", "claude-ephemeral-3"][..],
+        &["--print=true", "--resume", "claude-ephemeral-4"][..],
+        &["--bare=true", "--resume", "claude-ephemeral-5"][..],
+        &["-pc", "--resume", "claude-ephemeral-6"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd-claude"))
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(base_wrapper_env(
+                &home,
+                &dir.path().join("state"),
+                &server.origin,
+            ))
+            .env("PDD_CLAUDE_BIN", &fixture)
+            .env("PDD_CLAUDE_RUNTIME_ROOT", dir.path().join("runtime"))
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-parent-claude")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("HERDR_PDD_WRAPPER", "claude")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: status={:?} stdout={} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            listener.accept().is_err(),
+            "ephemeral claude {args:?} must never send pane.report_agent_session"
+        );
+    }
+}
+
+#[test]
+fn codex_interactive_records_herdr_pane_while_exec_and_mcp_server_skip_herdr_and_strip_wrapper() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let server = MockWrapperServer::start(vec![json!({
+        "account_id": "acc_cx_herdr",
+        "provider": "codex",
+        "label": "cx-herdr-seat",
+        "owner_login": "tester",
+        "state": "ready",
+        "is_owner": true,
+        "shared": false
+    })]);
+
+    let sock_dir = tempdir().unwrap();
+    let socket = sock_dir.path().join("herdr.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let pid_dump = dir.path().join("pid-record.json");
+    let wrapper_dump = dir.path().join("wrapper-env.txt");
+    let hooks_dump = dir.path().join("hooks-exists.txt");
+    let fixture = write_script(
+        dir.path(),
+        "fake-codex",
+        &format!(
+            r#"#!/bin/sh
+printf '%s' "${{HERDR_PDD_WRAPPER:-}}" > "{}"
+if [ -f "$CODEX_HOME/hooks.json" ]; then printf 'yes' > "{}"; else printf 'no' > "{}"; fi
+for f in "$CODEX_HOME"/pids/*; do
+  if [ -f "$f" ]; then cp "$f" "{}"; break; fi
+done
+exit 0
+"#,
+            wrapper_dump.display(),
+            hooks_dump.display(),
+            hooks_dump.display(),
+            pid_dump.display(),
+        ),
+    );
+
+    let run_codex = |args: &[&str], rt_sub: &str| {
+        let _ = fs::remove_file(&pid_dump);
+        let _ = fs::remove_file(&wrapper_dump);
+        let _ = fs::remove_file(&hooks_dump);
+        let rt = dir.path().join(rt_sub);
+        let output = Command::new(env!("CARGO_BIN_EXE_pdd-codex"))
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(base_wrapper_env(&home, &state, &server.origin))
+            .env("PDD_CODEX_BIN", &fixture)
+            .env("PDD_CODEX_RUNTIME_ROOT", &rt)
+            .env("PDD_CODEX_CATALOG_CACHE", "0")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "pane-codex-test-1")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .env("HERDR_PDD_WRAPPER", "claude")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "codex {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    // 1. Interactive codex MUST activate hooks, set HERDR_PDD_WRAPPER=codex, and record herdr_pane_id in pids/<pid>!
+    run_codex(&[], "rt-interactive");
+    assert_eq!(fs::read_to_string(&wrapper_dump).unwrap(), "codex");
+    assert_eq!(fs::read_to_string(&hooks_dump).unwrap(), "yes");
+    let int_pid: Value = serde_json::from_str(&fs::read_to_string(&pid_dump).unwrap()).unwrap();
+    assert_eq!(int_pid["herdr"], true);
+    assert_eq!(int_pid["herdr_pane_id"], "pane-codex-test-1");
+
+    // 2. Non-interactive `pdd codex exec` MUST strip inherited HERDR_PDD_WRAPPER and NOT activate hooks!
+    run_codex(&["exec", "hello"], "rt-exec");
+    assert_eq!(fs::read_to_string(&wrapper_dump).unwrap(), "");
+    assert_eq!(fs::read_to_string(&hooks_dump).unwrap(), "no");
+
+    // 3. Non-interactive server subcommand `pdd codex mcp-server` MUST skip hooks, omit herdr_pane_id, and strip HERDR_PDD_WRAPPER!
+    run_codex(&["mcp-server"], "rt-mcp");
+    assert_eq!(fs::read_to_string(&wrapper_dump).unwrap(), "");
+    assert_eq!(fs::read_to_string(&hooks_dump).unwrap(), "no");
+    let mcp_pid: Value = serde_json::from_str(&fs::read_to_string(&pid_dump).unwrap()).unwrap();
+    assert!(
+        mcp_pid.get("herdr_pane_id").is_none(),
+        "mcp-server must NOT claim parent Herdr pane: {mcp_pid}"
+    );
+    assert!(
+        mcp_pid.get("herdr") != Some(&json!(true)),
+        "mcp-server must NOT set herdr=true: {mcp_pid}"
+    );
 }
 
 #[path = "support/wrapper_native_parity_tests.rs"]

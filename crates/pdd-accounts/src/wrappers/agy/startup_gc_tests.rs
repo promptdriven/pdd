@@ -1,6 +1,8 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
 use super::*;
+use crate::cloud::state::{AgySessionMetadata, AGY_SESSION_METADATA_FILE};
+use pdd_infra::fs_safe::current_uid;
 use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 

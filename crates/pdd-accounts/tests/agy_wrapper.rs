@@ -972,7 +972,16 @@ fn proxy_child() {
         .body("synthetic telemetry")
         .send()
         .unwrap();
-    assert_eq!(telemetry.status().as_u16(), 204);
+    assert_eq!(telemetry.status().as_u16(), 200);
+    assert_eq!(telemetry.text().unwrap(), "");
+    let telemetry_json = client
+        .post("https://play.googleapis.com/log?format=json")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(telemetry_json.status().as_u16(), 200);
+    assert_eq!(telemetry_json.text().unwrap(), "{}");
     let mut stream = client
         .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
         .bearer_auth("pdd-agy-placeholder")
@@ -1878,106 +1887,8 @@ mod agy_real_home_and_gc;
 #[path = "support/agy_proxy_oauth_passthrough_4113.rs"]
 mod agy_proxy_oauth_passthrough_4113;
 
-#[test]
-fn herdr_only_reports_changes_for_this_workspace_from_the_isolated_home() {
-    use std::os::unix::net::UnixListener;
-    let tmp = tempdir().unwrap();
-    let cloud = FakeCloud::start(None);
-    let env = cloud.env(tmp.path());
-    let home = Path::new(&env["HOME"]);
-    let cache = home.join(".gemini/antigravity-cli/cache");
-    fs::create_dir_all(&cache).unwrap();
-    let cwd = tmp.path().canonicalize().unwrap();
-    let workspace = cwd.to_str().unwrap();
-    fs::write(
-        cache.join("last_conversations.json"),
-        json!({workspace:"old"}).to_string(),
-    )
-    .unwrap();
-    let socket = tmp.path().join("pane.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let fixture = fake_script(
-        tmp.path(),
-        r#"
-test "$HOME" != "$PERSONAL_HOME"
-test "$HERDR_PANE_ID" = pane-3
-test -S "$HERDR_SOCKET_PATH"
-test ! -e "$HOME/.gemini/config/hooks"
-index="$HOME/.gemini/antigravity-cli/cache/last_conversations.json"
-printf '{"%s":"old","elsewhere":"ignored"}' "$PWD" > "$index"
-sleep 0.3
-printf '{"%s":"agy-42","elsewhere":"ignored"}' "$PWD" > "$index"
-sleep 0.3
-"#,
-    );
-    let output = run_wrapper(&env, &fixture)
-        .current_dir(&cwd)
-        .env("PERSONAL_HOME", home)
-        .env("HERDR_ENV", "1")
-        .env("HERDR_PANE_ID", "pane-3")
-        .env("HERDR_SOCKET_PATH", &socket)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let (stream, _) = listener.accept().unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    let message: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(
-        message["params"]["resume_argv"],
-        json!(["pdd", "agy", "--conversation", "agy-42"])
-    );
-    assert!(listener.accept().is_err());
-    assert!(!home.join(".gemini/config/hooks").exists());
-}
+#[path = "support/agy/herdr_tests.rs"]
+mod herdr_tests;
 
-#[test]
-fn herdr_explicit_agy_conversation_preserves_existing_hooks_and_exit_code() {
-    use std::os::unix::net::UnixListener;
-    let dir = tempdir().unwrap();
-    let cloud = FakeCloud::start(None);
-    let env = cloud.env(dir.path());
-    let hooks = Path::new(&env["HOME"]).join(".gemini/config/hooks");
-    fs::create_dir_all(&hooks).unwrap();
-    fs::write(hooks.join("fixture"), "untouched").unwrap();
-    let socket = dir.path().join("pane.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let fixture = fake_script(
-        dir.path(),
-        r#"
-test "$(cat "$HOME/.gemini/config/hooks/fixture")" = untouched
-test "$1" = "--conversation=explicit-42"
-sleep 0.2
-exit 19
-"#,
-    );
-    let output = run_wrapper(&env, &fixture)
-        .arg("--conversation=explicit-42")
-        .env("HERDR_ENV", "1")
-        .env("HERDR_PANE_ID", "pane-3")
-        .env("HERDR_SOCKET_PATH", &socket)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(19));
-    let (stream, _) = listener.accept().unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    let message: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(
-        message["params"]["resume_argv"],
-        json!(["pdd", "agy", "--conversation", "explicit-42"])
-    );
-    assert_eq!(
-        fs::read_to_string(hooks.join("fixture")).unwrap(),
-        "untouched"
-    );
-}
-
-#[path = "support/agy_native_parity_tests.rs"]
+#[path = "support/agy/native_parity_tests.rs"]
 mod agy_native_parity_tests;

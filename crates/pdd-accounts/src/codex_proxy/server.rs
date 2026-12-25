@@ -4,6 +4,11 @@
 
 use super::cache::*;
 use super::*;
+use crate::proxy_http::{
+    buffer_unknown_len_body, classify_upstream_error, format_redacted_reqwest_error,
+    is_idempotent_method, sanitize_single_line_detail, should_retry_upstream_send,
+    StderrRateLimiter, TrackLocalIo, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -309,6 +314,7 @@ pub(super) struct ProxyState {
     pub(super) cached_models_etag: RwLock<Option<String>>,
     pub(super) in_flight: Arc<Mutex<HashMap<String, Arc<InFlightSlot>>>>,
     pub(super) uid: u32,
+    pub(super) error_log_limiter: Arc<StderrRateLimiter>,
 }
 
 pub struct CodexCatalogProxy {
@@ -365,7 +371,13 @@ impl CodexCatalogProxy {
                     .no_brotli()
                     .no_deflate()
                     .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT),
+                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+                    .pool_idle_timeout(Some(Duration::from_secs(30)))
+                    .tcp_keepalive(Some(Duration::from_secs(30)))
+                    .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+                    .http2_keep_alive_timeout(Duration::from_secs(10))
+                    .http2_keep_alive_while_idle(false)
+                    .retry(reqwest::retry::never()),
             )
             .build()
             .map_err(io::Error::other)?;
@@ -377,7 +389,10 @@ impl CodexCatalogProxy {
                     .no_brotli()
                     .no_deflate()
                     .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT),
+                    .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+                    .pool_idle_timeout(Some(Duration::from_secs(30)))
+                    .tcp_keepalive(Some(Duration::from_secs(30)))
+                    .retry(reqwest::retry::never()),
             )
             .build()
             .map_err(io::Error::other)?;
@@ -444,6 +459,7 @@ impl CodexCatalogProxy {
             cached_models_etag: RwLock::new(initial_models_etag),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             uid,
+            error_log_limiter: Arc::new(StderrRateLimiter::new()),
         });
 
         let (shutdown, mut stop) = oneshot::channel();
@@ -521,7 +537,9 @@ impl CodexCatalogProxy {
     pub fn invalidate_lease_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
         let state = Arc::clone(&self.state);
         Arc::new(move || {
-            state.invalidate_and_purge_sync();
+            // Heartbeat invalidation already holds the runtime directory lock and unlinks
+            // `lease.json`; never recursively re-acquire the runtime lock here.
+            state.mark_lease_invalid_and_purge_cache_sync();
         })
     }
 }
@@ -587,6 +605,151 @@ pub(super) fn empty_response(status: StatusCode) -> Response<ProxyBody> {
     );
     *resp.status_mut() = status;
     resp
+}
+
+#[cfg(test)]
+pub(super) static TEST_CODEX_PROXY_STDERR: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+fn emit_codex_proxy_stderr(limiter: &StderrRateLimiter, line: &str) {
+    if !limiter.allow_now() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        if let Ok(mut guard) = TEST_CODEX_PROXY_STDERR.lock() {
+            if let Some(buf) = guard.as_mut() {
+                buf.push(line.to_string());
+            }
+        }
+    }
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+fn sanitize_codex_rel_path(rel_path: &str, extra_secrets: &[&str]) -> String {
+    let path_only = rel_path.split(['?', '#']).next().unwrap_or("/");
+    let clean = sanitize_single_line_detail(path_only, extra_secrets, 120);
+    if clean.is_empty() {
+        "/".to_string()
+    } else {
+        clean
+    }
+}
+
+impl ProxyState {
+    fn extra_secret_values(&self) -> (String, String) {
+        let current = self
+            .current_grant
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.initial_grant.clone());
+        (self.nonce.clone(), current)
+    }
+
+    fn bad_gateway_json_response(
+        &self,
+        method: &Method,
+        rel_path: &str,
+        err: &reqwest::Error,
+    ) -> Response<ProxyBody> {
+        let (kind, _, _) = classify_upstream_error(err);
+        let kind_str = kind.as_str();
+        let (nonce, grant) = self.extra_secret_values();
+        let mut secrets = vec![nonce.as_str(), self.initial_grant.as_str(), grant.as_str()];
+        if let Some(ref lid) = self.lease_id {
+            if !lid.is_empty() {
+                secrets.push(lid.as_str());
+            }
+        }
+        let clean_path = sanitize_codex_rel_path(rel_path, &secrets);
+        let detail = format_redacted_reqwest_error(err, &secrets);
+        emit_codex_proxy_stderr(
+            &self.error_log_limiter,
+            &format!(
+                "pdd-codex: proxy upstream error ({kind_str}) for {method} {clean_path}: {detail}"
+            ),
+        );
+        let body = Bytes::from(
+            serde_json::json!({
+                "error": {
+                    "code": 502,
+                    "status": "BAD_GATEWAY",
+                    "message": format!("pdd codex proxy upstream failed ({kind_str}): {detail}"),
+                    "pdd_proxy_error": kind_str,
+                }
+            })
+            .to_string(),
+        );
+        let len = body.len();
+        let wire = if *method == Method::HEAD {
+            Bytes::new()
+        } else {
+            body
+        };
+        let mut resp = Response::new(
+            Full::new(wire)
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        );
+        *resp.status_mut() = StatusCode::BAD_GATEWAY;
+        resp.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("application/json"),
+        );
+        if let Ok(cl) = hyper::header::HeaderValue::from_str(&len.to_string()) {
+            resp.headers_mut().insert(CONTENT_LENGTH, cl);
+        }
+        resp
+    }
+
+    fn log_stream_error(&self, route_kind: &str, rel_path: &str, detail_raw: &str) {
+        let (nonce, grant) = self.extra_secret_values();
+        let mut secrets = vec![nonce.as_str(), self.initial_grant.as_str(), grant.as_str()];
+        if let Some(ref lid) = self.lease_id {
+            if !lid.is_empty() {
+                secrets.push(lid.as_str());
+            }
+        }
+        let clean_path = sanitize_codex_rel_path(rel_path, &secrets);
+        let detail = sanitize_single_line_detail(detail_raw, &secrets, 240);
+        emit_codex_proxy_stderr(
+            &self.error_log_limiter,
+            &format!(
+                "pdd-codex: proxy upstream {route_kind} stream error for {clean_path}: {detail}"
+            ),
+        );
+    }
+
+    fn stream_upstream_response(
+        self: &Arc<Self>,
+        status: StatusCode,
+        up_headers: &HeaderMap,
+        upstream: reqwest::Response,
+        rel_path: &str,
+    ) -> Response<ProxyBody> {
+        let mut headers = filtered_hop_by_hop_headers(up_headers, false);
+        headers.remove("alt-svc");
+        let state = Arc::clone(self);
+        let rel = rel_path.to_string();
+        let stream = upstream.bytes_stream().map(move |chunk| {
+            if let Err(ref err) = chunk {
+                let (nonce, grant) = state.extra_secret_values();
+                let mut secrets =
+                    vec![nonce.as_str(), state.initial_grant.as_str(), grant.as_str()];
+                if let Some(ref lid) = state.lease_id {
+                    if !lid.is_empty() {
+                        secrets.push(lid.as_str());
+                    }
+                }
+                let detail = format_redacted_reqwest_error(err, &secrets);
+                state.log_stream_error("response", &rel, &detail);
+            }
+            chunk.map(Frame::data)
+        });
+        let mut resp = Response::new(StreamBody::new(stream).boxed_unsync());
+        *resp.status_mut() = status;
+        *resp.headers_mut() = headers;
+        resp
+    }
 }
 
 pub(super) fn bytes_response(
@@ -704,6 +867,29 @@ pub(super) fn has_upgrade_header(headers: &HeaderMap) -> bool {
     })
 }
 
+pub(super) fn is_websocket_upgrade_handshake(
+    method: &Method,
+    headers: &HeaderMap,
+    has_req_body: bool,
+) -> bool {
+    if *method != Method::GET || has_req_body {
+        return false;
+    }
+    let conn_upgrade = headers.get_all(CONNECTION).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+    });
+    let upgrade_ws = headers.get_all(UPGRADE).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+        })
+    });
+    conn_upgrade && upgrade_ws
+}
+
 pub(super) fn has_disallowed_cache_headers(headers: &HeaderMap) -> bool {
     for name in headers.keys() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -769,26 +955,27 @@ impl ProxyState {
         });
     }
 
-    pub(super) fn invalidate_and_purge_sync(&self) {
+    pub(super) fn mark_lease_invalid_and_purge_cache_sync(&self) {
         self.lease_valid.store(false, Ordering::SeqCst);
-        self.clear_bound_warm_lease_sync();
         if let (Some(ref cache_dir), Some(ref account_id)) = (&self.cache_dir, &self.account_id) {
             purge_account_in_dir(cache_dir, account_id);
         }
     }
 
-    pub(super) async fn invalidate_and_purge_async(self: &Arc<Self>) {
+    pub(super) fn invalidate_and_purge_detached(self: &Arc<Self>) {
+        // Flip `lease_valid` synchronously so subsequent requests bypass cache immediately,
+        // purge disk cache first (no lock dependency), and detach warm-lease unlink off the
+        // upstream 401/403 response path.
         self.lease_valid.store(false, Ordering::SeqCst);
         let state = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
-            state.clear_bound_warm_lease_sync();
+        drop(tokio::task::spawn_blocking(move || {
             if let (Some(ref cache_dir), Some(ref account_id)) =
                 (&state.cache_dir, &state.account_id)
             {
                 purge_account_in_dir(cache_dir, account_id);
             }
-        })
-        .await;
+            state.clear_bound_warm_lease_sync();
+        }));
     }
 
     pub(super) async fn purge_plugins_async(self: &Arc<Self>) {
@@ -966,7 +1153,7 @@ impl ProxyState {
             cached_models_etag,
         });
         if decision.purge_account_cache {
-            self.invalidate_and_purge_async().await;
+            self.invalidate_and_purge_detached();
         } else if decision.mark_models_stale {
             self.mark_models_stale_async().await;
         }
@@ -990,15 +1177,6 @@ impl ProxyState {
         }
 
         let rel_path = stripped_path.unwrap_or_else(|| "/".to_string());
-        let upgrade = has_upgrade_header(req.headers());
-        if upgrade {
-            return self
-                .handle_websocket_upgrade(&mut req, &rel_path, req_query.as_deref())
-                .await;
-        }
-
-        let lease_valid = self.verify_runtime_lease_binding();
-        let cache_enabled = self.cache_dir.is_some();
         let has_req_body = !req.body().is_end_stream()
             || req
                 .headers()
@@ -1007,6 +1185,15 @@ impl ProxyState {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .is_some_and(|n| n > 0)
             || req.headers().contains_key("transfer-encoding");
+        let upgrade = has_upgrade_header(req.headers());
+        if is_websocket_upgrade_handshake(req.method(), req.headers(), has_req_body) {
+            return self
+                .handle_websocket_upgrade(&mut req, &rel_path, req_query.as_deref())
+                .await;
+        }
+
+        let lease_valid = self.verify_runtime_lease_binding();
+        let cache_enabled = self.cache_dir.is_some();
         let disallowed_hdrs = has_disallowed_cache_headers(req.headers());
         let client_if_none_match = header_str(req.headers(), "if-none-match");
         let client_version = header_str(req.headers(), "version");
@@ -1030,7 +1217,7 @@ impl ProxyState {
             lease_valid,
             cache_enabled,
             has_request_body: has_req_body,
-            has_upgrade_header: false,
+            has_upgrade_header: upgrade,
             has_disallowed_request_headers: disallowed_hdrs,
             client_if_none_match: client_if_none_match.clone(),
             force_revalidate: false,
@@ -1106,6 +1293,11 @@ impl ProxyState {
                         touch_entry_accessed(&dir, &ck, now_unix_s);
                     })
                     .await;
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     let mut hdrs = Vec::new();
                     if let Some(etag) = entry.etag {
                         hdrs.push(("etag".to_string(), etag));
@@ -1127,6 +1319,11 @@ impl ProxyState {
                         touch_entry_accessed(&dir, &ck, now_unix_s);
                     })
                     .await;
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     let hdrs = entry.safe_headers();
                     return bytes_response(
                         StatusCode::OK,
@@ -1163,6 +1360,11 @@ impl ProxyState {
                     headers,
                     etag,
                 } => {
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     if if_none_match_weak_matches(client_if_none_match.as_deref(), etag.as_deref())
                     {
                         let hdrs: Vec<(String, String)> = headers
@@ -1239,25 +1441,41 @@ impl ProxyState {
             }
         }
 
-        let Ok(upstream) = self
-            .upstream
-            .request(Method::GET, url.clone())
-            .headers(req_headers.clone())
-            .send()
-            .await
-        else {
-            leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            return empty_response(StatusCode::BAD_GATEWAY);
+        let mut transport_retries_used = 0u8;
+        let upstream = loop {
+            match self
+                .upstream
+                .request(Method::GET, url.clone())
+                .headers(req_headers.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => break resp,
+                Err(err) => {
+                    if transport_retries_used == 0 && should_retry_upstream_send(&err, true, true) {
+                        transport_retries_used += 1;
+                        continue;
+                    }
+                    leader_guard.complete(LeaderOutcome::ForwardDirectly);
+                    return self.bad_gateway_json_response(&Method::GET, rel_path, &err);
+                }
+            }
         };
 
         let status = upstream.status();
         let status_u16 = status.as_u16();
         let up_headers = upstream.headers().clone();
 
-        // Handle 401/403 immediately.
+        // Handle 401/403 immediately without blocking response delivery on runtime lock I/O.
         if matches!(status_u16, 401 | 403) {
-            self.invalidate_and_purge_async().await;
-            let body = upstream.bytes().await.unwrap_or_default();
+            self.invalidate_and_purge_detached();
+            let body = match upstream.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    leader_guard.complete(LeaderOutcome::ForwardDirectly);
+                    return self.bad_gateway_json_response(&Method::GET, rel_path, &err);
+                }
+            };
             let resp_headers =
                 header_map_to_pairs(&filtered_hop_by_hop_headers(&up_headers, false));
             leader_guard.complete(LeaderOutcome::AuthFailed {
@@ -1275,7 +1493,7 @@ impl ProxyState {
             let new_x_models_etag = header_str(&up_headers, "x-models-etag");
             let new_last_modified = header_str(&up_headers, "last-modified");
 
-            let refreshed = {
+            let refreshed = if self.lease_valid.load(Ordering::SeqCst) {
                 let dir = cache_dir.to_path_buf();
                 let aid = account_id.to_string();
                 let cp = canonical_path.to_string();
@@ -1299,6 +1517,9 @@ impl ProxyState {
                 .await
                 .ok()
                 .flatten()
+                .filter(|_| self.lease_valid.load(Ordering::SeqCst))
+            } else {
+                None
             };
 
             if let Some(entry) = refreshed {
@@ -1354,20 +1575,31 @@ impl ProxyState {
                 req_headers.insert(ACCEPT_ENCODING, orig_ae.clone());
             }
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            let Ok(fresh_up) = self
-                .upstream
-                .request(Method::GET, url)
-                .headers(req_headers)
-                .send()
-                .await
-            else {
-                return empty_response(StatusCode::BAD_GATEWAY);
+            let fresh_up = loop {
+                match self
+                    .upstream
+                    .request(Method::GET, url.clone())
+                    .headers(req_headers.clone())
+                    .send()
+                    .await
+                {
+                    Ok(resp) => break resp,
+                    Err(err) => {
+                        if transport_retries_used == 0
+                            && should_retry_upstream_send(&err, true, true)
+                        {
+                            transport_retries_used += 1;
+                            continue;
+                        }
+                        return self.bad_gateway_json_response(&Method::GET, rel_path, &err);
+                    }
+                }
             };
             let fresh_status = fresh_up.status();
             let fresh_headers = fresh_up.headers().clone();
             self.inspect_passthrough_response_headers(fresh_status, &fresh_headers)
                 .await;
-            return stream_upstream_response(fresh_status, &fresh_headers, fresh_up);
+            return self.stream_upstream_response(fresh_status, &fresh_headers, fresh_up, rel_path);
         }
 
         // Non-200 status (429, 5xx, etc.): pass straight through.
@@ -1375,7 +1607,7 @@ impl ProxyState {
             self.inspect_passthrough_response_headers(status, &up_headers)
                 .await;
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            return stream_upstream_response(status, &up_headers, upstream);
+            return self.stream_upstream_response(status, &up_headers, upstream, rel_path);
         }
 
         // Inspect streaming / content-type / content-encoding before buffering.
@@ -1390,7 +1622,7 @@ impl ProxyState {
             self.inspect_passthrough_response_headers(status, &up_headers)
                 .await;
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
-            return stream_upstream_response(status, &up_headers, upstream);
+            return self.stream_upstream_response(status, &up_headers, upstream, rel_path);
         }
 
         // Bounded read up to MAX_CACHE_ENTRY_BYTES + 1 so oversized payloads stream untouched.
@@ -1398,9 +1630,12 @@ impl ProxyState {
         let mut overflow = false;
         let mut stream = upstream.bytes_stream();
         while let Some(chunk_res) = stream.next().await {
-            let Ok(chunk) = chunk_res else {
-                leader_guard.complete(LeaderOutcome::ForwardDirectly);
-                return empty_response(StatusCode::BAD_GATEWAY);
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    leader_guard.complete(LeaderOutcome::ForwardDirectly);
+                    return self.bad_gateway_json_response(&Method::GET, rel_path, &err);
+                }
             };
             raw_buf.extend_from_slice(&chunk);
             if raw_buf.len() > MAX_CACHE_ENTRY_BYTES {
@@ -1412,8 +1647,25 @@ impl ProxyState {
         if overflow {
             leader_guard.complete(LeaderOutcome::ForwardDirectly);
             let prefix = Bytes::from(raw_buf);
-            let chained = futures_util::stream::once(async move { Ok(Frame::data(prefix)) })
-                .chain(stream.map(|c| c.map(Frame::data)));
+            let state = Arc::clone(self);
+            let rel = rel_path.to_string();
+            let chained = futures_util::stream::once(async move { Ok(Frame::data(prefix)) }).chain(
+                stream.map(move |c| {
+                    if let Err(ref err) = c {
+                        let (nonce, grant) = state.extra_secret_values();
+                        let mut secrets =
+                            vec![nonce.as_str(), state.initial_grant.as_str(), grant.as_str()];
+                        if let Some(ref lid) = state.lease_id {
+                            if !lid.is_empty() {
+                                secrets.push(lid.as_str());
+                            }
+                        }
+                        let detail = format_redacted_reqwest_error(err, &secrets);
+                        state.log_stream_error("overflow", &rel, &detail);
+                    }
+                    c.map(Frame::data)
+                }),
+            );
             let mut resp = Response::new(StreamBody::new(chained).boxed_unsync());
             *resp.status_mut() = status;
             *resp.headers_mut() = filtered_hop_by_hop_headers(&up_headers, false);
@@ -1565,20 +1817,51 @@ impl ProxyState {
         let (parts, body) = req.into_parts();
         let mut headers = filtered_hop_by_hop_headers(&parts.headers, false);
         headers.remove(HOST);
-        let request = self.upstream.request(parts.method, url).headers(headers);
-        let request = if body.is_end_stream() {
-            request
+        let upstream = if body.is_end_stream() {
+            let idempotent = is_idempotent_method(&parts.method);
+            let mut attempt = 0u8;
+            loop {
+                let request = self
+                    .upstream
+                    .request(parts.method.clone(), url.clone())
+                    .headers(headers.clone());
+                match request.send().await {
+                    Ok(resp) => break resp,
+                    Err(err) => {
+                        if attempt == 0 && should_retry_upstream_send(&err, true, idempotent) {
+                            attempt += 1;
+                            continue;
+                        }
+                        return self.bad_gateway_json_response(&parts.method, rel_path, &err);
+                    }
+                }
+            }
         } else {
-            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
-        };
-        let Ok(upstream) = request.send().await else {
-            return empty_response(StatusCode::BAD_GATEWAY);
+            let req_body = if matches!(parts.method, Method::GET | Method::HEAD)
+                && !headers.contains_key(CONTENT_LENGTH)
+            {
+                match buffer_unknown_len_body(body, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES).await {
+                    Ok(bytes) => reqwest::Body::from(bytes),
+                    Err(status) => return empty_response(status),
+                }
+            } else {
+                reqwest::Body::wrap_stream(BodyDataStream::new(body))
+            };
+            let request = self
+                .upstream
+                .request(parts.method.clone(), url)
+                .headers(headers)
+                .body(req_body);
+            match request.send().await {
+                Ok(resp) => resp,
+                Err(err) => return self.bad_gateway_json_response(&parts.method, rel_path, &err),
+            }
         };
         let status = upstream.status();
         let up_headers = upstream.headers().clone();
         self.inspect_passthrough_response_headers(status, &up_headers)
             .await;
-        stream_upstream_response(status, &up_headers, upstream)
+        self.stream_upstream_response(status, &up_headers, upstream, rel_path)
     }
 
     pub(super) async fn handle_websocket_upgrade(
@@ -1592,14 +1875,25 @@ impl ProxyState {
         };
         let mut headers = filtered_hop_by_hop_headers(req.headers(), true);
         headers.remove(HOST);
-        let Ok(upstream) = self
-            .upstream_ws
-            .request(req.method().clone(), url)
-            .headers(headers)
-            .send()
-            .await
-        else {
-            return empty_response(StatusCode::BAD_GATEWAY);
+        let ws_idempotent = is_idempotent_method(req.method());
+        let mut ws_attempt = 0u8;
+        let upstream = loop {
+            match self
+                .upstream_ws
+                .request(req.method().clone(), url.clone())
+                .headers(headers.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => break resp,
+                Err(err) => {
+                    if ws_attempt == 0 && should_retry_upstream_send(&err, true, ws_idempotent) {
+                        ws_attempt += 1;
+                        continue;
+                    }
+                    return self.bad_gateway_json_response(req.method(), rel_path, &err);
+                }
+            }
         };
         let status = upstream.status();
         let up_headers = upstream.headers().clone();
@@ -1607,40 +1901,40 @@ impl ProxyState {
             .await;
 
         if status != StatusCode::SWITCHING_PROTOCOLS {
-            return stream_upstream_response(status, &up_headers, upstream);
+            return self.stream_upstream_response(status, &up_headers, upstream, rel_path);
         }
 
         let client_upgrade = hyper::upgrade::on(req);
         let mut resp_headers = filtered_hop_by_hop_headers(&up_headers, true);
         resp_headers.remove("alt-svc");
+        let state = Arc::clone(self);
+        let rel = rel_path.to_string();
         tokio::spawn(async move {
-            let (Ok(client_upgraded), Ok(mut upstream_upgraded)) =
-                tokio::join!(client_upgrade, upstream.upgrade())
-            else {
+            let (client_res, upstream_res) = tokio::join!(client_upgrade, upstream.upgrade());
+            let Ok(mut upstream_upgraded) = upstream_res else {
+                state.log_stream_error("websocket", &rel, "websocket upgrade handshake failed");
                 return;
             };
-            let mut client_io = TokioIo::new(client_upgraded);
-            let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_upgraded).await;
+            let Ok(client_upgraded) = client_res else {
+                return;
+            };
+            let (mut client_io, local_state) = TrackLocalIo::new(TokioIo::new(client_upgraded));
+            if let Err(err) =
+                tokio::io::copy_bidirectional(&mut client_io, &mut upstream_upgraded).await
+            {
+                // Suppress local client errors and normal post-local-EOF TLS close without
+                // close_notify, while still logging genuine upstream WSS UnexpectedEof drops
+                // that occur while the local client is still open.
+                if !local_state.should_suppress_tunnel_error(&err) {
+                    state.log_stream_error("websocket", &rel, &err.to_string());
+                }
+            }
         });
 
         let mut resp = empty_response(StatusCode::SWITCHING_PROTOCOLS);
         *resp.headers_mut() = resp_headers;
         resp
     }
-}
-
-pub(super) fn stream_upstream_response(
-    status: StatusCode,
-    up_headers: &HeaderMap,
-    upstream: reqwest::Response,
-) -> Response<ProxyBody> {
-    let mut headers = filtered_hop_by_hop_headers(up_headers, false);
-    headers.remove("alt-svc");
-    let stream = upstream.bytes_stream().map(|chunk| chunk.map(Frame::data));
-    let mut resp = Response::new(StreamBody::new(stream).boxed_unsync());
-    *resp.status_mut() = status;
-    *resp.headers_mut() = headers;
-    resp
 }
 
 pub(super) fn header_map_to_pairs(map: &HeaderMap) -> Vec<(String, String)> {

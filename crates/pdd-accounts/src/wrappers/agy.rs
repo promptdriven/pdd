@@ -7,21 +7,18 @@ use self::selection::{
 };
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{
-    DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason, SessionProxy,
-    UpstreamProxyConfig, PLACEHOLDER,
+    is_loopback_url, DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason,
+    SessionProxy, UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::session::{
-    assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
-    parse_wrapper_leading_args, purge_idle_lease_dirs_under, read_safe_json_regular_file,
-    spawn_session_binary, strip_pdd_env, sweep_live_pids, write_misplaced_wrapper_flag_hint,
-    HeartbeatConfig, HeartbeatHandle, WrapperInvocation, WrapperSignalGuard,
-    DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
+    assert_safe_runtime_dir, is_auto_fail_open_lease_error, parse_wrapper_leading_args,
+    purge_idle_lease_dirs_under, spawn_session_binary, strip_pdd_env, sweep_live_pids,
+    write_misplaced_wrapper_flag_hint, HeartbeatConfig, HeartbeatHandle, WrapperInvocation,
+    WrapperSignalGuard, DEFAULT_HEARTBEAT_INTERVAL_MS, MIN_REUSABLE_LEASE_REMAINING_MS,
 };
 use crate::cloud::classify::is_reauth_required_account;
 use crate::cloud::client::{heartbeat_cloud_lease, list_cloud_accounts, release_cloud_lease};
-use crate::cloud::state::{
-    read_cloud_accounts_state, resolve_home_dir_opt, AgySessionMetadata, AGY_SESSION_METADATA_FILE,
-};
+use crate::cloud::state::{read_cloud_accounts_state, resolve_home_dir_opt};
 use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
 use crate::core::types::{
     iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError,
@@ -33,8 +30,8 @@ use crate::leases::{
 };
 use crate::wrappers::session::{default_is_pid_alive, signal_to_exit_code};
 use pdd_infra::fs_safe::{
-    create_private_dir_atomic, current_uid, read_json_object_quiet, resolve_absolute,
-    resolve_pdd_state_base, unlink_quiet, write_atomic_private,
+    create_private_dir_atomic, read_json_object_quiet, resolve_absolute, resolve_pdd_state_base,
+    unlink_quiet, write_atomic_private,
 };
 use pdd_infra::redact::{redact_secrets, remember_secret};
 use serde::{Deserialize, Serialize};
@@ -43,15 +40,25 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
 mod launch_policy;
+mod lifecycle;
 mod selection;
+
 use self::launch_policy::*;
+#[cfg(test)]
+use self::lifecycle::sweep_orphaned_session_dir_at;
+#[cfg(unix)]
+use self::lifecycle::LauncherWatch;
+use self::lifecycle::{
+    agy_pid_record, allocate_short_session_dir, changed_workspace_conversation,
+    lookup_workspace_conversation, parse_direct_upstream_override, remove_session_dir,
+    sweep_orphaned_runtime_dirs, workspace_resume_keys, CleanupProcess,
+};
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
 const LOCK_LABEL: &str = "pdd-agy runtime";
@@ -230,6 +237,8 @@ struct Lease {
     owner_login: Option<String>,
     #[serde(default)]
     invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_rotate: Option<bool>,
     expires_at: String,
     last_heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,7 +246,7 @@ struct Lease {
 }
 
 impl Lease {
-    fn from_reply(reply: &Value) -> Result<Self, CloudAccountsError> {
+    fn from_reply(reply: &Value, auto_rotate: bool) -> Result<Self, CloudAccountsError> {
         let invalid = || {
             CloudAccountsError::new(
                 "PDD Cloud returned an invalid agy gateway lease.",
@@ -314,6 +323,7 @@ impl Lease {
                 .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
             owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
+            auto_rotate: Some(auto_rotate),
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
             cached_pool_state: None,
@@ -378,6 +388,79 @@ impl Lease {
         !self.invalidated
             && parse_iso_to_epoch_ms(&self.expires_at)
                 .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
+    }
+
+    fn is_loopback_route(&self) -> bool {
+        is_loopback_url(&self.route)
+    }
+
+    fn shares_route(&self, other: &Self) -> bool {
+        self.route == other.route
+    }
+
+    fn into_lease_route(self) -> LeaseRoute {
+        LeaseRoute {
+            lease_id: self.id,
+            route: self.route,
+            grant: self.grant,
+        }
+    }
+
+    fn to_lease_route(&self) -> LeaseRoute {
+        LeaseRoute {
+            lease_id: self.id.clone(),
+            route: self.route.clone(),
+            grant: self.grant.clone(),
+        }
+    }
+
+    fn update_quota_flags_from_summary(&mut self, acc: &Value) {
+        let existing_pool = self.cached_pool_state.as_ref().and_then(|s| s.pool.clone());
+        let existing_fallback = self
+            .cached_pool_state
+            .as_ref()
+            .is_some_and(|s| s.used_gemini_fallback);
+        self.cached_pool_state = Some(CachedPoolState {
+            pool: existing_pool,
+            gemini_depleted: Some(extract_group_quota(acc, AgyModelGroup::Gemini).is_depleted()),
+            claude_gpt_depleted: Some(
+                extract_group_quota(acc, AgyModelGroup::ClaudeGpt).is_depleted(),
+            ),
+            used_gemini_fallback: existing_fallback,
+        });
+    }
+
+    fn compatible_replacement(
+        &self,
+        requested_group: Option<AgyModelGroup>,
+        require_loopback_route: bool,
+    ) -> bool {
+        if !self.reusable()
+            || self.account_id.trim().is_empty()
+            || (require_loopback_route && !is_loopback_url(&self.route))
+        {
+            return false;
+        }
+        let Some(ref pool_state) = self.cached_pool_state else {
+            return requested_group.is_none();
+        };
+        match requested_group {
+            Some(AgyModelGroup::Gemini) => {
+                pool_state.gemini_depleted == Some(false)
+                    || (pool_state.pool.as_deref() == Some("gemini")
+                        && pool_state.gemini_depleted != Some(true))
+            }
+            Some(AgyModelGroup::ClaudeGpt) => {
+                pool_state.claude_gpt_depleted == Some(false)
+                    || (pool_state.pool.as_deref() == Some("claude_gpt")
+                        && pool_state.claude_gpt_depleted != Some(true))
+            }
+            None => {
+                pool_state.gemini_depleted != Some(true)
+                    || (pool_state.used_gemini_fallback
+                        && pool_state.claude_gpt_depleted != Some(true))
+            }
+        }
     }
 
     fn placeholder_email(&self) -> &str {
@@ -548,24 +631,51 @@ impl Lease {
         if self.account_id.is_empty() {
             return (SharedLeaseDisposition::Invalidate, None);
         }
+        let fail_open_disposition = || -> SharedLeaseDisposition {
+            if !heartbeat_ok {
+                return SharedLeaseDisposition::Invalidate;
+            }
+            // When an explicit target model group is requested and cached pool metadata
+            // cannot confirm it is compatible (or knows it is depleted), decline reuse and
+            // preserve the shared lease rather than blindly reusing a mismatched seat.
+            // Likewise, a plain launch must not fail-open onto a known Gemini-depleted seat
+            // without a confirmed fallback.
+            match requested {
+                Some(group) => {
+                    let target_pool = group.requested_pool();
+                    let compatible = self.cached_pool_state.as_ref().is_some_and(|state| {
+                        let depleted = match group {
+                            AgyModelGroup::Gemini => state.gemini_depleted,
+                            AgyModelGroup::ClaudeGpt => state.claude_gpt_depleted,
+                        };
+                        depleted == Some(false)
+                            || (depleted.is_none() && state.pool.as_deref() == Some(target_pool))
+                    });
+                    if !compatible {
+                        return SharedLeaseDisposition::SkipPreserveShared;
+                    }
+                }
+                None => {
+                    if self.cached_pool_state.as_ref().is_some_and(|state| {
+                        state.gemini_depleted == Some(true) && !state.used_gemini_fallback
+                    }) {
+                        return SharedLeaseDisposition::SkipPreserveShared;
+                    }
+                }
+            }
+            SharedLeaseDisposition::Reuse
+        };
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
             Ok(listed) => match listed["accounts"].as_array() {
                 Some(accounts) => (
                     shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
                     Some(accounts.clone()),
                 ),
-                None => (
-                    if heartbeat_ok {
-                        SharedLeaseDisposition::Reuse
-                    } else {
-                        SharedLeaseDisposition::Invalidate
-                    },
-                    None,
-                ),
+                None => (fail_open_disposition(), None),
             },
             Err(err) => (
-                if heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599) {
-                    SharedLeaseDisposition::Reuse
+                if matches!(err.status(), 0 | 408 | 429 | 500..=599) {
+                    fail_open_disposition()
                 } else {
                     SharedLeaseDisposition::Invalidate
                 },
@@ -581,15 +691,6 @@ fn valid_lease_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn is_loopback_url(url: &Url) -> bool {
-    url.host_str().is_some_and(|h| {
-        matches!(
-            h.to_ascii_lowercase().as_str(),
-            "localhost" | "127.0.0.1" | "[::1]"
-        )
-    })
 }
 
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
@@ -615,45 +716,6 @@ fn normalize_route(url: &str, id: &str) -> Option<Url> {
     };
     url.set_path(&path);
     Some(url)
-}
-
-fn parse_direct_upstream_override(
-    env: &BTreeMap<String, String>,
-) -> Result<Option<Url>, CloudAccountsError> {
-    let Some(raw) = env
-        .get("PDD_AGY_DIRECT_UPSTREAM_URL")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let invalid = || {
-        CloudAccountsError::new(
-            "Invalid PDD_AGY_DIRECT_UPSTREAM_URL: expected a loopback http(s) origin with a loopback Cloud Accounts endpoint.",
-            "invalid_direct_upstream",
-        )
-    };
-    let accounts_raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_CLOUD_URL"))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(invalid)?;
-    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
-    if !is_loopback_url(&accounts_url) {
-        return Err(invalid());
-    }
-    let url = Url::parse(raw).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !is_loopback_url(&url)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(invalid());
-    }
-    Ok(Some(url))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -755,16 +817,20 @@ fn find_shared_lease(
                     accounts,
                 });
             }
-            let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
-            let used_fallback = accounts.as_deref().is_some_and(|list| {
-                requested.is_none()
-                    && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
-            });
             let summary = accounts
                 .as_deref()
                 .and_then(|list| lease.summary(list))
                 .cloned();
-            lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+            // Only overwrite cached pool metadata when `/v1/accounts` actually confirmed the
+            // seat's quota; fail-open reuse without an account summary preserves prior metadata.
+            if summary.is_some() {
+                let effective_pool = requested.unwrap_or(AgyModelGroup::Gemini).requested_pool();
+                let used_fallback = accounts.as_deref().is_some_and(|list| {
+                    requested.is_none()
+                        && select_agy_candidate(list, None, pinned_default_id).used_gemini_fallback
+                });
+                lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+            }
             write_json(&lease_path, &lease)?;
             Ok(SharedLookup {
                 reusable: Some((current.group, lease)),
@@ -772,11 +838,19 @@ fn find_shared_lease(
                 accounts,
             })
         }
-        SharedLeaseDisposition::SkipPreserveShared => Ok(SharedLookup {
-            reusable: None,
-            preserve_shared: true,
-            accounts,
-        }),
+        SharedLeaseDisposition::SkipPreserveShared => {
+            // Persist any heartbeat rebind updates and refreshed quota flags on the
+            // preserved shared lease so other windows see up-to-date identity and metadata.
+            if let Some(acc) = accounts.as_deref().and_then(|list| lease.summary(list)) {
+                lease.update_quota_flags_from_summary(acc);
+            }
+            let _ = write_json(&lease_path, &lease);
+            Ok(SharedLookup {
+                reusable: None,
+                preserve_shared: true,
+                accounts,
+            })
+        }
         SharedLeaseDisposition::Invalidate => {
             clear_shared_group(root, current.group);
             Ok(SharedLookup {
@@ -795,13 +869,33 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
 }
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let _ = locked(&root, || {
-            let group = read_json::<Membership>(&session.join("membership.json"))
-                .map(|m| m.group)
-                .unwrap_or(initial_group);
+            let current = read_json::<Membership>(&session.join("membership.json"));
+            let group = match current {
+                Some(member) => {
+                    if !failed_lease_id.is_empty() && member.lease_id != failed_lease_id {
+                        return Ok(());
+                    }
+                    member.group
+                }
+                None => {
+                    // Session cleanup already removed membership.json; never blindly
+                    // invalidate initial_group (which another live window may still use).
+                    if !failed_lease_id.is_empty() {
+                        return Ok(());
+                    }
+                    initial_group
+                }
+            };
+            let lease_path = group_dir(&root, group).join("lease.json");
+            if !failed_lease_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_none_or(|lease| lease.id != failed_lease_id)
+            {
+                return Ok(());
+            }
             clear_shared_group(&root, group);
-            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+            Lease::invalidate_file(&lease_path)
         });
     })
 }
@@ -847,80 +941,202 @@ fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
 fn lease_reacquirer(
     root: PathBuf,
     session: PathBuf,
+    requested_group: Option<AgyModelGroup>,
     requested_pool: Option<String>,
     allow_paid_credits: Option<bool>,
+    require_loopback_route: bool,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     active_beat: ActiveHeartbeatSlot,
     dedupe: Arc<DedupeCache>,
+    record_herdr_pane: bool,
 ) -> LeaseReacquirer {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let (swapped, release_old_lease_id) = locked(&root, || {
             let pid = std::process::id();
             let old_member = read_json::<Membership>(&session.join("membership.json"));
+            if let Some(ref current_member) = old_member {
+                if !failed_lease_id.is_empty() && current_member.lease_id != failed_lease_id {
+                    // Another rotation already replaced `failed_lease_id` in `membership.json`.
+                    // Never invalidate the replacement lease; reconcile the caller's in-memory route
+                    // only when `lease.json` matches `membership.json` and our requested pool policy.
+                    let replacement_lease = read_json::<Lease>(
+                        &group_dir(&root, current_member.group).join("lease.json"),
+                    )
+                    .filter(|l| {
+                        l.id == current_member.lease_id
+                            && l.compatible_replacement(requested_group, require_loopback_route)
+                    });
+                    if let Some(lease) = replacement_lease {
+                        remember_secret(&lease.grant);
+                        return Ok((
+                            Some((
+                                Membership {
+                                    group: current_member.group,
+                                    lease_id: lease.id.clone(),
+                                    pid: current_member.pid,
+                                },
+                                lease.into_lease_route(),
+                            )),
+                            None,
+                        ));
+                    }
+                    return Ok((None, None));
+                }
+            }
             let old_group = old_member.as_ref().map(|m| m.group);
             let old_lease =
                 old_group.and_then(|g| read_json::<Lease>(&group_dir(&root, g).join("lease.json")));
 
-            if let Some(group) = old_group {
-                clear_shared_group(&root, group);
-                let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
-            }
-
-            // If another concurrent window already established a fresh healthy shared lease, join it.
-            let shared_path = root.join("shared.json");
-            let mut joined_existing: Option<(Uuid, Lease)> = None;
-            if let Some(shared) = read_json::<SharedGroup>(&shared_path) {
-                if old_group != Some(shared.group) {
-                    let dir = group_dir(&root, shared.group);
-                    if let Some(lease) =
-                        read_json::<Lease>(&dir.join("lease.json")).filter(|l| l.reusable())
-                    {
-                        if old_lease
-                            .as_ref()
-                            .is_none_or(|old| lease.route != old.route)
-                            && !sweep_live_pids(&dir.join("pids"), false, &default_is_pid_alive)
-                                .is_empty()
+            if let (Some(group), Some(ref lease)) = (old_group, &old_lease) {
+                if !failed_lease_id.is_empty() && lease.id != failed_lease_id {
+                    // Another process replaced `groups/<group>/lease.json` in place with a
+                    // newer lease; never clear `shared.json` or invalidate that replacement.
+                    if lease.compatible_replacement(requested_group, require_loopback_route) {
+                        let reconciled_member = Membership {
+                            group,
+                            lease_id: lease.id.clone(),
+                            pid,
+                        };
+                        if write_json(&session.join("membership.json"), &reconciled_member).is_ok()
                         {
                             remember_secret(&lease.grant);
-                            joined_existing = Some((shared.group, lease));
+                            return Ok((Some((reconciled_member, lease.to_lease_route())), None));
                         }
                     }
+                    return Ok((None, None));
+                }
+            }
+
+            let old_lease_matches_failed = failed_lease_id.is_empty()
+                || old_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == failed_lease_id);
+            if let Some(group) = old_group {
+                if old_lease_matches_failed {
+                    clear_shared_group(&root, group);
+                    let _ = Lease::invalidate_file(&group_dir(&root, group).join("lease.json"));
+                }
+            }
+
+            let failed_acc_id = old_lease
+                .as_ref()
+                .map(|l| l.account_id.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            // If another concurrent window already established a fresh healthy pool-compatible
+            // shared lease on a DIFFERENT account, join it; preserve unrelated pool leases (and
+            // any live shared lease rejected because it shares the failed account).
+            let shared_path = root.join("shared.json");
+            let prev_shared = read_json::<SharedGroup>(&shared_path);
+            let lookup = find_shared_lease(&root, requested_group, None, &cwd, &env)?;
+            let mut joined_existing: Option<(Uuid, Lease)> = None;
+            let mut preserve_shared = lookup.preserve_shared;
+            if let Some((group, lease)) = lookup.reusable {
+                let same_failed_account = failed_acc_id
+                    .as_deref()
+                    .is_some_and(|failed| lease.account_id == failed);
+                if same_failed_account {
+                    preserve_shared = true;
+                } else if old_group != Some(group)
+                    && old_lease
+                        .as_ref()
+                        .is_none_or(|old| !lease.shares_route(old))
+                    && (!require_loopback_route || lease.is_loopback_route())
+                {
+                    remember_secret(&lease.grant);
+                    joined_existing = Some((group, lease));
                 }
             }
 
             let (new_group, new_lease, created) = if let Some((g, l)) = joined_existing {
                 (g, l, false)
             } else {
+                let accounts = lookup
+                    .accounts
+                    .or_else(|| fetch_agy_accounts_fail_open(&cwd, &env));
                 let new_group = Uuid::new_v4();
                 let holder = format!("pdd-agy-{new_group}");
                 let mut skip_ids = Vec::new();
-                if let Some(acc_id) = old_lease
-                    .as_ref()
-                    .map(|l| l.account_id.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    skip_ids.push(acc_id.to_string());
+                if let Some(ref acc_id) = failed_acc_id {
+                    skip_ids.push(acc_id.clone());
                 }
-                let mut request = LeaseRequest::for_provider("agy");
-                request.holder_id = &holder;
-                request.auto_rotate = Some(true);
-                request.preferred_label = None;
-                request.skip_account_ids = &skip_ids;
-                request.allow_cooling = false;
-                request.allow_paid_credits = allow_paid_credits;
-                request.requested_pool = requested_pool.clone();
-                request.previous_lease_id = old_member
+                // Exclude the just-failed seat BEFORE running pool selection so the selector
+                // does not prefer the failed seat and skip every remaining healthy seat.
+                let plan = accounts.as_deref().map(|accounts| {
+                    let remaining: Vec<Value> = accounts
+                        .iter()
+                        .filter(|acc| {
+                            failed_acc_id.as_deref().is_none_or(|failed| {
+                                acc.get("account_id").and_then(Value::as_str) != Some(failed)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    select_agy_candidate(&remaining, requested_group, None)
+                });
+                if let Some(ref p) = plan {
+                    for skip in &p.skip_account_ids {
+                        if !skip_ids.iter().any(|existing| existing == skip) {
+                            skip_ids.push(skip.clone());
+                        }
+                    }
+                }
+                let prev_lease_id = old_member
                     .as_ref()
                     .map(|m| m.lease_id.clone())
                     .or_else(|| old_lease.as_ref().map(|l| l.id.clone()))
                     .filter(|s| !s.trim().is_empty());
+                let mut request = LeaseRequest::for_provider("agy");
+                request.holder_id = &holder;
+                request.auto_rotate = Some(true);
+                request.preferred_label = None;
+                if let Some(ref p) = plan {
+                    if p.preferred_account_id.is_some() {
+                        request.current_account_id = Some(p.preferred_account_id.as_deref());
+                    }
+                }
+                request.skip_account_ids = &skip_ids;
+                request.allow_cooling = false;
+                request.allow_paid_credits = allow_paid_credits;
+                request.requested_pool = requested_pool.clone();
+                request.previous_lease_id = prev_lease_id.clone();
                 request.update_state = false;
-                let reply = match lease_cloud_account(&request, &cwd, &env) {
+                let mut reply = match lease_cloud_account(&request, &cwd, &env) {
                     Ok(reply) => reply,
                     Err(_) => return Ok((None, None)),
                 };
-                let lease = match Lease::from_reply(&reply) {
+                let mut used_fallback = plan.as_ref().is_some_and(|p| p.used_gemini_fallback);
+                if reply["state"] != "leased" {
+                    if let Some(ref p) = plan {
+                        if let Some(ref fallback_skips) = p.fallback_skip_account_ids {
+                            let mut fb_skips = fallback_skips.clone();
+                            if let Some(ref acc_id) = failed_acc_id {
+                                if !fb_skips.iter().any(|existing| existing == acc_id) {
+                                    fb_skips.push(acc_id.clone());
+                                }
+                            }
+                            let mut fb_req = LeaseRequest::for_provider("agy");
+                            fb_req.holder_id = &holder;
+                            fb_req.auto_rotate = Some(true);
+                            fb_req.current_account_id = Some(None);
+                            fb_req.skip_account_ids = &fb_skips;
+                            fb_req.allow_cooling = false;
+                            fb_req.allow_paid_credits = allow_paid_credits;
+                            fb_req.requested_pool = requested_pool.clone();
+                            fb_req.previous_lease_id = prev_lease_id;
+                            fb_req.update_state = false;
+                            if let Ok(fb_reply) = lease_cloud_account(&fb_req, &cwd, &env) {
+                                if fb_reply["state"] == "leased" {
+                                    reply = fb_reply;
+                                    used_fallback = p.fallback_is_gemini_exhausted;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut lease = match Lease::from_reply(&reply, true) {
                     Ok(lease) => lease,
                     Err(_) => {
                         if let Some(id) = reply
@@ -933,26 +1149,70 @@ fn lease_reacquirer(
                         return Ok((None, None));
                     }
                 };
+                if require_loopback_route && !lease.is_loopback_route() {
+                    let _ = release_cloud_lease(&lease.id, &cwd, &env, 2500);
+                    return Ok((None, None));
+                }
+                let effective_pool = requested_group
+                    .unwrap_or(AgyModelGroup::Gemini)
+                    .requested_pool();
+                let summary = accounts
+                    .as_deref()
+                    .and_then(|list| lease.summary(list))
+                    .or_else(|| reply.get("account").filter(|a| a.is_object()))
+                    .cloned();
+                if summary.is_some() {
+                    lease.record_pool_state(effective_pool, summary.as_ref(), used_fallback);
+                }
                 (new_group, lease, true)
             };
 
             let new_dir = group_dir(&root, new_group);
-            if created {
-                create_private_dir_atomic(&new_dir, false).map_err(io_error)?;
-                write_json(&new_dir.join("lease.json"), &new_lease)?;
-            }
-            write_json(
-                &new_dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
-            )?;
             let new_member = Membership {
                 group: new_group,
                 lease_id: new_lease.id.clone(),
                 pid,
             };
-            write_json(&session.join("membership.json"), &new_member)?;
-            if created {
-                write_json(&shared_path, &SharedGroup { group: new_group })?;
+            let update_shared = created && !preserve_shared;
+            let mut membership_written = false;
+            let staged = (|| {
+                if created {
+                    create_private_dir_atomic(&new_dir, false).map_err(io_error)?;
+                    write_json(&new_dir.join("lease.json"), &new_lease)?;
+                }
+                write_json(
+                    &new_dir.join("pids").join(pid.to_string()),
+                    &agy_pid_record(pid, &env, record_herdr_pane),
+                )?;
+                write_json(&session.join("membership.json"), &new_member)?;
+                membership_written = true;
+                if update_shared {
+                    write_json(&shared_path, &SharedGroup { group: new_group })?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = staged {
+                if membership_written {
+                    if let Some(ref prev_member) = old_member {
+                        let _ = write_json(&session.join("membership.json"), prev_member);
+                    } else {
+                        unlink_quiet(&session.join("membership.json"));
+                    }
+                }
+                if created {
+                    if update_shared {
+                        if let Some(ref prev) = prev_shared {
+                            let _ = write_json(&shared_path, prev);
+                        } else {
+                            clear_shared_group(&root, new_group);
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&new_dir);
+                    let _ = release_cloud_lease(&new_lease.id, &cwd, &env, 2500);
+                } else {
+                    unlink_quiet(&new_dir.join("pids").join(pid.to_string()));
+                }
+                return Err(err);
             }
 
             let mut release_old = None;
@@ -968,14 +1228,7 @@ fn lease_reacquirer(
             }
 
             Ok((
-                Some((
-                    new_member,
-                    LeaseRoute {
-                        lease_id: new_lease.id,
-                        route: new_lease.route,
-                        grant: new_lease.grant,
-                    },
-                )),
+                Some((new_member, new_lease.into_lease_route())),
                 release_old,
             ))
         })
@@ -996,6 +1249,7 @@ fn lease_reacquirer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join(
     root: &Path,
     session: &Path,
@@ -1004,6 +1258,7 @@ fn join(
     allow_paid_credits: Option<bool>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    record_herdr_pane: bool,
 ) -> Result<(Membership, Lease, Vec<String>), CloudAccountsError> {
     let saved_state = read_cloud_accounts_state(env);
     let pinned_default_id = saved_state
@@ -1095,7 +1350,7 @@ fn join(
                 }
                 (reply, used_fallback)
             };
-            let mut lease = match Lease::from_reply(&reply) {
+            let mut lease = match Lease::from_reply(&reply, preferred.is_none()) {
                 Ok(lease) => lease,
                 Err(error) => {
                     if let Some(id) = reply
@@ -1156,7 +1411,7 @@ fn join(
             }
             write_json(
                 &dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
+                &agy_pid_record(pid, env, record_herdr_pane),
             )?;
             if created && preferred.is_none() && !lookup.preserve_shared {
                 write_json(&shared_path, &SharedGroup { group })?;
@@ -1175,14 +1430,6 @@ fn join(
         }
         Ok((membership, lease, notices))
     })
-}
-
-fn remove_session_dir(session: &Path) -> Result<(), CloudAccountsError> {
-    match fs::remove_dir_all(session) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(e)),
-    }
 }
 
 fn clean(
@@ -1301,273 +1548,6 @@ fn heartbeat(
     )
 }
 
-struct CleanupProcess<'a> {
-    child: Child,
-    root: &'a Path,
-    session: &'a Path,
-    cwd: &'a Path,
-    env: &'a BTreeMap<String, String>,
-}
-
-impl<'a> CleanupProcess<'a> {
-    fn start(
-        session_id: &str,
-        root: &'a Path,
-        session: &'a Path,
-        cwd: &'a Path,
-        env: &'a BTreeMap<String, String>,
-        invocation: WrapperInvocation,
-    ) -> io::Result<Self> {
-        let mut command = Command::new(std::env::current_exe()?);
-        if invocation == WrapperInvocation::Subcommand {
-            command.arg("agy");
-        }
-        command
-            .args([CLEANUP_FLAG, session_id])
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env)
-            .env("PDD_AGY_CLEANUP_PROCESS", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        Ok(Self {
-            child: command.spawn()?,
-            root,
-            session,
-            cwd,
-            env,
-        })
-    }
-}
-
-impl Drop for CleanupProcess<'_> {
-    fn drop(&mut self) {
-        let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        drop(self.child.stdin.take());
-        if already_exited || !self.child.wait().is_ok_and(|status| status.success()) {
-            let _ = clean(self.root, self.session, self.cwd, self.env);
-        }
-    }
-}
-
-#[cfg(unix)]
-struct LauncherWatch {
-    cancel: Option<std::sync::mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(unix)]
-impl LauncherWatch {
-    fn start(env: &BTreeMap<String, String>) -> io::Result<Option<Self>> {
-        let Some(pid) = env
-            .get("PDD_AGY_LAUNCHER_PID")
-            .and_then(|value| value.parse::<libc::pid_t>().ok())
-        else {
-            return Ok(None);
-        };
-        if unsafe { libc::getppid() } != pid {
-            return Err(io::Error::other("The pdd-agy launcher already exited."));
-        }
-        let (cancel, wake) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("pdd-agy-launcher-watch".into())
-            .spawn(move || {
-                while wake.recv_timeout(std::time::Duration::from_millis(100))
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    if unsafe { libc::getppid() } != pid {
-                        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-                        break;
-                    }
-                }
-            })?;
-        Ok(Some(Self {
-            cancel: Some(cancel),
-            thread: Some(thread),
-        }))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for LauncherWatch {
-    fn drop(&mut self) {
-        drop(self.cancel.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn extract_pid_from_json_file(path: &Path, expected_uid: Option<u32>) -> Option<u32> {
-    let obj = read_safe_json_regular_file(path, expected_uid)?;
-    let pid = obj.get("pid").and_then(Value::as_u64)?;
-    (pid > 0 && pid <= u64::from(u32::MAX)).then_some(pid as u32)
-}
-
-fn sweep_orphaned_session_dir(
-    dir: &Path,
-    current_session_name: Option<&str>,
-    expected_uid: Option<u32>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-) {
-    sweep_orphaned_session_dir_at(
-        dir,
-        current_session_name,
-        expected_uid,
-        is_pid_alive,
-        std::time::SystemTime::now(),
-        ORPHAN_METADATA_LESS_GRACE_MS,
-    );
-}
-
-fn sweep_orphaned_session_dir_at(
-    dir: &Path,
-    current_session_name: Option<&str>,
-    expected_uid: Option<u32>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-    now: std::time::SystemTime,
-    grace_window_ms: u64,
-) {
-    if !is_safe_readable_dir(dir, expected_uid) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let valid_name = is_valid_session_name(&name);
-        let is_current = current_session_name == Some(name.as_str());
-        if !valid_name || is_current {
-            continue;
-        }
-        let path = dir.join(&name);
-        let safe_dir = is_safe_readable_dir(&path, expected_uid);
-        if !safe_dir {
-            continue;
-        }
-        let mut pids = Vec::with_capacity(2);
-        if let Some(pid) =
-            extract_pid_from_json_file(&path.join(AGY_SESSION_METADATA_FILE), expected_uid)
-        {
-            pids.push(pid);
-        }
-        if let Some(pid) = extract_pid_from_json_file(&path.join("membership.json"), expected_uid) {
-            pids.push(pid);
-        }
-        let any_alive = pids.iter().any(|&pid| is_pid_alive(pid));
-        let dir_age_ms = if pids.is_empty() {
-            fs::symlink_metadata(&path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .map(|dur| dur.as_millis().min(u128::from(u64::MAX)) as u64)
-        } else {
-            None
-        };
-        if should_sweep_session_dir(
-            valid_name,
-            is_current,
-            safe_dir,
-            pids.len(),
-            any_alive,
-            dir_age_ms,
-            grace_window_ms,
-        )
-        .sweep
-        {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-/// Caller must hold the runtime lock on `root`.
-fn sweep_orphaned_runtime_dirs(
-    root: &Path,
-    sessions_dir: Option<&Path>,
-    current_session_name: Option<&str>,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-) {
-    let expected_uid = Some(current_uid());
-    if let Some(sessions_dir) = sessions_dir {
-        sweep_orphaned_session_dir(
-            sessions_dir,
-            current_session_name,
-            expected_uid,
-            is_pid_alive,
-        );
-    }
-    if !is_safe_readable_dir(root, expected_uid) {
-        return;
-    }
-    sweep_orphaned_session_dir(root, current_session_name, expected_uid, is_pid_alive);
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = root.join(&name);
-        if let Some(suffix) = name.strip_prefix("lease-") {
-            let Ok(group) = Uuid::parse_str(suffix) else {
-                continue;
-            };
-            if !is_safe_readable_dir(&path, expected_uid) {
-                continue;
-            }
-            let pids_dir = path.join("pids");
-            match fs::symlink_metadata(&pids_dir) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink()
-                        || !meta.file_type().is_dir()
-                        || expected_uid.is_some_and(|u| metadata_uid(&meta) != u)
-                    {
-                        continue;
-                    }
-                    if !sweep_live_pids(&pids_dir, false, is_pid_alive).is_empty() {
-                        continue;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => continue,
-            }
-            clear_shared_group(root, group);
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-fn allocate_short_session_dir(
-    sessions_dir: &Path,
-    canonical_personal: &Path,
-) -> Result<(String, PathBuf), CloudAccountsError> {
-    for _ in 0..16 {
-        let hex = Uuid::new_v4().simple().to_string();
-        let name = format!("s-{}", &hex[..8]);
-        let path = sessions_dir.join(&name);
-        match create_private_dir_atomic(&path, false) {
-            Ok(()) => {
-                let meta = AgySessionMetadata::new(canonical_personal, std::process::id());
-                if let Err(error) = write_json(&path.join(AGY_SESSION_METADATA_FILE), &meta) {
-                    let _ = fs::remove_dir_all(&path);
-                    return Err(error);
-                }
-                return Ok((name, path));
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(io_error(err)),
-        }
-    }
-    Err(io_error(
-        "Could not allocate a unique Antigravity session directory.",
-    ))
-}
-
 fn run_session(
     parsed: super::session::ParsedLeadingArgs,
     rest_args: &[String],
@@ -1606,13 +1586,18 @@ fn run_session(
     let requested_group = parse_requested_model_group(rest_args)
         .or_else(|| read_settings_default_model_group(&canonical_personal));
     let pinned_label = super::session::resolve_launch_pin("agy", parsed.preferred_account(), env);
-    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
-        && pinned_label.is_none();
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("agy");
+    let herdr_resume = classify_agy_herdr_resume(rest_args);
+    let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
+    // Ephemeral/non-interactive invocations must never fall back directly to the personal home,
+    // because stock `agy` would overwrite personal `last_conversations.json`.
+    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
+        && pinned_label.is_none()
+        && report_herdr_resume;
     let (member, lease, notices) = match join(
         &root,
         &session,
@@ -1621,6 +1606,7 @@ fn run_session(
         parsed.allow_paid_credits(),
         cwd,
         env,
+        report_herdr_resume,
     ) {
         Ok(leased) => leased,
         Err(err) => {
@@ -1677,12 +1663,15 @@ fn run_session(
         lease_reacquirer(
             root.clone(),
             session.clone(),
+            requested_group,
             requested_pool,
             parsed.allow_paid_credits(),
+            direct_upstream.is_some(),
             cwd.to_path_buf(),
             env.clone(),
             active_beat.slot(),
             Arc::clone(&dedupe),
+            report_herdr_resume,
         )
     });
     let proxy = lease.start_proxy(
@@ -1698,70 +1687,101 @@ fn run_session(
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let previous = profile
-        .resume_index()
-        .map_err(io_error)?
-        .unwrap_or_default();
-    let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
-    if let Some(id) = conversation_id(rest_args) {
-        super::herdr_socket::report_resume(env, "agy", id);
-    }
-    let (result, resume_result) = std::thread::scope(|scope| {
-        let (stop, wake) = mpsc::channel();
-        let profile = &profile;
-        let root = &root;
-        let resume = scope.spawn(move || {
-            let mut previous = previous;
-            let mut last_fingerprint = initial_resume_fp;
-            loop {
-                let done = !matches!(
-                    wake.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                );
-                if let Some(latest) = profile
-                    .resume_index_if_changed(&mut last_fingerprint, done)
-                    .map_err(io_error)?
-                {
-                    if latest != previous {
-                        if let Some(workspace) = cwd.to_str() {
-                            if let Some(id) = latest
-                                .get(workspace)
-                                .filter(|id| previous.get(workspace) != Some(id))
-                            {
-                                super::herdr_socket::report_resume(env, "agy", id);
-                            }
-                        }
-                        locked(root, || {
-                            profile
-                                .merge_resume_index(&previous, &latest)
-                                .map_err(io_error)
-                        })?;
-                        previous = latest;
-                    }
-                }
-                if done {
-                    return Ok(());
+    let (result, resume_result) = if !report_herdr_resume {
+        (
+            spawn_session_binary(command, rest_args, cwd, &child_env),
+            Ok(()),
+        )
+    } else {
+        let previous = profile
+            .resume_index()
+            .map_err(io_error)?
+            .unwrap_or_default();
+        let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
+        let workspace_keys = workspace_resume_keys(cwd, env);
+        match herdr_resume.mode {
+            AgyHerdrResumeMode::DisabledEphemeral => {}
+            AgyHerdrResumeMode::ExplicitId => {
+                if let Some(id) = herdr_resume.conversation_id {
+                    super::herdr_socket::report_resume(env, "agy", id);
                 }
             }
-        });
-        let result = spawn_session_binary(command, rest_args, cwd, &child_env);
-        let _ = stop.send(());
-        (
-            result,
-            resume.join().unwrap_or_else(|_| {
-                Err(io_error(
-                    "Antigravity resume index worker stopped unexpectedly.",
-                ))
-            }),
-        )
-    });
+            AgyHerdrResumeMode::ContinueWorkspace => {
+                if let Some(id) = lookup_workspace_conversation(&previous, &workspace_keys) {
+                    super::herdr_socket::report_resume(env, "agy", id);
+                }
+            }
+            AgyHerdrResumeMode::WatchIndex => {}
+        }
+        std::thread::scope(|scope| {
+            let (stop, wake) = mpsc::channel();
+            let profile = &profile;
+            let root = &root;
+            let workspace_keys = &workspace_keys;
+            let resume = scope.spawn(move || {
+                let mut previous = previous;
+                let mut expected_personal: BTreeMap<String, Option<String>> = workspace_keys
+                    .iter()
+                    .map(|k| (k.clone(), previous.get(k).cloned()))
+                    .collect();
+                let mut last_fingerprint = initial_resume_fp;
+                loop {
+                    let done = !matches!(
+                        wake.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    if let Some(latest) = profile
+                        .resume_index_if_changed(&mut last_fingerprint, done)
+                        .map_err(io_error)?
+                    {
+                        if latest != previous {
+                            if let Some(new_id) =
+                                changed_workspace_conversation(&previous, &latest, workspace_keys)
+                            {
+                                super::herdr_socket::report_resume(env, "agy", new_id);
+                            }
+                            locked(root, || {
+                                profile
+                                    .merge_resume_index_with_aliases(
+                                        &previous,
+                                        &latest,
+                                        workspace_keys,
+                                        &mut expected_personal,
+                                    )
+                                    .map_err(io_error)
+                            })?;
+                            previous = latest;
+                        }
+                    }
+                    if done {
+                        return Ok(());
+                    }
+                }
+            });
+            let result = spawn_session_binary(command, rest_args, cwd, &child_env);
+            let _ = stop.send(());
+            (
+                result,
+                resume.join().unwrap_or_else(|_| {
+                    Err(io_error(
+                        "Antigravity resume index worker stopped unexpectedly.",
+                    ))
+                }),
+            )
+        })
+    };
     drop(proxy);
     active_beat.stop();
     if let Some(error) = result.spawn_error() {
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }
     // Always complete write-back under the runtime lock before releasing the cleanup process.
-    locked(&root, || profile.write_back().map_err(io_error))?;
+    // Ephemeral runs never publish `last_conversations.json` into personal home.
+    locked(&root, || {
+        profile
+            .write_back_with_options(report_herdr_resume)
+            .map_err(io_error)
+    })?;
     resume_result?;
     drop(cleanup);
     let received_signal = signals.received_signal_name();
@@ -1933,3 +1953,7 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
 
 #[cfg(all(test, unix))]
 mod startup_gc_tests;
+
+#[cfg(test)]
+#[path = "agy/round2_tests.rs"]
+mod round2_unit_tests;

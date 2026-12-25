@@ -5,13 +5,31 @@
       "id": "offline-conversations-list-passes",
       "op": "classify_agy_offline_passthrough",
       "input": {
-        "rest_args": ["conversations", "list"]
+        "rest_args": [
+          "conversations",
+          "list"
+        ]
       },
       "checks": {
         "offline-commands-bypass-wrapper-setup": [
-          ["result", "/offline_passthrough", "=", true],
-          ["result", "/matched_token", "=", "conversations"],
-          ["result", "/reason", "=", null]
+          [
+            "result",
+            "/offline_passthrough",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/matched_token",
+            "=",
+            "conversations"
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            null
+          ]
         ]
       }
     },
@@ -19,13 +37,31 @@
       "id": "offline-blocked-by-short-p-prompt",
       "op": "classify_agy_offline_passthrough",
       "input": {
-        "rest_args": ["-p", "hello"]
+        "rest_args": [
+          "-p",
+          "hello"
+        ]
       },
       "checks": {
         "offline-commands-bypass-wrapper-setup": [
-          ["result", "/offline_passthrough", "=", false],
-          ["result", "/matched_token", "=", null],
-          ["result", "/reason", "=", "inference_flag_present"]
+          [
+            "result",
+            "/offline_passthrough",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/matched_token",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "inference_flag_present"
+          ]
         ]
       }
     },
@@ -39,8 +75,18 @@
       },
       "checks": {
         "stat-fingerprint-skips-idle-resume-reads": [
-          ["result", "/should_read", "=", false],
-          ["result", "/reason", "=", "file_absent"]
+          [
+            "result",
+            "/should_read",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "file_absent"
+          ]
         ]
       }
     },
@@ -61,8 +107,18 @@
       },
       "checks": {
         "warm-shared-lease-reuses-without-cloud-probes": [
-          ["result", "/decision", "=", "probe_cloud"],
-          ["result", "/reason", "=", "pinned_default_mismatch"]
+          [
+            "result",
+            "/decision",
+            "=",
+            "probe_cloud"
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "pinned_default_mismatch"
+          ]
         ]
       }
     },
@@ -82,8 +138,18 @@
       },
       "checks": {
         "warm-shared-lease-reuses-without-cloud-probes": [
-          ["result", "/decision", "=", "probe_cloud"],
-          ["result", "/reason", "=", "missing_account_id"]
+          [
+            "result",
+            "/decision",
+            "=",
+            "probe_cloud"
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "missing_account_id"
+          ]
         ]
       }
     },
@@ -101,8 +167,18 @@
       },
       "checks": {
         "sweep-metadata-less-orphans-past-grace-window": [
-          ["result", "/sweep", "=", false],
-          ["result", "/reason", "=", "unsafe_dir"]
+          [
+            "result",
+            "/sweep",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "unsafe_dir"
+          ]
         ]
       }
     },
@@ -120,8 +196,18 @@
       },
       "checks": {
         "sweep-metadata-less-orphans-past-grace-window": [
-          ["result", "/sweep", "=", true],
-          ["result", "/reason", "=", "dead_recorded_pids"]
+          [
+            "result",
+            "/sweep",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "dead_recorded_pids"
+          ]
         ]
       }
     },
@@ -129,11 +215,18 @@
       "id": "capture-resume-equals-form",
       "op": "extract_agy_conversation_id",
       "input": {
-        "rest_args": ["--resume=conv-8"]
+        "rest_args": [
+          "--resume=conv-8"
+        ]
       },
       "checks": {
         "capture-resume-and-short-r-flags": [
-          ["result", "/conversation_id", "=", "conv-8"]
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            "conv-8"
+          ]
         ]
       }
     },
@@ -141,11 +234,39 @@
       "id": "capture-conversation-space-form",
       "op": "extract_agy_conversation_id",
       "input": {
-        "rest_args": ["--conversation", "conv-9"]
+        "rest_args": [
+          "--conversation",
+          "conv-9"
+        ]
       },
       "checks": {
         "capture-resume-and-short-r-flags": [
-          ["result", "/conversation_id", "=", "conv-9"]
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            "conv-9"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "extract-conversation-id-ignores-value-of-i-flag",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": [
+          "-i",
+          "--resume=fake"
+        ]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ]
         ]
       }
     }

@@ -256,6 +256,11 @@ pub fn login_environment(
     ] {
         out.remove(key);
     }
+    if cfg!(windows) {
+        out.retain(|name, _| !name.eq_ignore_ascii_case("HERDR_PDD_WRAPPER"));
+    } else {
+        out.remove("HERDR_PDD_WRAPPER");
+    }
     if out
         .get("ANTHROPIC_BASE_URL")
         .is_some_and(|v| is_managed_claude_gateway_url(v))
@@ -564,4 +569,20 @@ pub fn sanitize_inline_text(value: Option<&str>) -> String {
 
 pub fn sanitize_status_text(value: Option<&str>) -> String {
     sanitize_inline_text(value)
+}
+
+pub fn remove_env_key_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) {
+    if is_windows {
+        env.retain(|name, _| !name.eq_ignore_ascii_case(key));
+    } else {
+        env.remove(key);
+    }
+}
+
+pub fn remove_herdr_pdd_wrapper(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER", cfg!(windows));
 }

@@ -282,6 +282,7 @@ pub struct ClaudeInvocation {
     has_bare_flag: bool,
     has_background_flag: bool,
     has_print_flag: bool,
+    has_no_session_persistence_flag: bool,
     output_format: Option<String>,
     effort: Option<String>,
     pub(super) resume_id: Option<String>,
@@ -312,6 +313,14 @@ impl ClaudeInvocation {
         self.has_print_flag
     }
 
+    pub fn has_no_session_persistence_flag(&self) -> bool {
+        self.has_no_session_persistence_flag
+    }
+
+    pub fn allows_herdr_resume_reporting(&self) -> bool {
+        !self.has_print_flag && !self.has_no_session_persistence_flag && !self.has_bare_flag
+    }
+
     pub(super) fn output_format(&self) -> Option<&str> {
         self.output_format.as_deref()
     }
@@ -328,6 +337,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
     let mut saw_bare_flag = false;
     let mut saw_background_flag = false;
     let mut has_print_flag = false;
+    let mut has_no_session_persistence_flag = false;
     let mut has_session_only_before_subcmd = false;
     let mut has_any_session_only = false;
     let mut output_format = None;
@@ -387,6 +397,15 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
                 "--effort" => effort = Some(value.to_string()),
                 "--resume" if !value.is_empty() => {
                     resume_id = Some(value.to_string());
+                }
+                "--no-session-persistence" if !value.eq_ignore_ascii_case("false") => {
+                    has_no_session_persistence_flag = true;
+                }
+                "--print" if !value.eq_ignore_ascii_case("false") => {
+                    has_print_flag = true;
+                }
+                "--bare" if !value.eq_ignore_ascii_case("false") => {
+                    saw_bare_flag = true;
                 }
                 _ => {}
             }
@@ -449,6 +468,45 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
+        if token == "--no-session-persistence" {
+            has_no_session_persistence_flag = true;
+            has_any_session_only = true;
+            if subcommand.is_none() {
+                has_session_only_before_subcmd = true;
+            }
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-') && !token.starts_with("--") && token.len() > 2 {
+            let cluster = &token[1..];
+            // Only recognize clusters composed exclusively of Claude top-level short flags
+            // (`-p`, `-c`, `-v`, `-h`, optionally terminated by a value-taking short option
+            // `-r`, `-d`, `-w`, `-n` whose attached value may contain `=`, e.g. `-pnjob=nightly`)
+            // so subcommand attached values like `mcp add -sproject` or `-thttp` and malformed
+            // `-p=foo` tokens are never misclassified as `--print`.
+            let mut saw_p = false;
+            let mut valid_cluster = true;
+            for ch in cluster.chars() {
+                match ch {
+                    'p' => saw_p = true,
+                    'c' | 'v' | 'h' => {}
+                    'r' | 'd' | 'w' | 'n' => break,
+                    _ => {
+                        valid_cluster = false;
+                        break;
+                    }
+                }
+            }
+            if valid_cluster && saw_p {
+                has_print_flag = true;
+                has_any_session_only = true;
+                if subcommand.is_none() {
+                    has_session_only_before_subcmd = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if CLAUDE_BOOL_FLAGS.contains(&token.as_str()) || token.starts_with('-') {
             i += 1;
             continue;
@@ -501,6 +559,7 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
         has_bare_flag,
         has_background_flag,
         has_print_flag,
+        has_no_session_persistence_flag,
         output_format,
         effort,
         resume_id,
@@ -750,6 +809,49 @@ mod tests {
     }
 
     #[test]
+    fn offline_subcommand_attached_short_values_stay_pass_through() {
+        for argv in [
+            vec![
+                "mcp".to_string(),
+                "add".to_string(),
+                "-sproject".to_string(),
+                "demo".to_string(),
+                "npx".to_string(),
+                "pkg".to_string(),
+            ],
+            vec![
+                "mcp".to_string(),
+                "add".to_string(),
+                "-thttp".to_string(),
+                "demo".to_string(),
+                "https://example.com".to_string(),
+            ],
+        ] {
+            let insp = inspect_claude_invocation(&argv);
+            assert!(
+                !insp.has_print_flag,
+                "attached subcommand short value must not trigger has_print_flag for {argv:?}"
+            );
+            assert_eq!(
+                insp.mode(),
+                "pass_through",
+                "offline mcp command must remain pass_through for {argv:?}"
+            );
+        }
+        // Combined print + value-taking short option whose attached value contains `=`
+        // (e.g. `-pnjob=nightly --resume sess-42`) must still detect `-p` and suppress Herdr.
+        let combined_eq = inspect_claude_invocation(&[
+            "-pnjob=nightly".to_string(),
+            "--resume".to_string(),
+            "sess-42".to_string(),
+        ]);
+        assert!(combined_eq.has_print_flag);
+        assert!(!combined_eq.allows_herdr_resume_reporting());
+        // Malformed `-p=foo` is not a valid combined boolean cluster.
+        assert!(!inspect_claude_invocation(&["-p=foo".to_string()]).has_print_flag);
+    }
+
+    #[test]
     fn post_subcommand_session_flags_route_to_leased_matching_policy() {
         let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
@@ -810,5 +912,42 @@ mod tests {
             inspect_claude_invocation(&args(&["--", "-r", "ignored"])).resume_id,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod herdr_ephemeral_tests {
+    use super::*;
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn excludes_print_no_session_persistence_and_bare_from_herdr_reporting() {
+        for args in [
+            sv(&["-p", "hi"]),
+            sv(&["--print", "hi"]),
+            sv(&["--no-session-persistence"]),
+            sv(&["--no-session-persistence=true"]),
+            sv(&["--bare"]),
+            sv(&["-p", "--no-session-persistence", "--resume", "c-42"]),
+            sv(&["--print=true", "--resume", "c-42"]),
+            sv(&["--bare=true"]),
+            sv(&["-pc"]),
+            sv(&["-cp"]),
+        ] {
+            let inv = inspect_claude_invocation(&args);
+            assert!(!inv.allows_herdr_resume_reporting(), "{args:?}");
+        }
+        for args in [
+            sv(&[]),
+            sv(&["--resume", "c-42"]),
+            sv(&["--no-session-persistence=false"]),
+            sv(&["--", "-p", "--no-session-persistence"]),
+        ] {
+            let inv = inspect_claude_invocation(&args);
+            assert!(inv.allows_herdr_resume_reporting(), "{args:?}");
+        }
     }
 }

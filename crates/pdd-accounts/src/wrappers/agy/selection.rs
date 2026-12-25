@@ -104,6 +104,16 @@ pub(crate) fn parse_requested_model_group(rest_args: &[String]) -> Option<AgyMod
             .or_else(|| token.strip_prefix("-m="))
         {
             last_model = Some(val);
+        } else if super::launch_policy::AGY_VALUE_TAKING_FLAGS.contains(&token)
+            || super::launch_policy::AGY_PRINT_VALUE_FLAGS.contains(&token)
+        {
+            if let Some(next) = rest_args.get(idx + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                idx += 2;
+                continue;
+            }
         }
         idx += 1;
     }
@@ -501,7 +511,13 @@ pub(crate) fn shared_lease_decision(
     match requested {
         Some(AgyModelGroup::Gemini) => {
             if extract_group_quota(bound, AgyModelGroup::Gemini).is_depleted() {
-                SharedLeaseDisposition::Invalidate
+                // If the shared lease is still healthy for Claude/GPT, preserve it
+                // for Claude/GPT sessions while leasing a Gemini-capable seat here.
+                if !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted() {
+                    SharedLeaseDisposition::SkipPreserveShared
+                } else {
+                    SharedLeaseDisposition::Invalidate
+                }
             } else {
                 SharedLeaseDisposition::Reuse
             }
@@ -529,10 +545,15 @@ pub(crate) fn shared_lease_decision(
         }
         None => {
             let bound_gemini_ok = !extract_group_quota(bound, AgyModelGroup::Gemini).is_depleted();
-            let bound_claude_fallback_ok = plan.used_gemini_fallback
-                && !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted();
+            let bound_claude_ok =
+                !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted();
+            let bound_claude_fallback_ok = plan.used_gemini_fallback && bound_claude_ok;
             if bound_gemini_ok || bound_claude_fallback_ok {
                 SharedLeaseDisposition::Reuse
+            } else if bound_claude_ok {
+                // Bound seat is depleted for Gemini (while another Gemini seat exists),
+                // but still healthy for Claude/GPT windows — preserve its shared lease.
+                SharedLeaseDisposition::SkipPreserveShared
             } else {
                 SharedLeaseDisposition::Invalidate
             }
@@ -733,6 +754,57 @@ mod tests {
         assert_eq!(
             shared_lease_decision("", &seats, None, None),
             SharedLeaseDisposition::Invalidate
+        );
+    }
+
+    #[test]
+    fn parse_requested_model_group_ignores_model_flag_inside_print_prompt_value() {
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--print", "--model=claude-sonnet"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["-p", "--model=claude-sonnet"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--prompt", "--model=gpt-5"])),
+            None
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["-p", "summarize", "--model=claude-sonnet"])),
+            Some(AgyModelGroup::ClaudeGpt)
+        );
+        assert_eq!(
+            parse_requested_model_group(&to_vec(&["--model", "claude-sonnet", "--print", "hi"])),
+            Some(AgyModelGroup::ClaudeGpt)
+        );
+    }
+
+    #[test]
+    fn gemini_request_preserves_shared_lease_when_bound_seat_is_still_healthy_for_claude() {
+        let seats = vec![
+            agy_seat(
+                "acc-claude-only",
+                "claude-only",
+                (100.0, 0.0, "2026-12-14T00:00:00Z"),
+                (15.0, 85.0, "2026-12-14T00:00:00Z"),
+            ),
+            agy_seat(
+                "acc-gemini",
+                "gemini",
+                (10.0, 90.0, "2026-12-14T00:00:00Z"),
+                (10.0, 90.0, "2026-12-14T00:00:00Z"),
+            ),
+        ];
+        assert_eq!(
+            shared_lease_decision("acc-claude-only", &seats, Some(AgyModelGroup::Gemini), None),
+            SharedLeaseDisposition::SkipPreserveShared
+        );
+        assert_eq!(
+            shared_lease_decision("acc-claude-only", &seats, None, None),
+            SharedLeaseDisposition::SkipPreserveShared
         );
     }
 }

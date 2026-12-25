@@ -895,12 +895,13 @@ pub(crate) fn dispatch_update(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
 
 pub(crate) fn dispatch_install(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     let home = resolve_home(opts.env);
+    let is_ci = pdd_setup::install::tool::is_ci_env(opts.env);
     let install_opts = InstallToolOptions {
         tool: plan.operands.first().map(String::as_str),
         dry_run: has_flag(&plan.options, "--dry-run"),
         json: has_flag(&plan.options, "--json"),
         yes: has_flag(&plan.options, "--yes"),
-        interactive: opts.stdin_is_tty && opts.stdout_is_tty,
+        interactive: opts.stdin_is_tty && opts.stdout_is_tty && !is_ci,
         cwd: opts.cwd,
         env: opts.env,
         home: (!home.as_os_str().is_empty()).then_some(home.as_path()),

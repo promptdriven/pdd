@@ -4,6 +4,8 @@
 //! `test/login-pool.test.mjs`, `test/pdd-claude.test.mjs` and `test/pdd-codex.test.mjs`.
 //! Everything runs against a loopback fake PDD Cloud and fake tool scripts.
 
+#![cfg(unix)]
+
 use pdd_accounts::cli::enroll::extract_isolated_claude_setup_token;
 use pdd_accounts::cli::format::{derive_email_base_label, next_disambiguated_label};
 use pdd_accounts::cli::import_auth::{detect_import_provider, read_claude_token_from_path};

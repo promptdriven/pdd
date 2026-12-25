@@ -1006,7 +1006,7 @@ fn live_session_proxy_deduplicates_startup_rpcs_purges_and_enforces_safety_invar
             grant: "pddg_ls1".into(),
         },
         None, // Also verifies pinned sessions still purge on invalidation/low-credit!
-        Some(Arc::new(move || {
+        Some(Arc::new(move |_failed_lease_id: &str| {
             Some(LeaseRoute {
                 lease_id: "ls-2".into(),
                 route: reacquire_route.clone(),

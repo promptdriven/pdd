@@ -858,6 +858,7 @@ fn build_codex_execution_env(
     managed_home: &Path,
 ) -> BTreeMap<String, String> {
     let mut out = base_env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut out);
     if !managed_home.as_os_str().is_empty() {
         out.insert(
             "CODEX_HOME".to_string(),
@@ -897,7 +898,9 @@ fn run_plain_codex_once(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> (i32, String) {
-    let bin = env
+    let mut child_env = env.clone();
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut child_env);
+    let bin = child_env
         .get("PDD_CODEX_BIN")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -906,7 +909,7 @@ fn run_plain_codex_once(
         .args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(env)
+        .envs(&child_env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1080,6 +1083,7 @@ pub fn run_interactive_codex_with_auto_rotate(
 
     if managed_home.as_os_str().is_empty() {
         let mut fallback_env = env.clone();
+        crate::wrappers::session::remove_herdr_pdd_wrapper(&mut fallback_env);
         if let Some(ch) = fallback_env.get("CODEX_HOME") {
             if resolve_absolute(Path::new(ch)) == resolve_absolute(&expected_managed) {
                 fallback_env.remove("CODEX_HOME");

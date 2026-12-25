@@ -437,7 +437,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[OperandSpec { name: "tool", ty: OperandType::TextWithChoices(INSTALL_TOOLS), optional: true, repeat: false }],
         options: &[OptionSpec::flag("--yes"), OptionSpec::flag("--dry-run"), OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd install <tool> [--yes] [--dry-run] [--json]", description: "Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; asks [y/N] on an interactive TTY unless --yes is passed; pass --dry-run to preview the command without executing." }],
+        forms: &[HelpForm { form: "pdd install <tool> [--yes] [--dry-run] [--json]", description: "Install optional companion tools (supported: herdr). Checks whether the tool is already installed before running the official platform installer; asks [y/N] on an interactive TTY (when CI is unset/empty) unless --yes is passed, fails closed in non-interactive, non-empty CI, or --json mode without --yes, and previews with --dry-run." }],
         hidden_forms: &[],
     },
     RouteSpec {

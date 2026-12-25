@@ -11,7 +11,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 pub const SUPPORTED_TOOLS: &[&str] = &["herdr"];
-pub const HERDR_UNIX_INSTALL_COMMAND: &str = r#"set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp""#;
+pub const HERDR_UNIX_INSTALL_COMMAND: &str = r#"(set -eu; tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT; curl -fsSL https://herdr.dev/install.sh -o "$tmp"; sh "$tmp")"#;
 pub const HERDR_WINDOWS_INSTALL_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "herdr-install-$([guid]::NewGuid()).ps1"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }"#;
 pub const HERDR_WINDOWS_INSTALL_COMMAND: &str = r#"powershell -NoProfile -ExecutionPolicy Bypass -c "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), \"herdr-install-$([guid]::NewGuid()).ps1\"); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://herdr.dev/install.ps1' -OutFile $tmp; & $tmp; if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }""#;
 
@@ -131,6 +131,8 @@ struct InstallToolJsonFailure<'a> {
 struct InstallToolJsonUsageError<'a> {
     ok: bool,
     tool: Option<&'a str>,
+    installed: bool,
+    executed: bool,
     supported_tools: &'static [&'static str],
     platform: &'static str,
     error: &'a str,
@@ -330,6 +332,8 @@ fn usage_error(
         let payload = InstallToolJsonUsageError {
             ok: false,
             tool: sanitized_tool.as_deref(),
+            installed: false,
+            executed: false,
             supported_tools: SUPPORTED_TOOLS,
             platform: platform.as_str(),
             error: &message,
@@ -356,13 +360,20 @@ fn usage_error(
     }
 }
 
+/// Returns true when the `CI` environment variable is present and non-empty
+/// (including whitespace-only strings).
+pub fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
+    env_get_ci(env, "CI").is_some_and(|v| !v.is_empty())
+}
+
 /// Run `pdd install <tool> [--yes] [--dry-run] [--json]`.
 pub fn run_install_tool(
     opts: &InstallToolOptions<'_>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> InstallToolOutcome {
-    if opts.interactive && !opts.yes && !opts.dry_run && !opts.json {
+    let is_ci = is_ci_env(opts.env);
+    if opts.interactive && !is_ci && !opts.yes && !opts.dry_run && !opts.json {
         let stdin = io::stdin();
         let locked = stdin.lock();
         run_install_tool_with_stdin(opts, locked, stdout, stderr)
@@ -428,7 +439,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                     stdout,
                     "Dry run: herdr is already installed at {path_str}{ver_suffix}."
                 );
-                let _ = writeln!(stdout, "Command: {command}");
+                if platform.is_windows() {
+                    let _ = writeln!(
+                        stdout,
+                        "Command (run from Command Prompt / cmd.exe): {command}"
+                    );
+                } else {
+                    let _ = writeln!(stdout, "Command: {command}");
+                }
                 let _ = writeln!(stdout, "To upgrade, run: herdr update");
             } else {
                 let _ = writeln!(
@@ -472,7 +490,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                 platform.as_str()
             );
             let _ = writeln!(stdout, "Status: not installed");
-            let _ = writeln!(stdout, "Command: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stdout,
+                    "Command (run from Command Prompt / cmd.exe): {command}"
+                );
+            } else {
+                let _ = writeln!(stdout, "Command: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 0,
@@ -488,20 +513,75 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
         };
     }
 
-    if !opts.yes && opts.interactive && !opts.json {
-        let _ = writeln!(stdout, "This will download and run the herdr installer:");
-        let _ = writeln!(stdout, "  {command}");
-        let _ = write!(stdout, "Run installer? [y/N] ");
-        let _ = stdout.flush();
-        let mut reply = String::new();
-        let consented = stdin.read_line(&mut reply).ok().is_some_and(|n| {
-            n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        });
-        if !consented {
-            let _ = writeln!(stdout, "Canceled. herdr was not installed.");
+    let is_ci = is_ci_env(opts.env);
+    if !opts.yes {
+        if opts.interactive && !is_ci && !opts.json {
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stdout,
+                    "This will download and run the herdr installer (Command Prompt / cmd.exe):"
+                );
+            } else {
+                let _ = writeln!(stdout, "This will download and run the herdr installer:");
+            }
+            let _ = writeln!(stdout, "  {command}");
+            let _ = write!(stdout, "Run installer? [y/N] ");
+            let _ = stdout.flush();
+            let mut reply = String::new();
+            let consented = stdin.read_line(&mut reply).ok().is_some_and(|n| {
+                n > 0 && matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            });
+            if !consented {
+                let _ = writeln!(stdout, "Canceled. herdr was not installed.");
+                return InstallToolOutcome {
+                    exit_code: 0,
+                    ok: true,
+                    tool: Some("herdr".to_string()),
+                    installed: false,
+                    version: None,
+                    path: None,
+                    platform: platform.as_str(),
+                    command: Some(command.to_string()),
+                    executed: false,
+                    error: None,
+                };
+            }
+        } else {
+            let err_msg = "Confirmation required to download and run the herdr installer without an interactive prompt. Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command.".to_string();
+            if opts.json {
+                let payload = InstallToolJsonFailure {
+                    ok: false,
+                    tool: "herdr",
+                    installed: false,
+                    version: None,
+                    path: None,
+                    platform: platform.as_str(),
+                    command,
+                    executed: false,
+                    error: &err_msg,
+                };
+                write_json_line(stdout, &payload);
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "pdd install herdr: confirmation required to download and run the herdr installer in non-interactive mode."
+                );
+                if platform.is_windows() {
+                    let _ = writeln!(
+                        stderr,
+                        "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the Command Prompt (cmd.exe) command:"
+                    );
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "Re-run interactively, pass --yes to proceed, or pass --dry-run to preview the command:"
+                    );
+                }
+                let _ = writeln!(stderr, "  {command}");
+            }
             return InstallToolOutcome {
-                exit_code: 0,
-                ok: true,
+                exit_code: 2,
+                ok: false,
                 tool: Some("herdr".to_string()),
                 installed: false,
                 version: None,
@@ -509,13 +589,20 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
                 platform: platform.as_str(),
                 command: Some(command.to_string()),
                 executed: false,
-                error: None,
+                error: Some(err_msg),
             };
         }
     }
 
     if !opts.json {
-        let _ = writeln!(stdout, "Installing herdr using: {command}");
+        if platform.is_windows() {
+            let _ = writeln!(
+                stdout,
+                "Installing herdr using (Command Prompt / cmd.exe): {command}"
+            );
+        } else {
+            let _ = writeln!(stdout, "Installing herdr using: {command}");
+        }
     }
     let (program, args) = platform.herdr_exec_invocation();
     let res = spawn(program, &args, opts.cwd, opts.env, INSTALL_TIMEOUT_MS);
@@ -540,7 +627,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
             write_json_line(stdout, &payload);
         } else {
             let _ = writeln!(stderr, "pdd install herdr: {err_msg}");
-            let _ = writeln!(stderr, "Retry manually with: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stderr,
+                    "Retry manually from Command Prompt (cmd.exe) with: {command}"
+                );
+            } else {
+                let _ = writeln!(stderr, "Retry manually with: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 1,
@@ -577,7 +671,14 @@ pub fn run_install_tool_with_stdin<R: BufRead, WOut: Write, WErr: Write>(
             write_json_line(stdout, &payload);
         } else {
             let _ = writeln!(stderr, "pdd install herdr: {err_msg}");
-            let _ = writeln!(stderr, "Retry manually with: {command}");
+            if platform.is_windows() {
+                let _ = writeln!(
+                    stderr,
+                    "Retry manually from Command Prompt (cmd.exe) with: {command}"
+                );
+            } else {
+                let _ = writeln!(stderr, "Retry manually with: {command}");
+            }
         }
         return InstallToolOutcome {
             exit_code: 1,
@@ -1348,5 +1449,258 @@ mod tests {
         assert_eq!(m_json["installed"], false);
         assert_eq!(m_json["executed"], true);
         assert!(m_json["error"].as_str().unwrap().contains("not found"));
+    }
+
+    #[test]
+    fn non_interactive_and_json_without_yes_fail_closed_with_zero_spawns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempdir().unwrap();
+        let empty_bin = tmp.path().join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let env = base_env(tmp.path(), &empty_bin);
+        let spawns = AtomicUsize::new(0);
+        let spawn = |_p: &str,
+                     _a: &[String],
+                     _cwd: &Path,
+                     _e: &BTreeMap<String, String>,
+                     _t: u64|
+         -> ExecResult {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            panic!("spawn must never be invoked when consent fails closed")
+        };
+
+        // 1. Non-interactive plain without --yes -> exit 2, stderr guidance, 0 spawns.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(res.exit_code, 2);
+        assert!(!res.ok);
+        assert!(!res.installed);
+        assert!(!res.executed);
+        assert!(out.is_empty(), "stdout={}", String::from_utf8_lossy(&out));
+        let err_s = String::from_utf8(err).unwrap();
+        assert!(err_s.contains("--yes"), "stderr={err_s}");
+        assert!(err_s.contains("--dry-run"), "stderr={err_s}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 2. --json without --yes even on interactive TTY -> exit 2, structured JSON on stdout, empty stderr, 0 spawns.
+        let mut j_out = Vec::new();
+        let mut j_err = Vec::new();
+        let j_res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: true,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut j_out,
+            &mut j_err,
+        );
+        assert_eq!(j_res.exit_code, 2);
+        assert!(!j_res.ok);
+        assert!(!j_res.executed);
+        assert!(
+            j_err.is_empty(),
+            "stderr={}",
+            String::from_utf8_lossy(&j_err)
+        );
+        let parsed: Value = serde_json::from_slice(&j_out).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["installed"], false);
+        assert_eq!(parsed["executed"], false);
+        assert!(parsed["error"].as_str().unwrap().contains("--yes"));
+        assert!(parsed["error"].as_str().unwrap().contains("--dry-run"));
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 3. CI=1 with interactive: true and yes: false -> still fails closed with 0 spawns.
+        let mut ci_env = env.clone();
+        ci_env.insert("CI".to_string(), "1".to_string());
+        let mut c_out = Vec::new();
+        let mut c_err = Vec::new();
+        let c_res = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &ci_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            &mut c_out,
+            &mut c_err,
+        );
+        assert_eq!(c_res.exit_code, 2);
+        assert!(!c_res.executed);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 4. Whitespace-only CI=" " is still non-empty -> must fail closed with exit 2 and 0 spawns!
+        let mut ws_ci_env = env.clone();
+        ws_ci_env.insert("CI".to_string(), " ".to_string());
+        let mut ws_out = Vec::new();
+        let mut ws_err = Vec::new();
+        let ws_res = run_install_tool_with_stdin(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: false,
+                interactive: true,
+                cwd: tmp.path(),
+                env: &ws_ci_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Linux),
+                spawn_override: Some(&spawn),
+            },
+            io::Cursor::new(
+                b"y
+"
+                .to_vec(),
+            ),
+            &mut ws_out,
+            &mut ws_err,
+        );
+        assert_eq!(ws_res.exit_code, 2);
+        assert!(!ws_res.executed);
+        assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+        // 5. Windows plain-text dry-run and non-interactive output label the command for cmd.exe.
+        let mut win_out = Vec::new();
+        let mut win_err = Vec::new();
+        let win_dry = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&spawn),
+            },
+            &mut win_out,
+            &mut win_err,
+        );
+        assert_eq!(win_dry.exit_code, 0);
+        let win_stdout = String::from_utf8(win_out).unwrap();
+        assert!(
+            win_stdout.contains("Command Prompt / cmd.exe"),
+            "Windows dry-run must state cmd.exe: {win_stdout}"
+        );
+
+        // Windows already-installed dry-run and successful --yes install also label cmd.exe.
+        let win_bin = tmp.path().join("win-bin");
+        fs::create_dir_all(&win_bin).unwrap();
+        fs::write(win_bin.join("herdr.exe"), b"stub").unwrap();
+        let mut win_installed_env = env.clone();
+        win_installed_env.insert("PATH".to_string(), win_bin.to_string_lossy().into_owned());
+        let mut win_inst_dry_out = Vec::new();
+        let mut win_inst_dry_err = Vec::new();
+        let win_inst_dry = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: true,
+                json: false,
+                yes: false,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &win_installed_env,
+                home: Some(tmp.path()),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&spawn),
+            },
+            &mut win_inst_dry_out,
+            &mut win_inst_dry_err,
+        );
+        assert_eq!(win_inst_dry.exit_code, 0);
+        let win_inst_dry_str = String::from_utf8(win_inst_dry_out).unwrap();
+        assert!(
+            win_inst_dry_str.contains("Command Prompt / cmd.exe"),
+            "Windows installed dry-run must state cmd.exe: {win_inst_dry_str}"
+        );
+
+        let win_install_home = tmp.path().join("win-home");
+        fs::create_dir_all(&win_install_home).unwrap();
+        let win_spawn = move |_prog: &str,
+                              _args: &[String],
+                              _cwd: &Path,
+                              _env: &BTreeMap<String, String>,
+                              _timeout: u64| {
+            let local_bin = win_install_home.join(".local").join("bin");
+            let _ = fs::create_dir_all(&local_bin);
+            let _ = fs::write(local_bin.join("herdr.exe"), b"stub");
+            let host_env = pdd_infra::subprocess::current_env_map();
+            #[cfg(windows)]
+            {
+                run_direct_command(
+                    "cmd",
+                    &["/C".to_string(), "echo herdr 1.0.0".to_string()],
+                    _cwd,
+                    &host_env,
+                    _timeout,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                run_direct_command(
+                    "sh",
+                    &["-c".to_string(), "echo herdr 1.0.0".to_string()],
+                    _cwd,
+                    &host_env,
+                    _timeout,
+                )
+            }
+        };
+        let mut win_yes_out = Vec::new();
+        let mut win_yes_err = Vec::new();
+        let win_yes = run_install_tool(
+            &InstallToolOptions {
+                tool: Some("herdr"),
+                dry_run: false,
+                json: false,
+                yes: true,
+                interactive: false,
+                cwd: tmp.path(),
+                env: &env,
+                home: Some(&tmp.path().join("win-home")),
+                platform_override: Some(InstallPlatform::Windows),
+                spawn_override: Some(&win_spawn),
+            },
+            &mut win_yes_out,
+            &mut win_yes_err,
+        );
+        assert_eq!(win_yes.exit_code, 0);
+        let win_yes_str = String::from_utf8(win_yes_out).unwrap();
+        assert!(
+            win_yes_str.contains("Command Prompt / cmd.exe"),
+            "Windows --yes install output must state cmd.exe: {win_yes_str}"
+        );
     }
 }

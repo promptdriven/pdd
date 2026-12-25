@@ -6,6 +6,8 @@
 //!   interactive `Ctrl-C` (`\x03`) when child traps `SIGINT` does NOT kill wrapper or orphan child
 //! - [P2-1] `create_claude_step_settings_overlay` creates `0o700` atomically and NEVER chmods `/tmp` or shared parent
 
+#![cfg(unix)]
+
 use pdd_accounts::config::claude_gateway::create_claude_step_settings_overlay;
 use pdd_accounts::core::pty::{
     classify_pty_read_result, open_pty_pair, query_tty_winsize, run_command_in_pty, PtyHandle,

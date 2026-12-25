@@ -722,6 +722,8 @@ fn default_probe_login(
     if login.kind() == "claude" && has_expired_claude_credentials_file(env, now_ms) {
         return (false, "expired");
     }
+    let mut probe_env = env.clone();
+    crate::core::types::remove_herdr_pdd_wrapper(&mut probe_env);
     if login.kind() == "codex" || login.kind() == "claude" {
         let args: Vec<String> = if login.kind() == "codex" {
             vec!["login".to_string(), "status".to_string()]
@@ -732,7 +734,7 @@ fn default_probe_login(
                 "--json".to_string(),
             ]
         };
-        let res = run_direct_command(login.command(), &args, cwd, env, 10_000);
+        let res = run_direct_command(login.command(), &args, cwd, &probe_env, 10_000);
         if res.spawn_error().is_some() {
             return (false, "unavailable");
         }
@@ -743,7 +745,13 @@ fn default_probe_login(
         };
     }
     if login.kind() == "agy" {
-        let res = run_direct_command(login.command(), &["models".to_string()], cwd, env, 10_000);
+        let res = run_direct_command(
+            login.command(),
+            &["models".to_string()],
+            cwd,
+            &probe_env,
+            10_000,
+        );
         if res.spawn_error().is_some() {
             return (false, "unavailable");
         }
@@ -758,7 +766,7 @@ fn default_probe_login(
             login.command(),
             &["--version".to_string()],
             cwd,
-            env,
+            &probe_env,
             10_000,
         );
         if res.exit_code() != Some(0) {

@@ -140,7 +140,7 @@ pub(crate) fn dispatch_autopilot(plan: &ParsedPlan, opts: &RunCliOptions<'_>) ->
             "reviewer_cli": profile.reviewer_cli,
             "commands": {
                 "setup": "pdd setup",
-                "install_herdr": "pdd install herdr",
+                "install_herdr": "pdd install herdr [--yes]",
                 "metrics": "pdd metrics --window 24h",
                 "check_policy": "pdd autopilot check-policy [--base REF] [--diff-ref REF] [--json]",
                 "verify_receipt": "pdd autopilot verify-receipt --receipt PATH [--head-sha SHA] [--json]",

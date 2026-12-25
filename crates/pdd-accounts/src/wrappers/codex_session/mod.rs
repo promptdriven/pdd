@@ -456,7 +456,7 @@ fn write_codex_pid_record(
     now_ms: i64,
     lease_id: Option<&str>,
 ) -> Result<(), CloudAccountsError> {
-    write_codex_pid_record_with_herdr(pids_dir, pid, now_ms, lease_id, false)
+    write_codex_pid_record_with_herdr(pids_dir, pid, now_ms, lease_id, false, None)
 }
 
 fn write_codex_pid_record_with_herdr(
@@ -465,6 +465,7 @@ fn write_codex_pid_record_with_herdr(
     now_ms: i64,
     lease_id: Option<&str>,
     herdr: bool,
+    herdr_pane_id: Option<&str>,
 ) -> Result<(), CloudAccountsError> {
     let mut payload = json!({
         "pid": pid,
@@ -475,6 +476,9 @@ fn write_codex_pid_record_with_herdr(
     }
     if herdr {
         payload["herdr"] = Value::Bool(true);
+    }
+    if let Some(pane) = herdr_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["herdr_pane_id"] = Value::String(pane.to_string());
     }
     write_atomic_private(
         &pids_dir.join(pid.to_string()),
@@ -1608,6 +1612,7 @@ pub fn build_clean_codex_child_env(
             next.remove(*key);
         }
     }
+    crate::wrappers::session::remove_herdr_pdd_wrapper(&mut next);
     next.insert(
         "CODEX_HOME".to_string(),
         runtime_dir.to_string_lossy().into_owned(),

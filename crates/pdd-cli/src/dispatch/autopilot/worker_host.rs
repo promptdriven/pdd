@@ -447,8 +447,14 @@ pub(super) fn run_preflight(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             None => None,
         };
 
+        let mut worker_env = opts.env.clone();
+        worker_env.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        pdd_accounts::wrappers::session::remove_herdr_pdd_wrapper(&mut worker_env);
         let mut cmd = Command::new(command);
-        cmd.args(args).envs(env).current_dir(opts.cwd);
+        cmd.args(args)
+            .env_clear()
+            .envs(&worker_env)
+            .current_dir(opts.cwd);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -562,4 +568,91 @@ fn write_exit_record_atomic(path: &Path, exit_code: i32, timed_out: bool) -> std
     f.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod worker_herdr_isolation_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn worker_host_strips_inherited_herdr_pdd_wrapper_before_spawning_child() {
+        let tmp = tempdir().unwrap();
+        let out_file = tmp.path().join("seen_wrapper.txt");
+        let exit_record = tmp.path().join("exit.json");
+        let worktree = tmp.path().join("wt");
+        fs::create_dir_all(&worktree).unwrap();
+        for git_args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.test"][..],
+            &["config", "user.name", "Test"][..],
+            &["commit", "--allow-empty", "-q", "-m", "init"][..],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"][..],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ][..],
+        ] {
+            let st = Command::new("git")
+                .args(git_args)
+                .current_dir(tmp.path())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {git_args:?} failed");
+        }
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        );
+        env.insert("HERDR_PDD_WRAPPER".to_string(), "codex".to_string());
+        env.insert("HERDR_PANE_ID".to_string(), "pane-parent".to_string());
+        env.insert("PDD_WATCH_ACTION".to_string(), "build".to_string());
+        env.insert("PDD_WATCH_ISSUE".to_string(), "42".to_string());
+        env.insert("UNRELATED_PARENT_VAR".to_string(), "keep-me".to_string());
+
+        let mut options = BTreeMap::new();
+        options.insert(
+            "--worktree-dir".to_string(),
+            OptionValue::Text(worktree.to_string_lossy().into_owned()),
+        );
+        options.insert(
+            "--exit-record".to_string(),
+            OptionValue::Text(exit_record.to_string_lossy().into_owned()),
+        );
+        let plan = ParsedPlan {
+            command_id: "autopilot-preflight".to_string(),
+            local: String::new(),
+            operands: vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s|%s|%s|%s' \"${{HERDR_PDD_WRAPPER:-}}\" \"${{PDD_WATCH_ACTION:-}}\" \"${{PDD_WATCH_ISSUE:-}}\" \"${{UNRELATED_PARENT_VAR:-}}\" > '{}'",
+                    out_file.display()
+                ),
+            ],
+            options,
+            help_prefix: Vec::new(),
+            topic: None,
+            show_all: false,
+        };
+        let opts = RunCliOptions {
+            cwd: tmp.path(),
+            package_root: Some(tmp.path()),
+            current_bin: Some(Path::new("pdd")),
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stderr_is_tty: false,
+        };
+        let code = run_preflight(&plan, &opts);
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "|build|42|keep-me",
+            "detached autopilot worker must strip HERDR_PDD_WRAPPER while preserving watcher and parent env vars"
+        );
+    }
 }
