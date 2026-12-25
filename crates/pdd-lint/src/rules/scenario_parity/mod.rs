@@ -344,10 +344,11 @@ where
 /// Check whether `(entry_prompt, entry_op)` reaches any unreadable prompt, hits the traversal
 /// budget, or invokes an unbound default-state port (`kv.*`/`world.*`) along its ACTUALLY
 /// reachable operation call graph (never polluted by unused adapters or unrelated operations!).
-fn step_has_unbound_default_state_or_unknown<F>(
+fn step_reaches_default_state_or_unknown<F>(
     entry_prompt: &str,
     entry_op: Option<&str>,
     eff_bindings: &EffectiveStepBindings<'_>,
+    unbound_only: bool,
     visible_set: &HashSet<String>,
     cache: &mut PromptTextCache<'_, F>,
     preflight_cache: &mut PreflightCache,
@@ -356,6 +357,7 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     const MAX_NODES: usize = 256;
+    let port_relevant = |p: &str| !unbound_only || eff_bindings.get(p).is_none();
     let Some(op) = entry_op else {
         let mut fallback: BTreeSet<String> = BTreeSet::new();
         fallback.insert(entry_prompt.to_string());
@@ -367,9 +369,13 @@ where
             }
         }
         return fallback.iter().any(|p| {
-            cache
-                .get(p)
-                .is_none_or(|text| prompt_uses_unbound_default_state_port(&text, eff_bindings))
+            cache.get(p).is_none_or(|text| {
+                if unbound_only {
+                    prompt_uses_unbound_default_state_port(&text, eff_bindings)
+                } else {
+                    prompt_uses_any_default_state_port(&text)
+                }
+            })
         });
     };
     let mut visited: HashSet<NodeKey> = HashSet::new();
@@ -391,13 +397,13 @@ where
         );
         if declared_ports
             .iter()
-            .any(|p| DEFAULT_STATE_PORTS.contains(&p.as_str()) && eff_bindings.get(p).is_none())
+            .any(|p| DEFAULT_STATE_PORTS.contains(&p.as_str()) && port_relevant(p))
         {
             return true;
         }
-        // If the prompt declares an unbound default-state port in `## External ports` without
-        // scoping that port exclusively to OTHER operations in a `Calls` column (for example,
-        // a prompt whose `## Interface` omits a `Calls` column or has prose-only specs), fail open.
+        // If the prompt declares a default-state port in `## External ports` without scoping
+        // that port exclusively to OTHER operations in a `Calls` column (for example, a prompt
+        // whose `## Interface` omits a `Calls` column or has prose-only specs), fail open.
         let ext_ports = parse_plain_markdown_ports(&text);
         let all_calls = parse_plain_markdown_calls(&text);
         if DEFAULT_STATE_PORTS.iter().any(|p| {
@@ -406,7 +412,7 @@ where
                 ext_ports.contains(m) && !ext_ports.iter().any(|k| k.starts_with(&prefix))
             });
             (ext_ports.contains(*p) || bare_mod_only)
-                && eff_bindings.get(p).is_none()
+                && port_relevant(p)
                 && !{
                     let mut saw_any = false;
                     let mut all_other_ops = true;
@@ -434,64 +440,6 @@ where
         }
     }
     false
-}
-
-/// Collect all prompts reachable from `(entry_prompt, entry_op)` via local calls,
-/// direct peer calls, and actually-called effective adapter bindings.
-fn collect_reachable_prompts<F>(
-    entry_prompt: &str,
-    entry_op: Option<&str>,
-    eff_bindings: &EffectiveStepBindings<'_>,
-    visible_set: &HashSet<String>,
-    cache: &mut PromptTextCache<'_, F>,
-    preflight_cache: &mut PreflightCache,
-) -> (Vec<String>, bool)
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    const MAX_NODES: usize = 256;
-    let mut prompts: BTreeSet<String> = BTreeSet::new();
-    prompts.insert(entry_prompt.to_string());
-    let Some(op) = entry_op else {
-        for (_, b) in eff_bindings.iter_effects() {
-            if b.kind == BindingKind::Adapter {
-                if let Some((tp, _)) = &b.adapter_target {
-                    prompts.insert(tp.clone());
-                }
-            }
-        }
-        return (prompts.into_iter().collect(), false);
-    };
-    let mut visited: HashSet<NodeKey> = HashSet::new();
-    let mut queue: VecDeque<NodeKey> = VecDeque::new();
-    let start = (entry_prompt.to_string(), op.to_string());
-    visited.insert(start.clone());
-    queue.push_back(start);
-    let mut truncated = false;
-    while let Some((cur_prompt, cur_op)) = queue.pop_front() {
-        prompts.insert(cur_prompt.clone());
-        let (_, edges) = reachable_call_edges(
-            &cur_prompt,
-            &cur_op,
-            eff_bindings,
-            visible_set,
-            cache,
-            preflight_cache,
-        );
-        for (next_node, _) in edges {
-            prompts.insert(next_node.0.clone());
-            if visited.contains(&next_node) {
-                continue;
-            }
-            if visited.len() >= MAX_NODES {
-                truncated = true;
-                continue;
-            }
-            visited.insert(next_node.clone());
-            queue.push_back(next_node);
-        }
-    }
-    (prompts.into_iter().collect(), truncated)
 }
 
 /// Compute Tarjan strongly connected components over a compact indexed graph `adj`.
@@ -988,10 +936,11 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             let Some(ep) = step_entry else {
                 break;
             };
-            if step_has_unbound_default_state_or_unknown(
+            if step_reaches_default_state_or_unknown(
                 ep,
                 step_op.as_deref(),
                 &eff,
+                true,
                 visible_set,
                 &mut cache,
                 &mut preflight_cache,
@@ -1076,51 +1025,47 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         && !entries_all_suppressed(CODE_UNBACKED_WORLD_SEED, &all_entries_vec, &mut cache)
         && !scenario_has_zero_call_negative_probe(exact_steps)
     {
-        let mut seed_relevant_prompts: BTreeSet<String> = all_entry_prompts.clone();
-        let mut any_truncated = false;
-        for (idx, step) in steps.iter().enumerate() {
-            if let Some(ep) = step_entries[idx].as_deref() {
-                let eff = EffectiveStepBindings {
-                    top: &top_bindings,
-                    overrides: &step_overrides[idx],
-                };
-                let (reachable, truncated) = collect_reachable_prompts(
-                    ep,
-                    step_op_of(step).as_deref(),
-                    &eff,
-                    visible_set,
-                    &mut cache,
-                    &mut preflight_cache,
-                );
-                if truncated {
-                    any_truncated = true;
-                    break;
-                }
-                for rp in reachable {
-                    seed_relevant_prompts.insert(rp);
-                }
-            }
-        }
         let simulation_omitted = doc.get("simulation").is_none();
         let world_has_keys = input
             .resolved_world
             .exact
             .as_object()
             .is_some_and(|entries| !entries.is_empty());
-        let any_step_implicit_default_state = steps.iter().enumerate().any(|(idx, _)| {
-            let eff = EffectiveStepBindings {
-                top: &top_bindings,
-                overrides: &step_overrides[idx],
-            };
-            eff.is_empty() && (simulation_omitted || world_has_keys)
-        });
-        let uses_default_state = any_truncated
-            || any_step_implicit_default_state
-            || seed_relevant_prompts.iter().any(|ep| {
+        let mut uses_default_state = false;
+        if steps.is_empty() {
+            uses_default_state = all_entry_prompts.iter().any(|ep| {
                 cache
                     .get(ep)
                     .is_none_or(|t| prompt_uses_any_default_state_port(&t))
             });
+        } else {
+            for (idx, step) in steps.iter().enumerate() {
+                let eff = EffectiveStepBindings {
+                    top: &top_bindings,
+                    overrides: &step_overrides[idx],
+                };
+                if eff.is_empty() && (simulation_omitted || world_has_keys) {
+                    uses_default_state = true;
+                    break;
+                }
+                let Some(ep) = step_entries[idx].as_deref() else {
+                    uses_default_state = true;
+                    break;
+                };
+                if step_reaches_default_state_or_unknown(
+                    ep,
+                    step_op_of(step).as_deref(),
+                    &eff,
+                    false,
+                    visible_set,
+                    &mut cache,
+                    &mut preflight_cache,
+                ) {
+                    uses_default_state = true;
+                    break;
+                }
+            }
+        }
         let has_unknown_binding = top_bindings.values().any(|(b, _)| b.has_unknown_effects)
             || step_overrides
                 .iter()

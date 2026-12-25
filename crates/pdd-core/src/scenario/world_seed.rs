@@ -273,10 +273,7 @@ fn collect_inline_provenance_for_node(
         }
         return;
     }
-    if depth < 32
-        && authored_subtree_contains_inherited_seed(av, local_seed_names, depth)
-        && resolved_node.is_object()
-    {
+    if depth < 32 && authored_subtree_contains_inherited_seed(av, local_seed_names, depth) {
         if let Some(entries) = resolved_node.as_object() {
             for (child_k, child_v) in entries {
                 let child_ptr = format!("{node_ptr}{}", encode_root_key_pointer(child_k));
@@ -292,8 +289,27 @@ fn collect_inline_provenance_for_node(
                     depth + 1,
                 );
             }
+            return;
         }
-        return;
+        if let Some(items) = resolved_node.as_array() {
+            let authored_items = av.as_array();
+            for (idx, child_v) in items.iter().enumerate() {
+                let child_ptr = format!("{node_ptr}/{idx}");
+                let authored_item = authored_items.and_then(|arr| arr.get(idx));
+                collect_inline_provenance_for_node(
+                    top_key,
+                    &child_ptr,
+                    child_v,
+                    authored_item,
+                    local_seed_names,
+                    resolved_world,
+                    provenance,
+                    false,
+                    depth + 1,
+                );
+            }
+            return;
+        }
     }
     if is_top_level {
         provenance

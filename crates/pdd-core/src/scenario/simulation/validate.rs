@@ -438,18 +438,22 @@ fn validate_structural_binding_offline(
                     step,
                 ));
             }
-            if let Some(clock_val) = world.and_then(|w| w.get("clock")) {
-                let valid_clock = clock_val
-                    .as_object()
-                    .is_some_and(|co| co.get("now").is_none_or(is_valid_clock_instant));
-                if !valid_clock {
-                    return Err(ScenarioRefusal::new(
-                        "invalid-simulation-binding",
-                        format!("{section}.clock"),
-                        "initial_world.clock must be an object whose optional \"now\" is an ISO-8601 UTC timestamp string or finite epoch seconds.",
-                        None,
-                        step,
-                    ));
+            if let Some(w) = world {
+                if !pointer_or_ancestor_is_unresolved(w, "/clock/now") {
+                    if let Some(clock_val) = w.get("clock") {
+                        let valid_clock = clock_val
+                            .as_object()
+                            .is_some_and(|co| co.get("now").is_none_or(is_valid_clock_instant));
+                        if !valid_clock {
+                            return Err(ScenarioRefusal::new(
+                                "invalid-simulation-binding",
+                                format!("{section}.clock"),
+                                "initial_world.clock must be an object whose optional \"now\" is an ISO-8601 UTC timestamp string or finite epoch seconds.",
+                                None,
+                                step,
+                            ));
+                        }
+                    }
                 }
             }
         }

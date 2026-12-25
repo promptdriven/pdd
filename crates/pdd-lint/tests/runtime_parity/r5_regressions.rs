@@ -1170,3 +1170,139 @@ fn opus_r6_guard3_prose_isolation_and_greedy_range_prefix_matching() {
         "em-dash prose `button#plan-1` — 10 seats must NOT declare plan-9: {multi_msgs:?}"
     );
 }
+
+/// Astra R7 #1, #4, #7:
+/// - `clock.now` accepts `initial_world.clock.now: {"$step": ...}` without fake `invalid-simulation-binding`.
+/// - Nested local seed macros inside arrays (`{"items":[{"$use":"base"}]}`) are treated as inherited
+///   so opt-in `unbacked-world-seed` does NOT falsely flag them.
+/// - Guard 2b uses operation-scoped default-state reachability so an unrelated `save` op calling
+///   `kv.put` does NOT suppress `unbacked-world-seed` on a `read` step.
+#[test]
+fn astra_r7_clock_step_marker_array_macro_and_op_scoped_seed_default_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "pdd.json",
+        &serde_json::to_string_pretty(&json!({
+            "lint": { "rules": { "unbacked-world-seed": "warn" } }
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "prompts/app.prompt.md",
+        "# App\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| read | `{}` | `{ ok: bool }` | `store.read` |\n| save | `{}` | `{ ok: bool }` | `kv.put` |\n| tick | `{}` | `{ now: text }` | `clock.now` |\n\n## External ports\n- `store.read`\n- `kv.put`\n",
+    );
+    let story_path = "user_stories/app.md";
+    let crit = "Works.";
+    let cid = criterion_content_id(crit, story_path);
+    write(
+        dir.path(),
+        story_path,
+        "# App\n\n## Acceptance criteria\n\n1. **ok-r7** Works.\n",
+    );
+    write(
+        dir.path(),
+        "tests/clock-step.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "criteria": [{"id": cid, "text": crit}],
+            "initial_world": {
+                "clock": { "now": { "$step": "s0:/ts" } }
+            },
+            "simulation": {
+                "clock.now": {
+                    "action": "clock.now",
+                    "result_template": { "now": null },
+                    "result_value_pointer": "/now"
+                }
+            },
+            "steps": [{
+                "step_id": "s1",
+                "entry_path": "prompts/app.prompt.md",
+                "operation": "tick",
+                "input": {},
+                "checks": [{"criterion_id": cid, "target": "result", "path": "/now", "op": "exists", "value": true}]
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/array-macro.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": story_path,
+            "entry_path": "prompts/app.prompt.md",
+            "seeds": { "item": { "id": 1 } },
+            "initial_world": {
+                "used": 1,
+                "items": [{ "$use": "item" }]
+            },
+            "simulation": {
+                "store.read": {
+                    "action": "world.read",
+                    "world_pointer": "/used",
+                    "result_template": { "v": null },
+                    "result_value_pointer": "/v"
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "read",
+                "input": {},
+                "checks": { "ok-r7": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/op-scoped-seed.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": story_path,
+            "entry_path": "prompts/app.prompt.md",
+            "initial_world": {
+                "used": 1,
+                "dead_inline": { "a": 1 }
+            },
+            "simulation": {
+                "store.read": {
+                    "action": "world.read",
+                    "world_pointer": "/used",
+                    "result_template": { "v": null },
+                    "result_value_pointer": "/v"
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "read",
+                "input": {},
+                "checks": { "ok-r7": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["path"] == "tests/clock-step.json"
+                && f["code"] == "invalid-simulation-binding"),
+        "clock.now with $step marker must not emit invalid-simulation-binding: {findings:#?}"
+    );
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["path"] == "tests/array-macro.json" && f["code"] == "unbacked-world-seed"),
+        "inherited array $use macro must not emit unbacked-world-seed: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| f["path"] == "tests/op-scoped-seed.json"
+            && f["code"] == "unbacked-world-seed"
+            && f["message"].as_str().unwrap_or("").contains("dead_inline")),
+        "unrelated save op calling kv.put must NOT suppress unbacked-world-seed on read step: {findings:#?}"
+    );
+}
