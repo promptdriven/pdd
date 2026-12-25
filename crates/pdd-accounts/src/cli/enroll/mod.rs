@@ -4,6 +4,8 @@
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
+pub mod replace_hint;
+
 use super::agy_auth::{import_agy_bundle, login_agy, sweep_agy_login_directories};
 use super::enroll_upload::{
     ask_prompt_raw, upload_account_with_conflict_and_retry, UploadOutcome, UploadParams,
@@ -936,11 +938,40 @@ fn enroll_single_iteration(
 ) -> Result<IterationOutcome, CloudAccountsError> {
     let interactive = loop_state.is_some() || (stdin_is_tty && stdout_is_tty);
     let now_ms = now_epoch_ms();
+    let pre_login_target_label = if mode == "add" && replace {
+        if let Some(ls) = loop_state.as_deref_mut() {
+            ls.has_explicit_prefix
+                .then(|| ls.peek_next_numbered_label())
+                .filter(|label| !label.is_empty())
+        } else {
+            requested_label
+                .map(|raw| sanitize_label(raw, ""))
+                .filter(|label| !label.is_empty())
+        }
+    } else {
+        None
+    };
 
     if provider == "codex" {
         let mut temp_login_dir: Option<PathBuf> = None;
         let run_res = (|| -> Result<IterationOutcome, CloudAccountsError> {
+            let mut preloaded_accounts: Option<(Vec<Value>, Vec<Value>)> = None;
             let (codex_bundle, import_source_path) = if mode == "add" {
+                if let Some(ref target) = pre_login_target_label {
+                    let hint = replace_hint::prepare_replace_email_hint(
+                        "codex",
+                        target,
+                        loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                        cwd,
+                        env,
+                        stdin_is_tty,
+                        stdout_is_tty,
+                    );
+                    preloaded_accounts = hint.preloaded_accounts;
+                    if let Some(line) = hint.line {
+                        replace_hint::emit_replace_hint_line(&line);
+                    }
+                }
                 let dir = create_temp_private_dir("pdd-codex-login-", None, env)?;
                 temp_login_dir = Some(dir.clone());
                 let mut login_env = env.clone();
@@ -990,11 +1021,18 @@ fn enroll_single_iteration(
                     .as_deref()
                     .is_some_and(|ls| ls.has_explicit_prefix);
 
-            let mut known_accounts = loop_state.as_deref().map(|ls| ls.known_accounts.clone());
+            let (preloaded_list, preloaded_invites) = match preloaded_accounts {
+                Some((accs, invs)) => (Some(accs), invs),
+                None => (None, Vec::new()),
+            };
+            let mut known_accounts = loop_state
+                .as_deref()
+                .map(|ls| ls.known_accounts.clone())
+                .or(preloaded_list);
             let mut known_invites = loop_state
                 .as_deref()
                 .map(|ls| ls.known_pending_invites.clone())
-                .unwrap_or_default();
+                .unwrap_or(preloaded_invites);
             let mut used_labels = loop_state
                 .as_deref()
                 .map(|ls| ls.used_labels.clone())
@@ -1284,11 +1322,27 @@ fn enroll_single_iteration(
         return run_res;
     }
 
+    let mut preloaded_accounts: Option<(Vec<Value>, Vec<Value>)> = None;
     let agy_bundle = if provider != "agy" {
         None
     } else if mode == "import" {
         Some(import_agy_bundle(cwd, env, from_option)?)
     } else {
+        if let Some(ref target) = pre_login_target_label {
+            let hint = replace_hint::prepare_replace_email_hint(
+                "agy",
+                target,
+                loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                cwd,
+                env,
+                stdin_is_tty,
+                stdout_is_tty,
+            );
+            preloaded_accounts = hint.preloaded_accounts;
+            if let Some(line) = hint.line {
+                replace_hint::emit_replace_hint_line(&line);
+            }
+        }
         match login_agy(cwd, env)? {
             Ok(bundle) => Some(bundle),
             Err(exit_code) => {
@@ -1316,6 +1370,23 @@ fn enroll_single_iteration(
                     piped_stdin,
                     now_ms,
                 )?));
+            }
+            if stdin_is_tty && stdout_is_tty {
+                if let Some(ref target) = pre_login_target_label {
+                    let hint = replace_hint::prepare_replace_email_hint(
+                        "claude",
+                        target,
+                        loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                        cwd,
+                        env,
+                        stdin_is_tty,
+                        stdout_is_tty,
+                    );
+                    preloaded_accounts = hint.preloaded_accounts;
+                    if let Some(line) = hint.line {
+                        replace_hint::emit_replace_hint_line(&line);
+                    }
+                }
             }
             let dir = create_temp_private_dir("pdd-claude-login-", None, env)?;
             temp_claude_dir = Some(dir.clone());
@@ -1427,6 +1498,10 @@ fn enroll_single_iteration(
         });
     }
 
+    let (preloaded_list, preloaded_invites) = match preloaded_accounts {
+        Some((accs, invs)) => (Some(accs), invs),
+        None => (None, Vec::new()),
+    };
     let upload = upload_account_with_conflict_and_retry(UploadParams {
         provider,
         initial_label: &candidate_label,
@@ -1438,11 +1513,14 @@ fn enroll_single_iteration(
         bundle: &bundle,
         share_payloads,
         source_hint: None,
-        known_accounts: loop_state.as_deref().map(|ls| ls.known_accounts.clone()),
+        known_accounts: loop_state
+            .as_deref()
+            .map(|ls| ls.known_accounts.clone())
+            .or(preloaded_list),
         known_pending_invites: loop_state
             .as_deref()
             .map(|ls| ls.known_pending_invites.clone())
-            .unwrap_or_default(),
+            .unwrap_or(preloaded_invites),
         used_labels: loop_state
             .as_deref()
             .map(|ls| ls.used_labels.clone())
