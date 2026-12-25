@@ -10,7 +10,9 @@ use super::enroll_upload::{
 };
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
-    extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
+    extract_account_response_email, extract_agy_email, extract_codex_email,
+    format_enrolled_email_suffix, next_disambiguated_label, resolve_enrolled_email, sanitize_label,
+    sanitize_status_text,
 };
 use super::import_auth::{
     assert_non_symlink_import_file, detect_import_provider, parse_claude_credential_bundle_text,
@@ -1152,7 +1154,14 @@ fn enroll_single_iteration(
                     "provider": "codex",
                 })
             });
-            if acc.get("provider_email").is_none() && !email.is_empty() {
+            if acc
+                .get("provider_email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && !email.is_empty()
+            {
                 acc["provider_email"] = Value::String(email.clone());
             }
             let acc_id_str = acc
@@ -1245,6 +1254,10 @@ fn enroll_single_iteration(
                 )
             };
 
+            let display_email =
+                resolve_enrolled_email((!email.is_empty()).then_some(email.as_str()), &acc);
+            let email_suffix = format_enrolled_email_suffix(&final_label, display_email.as_deref());
+
             if is_duplicate {
                 return Ok(IterationOutcome {
                     exit_code: 0,
@@ -1253,15 +1266,14 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
+                        "Already enrolled as {final_label}{email_suffix} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
                     ),
                 });
             }
 
-            let identity_note = if email.is_empty() {
-                String::new()
-            } else {
-                format!("{email} -> \"{final_label}\", ")
+            let identity_note = match display_email.as_deref() {
+                Some(e) => format!("{e} -> \"{final_label}\", "),
+                None => String::new(),
             };
             let managed_disp = pdd_managed_codex_home(env).display().to_string();
             let mat_note = if lease_materialized {
@@ -1500,13 +1512,29 @@ fn enroll_single_iteration(
         ),
     };
 
-    let acc = created.get("account").cloned().unwrap_or_else(|| {
+    let local_email = if provider == "agy" {
+        extract_agy_email(&bundle)
+    } else {
+        extract_account_response_email(&bundle)
+    };
+    let mut acc = created.get("account").cloned().unwrap_or_else(|| {
         json!({
             "account_id": created.get("account_id").and_then(Value::as_str).unwrap_or(&resolved_label),
             "label": resolved_label,
             "provider": provider,
         })
     });
+    if acc
+        .get("provider_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        if let Some(ref email) = local_email {
+            acc["provider_email"] = Value::String(email.clone());
+        }
+    }
     let acc_id_str = acc
         .get("account_id")
         .and_then(Value::as_str)
@@ -1565,13 +1593,17 @@ fn enroll_single_iteration(
     }
     let share_suffix = format_share_suffix(&share_notes);
 
+    let display_email = resolve_enrolled_email(local_email.as_deref(), &acc);
+    let email_suffix = format_enrolled_email_suffix(&final_label, display_email.as_deref());
     let message = if is_duplicate {
         format!(
-            "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}"
+            "Already enrolled as {final_label}{email_suffix} — refreshed credentials. Existing shares remain active.{share_suffix}"
         )
     } else {
         let name = if provider == "agy" { "agy" } else { "Claude" };
-        format!("Enrolled {name} account \"{final_label}\" in PDD Cloud.{share_suffix}")
+        format!(
+            "Enrolled {name} account \"{final_label}\"{email_suffix} in PDD Cloud.{share_suffix}"
+        )
     };
 
     Ok(IterationOutcome {

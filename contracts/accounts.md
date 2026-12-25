@@ -91,6 +91,7 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | is_owner | bool | yes | True when owned by the signed-in user; false when borrowed via share. |
 | provider_email | text | no | Normalized lowercase owner email (`<= 254` chars); always null for borrowed or revoked seats. |
 | status | text | yes | `ready`, `cooling`, `paused`, `reauth_required`, or `revoked`. |
+| reset_credits_mode | text | no | Saved usage-reset mode: `auto` (default when omitted), `expiring_only`, or `manual`. |
 | interpreter_enabled | bool | yes | True when a Codex seat serves Prompt Interpreter calls (default true unless `--no-interpreter` or `interpreter off`). |
 | cooldown | object | no | Embedded [CooldownWindow](#cooldownwindow) while `status` is `cooling`. |
 | quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. A quota timestamp carries no credential generation or rejection ordering. |

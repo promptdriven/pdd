@@ -359,7 +359,8 @@ fn render_policy_lines(
         Some(false) => "off",
         None => "off (default)",
     };
-    let reset_mode = view.reset_credits_mode.as_deref().unwrap_or("manual");
+    let reset_mode =
+        sanitize_status_text(Some(view.reset_credits_mode.as_deref().unwrap_or("auto")));
     let daily_cap = view
         .max_daily_spend_delta
         .map(format_credit_amount)
@@ -522,11 +523,11 @@ fn run_policy_for_label(
                 "label": acc_label,
                 "provider": acc_provider,
                 "funding_mode": view.funding_mode,
-                "reset_credits_mode": view.reset_credits_mode.as_deref().unwrap_or("manual"),
+                "reset_credits_mode": view.reset_credits_mode.as_deref().unwrap_or("auto"),
                 "policy": {
                     "paid_credits_enabled": view.paid_credits_enabled.unwrap_or(false),
                     "allow_shared_overage": view.allow_shared_overage.unwrap_or(false),
-                    "reset_credits_mode": view.reset_credits_mode.as_deref().unwrap_or("manual"),
+                    "reset_credits_mode": view.reset_credits_mode.as_deref().unwrap_or("auto"),
                     "max_daily_spend_delta": view.max_daily_spend_delta,
                     "min_balance_floor": view.min_balance_floor,
                     "free_until": view.free_until,
