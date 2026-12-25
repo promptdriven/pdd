@@ -976,7 +976,10 @@ fn policy_omitted_reset_credits_mode_defaults_to_auto_and_preserves_explicit_val
     }
 
     // Explicit "manual" and "expiring_only" are preserved verbatim.
-    for (label, expected) in [("maya-manual", "manual"), ("maya-expiring", "expiring_only")] {
+    for (label, expected) in [
+        ("maya-manual", "manual"),
+        ("maya-expiring", "expiring_only"),
+    ] {
         let text_res = run_policy(label, BTreeMap::new());
         assert_eq!(text_res.exit_code(), 0);
         assert!(
@@ -1134,7 +1137,9 @@ fn enroll_and_refresh_show_sanitized_email_across_providers() {
 
     let make_jwt = |email: Option<&str>| -> String {
         let claims = match email {
-            Some(e) => json!({ "email": e, "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } }),
+            Some(e) => {
+                json!({ "email": e, "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } })
+            }
             None => json!({ "https://api.openai.com/auth": { "chatgpt_plan_type": "pro" } }),
         };
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1174,21 +1179,22 @@ fn enroll_and_refresh_show_sanitized_email_across_providers() {
         p.display().to_string()
     };
 
-    let run_enroll =
-        |cmd: &str, opts: &[(&str, AccountsOptionValue)], stdin_text: Option<&str>| {
-            let map: BTreeMap<String, AccountsOptionValue> =
-                opts.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
-            run_accounts_cli(&AccountsCliInput {
-                command_id: cmd,
-                operands: &[],
-                options: &map,
-                cwd: &cwd,
-                env: &env,
-                stdin_is_tty: false,
-                stdout_is_tty: false,
-                stdin_text,
-            })
-        };
+    let run_enroll = |cmd: &str, opts: &[(&str, AccountsOptionValue)], stdin_text: Option<&str>| {
+        let map: BTreeMap<String, AccountsOptionValue> = opts
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        run_accounts_cli(&AccountsCliInput {
+            command_id: cmd,
+            operands: &[],
+            options: &map,
+            cwd: &cwd,
+            env: &env,
+            stdin_is_tty: false,
+            stdout_is_tty: false,
+            stdin_text,
+        })
+    };
 
     // 1. Codex --replace WITH email shows (maya@example.com) and never leaks tokens.
     let cx_with_email = write_codex("cx-email.json", Some("maya@example.com"));
@@ -1259,14 +1265,18 @@ fn enroll_and_refresh_show_sanitized_email_across_providers() {
         "accounts.add",
         &[
             ("--provider", AccountsOptionValue::Text("claude".into())),
-            ("--label", AccountsOptionValue::Text("maya-claude-new".into())),
+            (
+                "--label",
+                AccountsOptionValue::Text("maya-claude-new".into()),
+            ),
         ],
         claude_stdin,
     );
     assert_eq!(res.exit_code(), 0, "msg={}", res.message());
     assert!(
-        res.message()
-            .contains("Enrolled Claude account \"maya-claude-new\" (maya@example.com) in PDD Cloud."),
+        res.message().contains(
+            "Enrolled Claude account \"maya-claude-new\" (maya@example.com) in PDD Cloud."
+        ),
         "msg={}",
         res.message()
     );

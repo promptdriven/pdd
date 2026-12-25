@@ -1256,8 +1256,7 @@ fn enroll_single_iteration(
 
             let display_email =
                 resolve_enrolled_email((!email.is_empty()).then_some(email.as_str()), &acc);
-            let email_suffix =
-                format_enrolled_email_suffix(&final_label, display_email.as_deref());
+            let email_suffix = format_enrolled_email_suffix(&final_label, display_email.as_deref());
 
             if is_duplicate {
                 return Ok(IterationOutcome {
@@ -1602,7 +1601,9 @@ fn enroll_single_iteration(
         )
     } else {
         let name = if provider == "agy" { "agy" } else { "Claude" };
-        format!("Enrolled {name} account \"{final_label}\"{email_suffix} in PDD Cloud.{share_suffix}")
+        format!(
+            "Enrolled {name} account \"{final_label}\"{email_suffix} in PDD Cloud.{share_suffix}"
+        )
     };
 
     Ok(IterationOutcome {

@@ -359,9 +359,8 @@ fn render_policy_lines(
         Some(false) => "off",
         None => "off (default)",
     };
-    let reset_mode = sanitize_status_text(Some(
-        view.reset_credits_mode.as_deref().unwrap_or("auto"),
-    ));
+    let reset_mode =
+        sanitize_status_text(Some(view.reset_credits_mode.as_deref().unwrap_or("auto")));
     let daily_cap = view
         .max_daily_spend_delta
         .map(format_credit_amount)

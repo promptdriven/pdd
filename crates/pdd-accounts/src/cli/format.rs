@@ -1164,7 +1164,10 @@ mod tests {
                 "provider_email": "sk-ant-oat01-SYNTHETIC_SECRET_TOKEN_123456"
             });
             assert_eq!(resolve_enrolled_email(None, &secret_acc), None);
-            assert_eq!(resolve_enrolled_email(Some("not-an-email"), &json!({})), None);
+            assert_eq!(
+                resolve_enrolled_email(Some("not-an-email"), &json!({})),
+                None
+            );
 
             // Antigravity email extracts id_token_email and falls back to JWT /token/id_token.
             assert_eq!(
