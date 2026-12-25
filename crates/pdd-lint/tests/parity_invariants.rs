@@ -164,7 +164,12 @@ fn suite1_differential_all_16_check_ops_never_false_positive_on_unchanged_world(
     let story_text = "All 16 operators pass on an unchanged world.";
     let cid = criterion_content_id(story_text, story_path);
     let mut compiled_checks = Vec::new();
-    for (_, mut chk) in checks {
+    for (expected_op, mut chk) in checks {
+        assert_eq!(
+            chk["op"].as_str(),
+            Some(expected_op.as_str()),
+            "differential check JSON op must match its CheckOp variant"
+        );
         chk["criterion_id"] = json!(cid);
         let exact_chk = parse_exact_json(&chk.to_string()).unwrap();
         let obs = StepObservation {

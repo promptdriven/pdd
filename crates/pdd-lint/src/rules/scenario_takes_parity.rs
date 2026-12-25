@@ -27,14 +27,30 @@ pub(crate) fn prompt_part_dir(prompt_path: &str) -> Option<&str> {
     rest.split_once('/').map(|(part, _)| part)
 }
 
-pub(crate) fn prompt_matches_part_prefix(prompt_path: &str, prefix: &str) -> bool {
-    let lower_prefix = prefix.to_ascii_lowercase();
+fn normalize_ident_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Canonical owner-prefix matcher shared by Guards 4a, 4b, and 4c.
+/// Normalizes `-`/`_` and ASCII case across every directory segment under `prompts/`,
+/// filename stem, and `<part>_<stem>`, without loose coincidental `-<prefix>` suffix matching.
+pub(crate) fn prompt_matches_port_prefix(prompt_path: &str, prefix: &str) -> bool {
+    let norm_prefix = normalize_ident_token(prefix);
+    if norm_prefix.is_empty() {
+        return false;
+    }
     let norm = normalize_prompt_path(prompt_path).to_ascii_lowercase();
     // Strip the repo-standard leading `prompts/` root so a port named `prompts.render`
     // never spuriously matches every prompt in the repository.
     let under_prompts = norm.strip_prefix("prompts/").unwrap_or(&norm);
     if let Some((dir_part, _)) = under_prompts.rsplit_once('/') {
-        if dir_part.split('/').any(|seg| seg == lower_prefix) {
+        if dir_part
+            .split('/')
+            .any(|seg| normalize_ident_token(seg) == norm_prefix)
+        {
             return true;
         }
     }
@@ -44,7 +60,15 @@ pub(crate) fn prompt_matches_part_prefix(prompt_path: &str, prefix: &str) -> boo
         .unwrap_or("")
         .strip_suffix(".prompt.md")
         .unwrap_or("");
-    stem == lower_prefix || stem.ends_with(&format!("-{lower_prefix}"))
+    if normalize_ident_token(stem) == norm_prefix {
+        return true;
+    }
+    if let Some(part) = prompt_part_dir(&norm) {
+        if normalize_ident_token(&format!("{part}_{stem}")) == norm_prefix {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) struct FixtureArgCheck {
@@ -61,6 +85,81 @@ pub(crate) struct FixtureArgCheck {
 /// Returns `None` for labeled prose (`Options: fast, safe`, `Body: email, password`),
 /// union object shapes (`{ a: text } | { b: text }`), contract links, empty `{}`, or
 /// open `...` / `…` objects (with or without a preceding comma).
+/// Validate that the RHS of an unbraced `key: Type` cell looks like a type expression
+/// rather than multi-word natural-language prose (such as `example: send the full name`).
+fn is_plausible_unbraced_type_expr(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('`').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Split top-level union branches on `|` (or escaped `\|`) outside quotes/brackets.
+    let mut branches = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    for (i, ch) in trimmed.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '{' | '[' | '(' | '<' => depth += 1,
+            '}' | ']' | ')' | '>' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            '|' if depth == 0 => {
+                let end = if i > start && bytes[i - 1] == b'\\' {
+                    i - 1
+                } else {
+                    i
+                };
+                branches.push(&trimmed[start..end]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() || depth != 0 {
+        return false;
+    }
+    branches.push(&trimmed[start..]);
+
+    branches.into_iter().all(|b| {
+        let bt = b.trim().trim_matches('`').trim();
+        if bt.is_empty() {
+            return false;
+        }
+        // Quoted literal (`"soft"`, `'hard'`) or structured type (`{...}`, `[...]`, `(...)`)
+        if (bt.starts_with('"') && bt.ends_with('"') && bt.len() >= 2)
+            || (bt.starts_with('\'') && bt.ends_with('\'') && bt.len() >= 2)
+            || (bt.starts_with('{') && bt.ends_with('}'))
+            || (bt.starts_with('[') && bt.ends_with(']'))
+            || (bt.starts_with('(') && bt.ends_with(')'))
+        {
+            return true;
+        }
+        // Otherwise must be a single compact type token (e.g. `text`, `int`, `text[]`,
+        // `Option<text>`, `LintFinding[]`, `text?`), never multi-word English prose.
+        !bt.contains(char::is_whitespace)
+            && bt.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '_' | '-' | '[' | ']' | '<' | '>' | '?' | '.' | ',')
+            })
+    })
+}
+
 pub(crate) fn parse_structured_object_keys(
     cell: &str,
     include_optional: bool,
@@ -139,7 +238,7 @@ pub(crate) fn parse_structured_object_keys(
             }
         } else {
             let (lhs, rhs) = p.split_once(':')?;
-            if rhs.trim().is_empty() {
+            if !is_plausible_unbraced_type_expr(rhs) {
                 return None;
             }
             lhs.trim().trim_matches('`')
@@ -334,40 +433,6 @@ fn is_builtin_port_prefix(prefix: &str) -> bool {
     )
 }
 
-fn normalize_ident_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '-' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-fn prompt_matches_takes_prefix(prompt_path: &str, prefix: &str) -> bool {
-    if prompt_matches_part_prefix(prompt_path, prefix) {
-        return true;
-    }
-    let norm_prefix = normalize_ident_token(prefix);
-    if norm_prefix.is_empty() {
-        return false;
-    }
-    let stem = prompt_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .strip_suffix(".prompt.md")
-        .unwrap_or("");
-    if normalize_ident_token(stem) == norm_prefix {
-        return true;
-    }
-    if let Some(part) = prompt_part_dir(prompt_path) {
-        if normalize_ident_token(part) == norm_prefix
-            || normalize_ident_token(&format!("{part}_{stem}")) == norm_prefix
-        {
-            return true;
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_mocked_port_takes_findings<F>(
     rel_path: &str,
@@ -422,8 +487,9 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
         }
 
         let mut matching_owners: Vec<(String, String)> = Vec::new();
+        let mut wrapper_exempts_port = false;
         for cand in &all_prompt_paths {
-            if !prompt_matches_takes_prefix(cand, prefix) {
+            if !prompt_matches_port_prefix(cand, prefix) {
                 continue;
             }
             let text_opt = prompt_text_cache
@@ -435,28 +501,27 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             if is_native_only_prompt(text) {
                 continue;
             }
-            // Exclude thin wrappers that declare `port_name` in `## External ports` or
-            // entry prompts that explicitly call `port_name` as an external boundary.
-            if parse_plain_markdown_ports(text).contains(port_name.as_str()) {
-                continue;
-            }
-            if entry_prompts.contains(cand)
-                && parse_plain_markdown_calls(text)
-                    .into_iter()
-                    .any(|c| c.valid && c.full == port_name)
-            {
-                continue;
-            }
             let ops = extract_prose_operations(text);
-            if ops.contains(op) || extract_interface_takes_keys(text, op).is_some() {
-                matching_owners.push((cand.clone(), text.to_string()));
-                if matching_owners.len() > 1 {
-                    break;
-                }
+            if !ops.contains(op) && extract_interface_takes_keys(text, op).is_none() {
+                continue;
             }
+            // If a matching prompt declares `port_name` in `## External ports` (thin or linked
+            // wrapper) or is an entry prompt calling `port_name`, `port_name` represents an
+            // external boundary — exempt this port completely so dropping the wrapper cannot
+            // manufacture a spurious unique owner out of another unrelated prompt.
+            if parse_plain_markdown_ports(text).contains(port_name.as_str())
+                || (entry_prompts.contains(cand)
+                    && parse_plain_markdown_calls(text)
+                        .into_iter()
+                        .any(|c| c.valid && c.full == port_name))
+            {
+                wrapper_exempts_port = true;
+                break;
+            }
+            matching_owners.push((cand.clone(), text.to_string()));
         }
 
-        if matching_owners.len() != 1 {
+        if wrapper_exempts_port || matching_owners.len() != 1 {
             continue;
         }
         let (owner_path, owner_text) = &matching_owners[0];
@@ -846,6 +911,58 @@ mod tests {
             &entry,
             &HashSet::new(),
             &mut |p| (p == "prompts/mail.prompt.md").then(|| wrapper.to_string()),
+            &mut findings,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn unbraced_natural_language_prose_is_rejected_and_nested_segments_normalize() {
+        let prose = "# Svc\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `send` | `example: send the full name, note: omit for guests` | `{ ok: bool }` |\n";
+        assert_eq!(extract_interface_takes_keys(prose, "send"), None);
+
+        assert!(prompt_matches_port_prefix(
+            "prompts/mail-gateway.prompt.md",
+            "mail_gateway"
+        ));
+        assert!(prompt_matches_port_prefix(
+            "prompts/partners/pay-roll/worker.prompt.md",
+            "payroll"
+        ));
+        assert!(
+            !prompt_matches_port_prefix("prompts/ops/order-mail.prompt.md", "mail"),
+            "coincidental -mail suffix must NOT match unrelated mail port"
+        );
+    }
+
+    #[test]
+    fn thin_wrapper_does_not_manufacture_unique_owner_from_unrelated_prompt() {
+        let wrapper = "# Mail\n\n## Interface\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `send` | `{ recipient: text }` | `{ sent: bool }` | `mail.send` |\n\n## External ports\n- `mail.send`\n";
+        let unrelated = "# Staff Mail\n\n## Interface\n| Operation | Takes | Returns |\n|---|---|---|\n| `send` | `{ recipient: text }` | `{ ok: bool }` |\n";
+        let checks = vec![FixtureArgCheck {
+            scope_label: "simulation.mail.send".to_string(),
+            port_name: "mail.send".to_string(),
+            arg_objects: vec![as_map(json!({ "to": "alice@example.com" }))],
+        }];
+        let vis: HashSet<String> = [
+            "prompts/mail.prompt.md".to_string(),
+            "prompts/mail/staff.prompt.md".to_string(),
+        ]
+        .into();
+        let entry: HashSet<String> = ["prompts/mail.prompt.md".to_string()].into();
+        let mut findings = Vec::new();
+        collect_mocked_port_takes_findings(
+            "tests/mail.json",
+            checks,
+            &vis,
+            &[],
+            &entry,
+            &HashSet::new(),
+            &mut |p| match p {
+                "prompts/mail.prompt.md" => Some(wrapper.to_string()),
+                "prompts/mail/staff.prompt.md" => Some(unrelated.to_string()),
+                _ => None,
+            },
             &mut findings,
         );
         assert!(findings.is_empty(), "{findings:?}");

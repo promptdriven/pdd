@@ -354,13 +354,21 @@ mod tests {
         // or scenario_takes_parity.rs is unregistered, and no finding in those modules
         // hardcodes `"error"` bypassing `rule_default_severity(...)`.
         let lint_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/rules");
-        for rel in ["scenario_parity.rs", "scenario_takes_parity.rs"] {
+        let raw_finding_re = regex::Regex::new(
+            r#"(?s)RawFinding::(?:new|with_fix)\s*\((.*?)\)\s*(?:\.with_rerun|;|\))"#,
+        )
+        .expect("re");
+        for rel in [
+            "scenario_parity.rs",
+            "scenario_takes_parity.rs",
+            "scenario_compile_lint.rs",
+        ] {
             let src = std::fs::read_to_string(lint_dir.join(rel))
                 .unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
             let prod_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
             for line in prod_src.lines() {
                 let trimmed = line.trim();
-                if trimmed.starts_with("pub const CODE_") {
+                if trimmed.contains("const CODE_") {
                     if let Some((_, rhs)) = trimmed.split_once('=') {
                         let code = rhs.trim().trim_end_matches(';').trim_matches('"');
                         assert!(
@@ -369,9 +377,16 @@ mod tests {
                         );
                     }
                 }
+            }
+            for cap in raw_finding_re.captures_iter(prod_src) {
+                let call_body = &cap[1];
                 assert!(
-                    trimmed != "\"error\"," && !trimmed.contains(", \"error\","),
-                    "hardcoded \"error\" severity in {rel} bypasses Rule Registry: {trimmed}"
+                    call_body.contains("rule_default_severity("),
+                    "RawFinding emission in {rel} bypasses Rule Registry `rule_default_severity(...)`:\n{call_body}"
+                );
+                assert!(
+                    !call_body.contains("\"error\",") && !call_body.contains("\"warn\","),
+                    "hardcoded literal severity in {rel} bypasses Rule Registry:\n{call_body}"
                 );
             }
         }

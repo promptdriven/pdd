@@ -183,8 +183,6 @@ pub(crate) fn parse_canonical_array_index(token: &str) -> Option<usize> {
     token.parse::<usize>().ok()
 }
 
-/// Resolve `initial_world` (including chained external `$seed` wrappers and `set` overrides)
-/// in exact arbitrary-precision JSON, returning `(ExactValue, Value, WorldProvenance, WorldAvailability)`.
 fn escape_pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
@@ -208,8 +206,10 @@ fn collect_merge_patch_explicit_pointers(
         if let Some(sub) = v.as_object() {
             if !sub.is_empty() {
                 collect_merge_patch_explicit_pointers(v, &child_ptr, out);
-                continue;
             }
+            // An empty RFC 7396 merge-patch object `{}` leaves any inherited object unchanged;
+            // never claim inherited keys as scenario-authored.
+            continue;
         }
         out.push(child_ptr);
     }
@@ -218,6 +218,8 @@ fn collect_merge_patch_explicit_pointers(
 /// Canonical alias matching `prompts/cli/scenario-compile.prompt.md`.
 pub use resolve_initial_world_exact as resolve_initial_world;
 
+/// Resolve `initial_world` (including chained external `$seed` wrappers and `set` overrides)
+/// in exact arbitrary-precision JSON, returning `(ExactValue, Value, WorldProvenance, WorldAvailability)`.
 pub fn resolve_initial_world_exact(
     compiled_world: &ExactValue,
     authored_world: Option<&ExactValue>,
@@ -506,5 +508,20 @@ mod tests {
             .map(|(_, p)| p)
             .collect();
         assert_eq!(ptrs, vec!["/settings/c".to_string()]);
+
+        let empty_patch_authored =
+            parse_exact_json(r#"{"$use":"base","patch":{"settings":{}}}"#).unwrap();
+        let res_empty =
+            resolve_initial_world(&compiled, Some(&empty_patch_authored), &local_seeds, |_| {
+                None
+            })
+            .unwrap();
+        assert!(
+            res_empty
+                .provenance
+                .explicit_authored_pointers(&res_empty.exact)
+                .is_empty(),
+            "empty merge-patch object must not mark inherited settings as authored"
+        );
     }
 }

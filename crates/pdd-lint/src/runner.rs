@@ -897,13 +897,29 @@ fn runtime_findings(
     for file in story_plan.files.values().filter(|file| file.selected) {
         let test = file.test;
         let checked = &file.inspection;
-        let raw = collect_planned_scenario_findings(file, found.visible_set(), |path| {
-            found
-                .workspace()
-                .allows(path)
-                .then(|| read_safe_utf8(root, path, DEFAULT_MAX_FILE_BYTES))
-                .flatten()
-        });
+        let explicit_overrides: HashSet<String> =
+            project.effective_severities().keys().cloned().collect();
+        let unbacked_seed_enabled = finding_severity(
+            project,
+            crate::rules::scenario_parity::CODE_UNBACKED_WORLD_SEED,
+            crate::rules::registry::rule_default_severity(
+                crate::rules::scenario_parity::CODE_UNBACKED_WORLD_SEED,
+            ),
+        )
+        .is_some();
+        let raw = collect_planned_scenario_findings(
+            file,
+            found.visible_set(),
+            &explicit_overrides,
+            unbacked_seed_enabled,
+            |path| {
+                found
+                    .workspace()
+                    .allows(path)
+                    .then(|| read_safe_utf8(root, path, DEFAULT_MAX_FILE_BYTES))
+                    .flatten()
+            },
+        );
         for finding in &raw {
             if !project.ignores_path(finding.file_path()) {
                 if let Some(severity) =
@@ -1202,7 +1218,9 @@ fn collect_diff_negative_probe_findings(
         let mut base_docs = Vec::new();
         for scen_path in base_by_story.get(&story_path).into_iter().flatten() {
             if let Ok(raw) = git_show(root, &format!("{base_sha}:{scen_path}")) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(&raw),
+                ) {
                     base_docs.push(val);
                 }
             }
@@ -1214,7 +1232,9 @@ fn collect_diff_negative_probe_findings(
         let mut head_docs = Vec::new();
         for scen_path in head_by_story.get(&story_path).into_iter().flatten() {
             if let Some(raw) = read_safe_utf8(root, scen_path, DEFAULT_MAX_FILE_BYTES) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(
+                    raw.strip_prefix('\u{feff}').unwrap_or(&raw),
+                ) {
                     head_docs.push(val);
                 }
             }

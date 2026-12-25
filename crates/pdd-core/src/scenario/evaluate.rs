@@ -11,109 +11,57 @@ use super::exact_json::{
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-/// All 16 canonical check operators admitted by the scenario compiler and evaluator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CheckOp {
-    Equals,
-    NotEquals,
-    OneOf,
-    AllIn,
-    Contains,
-    NotContains,
-    EqualsIgnoreCase,
-    Exists,
-    Count,
-    AtLeast,
-    AtMost,
-    Lt,
-    Lte,
-    Gt,
-    Gte,
-    IntegerRelation,
+macro_rules! define_check_ops {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        /// All 16 canonical check operators admitted by the scenario compiler and evaluator.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum CheckOp {
+            $( $variant, )+
+        }
+
+        impl CheckOp {
+            pub const ALL: &'static [CheckOp] = &[
+                $( CheckOp::$variant, )+
+            ];
+
+            pub fn from_canonical(op: &str) -> Option<Self> {
+                match op {
+                    $( $name => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+        }
+
+        pub const SUPPORTED_CHECK_OPS: &[&str] = &[
+            $( $name, )+
+        ];
+    };
 }
 
-impl CheckOp {
-    pub const ALL: &'static [CheckOp] = &[
-        CheckOp::Equals,
-        CheckOp::NotEquals,
-        CheckOp::OneOf,
-        CheckOp::AllIn,
-        CheckOp::Contains,
-        CheckOp::NotContains,
-        CheckOp::EqualsIgnoreCase,
-        CheckOp::Exists,
-        CheckOp::Count,
-        CheckOp::AtLeast,
-        CheckOp::AtMost,
-        CheckOp::Lt,
-        CheckOp::Lte,
-        CheckOp::Gt,
-        CheckOp::Gte,
-        CheckOp::IntegerRelation,
-    ];
-
-    pub fn from_canonical(op: &str) -> Option<Self> {
-        match op {
-            "equals" => Some(Self::Equals),
-            "not_equals" => Some(Self::NotEquals),
-            "one_of" => Some(Self::OneOf),
-            "all_in" => Some(Self::AllIn),
-            "contains" => Some(Self::Contains),
-            "not_contains" => Some(Self::NotContains),
-            "equals_ignore_case" => Some(Self::EqualsIgnoreCase),
-            "exists" => Some(Self::Exists),
-            "count" => Some(Self::Count),
-            "at_least" => Some(Self::AtLeast),
-            "at_most" => Some(Self::AtMost),
-            "lt" => Some(Self::Lt),
-            "lte" => Some(Self::Lte),
-            "gt" => Some(Self::Gt),
-            "gte" => Some(Self::Gte),
-            "integer_relation" => Some(Self::IntegerRelation),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Equals => "equals",
-            Self::NotEquals => "not_equals",
-            Self::OneOf => "one_of",
-            Self::AllIn => "all_in",
-            Self::Contains => "contains",
-            Self::NotContains => "not_contains",
-            Self::EqualsIgnoreCase => "equals_ignore_case",
-            Self::Exists => "exists",
-            Self::Count => "count",
-            Self::AtLeast => "at_least",
-            Self::AtMost => "at_most",
-            Self::Lt => "lt",
-            Self::Lte => "lte",
-            Self::Gt => "gt",
-            Self::Gte => "gte",
-            Self::IntegerRelation => "integer_relation",
-        }
-    }
+define_check_ops! {
+    Equals => "equals",
+    NotEquals => "not_equals",
+    OneOf => "one_of",
+    AllIn => "all_in",
+    Contains => "contains",
+    NotContains => "not_contains",
+    EqualsIgnoreCase => "equals_ignore_case",
+    Exists => "exists",
+    Count => "count",
+    AtLeast => "at_least",
+    AtMost => "at_most",
+    Lt => "lt",
+    Lte => "lte",
+    Gt => "gt",
+    Gte => "gte",
+    IntegerRelation => "integer_relation",
 }
-
-pub const SUPPORTED_CHECK_OPS: &[&str] = &[
-    "equals",
-    "not_equals",
-    "one_of",
-    "all_in",
-    "contains",
-    "not_contains",
-    "equals_ignore_case",
-    "exists",
-    "count",
-    "at_least",
-    "at_most",
-    "lt",
-    "lte",
-    "gt",
-    "gte",
-    "integer_relation",
-];
 
 const SUPPORTED_TARGETS: &[&str] = &["result", "world", "calls", "error", "input"];
 
@@ -247,7 +195,41 @@ impl CodeCheckResult {
 }
 
 fn casefold_unicode(text: &str) -> String {
-    text.replace(['ß', 'ẞ'], "ss").to_lowercase()
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' | 'Σ' => out.push('σ'),
+            'İ' => out.push_str("i\u{0307}"),
+            'ſ' => out.push('s'),
+            'K' => out.push('k'),
+            'Å' => out.push('å'),
+            'µ' => out.push('μ'),
+            'ϐ' => out.push('β'),
+            'ϑ' => out.push('θ'),
+            'ϕ' => out.push('φ'),
+            'ϖ' => out.push('π'),
+            'ϰ' => out.push('κ'),
+            'ϱ' => out.push('ρ'),
+            'ϵ' => out.push('ε'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            other => {
+                for lc in other.to_lowercase() {
+                    if lc == 'ς' {
+                        out.push('σ');
+                    } else {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Return true if `value` contains any unresolved external or local seed marker
@@ -1051,7 +1033,9 @@ fn collect_int_expr_world_deps(
                 return true;
             }
             "input" => {
-                if step_input.is_some_and(|inp| !exact_contains_step_ref(inp)) {
+                if step_input.is_some_and(|inp| {
+                    !exact_contains_step_ref(inp) && !exact_contains_unresolved_seed(inp)
+                }) {
                     return true;
                 }
                 deps.has_unknown_ref = true;
@@ -1072,7 +1056,7 @@ fn collect_int_expr_world_deps(
 /// world pointers after a non-world sibling.
 fn collect_int_expr_all_world_refs(
     expr: &ExactValue,
-    base_path: &str,
+    world_base_path: Option<&str>,
     out: &mut Vec<String>,
     depth: usize,
     nodes: &mut usize,
@@ -1084,9 +1068,11 @@ fn collect_int_expr_all_world_refs(
     if !expr.is_object() {
         return;
     }
-    if let Some(fp) = expr.get("field").and_then(ExactValue::as_str) {
-        if fp.starts_with('/') && is_valid_json_pointer(fp) {
-            out.push(combine_pointer(base_path, fp));
+    if let Some(bp) = world_base_path {
+        if let Some(fp) = expr.get("field").and_then(ExactValue::as_str) {
+            if fp.starts_with('/') && is_valid_json_pointer(fp) {
+                out.push(combine_pointer(bp, fp));
+            }
         }
     }
     if expr.get("ref_target").and_then(ExactValue::as_str) == Some("world") {
@@ -1099,7 +1085,7 @@ fn collect_int_expr_all_world_refs(
     for key in ["sum", "product"] {
         if let Some(arr) = expr.get(key).and_then(ExactValue::as_array) {
             for child in arr {
-                collect_int_expr_all_world_refs(child, base_path, out, depth + 1, nodes);
+                collect_int_expr_all_world_refs(child, world_base_path, out, depth + 1, nodes);
             }
         }
     }
@@ -1132,7 +1118,7 @@ pub fn collect_check_world_pointers(check: &ExactValue) -> Vec<String> {
     }
     if check.get("op").and_then(ExactValue::as_str) == Some("integer_relation") {
         if let Some(rel) = check.get("value") {
-            let bp = if target == "world" { base_path } else { "" };
+            let bp = (target == "world").then_some(base_path);
             let mut nodes = 0usize;
             if let Some(left) = rel.get("left") {
                 collect_int_expr_all_world_refs(left, bp, &mut out, 1, &mut nodes);
@@ -1249,7 +1235,9 @@ pub fn collect_world_check_dependencies(
                 deps.world_pointers.push(rs.path.to_string());
             }
             "input" => {
-                if !step_input.is_some_and(|inp| !exact_contains_step_ref(inp)) {
+                if !step_input.is_some_and(|inp| {
+                    !exact_contains_step_ref(inp) && !exact_contains_unresolved_seed(inp)
+                }) {
                     deps.has_unknown_ref = true;
                 }
             }
@@ -1289,6 +1277,56 @@ pub fn collect_world_check_dependencies(
 /// Always returns `Unknown` when the world contains unresolved seed/step markers,
 /// when non-world references or `/clock` are involved, or when `contains`/`not_contains`
 /// inspects a non-string/missing value (whose hosted semantics cover arrays/objects).
+fn int_expr_hits_string_leaf(
+    expr: &ExactValue,
+    base_val: Option<&ExactValue>,
+    initial_world: &ExactValue,
+    step_input: Option<&ExactValue>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if let Some(fp) = expr.get("field").and_then(ExactValue::as_str) {
+        if let Some(bv) = base_val {
+            if matches!(
+                resolve_json_pointer(bv, fp),
+                PointerLookup::Found(ExactValue::String(_))
+            ) {
+                return true;
+            }
+        }
+    }
+    if let (Some(rt), Some(rp)) = (
+        expr.get("ref_target").and_then(ExactValue::as_str),
+        expr.get("ref_path").and_then(ExactValue::as_str),
+    ) {
+        let src = match rt {
+            "world" => Some(initial_world),
+            "input" => step_input,
+            _ => None,
+        };
+        if let Some(root_val) = src {
+            if matches!(
+                resolve_json_pointer(root_val, rp),
+                PointerLookup::Found(ExactValue::String(_))
+            ) {
+                return true;
+            }
+        }
+    }
+    for key in ["sum", "product"] {
+        if let Some(arr) = expr.get(key).and_then(ExactValue::as_array) {
+            if arr.iter().any(|c| {
+                int_expr_hits_string_leaf(c, base_val, initial_world, step_input, depth + 1)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn evaluate_world_check_static(
     check: &ExactValue,
     initial_world: &ExactValue,
@@ -1330,6 +1368,38 @@ pub fn evaluate_world_check_static(
         };
         if !matches!(resolved, Some(ExactValue::String(_))) {
             return StaticVerdict::Unknown;
+        }
+    }
+
+    // Hosted judge `parseExactBigInt` accepts canonical decimal strings inside
+    // `integer_relation` leaves, whereas local `evaluate_code_check` only accepts JSON numbers.
+    // Fail open (`Unknown`) whenever any referenced `integer_relation` leaf resolves to a string.
+    if op == Some(CheckOp::IntegerRelation) {
+        let path = check.get("path").and_then(ExactValue::as_str).unwrap_or("");
+        let jp = check.get("json_path").and_then(ExactValue::as_str);
+        let base_val = match resolve_json_pointer(initial_world, path) {
+            PointerLookup::Found(v) => match jp {
+                Some(inner) => match v.as_str().and_then(|s| parse_strict_exact_json(s).ok()) {
+                    Some(parsed) => match resolve_json_pointer(&parsed, inner) {
+                        PointerLookup::Found(iv) => Some(iv.clone()),
+                        PointerLookup::Missing | PointerLookup::Invalid => None,
+                    },
+                    None => None,
+                },
+                None => Some(v.clone()),
+            },
+            PointerLookup::Missing | PointerLookup::Invalid => None,
+        };
+        if let Some(rel) = check.get("value") {
+            let left_str = rel.get("left").is_some_and(|e| {
+                int_expr_hits_string_leaf(e, base_val.as_ref(), initial_world, step_input, 1)
+            });
+            let right_str = rel.get("right").is_some_and(|e| {
+                int_expr_hits_string_leaf(e, base_val.as_ref(), initial_world, step_input, 1)
+            });
+            if left_str || right_str {
+                return StaticVerdict::Unknown;
+            }
         }
     }
 
@@ -1600,6 +1670,44 @@ mod tests {
         )
         .unwrap();
         let ptrs = collect_check_world_pointers(&mixed_rel);
-        assert!(ptrs.contains(&"/stock/base".to_string()), "{ptrs:?}");
+        assert_eq!(
+            ptrs,
+            vec!["/stock/base".to_string()],
+            "result field /total must NOT be attributed to world: {ptrs:?}"
+        );
+
+        // Greek final sigma Unicode case folding (`ς` == `σ` == `Σ`).
+        let greek_world = parse_exact_json(r#"{"word":"ΟΔΟΣ"}"#).unwrap();
+        let greek_chk = parse_exact_json(
+            r#"{"target":"world","path":"/word","op":"equals_ignore_case","value":"οδος"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&greek_chk, &greek_world, None),
+            StaticVerdict::Holds
+        );
+
+        // Unresolved `$seed` inside step `input` must fail open (`Unknown`).
+        let seeded_input =
+            parse_exact_json(r#"{"limits":{"$seed":"contracts/limits.json"}}"#).unwrap();
+        let cmp_input = parse_exact_json(
+            r#"{"target":"world","path":"/stock/base","op":"equals","ref_target":"input","ref_path":"/limits/max"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&cmp_input, &world, Some(&seeded_input)),
+            StaticVerdict::Unknown
+        );
+
+        // Decimal string leaves in `integer_relation` must fail open (`Unknown`) to match hosted judge.
+        let str_world = parse_exact_json(r#"{"a":"3","b":"4","total":"7"}"#).unwrap();
+        let str_rel = parse_exact_json(
+            r#"{"target":"world","path":"","op":"integer_relation","value":{"compare":"eq","left":{"field":"/total"},"right":{"sum":[{"field":"/a"},{"field":"/b"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&str_rel, &str_world, None),
+            StaticVerdict::Unknown
+        );
     }
 }

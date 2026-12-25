@@ -792,14 +792,22 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             {
                 return out;
             }
-            if is_canonical_repo_path(clean) {
+            // Match canonical `world_seed` / `scenario_compile_lint` resolution order:
+            // prefer repo-root path first; fall back to scenario-relative ONLY when
+            // no repo-root seed exists in `allowed_set`.
+            if is_canonical_repo_path(clean) && allowed_set.contains(clean) {
                 out.push(clean.to_string());
+                return out;
             }
             if !base_dir.is_empty() && base_dir != "." {
                 let rel_joined = normalize_posix_path(&join_posix(base_dir, clean));
-                if is_canonical_repo_path(&rel_joined) && !out.contains(&rel_joined) {
+                if is_canonical_repo_path(&rel_joined) && allowed_set.contains(&rel_joined) {
                     out.push(rel_joined);
+                    return out;
                 }
+            }
+            if is_canonical_repo_path(clean) {
+                out.push(clean.to_string());
             }
             out
         };

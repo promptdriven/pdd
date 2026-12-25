@@ -27,7 +27,7 @@ use crate::discovery::markdown_refs::{
 use crate::discovery::{prompt_markdown_targets, read_prompt, PreflightProblem, PromptRead};
 use crate::scenario::extract_story_criteria;
 use crate::workspace::WorkspacePolicy;
-use calls::BUILTIN_STDLIB_PORTS;
+pub use calls::BUILTIN_STDLIB_PORTS;
 use pdd_infra::path::{posix_basename, posix_dirname};
 use schema::{show_str, show_value};
 use serde_json::{Map, Value};

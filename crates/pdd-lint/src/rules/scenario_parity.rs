@@ -4,18 +4,20 @@
 //! compiled v1 scenarios using `pdd-core`'s canonical evaluator, world-seed
 //! provenance resolver, HTML selector parser, and simulation binding effect model.
 
-use crate::rules::directives::{markdown_suppresses_code, scenario_list_suppresses_code};
+use crate::rules::directives::{
+    markdown_suppresses_code_with_overrides, scenario_list_suppresses_code_with_overrides,
+};
 use crate::rules::registry::rule_default_severity;
 pub use crate::rules::scenario_takes_parity::CODE_MOCKED_PORT_OWNER_MISMATCH;
 use crate::rules::scenario_takes_parity::{
     collect_mocked_port_takes_findings, extract_interface_required_return_keys,
-    normalize_prompt_path, prompt_matches_part_prefix, prompt_part_dir, FixtureArgCheck,
+    normalize_prompt_path, prompt_matches_port_prefix, prompt_part_dir, FixtureArgCheck,
 };
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
 use pdd_core::discovery::preflight::{
     extract_prose_operations, parse_plain_markdown_calls, parse_plain_markdown_ports,
-    resolve_plain_markdown_call_target, PreflightCache, DEFAULT_STATE_PORTS,
+    resolve_plain_markdown_call_target, PreflightCache, BUILTIN_STDLIB_PORTS, DEFAULT_STATE_PORTS,
 };
 use pdd_core::markdown::{is_separator_row, strip_markdown_link_targets_linear, table_cells};
 use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fences};
@@ -51,6 +53,8 @@ pub(crate) struct CompiledScenarioParityInput<'a> {
     pub(crate) compiled_value: &'a Value,
     pub(crate) resolved_world: &'a ResolvedWorld,
     pub(crate) lint_suppress: &'a [String],
+    pub(crate) explicit_rule_overrides: &'a HashSet<String>,
+    pub(crate) unbacked_seed_enabled: bool,
     pub(crate) simulation_valid: bool,
     pub(crate) has_dollar_simulation: bool,
     pub(crate) visible_set: &'a HashSet<String>,
@@ -186,13 +190,14 @@ fn collect_compiled_step_overrides(step: &Value) -> Vec<(String, BindingEffects,
     out
 }
 
+type NodeKey = (String, String);
+type CallEdge = (NodeKey, bool);
+
 /// Outgoing call edges from `(cur_prompt, cur_op)` under `eff_bindings`:
 /// 1. Local same-prompt operation calls (`call.module.is_empty()`)
 /// 2. Effective adapter bindings (`BindingKind::Adapter`)
 /// 3. Direct unbound peer prompt calls resolved via `resolve_plain_markdown_call_target`
-type NodeKey = (String, String);
-type CallEdge = (NodeKey, bool);
-
+///    (skipping built-in stdlib ports, default state ports, and declared external ports)
 fn reachable_call_edges<F>(
     cur_prompt: &str,
     cur_op: &str,
@@ -207,6 +212,7 @@ where
     let Some(text) = cache.get(cur_prompt) else {
         return (Vec::new(), Vec::new());
     };
+    let declared_ext_ports = parse_plain_markdown_ports(&text);
     let mut declared_ports = Vec::new();
     let mut edges = Vec::new();
     for call in parse_plain_markdown_calls(&text) {
@@ -231,15 +237,20 @@ where
                     edges.push((target.clone(), true));
                 }
             }
-        } else if let Some(peer_path) = resolve_plain_markdown_call_target(
-            &call.module,
-            cur_prompt,
-            &text,
-            visible_set,
-            preflight_cache,
-        ) {
-            if !call.operation.is_empty() {
-                edges.push(((peer_path, call.operation), false));
+        } else if !BUILTIN_STDLIB_PORTS.contains(&call.full.as_str())
+            && !DEFAULT_STATE_PORTS.contains(&call.full.as_str())
+            && !declared_ext_ports.contains(call.full.as_str())
+        {
+            if let Some(peer_path) = resolve_plain_markdown_call_target(
+                &call.module,
+                cur_prompt,
+                &text,
+                visible_set,
+                preflight_cache,
+            ) {
+                if !call.operation.is_empty() {
+                    edges.push(((peer_path, call.operation), false));
+                }
             }
         }
     }
@@ -261,8 +272,8 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     const MAX_VISITED: usize = 4096;
-    let mut visited: HashSet<(String, String)> = HashSet::new();
-    let mut stack: Vec<(String, String)> = vec![(entry_prompt.to_string(), entry_op.to_string())];
+    let mut visited: HashSet<NodeKey> = HashSet::new();
+    let mut stack: Vec<NodeKey> = vec![(entry_prompt.to_string(), entry_op.to_string())];
     while let Some((cur_prompt, cur_op)) = stack.pop() {
         if !visited.insert((cur_prompt.clone(), cur_op.clone())) || visited.len() > MAX_VISITED {
             continue;
@@ -289,6 +300,8 @@ where
 
 /// Collect all prompts reachable from `(entry_prompt, entry_op)` via local calls,
 /// direct peer calls, and effective adapter bindings (always including `entry_prompt`).
+/// Returns `(prompts, truncated)` where `truncated == true` means the traversal hit
+/// the node budget before exhausting the call graph so callers must fail open (`Unknown`).
 fn collect_reachable_prompts<F>(
     entry_prompt: &str,
     entry_op: Option<&str>,
@@ -296,14 +309,13 @@ fn collect_reachable_prompts<F>(
     visible_set: &HashSet<String>,
     cache: &mut PromptTextCache<'_, F>,
     preflight_cache: &mut PreflightCache,
-) -> Vec<String>
+) -> (Vec<String>, bool)
 where
     F: FnMut(&str) -> Option<String>,
 {
     const MAX_NODES: usize = 256;
     let mut prompts: BTreeSet<String> = BTreeSet::new();
     prompts.insert(entry_prompt.to_string());
-    // Also include any adapter targets bound for this step.
     for (_, b) in eff_bindings.iter_effects() {
         if b.kind == BindingKind::Adapter {
             if let Some((tp, _)) = &b.adapter_target {
@@ -312,18 +324,16 @@ where
         }
     }
     let Some(op) = entry_op else {
-        return prompts.into_iter().collect();
+        return (prompts.into_iter().collect(), false);
     };
-    let mut visited: HashSet<(String, String)> = HashSet::new();
-    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    let mut visited: HashSet<NodeKey> = HashSet::new();
+    let mut queue: VecDeque<NodeKey> = VecDeque::new();
     let start = (entry_prompt.to_string(), op.to_string());
     visited.insert(start.clone());
     queue.push_back(start);
+    let mut truncated = false;
     while let Some((cur_prompt, cur_op)) = queue.pop_front() {
         prompts.insert(cur_prompt.clone());
-        if visited.len() >= MAX_NODES {
-            break;
-        }
         let (_, edges) = reachable_call_edges(
             &cur_prompt,
             &cur_op,
@@ -334,19 +344,82 @@ where
         );
         for (next_node, _) in edges {
             prompts.insert(next_node.0.clone());
-            if visited.len() < MAX_NODES && visited.insert(next_node.clone()) {
-                queue.push_back(next_node);
+            if visited.contains(&next_node) {
+                continue;
+            }
+            if visited.len() >= MAX_NODES {
+                truncated = true;
+                continue;
+            }
+            visited.insert(next_node.clone());
+            queue.push_back(next_node);
+        }
+    }
+    (prompts.into_iter().collect(), truncated)
+}
+
+/// Compute Tarjan strongly connected components over a compact indexed graph `adj`.
+fn tarjan_scc(adj: &[Vec<(usize, bool)>]) -> Vec<usize> {
+    struct State<'a> {
+        adj: &'a [Vec<(usize, bool)>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        scc_id: Vec<usize>,
+        next_scc: usize,
+    }
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+        for &(w, _) in &st.adj[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let cid = st.next_scc;
+            st.next_scc += 1;
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                st.scc_id[w] = cid;
+                if w == v {
+                    break;
+                }
             }
         }
     }
-    prompts.into_iter().collect()
+    let n = adj.len();
+    let mut st = State {
+        adj,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        scc_id: vec![0; n],
+        next_scc: 0,
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.scc_id
 }
 
-/// Iterative bounded DFS from `(start_prompt, start_op)` returning the full cycle path
-/// (`A#x -> B#y -> A#x`) if a cycle traversing at least one adapter binding is reachable.
-/// Skips direct `start -> start` self-loops (handled by Guard 1a `self-bound-port-prompt`)
-/// while detecting downstream self-recursion (`A#run -> B#send -> B#send`) and avoiding
-/// marking depth-truncated nodes as completely explored.
+/// Order-independent cycle detector using Tarjan's SCC over the reachable subgraph from
+/// `(start_prompt, start_op)`. Reports the shortest full cycle path (`A#x -> B#y -> A#x`)
+/// containing at least one adapter edge (skipping direct `start -> start` self-loops which
+/// are reported by Guard 1a `self-bound-port-prompt`, while catching downstream self-loops
+/// such as `A#run -> B#send -> B#send` and mixed direct+adapter cycles regardless of edge order).
 fn find_reachable_adapter_cycle<F>(
     start_prompt: &str,
     start_op: &str,
@@ -358,84 +431,96 @@ fn find_reachable_adapter_cycle<F>(
 where
     F: FnMut(&str) -> Option<String>,
 {
-    const MAX_DEPTH: usize = 256;
-    const MAX_EXPANSIONS: usize = 4096;
-    // (node, outgoing_edges, next_edge_index, truncated_below)
-    type DfsFrame = (NodeKey, Vec<(NodeKey, bool)>, usize, bool);
+    const MAX_NODES: usize = 1024;
+    let start: NodeKey = (start_prompt.to_string(), start_op.to_string());
+    let mut node_to_id: HashMap<NodeKey, usize> = HashMap::new();
+    let mut id_to_node: Vec<NodeKey> = Vec::new();
+    let mut adj: Vec<Vec<(usize, bool)>> = Vec::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
 
-    let start = (start_prompt.to_string(), start_op.to_string());
-    let mut visited_done: HashSet<NodeKey> = HashSet::new();
-    let mut on_path: Vec<NodeKey> = vec![start.clone()];
-    // `on_path_via_adapter[i]` is true when the edge from `on_path[i-1]` to `on_path[i]` was an adapter.
-    let mut on_path_via_adapter: Vec<bool> = vec![false];
-    let mut on_path_set: HashSet<NodeKey> = [start.clone()].into();
+    node_to_id.insert(start.clone(), 0);
+    id_to_node.push(start);
+    adj.push(Vec::new());
+    queue.push_back(0);
 
-    let (_, init_edges) = reachable_call_edges(
-        &start.0,
-        &start.1,
-        eff_bindings,
-        visible_set,
-        cache,
-        preflight_cache,
-    );
-    let mut frames: Vec<DfsFrame> = vec![(start.clone(), init_edges, 0, false)];
-    let mut expansions = 0usize;
+    while let Some(u) = queue.pop_front() {
+        let (cur_p, cur_o) = id_to_node[u].clone();
+        let (_, edges) = reachable_call_edges(
+            &cur_p,
+            &cur_o,
+            eff_bindings,
+            visible_set,
+            cache,
+            preflight_cache,
+        );
+        for (target, is_adapter) in edges {
+            let v = if let Some(&existing) = node_to_id.get(&target) {
+                existing
+            } else {
+                if id_to_node.len() >= MAX_NODES {
+                    continue;
+                }
+                let nid = id_to_node.len();
+                node_to_id.insert(target.clone(), nid);
+                id_to_node.push(target);
+                adj.push(Vec::new());
+                queue.push_back(nid);
+                nid
+            };
+            adj[u].push((v, is_adapter));
+        }
+    }
 
-    while let Some((node, edges, idx, truncated)) = frames.last_mut() {
-        if *idx < edges.len() {
-            let (next, is_adapter) = edges[*idx].clone();
-            *idx += 1;
-            // Direct self-loops on the step's own entry node are handled by Guard 1a.
-            // Downstream self-loops (`node != start && next == *node`) ARE reported here.
-            if next == *node && *node == start {
+    let scc = tarjan_scc(&adj);
+    for (u, edges) in adj.iter().enumerate() {
+        for &(v, is_adapter) in edges {
+            if !is_adapter {
                 continue;
             }
-            if on_path_set.contains(&next) {
-                if let Some(pos) = on_path.iter().position(|n| n == &next) {
-                    let cycle_uses_adapter =
-                        is_adapter || on_path_via_adapter[pos + 1..].iter().any(|&b| b);
-                    if cycle_uses_adapter {
-                        let mut parts: Vec<String> = on_path[pos..]
-                            .iter()
-                            .map(|(p, o)| format!("{p}#{o}"))
-                            .collect();
-                        parts.push(format!("{}#{}", next.0, next.1));
-                        return Some(parts.join(" -> "));
+            // Direct `start -> start` adapter self-loop is reported by Guard 1a.
+            if u == 0 && v == 0 {
+                continue;
+            }
+            if u == v {
+                let (p, o) = &id_to_node[u];
+                return Some(format!("{p}#{o} -> {p}#{o}"));
+            }
+            if scc[u] != scc[v] {
+                continue;
+            }
+            // Shortest directed path from `v` back to `u` within the same SCC.
+            let mut prev: Vec<Option<usize>> = vec![None; id_to_node.len()];
+            let mut seen: Vec<bool> = vec![false; id_to_node.len()];
+            let mut bfs: VecDeque<usize> = VecDeque::new();
+            seen[v] = true;
+            bfs.push_back(v);
+            while let Some(cur) = bfs.pop_front() {
+                if cur == u {
+                    break;
+                }
+                for &(nxt, _) in &adj[cur] {
+                    if scc[nxt] == scc[u] && !seen[nxt] {
+                        seen[nxt] = true;
+                        prev[nxt] = Some(cur);
+                        bfs.push_back(nxt);
                     }
                 }
-                continue;
             }
-            if visited_done.contains(&next) {
-                continue;
-            }
-            if on_path.len() >= MAX_DEPTH || expansions >= MAX_EXPANSIONS {
-                *truncated = true;
-                continue;
-            }
-            expansions += 1;
-            on_path.push(next.clone());
-            on_path_via_adapter.push(is_adapter);
-            on_path_set.insert(next.clone());
-            let (_, next_edges) = reachable_call_edges(
-                &next.0,
-                &next.1,
-                eff_bindings,
-                visible_set,
-                cache,
-                preflight_cache,
-            );
-            frames.push((next, next_edges, 0, false));
-        } else {
-            let (finished, _, _, was_truncated) = frames.pop().expect("non-empty frames");
-            on_path.pop();
-            on_path_via_adapter.pop();
-            on_path_set.remove(&finished);
-            if was_truncated {
-                if let Some(parent) = frames.last_mut() {
-                    parent.3 = true;
+            if seen[u] {
+                let mut rev_path = vec![u];
+                let mut cur = u;
+                while cur != v {
+                    let p = prev[cur].expect("path exists");
+                    rev_path.push(p);
+                    cur = p;
                 }
-            } else {
-                visited_done.insert(finished);
+                rev_path.push(u);
+                rev_path.reverse();
+                let formatted: Vec<String> = rev_path
+                    .into_iter()
+                    .map(|idx| format!("{}#{}", id_to_node[idx].0, id_to_node[idx].1))
+                    .collect();
+                return Some(formatted.join(" -> "));
             }
         }
     }
@@ -522,18 +607,10 @@ impl DeclaredUiIds {
         self.templates.iter().any(|re| re.is_match(id))
     }
 
-    fn add_raw_id(&mut self, raw: &str) {
-        let cleaned = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
-        if cleaned.is_empty() {
-            return;
-        }
-        // Strip trailing CSS classes if present outside placeholders (`save.primary` -> `save`).
-        let id_part = if !cleaned.contains('<') && !cleaned.contains('{') && !cleaned.contains('*')
-        {
-            cleaned.split('.').next().unwrap_or(cleaned)
-        } else {
-            cleaned
-        };
+    /// Add a literal or template ID without CSS `.class` stripping (for `id="save.v2"`,
+    /// `[id="save.v2"]`, and `## Controls` table cells where `.` is part of the HTML ID).
+    fn add_literal_or_template_id(&mut self, raw: &str) {
+        let id_part = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
         if id_part.is_empty() {
             return;
         }
@@ -545,11 +622,25 @@ impl DeclaredUiIds {
             self.literals.insert(id_part.to_string());
         }
     }
+
+    /// Add a CSS shorthand selector ID (`tag#save.primary` or `#save.primary`), stripping
+    /// trailing `.class` suffixes outside template placeholders.
+    fn add_css_shorthand_id(&mut self, raw: &str) {
+        let cleaned = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
+        if cleaned.is_empty() {
+            return;
+        }
+        let id_part = if !cleaned.contains('<') && !cleaned.contains('{') && !cleaned.contains('*')
+        {
+            cleaned.split('.').next().unwrap_or(cleaned)
+        } else {
+            cleaned
+        };
+        self.add_literal_or_template_id(id_part);
+    }
 }
 
 fn compile_template_id_regex(raw: &str) -> Option<Regex> {
-    // Convert `item-<id>`, `open-<ticket id>`, `row-{slug}`, or `cell-*` into regex,
-    // allowing `/`, `@`, `:`, `.`, `_`, `-` inside substituted identifiers.
     let mut pattern = String::from("^");
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -615,6 +706,37 @@ fn is_bare_control_ident(raw: &str) -> bool {
     })
 }
 
+fn is_file_extension_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "md" | "json" | "svg" | "txt" | "rs" | "ts" | "js" | "py" | "css" | "yml" | "yaml" | "toml"
+    )
+}
+
+/// Extract raw column-0 text from a Markdown table row before `table_cells` strips backticks.
+fn raw_first_table_cell(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '|' {
+            return Some(body[..idx].trim());
+        }
+    }
+    None
+}
+
 fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marker: bool) {
     static TAG_HASH_RE: OnceLock<Regex> = OnceLock::new();
     static BACKTICK_HASH_RE: OnceLock<Regex> = OnceLock::new();
@@ -627,7 +749,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
 
     let tag_hash_re = TAG_HASH_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b[a-z][a-z0-9-]*#((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_:*\-])+)",
+            r"(?i)\b([a-z][a-z0-9-]*)#((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_:*\-])+)",
         )
         .expect("re")
     });
@@ -637,23 +759,22 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
     });
     let backtick_tmpl_id_re = BACKTICK_TMPL_ID_RE.get_or_init(|| {
         Regex::new(
-            r"`([A-Za-z0-9_-]+(?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\})[A-Za-z0-9_:<>{}/@-]*)`",
+            r"`([A-Za-z0-9_.-]+(?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\})[A-Za-z0-9_.:<>{}/@-]*)`",
         )
         .expect("re")
     });
-    // Require start-of-line, whitespace, or `<` before `id=` so `data-id="foo"` never matches.
+    // Allow literal dots in HTML `id="save.v2"` and `[id="save.v2"]`; require leading
+    // start-of-line/whitespace/`<` so `data-id="foo"` never matches.
     let html_id_re = HTML_ID_ATTR_RE.get_or_init(|| {
         Regex::new(
-            r#"(?:^|[\s<])id\s*=\s*["']((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_:*\-])+)["']"#,
+            r#"(?:^|[\s<])id\s*=\s*["']((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_.:*\-])+)["']"#,
         )
         .expect("re")
     });
     let bracket_id_re = BRACKET_ID_RE.get_or_init(|| {
-        Regex::new(r#"\[\s*id\s*=\s*["']?([A-Za-z0-9_:/@-]+)["']?\s*\]"#).expect("re")
+        Regex::new(r#"\[\s*id\s*=\s*["']?([A-Za-z0-9_.:/@-]+)["']?\s*\]"#).expect("re")
     });
     // 2D documented grid range forms (never split on bare `-`):
-    //   `div#cell-1-1` through `div#cell-4-4`
-    //   `cell-1-1` .. `cell-4-4`
     let range_2d_re = NUMERIC_RANGE_2D_RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?",
@@ -661,17 +782,18 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         .expect("re")
     });
     // 1D documented range forms (never split on bare `-`; preserves zero-padding):
-    //   `button#cell-0` .. `button#cell-8`
-    //   `button#slot-01` through `button#slot-08`
-    //   `cell-0` through `cell-15`
     let range_1d_re = NUMERIC_RANGE_1D_RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)`?",
         )
         .expect("re")
     });
+    // Match UI control/layout headings without matching `## Screen state`.
     let ctrl_heading_re = CTRL_HEADING_RE.get_or_init(|| {
-        Regex::new(r"(?i)^##\s+(?:Controls|Screen|Layout|Views|Appearance)\b").expect("re")
+        Regex::new(
+            r"(?i)^##\s+(?:Controls|Screen(?:\s+(?:controls|elements|layout))?|Layout|Views|Appearance)\s*$",
+        )
+        .expect("re")
     });
 
     if detect_ui_marker {
@@ -681,8 +803,6 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         }
     }
 
-    // Scan ONLY prose lines outside fenced code blocks, stripping Markdown link targets
-    // (`[label](../policy.md#anchor)`) so link anchors never masquerade as `tag#id` controls.
     let scan = scan_markdown_lines_and_fences(text);
     let mut in_controls_section = false;
     let mut in_controls_table = false;
@@ -707,9 +827,12 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                     cap[5].parse::<usize>(),
                     cap[6].parse::<usize>(),
                 ) {
-                    if r1 <= r2 && c1 <= c2 {
-                        let count = (r2 - r1 + 1).saturating_mul(c2 - c1 + 1);
-                        if count <= 256 {
+                    // Checked arithmetic prevents overflow panic or wrap-to-zero OOM on huge indices.
+                    if let (Some(dr), Some(dc)) = (
+                        r2.checked_sub(r1).and_then(|d| d.checked_add(1)),
+                        c2.checked_sub(c1).and_then(|d| d.checked_add(1)),
+                    ) {
+                        if dr.checked_mul(dc).is_some_and(|count| count <= 256) {
                             for r in r1..=r2 {
                                 let rs = format_padded(r, &cap[2]);
                                 for c in c1..=c2 {
@@ -727,7 +850,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             let p2 = &cap[3];
             if p1 == p2 || p2.is_empty() {
                 if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
-                    if start <= end && end - start <= 256 {
+                    if end.checked_sub(start).is_some_and(|d| d <= 256) {
                         for n in start..=end {
                             out.literals
                                 .insert(format!("{p1}{}", format_padded(n, &cap[2])));
@@ -736,24 +859,34 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                 }
             }
         }
+        let line_bytes = line.as_bytes();
         for cap in tag_hash_re.captures_iter(&line) {
-            out.add_raw_id(&cap[1]);
+            let m = cap.get(0).expect("match");
+            let tag = &cap[1];
+            // Reject file paths with fragments such as `contracts/roles.md#admin` inside prose or code spans.
+            if is_file_extension_tag(tag) {
+                continue;
+            }
+            if m.start() > 0 && matches!(line_bytes[m.start() - 1], b'/' | b'.' | b'\\' | b'_') {
+                continue;
+            }
+            out.add_css_shorthand_id(&cap[2]);
         }
         for cap in backtick_hash_re.captures_iter(&line) {
-            out.add_raw_id(&cap[1]);
+            out.add_css_shorthand_id(&cap[1]);
         }
         for cap in backtick_tmpl_id_re.captures_iter(&line) {
-            out.add_raw_id(&cap[1]);
+            out.add_literal_or_template_id(&cap[1]);
         }
         for cap in html_id_re.captures_iter(&line) {
-            out.add_raw_id(&cap[1]);
+            out.add_literal_or_template_id(&cap[1]);
         }
         for cap in bracket_id_re.captures_iter(&line) {
-            out.add_raw_id(&cap[1]);
+            out.add_literal_or_template_id(&cap[1]);
         }
         // Under `## Controls` / `## Screen` / `## Layout` / `## Views` / `## Appearance`,
-        // extract single backticked control identifiers from Markdown table column 0
-        // (e.g. `| `save-btn` | ... |`).
+        // extract single backticked control identifiers from RAW table column 0 (before
+        // `table_cells` strips backticks), preserving dotted IDs such as `save.v2`.
         if in_controls_section {
             let stripped_trim = line.trim();
             if stripped_trim.contains('|') && !stripped_trim.starts_with('#') {
@@ -761,14 +894,14 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                 if is_separator_row(&cells) {
                     in_controls_table = true;
                 } else if in_controls_table {
-                    if let Some(first_cell) = cells.first() {
-                        let cell = first_cell.trim();
-                        if let Some(inner) =
-                            cell.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+                    if let Some(raw_first) = raw_first_table_cell(stripped_trim) {
+                        if let Some(inner) = raw_first
+                            .strip_prefix('`')
+                            .and_then(|s| s.strip_suffix('`'))
                         {
-                            let bare = inner.trim_start_matches('#');
+                            let bare = inner.trim().trim_start_matches('#');
                             if !bare.contains('#') && is_bare_control_ident(bare) {
-                                out.add_raw_id(bare);
+                                out.add_literal_or_template_id(bare);
                             }
                         }
                     }
@@ -856,9 +989,14 @@ fn is_negative_html_check(check: &Value, html_obj: &Map<String, Value>) -> bool 
     false
 }
 
-/// True when a compiled `error` check asserts that NO error occurred (negative error assertion),
-/// rather than expecting an error.
+/// True when a compiled root-level `error` check (`path == ""`) asserts that NO error
+/// occurred. Non-root checks such as `["error", "/retryable", "=", false]` inspect fields
+/// of a present error object and therefore DO expect an error!
 fn is_error_absence_check(check: &Value) -> bool {
+    let path = check.get("path").and_then(Value::as_str).unwrap_or("");
+    if !path.is_empty() {
+        return false;
+    }
     let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
     let val = check.get("value");
     let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
@@ -921,6 +1059,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
     let doc = input.compiled_value;
     let rel_path = input.rel_path;
     let visible_set = input.visible_set;
+    let explicit_overrides = Some(input.explicit_rule_overrides);
     let mut cache = PromptTextCache::new(read_file);
     let mut preflight_cache = PreflightCache::default();
 
@@ -936,7 +1075,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         .and_then(ExactValue::as_array)
         .unwrap_or(&[]);
 
-    // Collect per-step entries and all entry prompts referenced by this scenario.
     let step_entries: Vec<Option<String>> = steps
         .iter()
         .map(|s| step_entry_of(s, fallback_entry.as_deref()))
@@ -951,12 +1089,16 @@ pub(crate) fn collect_scenario_parity_findings<F>(
 
     let step_suppressed =
         |code: &str, step_entry: Option<&str>, cache: &mut PromptTextCache<'_, F>| -> bool {
-            if scenario_list_suppresses_code(input.lint_suppress, code) {
+            if scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                code,
+                explicit_overrides,
+            ) {
                 return true;
             }
             if let Some(ep) = step_entry {
                 if let Some(text) = cache.get(ep) {
-                    if markdown_suppresses_code(&text, code) {
+                    if markdown_suppresses_code_with_overrides(&text, code, explicit_overrides) {
                         return true;
                     }
                 }
@@ -964,21 +1106,22 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             false
         };
 
-    // A scenario-wide rule or top-level binding is suppressed by Markdown directives ONLY when
-    // ALL relevant entry prompts carry the directive (preventing step 2's prompt from silencing
-    // findings owned by step 1's entry prompt).
     let entries_all_suppressed =
         |code: &str, entries: &[String], cache: &mut PromptTextCache<'_, F>| -> bool {
-            if scenario_list_suppresses_code(input.lint_suppress, code) {
+            if scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                code,
+                explicit_overrides,
+            ) {
                 return true;
             }
             if entries.is_empty() {
                 return false;
             }
             entries.iter().all(|ep| {
-                cache
-                    .get(ep)
-                    .is_some_and(|text| markdown_suppresses_code(&text, code))
+                cache.get(ep).is_some_and(|text| {
+                    markdown_suppresses_code_with_overrides(&text, code, explicit_overrides)
+                })
             })
         };
 
@@ -992,7 +1135,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         }
     }
 
-    // Pre-parse per-step overrides once (avoids reparsing inside every guard).
     let step_overrides: Vec<Vec<(String, BindingEffects, &Value)>> =
         steps.iter().map(collect_compiled_step_overrides).collect();
     let has_any_binding =
@@ -1000,8 +1142,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
 
     // =========================================================================
     // GUARD 1a: `self-bound-port-prompt` (warn, uncounted preview)
-    // Only fires when the entered operation's declared `Calls` (including local
-    // operations, direct peer calls, and adapter edges) reach the self-bound port.
     // =========================================================================
     {
         let mut reported_self_bound: HashSet<(String, String)> = HashSet::new();
@@ -1063,8 +1203,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
 
     // =========================================================================
     // GUARD 1b: `port-prompt-recursion-cycle` (warn, uncounted preview)
-    // Reachable from scenario entry steps under per-step effective bindings;
-    // prints full cycle path (including downstream self-loops `A -> B -> B`).
     // =========================================================================
     {
         let mut reported_cycles: HashSet<String> = HashSet::new();
@@ -1118,15 +1256,19 @@ pub(crate) fn collect_scenario_parity_findings<F>(
 
     // =========================================================================
     // GUARD 2a: `unbacked-world-mutation` (warn, uncounted preview)
-    // Strictly per-step monotonic write tracking delegating to `pdd-core`'s
-    // `evaluate_world_check_static_against_world` (`Holds | CannotHold | Unknown`).
     // =========================================================================
     if input.resolved_world.availability == WorldAvailability::Known
         && input.simulation_valid
         && !input.has_dollar_simulation
     {
         let simulation_omitted = doc.get("simulation").is_none();
-        let non_empty_world = !is_empty_seed_container(&input.resolved_world.exact);
+        // Match `pdd-runtime` default-state condition: any world object with at least one key
+        // (including `{"items": []}`) auto-wires default state ports when a step has no bindings.
+        let world_has_keys = input
+            .resolved_world
+            .exact
+            .as_object()
+            .is_some_and(|entries| !entries.is_empty());
         let mut prior_writes: Vec<String> = Vec::new();
         let mut reported_mut: HashSet<(String, String, Option<String>)> = HashSet::new();
 
@@ -1142,16 +1284,13 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             if eff.has_unknown_effects() {
                 break;
             }
-            // Runtime auto-wires default `kv.*`/`world.*` state ports per step when the step
-            // has no effective bindings and the world is non-empty (or simulation is omitted,
-            // such as `pdd vector export` traces regardless of prompt headings).
-            if eff.is_empty() && (simulation_omitted || non_empty_world) {
+            if eff.is_empty() && (simulation_omitted || world_has_keys) {
                 break;
             }
             let Some(ep) = step_entry else {
                 break;
             };
-            let reachable_prompts = collect_reachable_prompts(
+            let (reachable_prompts, truncated) = collect_reachable_prompts(
                 ep,
                 step_op.as_deref(),
                 &eff,
@@ -1159,6 +1298,9 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 &mut cache,
                 &mut preflight_cache,
             );
+            if truncated {
+                break;
+            }
             let has_unreadable_or_unbound_state = reachable_prompts.iter().any(|p| {
                 cache
                     .get(p)
@@ -1237,12 +1379,11 @@ pub(crate) fn collect_scenario_parity_findings<F>(
     }
 
     // =========================================================================
-    // GUARD 2b: `unbacked-world-seed` (default `off`; opt-in uncounted preview)
-    // Checks ONLY scenario-authored pointers (never inherited `$seed` or local
-    // `seeds` macro keys), and treats world assertions & zero-call probes as usage.
+    // GUARD 2b: `unbacked-world-seed` (default `off`; skipped completely unless enabled!)
     // =========================================================================
     let all_entries_vec: Vec<String> = all_entry_prompts.iter().cloned().collect();
-    if input.resolved_world.availability == WorldAvailability::Known
+    if input.unbacked_seed_enabled
+        && input.resolved_world.availability == WorldAvailability::Known
         && input.simulation_valid
         && !input.has_dollar_simulation
         && has_any_binding
@@ -1250,29 +1391,36 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         && !scenario_has_zero_call_negative_probe(exact_steps)
     {
         let mut seed_relevant_prompts: BTreeSet<String> = all_entry_prompts.clone();
+        let mut any_truncated = false;
         for (idx, step) in steps.iter().enumerate() {
             if let Some(ep) = step_entries[idx].as_deref() {
                 let eff = EffectiveStepBindings {
                     top: &top_bindings,
                     overrides: &step_overrides[idx],
                 };
-                for rp in collect_reachable_prompts(
+                let (reachable, truncated) = collect_reachable_prompts(
                     ep,
                     step_op_of(step).as_deref(),
                     &eff,
                     visible_set,
                     &mut cache,
                     &mut preflight_cache,
-                ) {
+                );
+                if truncated {
+                    any_truncated = true;
+                    break;
+                }
+                for rp in reachable {
                     seed_relevant_prompts.insert(rp);
                 }
             }
         }
-        let uses_default_state = seed_relevant_prompts.iter().any(|ep| {
-            cache
-                .get(ep)
-                .is_some_and(|t| prompt_uses_any_default_state_port(&t))
-        });
+        let uses_default_state = any_truncated
+            || seed_relevant_prompts.iter().any(|ep| {
+                cache
+                    .get(ep)
+                    .is_none_or(|t| prompt_uses_any_default_state_port(&t))
+            });
         let has_unknown_binding = top_bindings.values().any(|(b, _)| b.has_unknown_effects)
             || step_overrides
                 .iter()
@@ -1345,7 +1493,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
 
     // =========================================================================
     // GUARD 3: `undeclared-html-selector` & `undeclared-screen-action`
-    // (warn, uncounted preview)
     // =========================================================================
     {
         let mut ui_cache: HashMap<String, Option<DeclaredUiIds>> = HashMap::new();
@@ -1493,10 +1640,11 @@ pub(crate) fn collect_scenario_parity_findings<F>(
     }
 
     // =========================================================================
-    // GUARD 4 (Split):
-    //   4a: `mocked-port-owner-shadow` (warn, uncounted preview)
-    //   4b: `mocked-port-return-shape` (warn, uncounted preview)
-    //   4c: `mocked-port-owner-mismatch` (error, Takes parity per Story)
+    // GUARD 4 (Split, strictly two-pass & order-independent):
+    //   Pass 1 (4a): `mocked-port-owner-shadow` (warn, uncounted preview) — records per-entry
+    //                structural shadows across ALL mock entries before 4b or 4c runs.
+    //   Pass 2 (4b): `mocked-port-return-shape` (warn, uncounted preview)
+    //   Pass 3 (4c): `mocked-port-owner-mismatch` (error, Takes parity per Story)
     // =========================================================================
     let mut mock_entries: Vec<(String, String, &BindingEffects, &Value, MockOrigin)> = Vec::new();
     for (port_name, (pb, raw_val)) in &top_bindings {
@@ -1540,7 +1688,6 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             })
             .unwrap_or_default();
 
-        // Compute the entry prompts inheriting a given top-level `simulation.<port>` binding.
         let inheriting_entries_for_top = |port_name: &str| -> Vec<String> {
             if steps.is_empty() {
                 return all_entries_vec.clone();
@@ -1566,7 +1713,11 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                                port_name: &str,
                                cache: &mut PromptTextCache<'_, F>|
          -> bool {
-            if scenario_list_suppresses_code(input.lint_suppress, code) {
+            if scenario_list_suppresses_code_with_overrides(
+                input.lint_suppress,
+                code,
+                explicit_overrides,
+            ) {
                 return true;
             }
             match origin {
@@ -1580,7 +1731,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             }
         };
 
-        // Per-entry parsed port declarations & calls (never merged across unrelated steps!).
+        // Per-entry parsed port declarations & calls (never merged across unrelated steps).
         let mut declared_ports_by_entry: HashMap<String, HashSet<String>> = HashMap::new();
         for ep in &entry_prompts {
             let mut ports = HashSet::new();
@@ -1595,177 +1746,199 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             declared_ports_by_entry.insert(ep.clone(), ports);
         }
 
-        // Preload non-`native-only` candidate owners for Guard 4a (linked + entry)
-        // and strictly linked-only owners for Guard 4b (excluding entry prompts).
+        // Preload non-`native-only` candidate owners along with their own declared external ports
+        // (so linked/thin wrappers declaring `port_name` in `## External ports` are never treated
+        // as internal owners of that external port in Guard 4a or Guard 4b!).
         let mut shadow_candidates: BTreeSet<String> = linked_prompts.iter().cloned().collect();
         for ep in &entry_prompts {
             shadow_candidates.insert(ep.clone());
         }
-        let mut shadow_owner_info: Vec<(String, BTreeSet<String>, String)> = Vec::new();
+        let mut shadow_owner_info: Vec<(String, BTreeSet<String>, HashSet<String>, String)> =
+            Vec::new();
         for lp in &shadow_candidates {
             if let Some(text) = cache.get(lp) {
                 if is_native_only_prompt(&text) {
                     continue;
                 }
                 let ops = extract_prose_operations(&text);
-                shadow_owner_info.push((lp.clone(), ops, text));
+                let ext_ports = parse_plain_markdown_ports(&text);
+                shadow_owner_info.push((lp.clone(), ops, ext_ports, text));
             }
         }
 
         let linked_set: HashSet<&str> = linked_prompts.iter().map(String::as_str).collect();
-        let linked_only_owners: Vec<&(String, BTreeSet<String>, String)> = shadow_owner_info
-            .iter()
-            .filter(|(lp, _, _)| linked_set.contains(lp.as_str()) && !entry_prompts.contains(lp))
-            .collect();
+        let linked_only_owners: Vec<&(String, BTreeSet<String>, HashSet<String>, String)> =
+            shadow_owner_info
+                .iter()
+                .filter(|(lp, _, _, _)| {
+                    linked_set.contains(lp.as_str()) && !entry_prompts.contains(lp)
+                })
+                .collect();
 
-        // Structural shadow detection is independent of how Guard 4a is suppressed so that
-        // Guard 4b and Guard 4c receive identical shadow-exclusion sets under both `pdd.json`
-        // and `lint_suppress` / Markdown directives.
-        let mut structural_shadowed_ports: HashSet<String> = HashSet::new();
+        // PASS 1 (Guard 4a): Complete structural shadow detection per mock entry index.
+        // Keeping shadow exclusion per-entry prevents a shadow in step 1 from silencing an
+        // unrelated cross-part override in step 2, and completing Pass 1 before Pass 2 makes
+        // Guard 4b and Guard 4c 100% independent of binding/step order.
+        let mut shadowed_entry_indices: HashSet<usize> = HashSet::new();
         let mut reported_shadow_ports: HashSet<String> = HashSet::new();
-        let mut reported_return_ports: HashSet<String> = HashSet::new();
 
-        for (scope_label, port_name, pb, raw_val, origin) in &mock_entries {
+        for (entry_idx, (scope_label, port_name, pb, _, origin)) in mock_entries.iter().enumerate()
+        {
             let Some((prefix, op)) = port_name.split_once('.') else {
                 continue;
             };
-
             let scope_entries: Vec<String> = match origin {
                 MockOrigin::Step { step_entry } => step_entry.iter().cloned().collect(),
                 MockOrigin::TopLevel => inheriting_entries_for_top(port_name),
             };
-
-            let matching_shadow: Vec<&(String, BTreeSet<String>, String)> = shadow_owner_info
+            let matching_shadow: Vec<&(String, BTreeSet<String>, HashSet<String>, String)> =
+                shadow_owner_info
+                    .iter()
+                    .filter(|(lp, ops, _, _)| {
+                        prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
+                    })
+                    .collect();
+            if matching_shadow.is_empty() {
+                continue;
+            }
+            // If any matching candidate itself declares `port_name` in `## External ports`,
+            // it is a thin or linked wrapper over an external boundary (never shadowed!).
+            if matching_shadow
                 .iter()
-                .filter(|(lp, ops, _)| prompt_matches_part_prefix(lp, prefix) && ops.contains(op))
-                .collect();
-
-            // Guard 4a: structural shadow check scoped strictly to `scope_entries`.
-            if !matching_shadow.is_empty() {
-                let mut matched_shadow_owner: Option<&str> = None;
-                let scope_declares = scope_entries.iter().any(|ep| {
-                    declared_ports_by_entry
-                        .get(ep)
-                        .is_some_and(|set| set.contains(port_name.as_str()))
-                });
-                if !scope_declares {
-                    'outer: for ep in &scope_entries {
-                        let ep_part = prompt_part_dir(ep);
-                        for (lp, _, _) in &matching_shadow {
-                            let same_part = ep_part.is_some() && prompt_part_dir(lp) == ep_part;
-                            let is_self_entry = lp == ep;
-                            if is_self_entry || same_part {
-                                matched_shadow_owner = Some(lp.as_str());
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                if let Some(shadowed_lp) = matched_shadow_owner {
-                    structural_shadowed_ports.insert(port_name.clone());
-                    if !mock_suppressed(
-                        CODE_MOCKED_PORT_OWNER_SHADOW,
-                        origin,
-                        port_name,
-                        &mut cache,
-                    ) && reported_shadow_ports.insert(port_name.clone())
-                    {
-                        findings.push(
-                            RawFinding::new(
-                                rel_path,
-                                1,
-                                14,
-                                CODE_MOCKED_PORT_OWNER_SHADOW,
-                                "scenario",
-                                rule_default_severity(CODE_MOCKED_PORT_OWNER_SHADOW),
-                                format!(
-                                    "({scope_label}) Port `{port_name}` is mocked with `{}`, shadowing real owner `{shadowed_lp}#{op}` in the same scenario/part.",
-                                    pb.action
-                                ),
-                                Some(format!(
-                                    "Bind `{port_name}` via `port.prompt({shadowed_lp}#{op})` if exercising the owner, or declare `{port_name}` in `## External ports` if mocking a boundary."
-                                )),
-                            )
-                            .with_rerun("pdd lint"),
-                        );
+                .any(|(_, _, ext_ports, _)| ext_ports.contains(port_name.as_str()))
+            {
+                continue;
+            }
+            let scope_declares = scope_entries.iter().any(|ep| {
+                declared_ports_by_entry
+                    .get(ep)
+                    .is_some_and(|set| set.contains(port_name.as_str()))
+            });
+            if scope_declares {
+                continue;
+            }
+            let mut matched_shadow_owner: Option<&str> = None;
+            'outer: for ep in &scope_entries {
+                let ep_part = prompt_part_dir(ep);
+                for (lp, _, _, _) in &matching_shadow {
+                    let same_part = ep_part.is_some() && prompt_part_dir(lp) == ep_part;
+                    let is_self_entry = lp == ep;
+                    if is_self_entry || same_part {
+                        matched_shadow_owner = Some(lp.as_str());
+                        break 'outer;
                     }
                 }
             }
+            if let Some(shadowed_lp) = matched_shadow_owner {
+                shadowed_entry_indices.insert(entry_idx);
+                if !mock_suppressed(CODE_MOCKED_PORT_OWNER_SHADOW, origin, port_name, &mut cache)
+                    && reported_shadow_ports.insert(port_name.clone())
+                {
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            14,
+                            CODE_MOCKED_PORT_OWNER_SHADOW,
+                            "scenario",
+                            rule_default_severity(CODE_MOCKED_PORT_OWNER_SHADOW),
+                            format!(
+                                "({scope_label}) Port `{port_name}` is mocked with `{}`, shadowing real owner `{shadowed_lp}#{op}` in the same scenario/part.",
+                                pb.action
+                            ),
+                            Some(format!(
+                                "Bind `{port_name}` via `port.prompt({shadowed_lp}#{op})` if exercising the owner, or declare `{port_name}` in `## External ports` if mocking a boundary."
+                            )),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
+                }
+            }
+        }
 
-            // Guard 4b: return shape check — requires UNIQUE linked (non-entry, non-native)
-            // owner, valid simulation, skips `port.write` & structurally shadowed ports, and
-            // lazily composes fixture replies (reporting missing keys for non-object replies too!).
-            if input.simulation_valid
-                && pb.is_fixture_lookup
-                && !structural_shadowed_ports.contains(port_name)
-                && !reported_return_ports.contains(port_name)
-                && !mock_suppressed(
-                    CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
-                    origin,
-                    port_name,
-                    &mut cache,
-                )
+        // PASS 2 (Guard 4b): Return shape check on non-shadowed fixture bindings with a unique
+        // linked (non-entry, non-native, non-wrapper) owner.
+        let mut reported_return_ports: HashSet<String> = HashSet::new();
+        if input.simulation_valid {
+            for (entry_idx, (scope_label, port_name, pb, raw_val, origin)) in
+                mock_entries.iter().enumerate()
             {
-                let linked_matching: Vec<&&(String, BTreeSet<String>, String)> = linked_only_owners
-                    .iter()
-                    .filter(|(lp, ops, _)| {
-                        prompt_matches_part_prefix(lp, prefix) && ops.contains(op)
-                    })
-                    .collect();
-                if linked_matching.len() == 1 {
-                    let (lp, _, text) = linked_matching[0];
-                    if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
-                        let r_tmpl = raw_val.get("result_template");
-                        let r_ptr = raw_val.get("result_value_pointer").and_then(Value::as_str);
-                        if let Some(cases) = raw_val.get("cases").and_then(Value::as_array) {
-                            for case in cases {
-                                let Some(res) = case.get("result") else {
-                                    continue;
-                                };
-                                let Some(composed) = compose_fixture_reply(r_tmpl, r_ptr, res)
-                                else {
-                                    continue;
-                                };
-                                let missing: Vec<&str> = match &composed {
-                                    Value::Object(ret_obj) => {
-                                        if reply_looks_like_error_envelope(ret_obj) {
-                                            continue;
-                                        }
-                                        req_keys
-                                            .iter()
-                                            .filter(|k| !ret_obj.contains_key(k.as_str()))
-                                            .map(String::as_str)
-                                            .collect()
+                if !pb.is_fixture_lookup
+                    || shadowed_entry_indices.contains(&entry_idx)
+                    || reported_return_ports.contains(port_name)
+                    || mock_suppressed(
+                        CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+                        origin,
+                        port_name,
+                        &mut cache,
+                    )
+                {
+                    continue;
+                }
+                let Some((prefix, op)) = port_name.split_once('.') else {
+                    continue;
+                };
+                let linked_matching: Vec<&&(String, BTreeSet<String>, HashSet<String>, String)> =
+                    linked_only_owners
+                        .iter()
+                        .filter(|(lp, ops, _, _)| {
+                            prompt_matches_port_prefix(lp, prefix) && ops.contains(op)
+                        })
+                        .collect();
+                if linked_matching.len() != 1 {
+                    continue;
+                }
+                let (lp, _, ext_ports, text) = linked_matching[0];
+                // Skip linked wrappers that themselves declare `port_name` as an external port.
+                if ext_ports.contains(port_name.as_str()) {
+                    continue;
+                }
+                if let Some(req_keys) = extract_interface_required_return_keys(text, op) {
+                    let r_tmpl = raw_val.get("result_template");
+                    let r_ptr = raw_val.get("result_value_pointer").and_then(Value::as_str);
+                    if let Some(cases) = raw_val.get("cases").and_then(Value::as_array) {
+                        for case in cases {
+                            let Some(res) = case.get("result") else {
+                                continue;
+                            };
+                            let Some(composed) = compose_fixture_reply(r_tmpl, r_ptr, res) else {
+                                continue;
+                            };
+                            let missing: Vec<&str> = match &composed {
+                                Value::Object(ret_obj) => {
+                                    if reply_looks_like_error_envelope(ret_obj) {
+                                        continue;
                                     }
-                                    // A non-object composed reply (`true`, `[1]`, `null`, etc.)
-                                    // cannot satisfy a structured object `Returns` contract.
-                                    _ => req_keys.iter().map(String::as_str).collect(),
-                                };
-                                if !missing.is_empty()
-                                    && reported_return_ports.insert(port_name.clone())
-                                {
-                                    findings.push(
-                                        RawFinding::new(
-                                            rel_path,
-                                            1,
-                                            14,
-                                            CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
-                                            "scenario",
-                                            rule_default_severity(
-                                                CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
-                                            ),
-                                            format!(
-                                                "({scope_label}) Composed mock reply is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
-                                                missing.join(", ")
-                                            ),
-                                            Some(format!(
-                                                "Align composed mock reply keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
-                                            )),
-                                        )
-                                        .with_rerun("pdd lint"),
-                                    );
-                                    break;
+                                    req_keys
+                                        .iter()
+                                        .filter(|k| !ret_obj.contains_key(k.as_str()))
+                                        .map(String::as_str)
+                                        .collect()
                                 }
+                                _ => req_keys.iter().map(String::as_str).collect(),
+                            };
+                            if !missing.is_empty()
+                                && reported_return_ports.insert(port_name.clone())
+                            {
+                                findings.push(
+                                    RawFinding::new(
+                                        rel_path,
+                                        1,
+                                        14,
+                                        CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+                                        "scenario",
+                                        rule_default_severity(CODE_MOCKED_PORT_OWNER_RETURN_SHAPE),
+                                        format!(
+                                            "({scope_label}) Composed mock reply is missing required top-level key(s) [{}] declared by `{lp}#{op}`.",
+                                            missing.join(", ")
+                                        ),
+                                        Some(format!(
+                                            "Align composed mock reply keys for `{port_name}` with `{lp}#{op}` `Returns` schema."
+                                        )),
+                                    )
+                                    .with_rerun("pdd lint"),
+                                );
+                                break;
                             }
                         }
                     }
@@ -1773,12 +1946,16 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             }
         }
 
-        // Guard 4c: Deterministic `Takes` argument-key parity (`mocked-port-owner-mismatch`, error).
-        // Scoped per entry for Markdown suppressions and receives `structural_shadowed_ports`.
+        // PASS 3 (Guard 4c): Deterministic `Takes` argument-key parity (`mocked-port-owner-mismatch`).
+        // Excludes only entries structurally shadowed in Pass 1 (per-entry, never leaking across steps!)
+        // and entries suppressed in their originating scope.
         let mut fixture_arg_checks: Vec<FixtureArgCheck> = Vec::new();
-        for (scope_label, port_name, pb, _, origin) in mock_entries {
+        for (entry_idx, (scope_label, port_name, pb, _, origin)) in
+            mock_entries.into_iter().enumerate()
+        {
             if pb.is_fixture_lookup
                 && !pb.fixture_arg_objects.is_empty()
+                && !shadowed_entry_indices.contains(&entry_idx)
                 && !mock_suppressed(
                     CODE_MOCKED_PORT_OWNER_MISMATCH,
                     &origin,
@@ -1799,7 +1976,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             visible_set,
             &linked_prompts,
             &entry_prompts,
-            &structural_shadowed_ports,
+            &HashSet::new(),
             &mut |p| cache.get(p),
             findings,
         );

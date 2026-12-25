@@ -497,6 +497,68 @@
       }
     },
     {
+      "id": "skip-thin-wrapper-external-port",
+      "op": "check_mocked_port_takes_parity",
+      "input": {
+        "scenario_path": "tests/mail.json",
+        "simulation": {
+          "mail.send": {
+            "action": "fixture.lookup",
+            "cases": [
+              {
+                "args": {
+                  "to": "alice@example.com"
+                },
+                "result": {
+                  "message_id": "m1"
+                }
+              }
+            ]
+          }
+        },
+        "steps": [],
+        "prompts": [
+          {
+            "path": "prompts/mail.prompt.md",
+            "native_only": false,
+            "external_ports": [
+              "mail.send"
+            ],
+            "operations": [
+              {
+                "name": "send",
+                "takes_keys": [
+                  "recipient"
+                ]
+              }
+            ]
+          },
+          {
+            "path": "prompts/mail/staff.prompt.md",
+            "native_only": false,
+            "operations": [
+              {
+                "name": "send",
+                "takes_keys": [
+                  "recipient"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "checks": {
+        "skip-ambiguous-native-and-untyped-owners": [
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ]
+        ]
+      }
+    },
+    {
       "id": "strip-lint-suppress-before-upload",
       "entry_path": "prompts/cli/scenario-compile.prompt.md",
       "op": "compileScenario",

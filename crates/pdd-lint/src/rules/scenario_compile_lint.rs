@@ -117,6 +117,8 @@ fn push_simulation_findings<F>(
     compiled_exact: &ExactValue,
     authored_exact: Option<&ExactValue>,
     lint_suppress: &[String],
+    explicit_rule_overrides: &HashSet<String>,
+    unbacked_seed_enabled: bool,
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -165,7 +167,7 @@ fn push_simulation_findings<F>(
                     10,
                     code,
                     "scenario",
-                    "error",
+                    crate::rules::registry::rule_default_severity(code),
                     format!("(initial_world.$seed) {detail}"),
                     Some("Provide a readable seed object and valid set overrides.".into()),
                 )
@@ -211,7 +213,7 @@ fn push_simulation_findings<F>(
                 10,
                 r.code(),
                 "scenario",
-                "error",
+                crate::rules::registry::rule_default_severity(r.code()),
                 format!("{loc}{}", r.message()),
                 fix,
             )
@@ -225,6 +227,8 @@ fn push_simulation_findings<F>(
         compiled_value: doc_for_sim,
         resolved_world: &resolved_world,
         lint_suppress,
+        explicit_rule_overrides,
+        unbacked_seed_enabled,
         simulation_valid,
         has_dollar_simulation: doc_for_sim.get("$simulation").is_some(),
         visible_set,
@@ -339,7 +343,7 @@ fn push_file_seed_findings<F>(
                     10,
                     "seed-file-missing",
                     "scenario",
-                    "error",
+                    crate::rules::registry::rule_default_severity("seed-file-missing"),
                     format!("({section}) $seed must be a repository file path string."),
                     Some(format!(
                         "Set {section} in {rel_path} to a repository-relative seed JSON file path (for example \"contracts/seed-world.json\")."
@@ -362,7 +366,7 @@ fn push_file_seed_findings<F>(
                 10,
                 "seed-file-missing",
                 "scenario",
-                "error",
+                crate::rules::registry::rule_default_severity("seed-file-missing"),
                 format!(
                     "({section}) Referenced $seed file \"{raw_seed}\" does not exist in this repository."
                 ),
@@ -405,7 +409,7 @@ fn push_compiled_html_selector_findings(
                         10,
                         "invalid-check",
                         "scenario",
-                        "error",
+                        crate::rules::registry::rule_default_severity("invalid-check"),
                         format!("(steps[{step}].checks[{index}].html.selector) {detail}"),
                         Some("Use a tag-prefixed HTML selector such as button#ready.".into()),
                     )
@@ -456,6 +460,8 @@ pub(crate) fn check_scenario_size(
 pub(crate) fn collect_planned_scenario_findings(
     file: &PlannedFile<'_>,
     visible: &HashSet<String>,
+    explicit_rule_overrides: &HashSet<String>,
+    unbacked_seed_enabled: bool,
     mut read_file: impl FnMut(&str) -> Option<String>,
 ) -> Vec<RawFinding> {
     let path = file.test.path();
@@ -468,7 +474,7 @@ pub(crate) fn collect_planned_scenario_findings(
             11,
             warning.code(),
             "scenario",
-            "warn",
+            crate::rules::registry::rule_default_severity(warning.code()),
             detail,
             None,
         ));
@@ -479,7 +485,7 @@ pub(crate) fn collect_planned_scenario_findings(
     if let Some(ref doc) = authored_doc {
         if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
             findings.push(RawFinding::with_fix(
-                path, 1, 10, "invalid-document", "scenario", "error",
+                path, 1, 10, "invalid-document", "scenario", crate::rules::registry::rule_default_severity("invalid-document"),
                 format!("Top-level \"entry_path\" is a compact Short JSON field and is not valid in \"{V1_SCENARIO_SCHEMA}\" scenarios."),
                 "Move the entry path into each step or use entry_paths.",
             ).with_rerun("pdd lint"));
@@ -488,9 +494,9 @@ pub(crate) fn collect_planned_scenario_findings(
     let authored_exact = file.exact_authored_document();
     let lint_suppress = file.lint_suppress();
     if let (Some(doc), Some(compiled_exact)) = (
-        file.compiled
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok()),
+        file.compiled.as_deref().and_then(|text| {
+            serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()
+        }),
         file.exact_document(),
     ) {
         if let Some(refusal) = validate_scenario_integer_relations(&doc) {
@@ -501,7 +507,7 @@ pub(crate) fn collect_planned_scenario_findings(
                     10,
                     refusal.code(),
                     "scenario",
-                    "error",
+                    crate::rules::registry::rule_default_severity(refusal.code()),
                     format!("({}) {}", refusal.section(), refusal.message()),
                     refusal.hint(),
                 )
@@ -514,6 +520,8 @@ pub(crate) fn collect_planned_scenario_findings(
             &compiled_exact,
             authored_exact.as_ref(),
             &lint_suppress,
+            explicit_rule_overrides,
+            unbacked_seed_enabled,
             path,
             visible,
             &mut read_file,
@@ -575,8 +583,13 @@ mod tests {
         plan.files
             .values()
             .flat_map(|file| {
-                let mut findings =
-                    collect_planned_scenario_findings(file, found.visible_set(), &mut read_file);
+                let mut findings = collect_planned_scenario_findings(
+                    file,
+                    found.visible_set(),
+                    &HashSet::new(),
+                    false,
+                    &mut read_file,
+                );
                 for problem in file
                     .inspection
                     .refusals()
@@ -589,7 +602,7 @@ mod tests {
                         10,
                         problem.code(),
                         "scenario",
-                        "error",
+                        crate::rules::registry::rule_default_severity(problem.code()),
                         problem.message(),
                         None,
                     ));

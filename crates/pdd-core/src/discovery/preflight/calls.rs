@@ -7,7 +7,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-pub(crate) const BUILTIN_STDLIB_PORTS: &[&str] = &[
+pub const BUILTIN_STDLIB_PORTS: &[&str] = &[
     "calc.eval",
     "bytes.measure",
     "hash.sha256",

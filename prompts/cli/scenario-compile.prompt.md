@@ -65,7 +65,7 @@ For example: parsing `{"balance": 9007199254740993}` keeps `9007199254740993` in
 
 Compiles a Short JSON scenario or an omitted-`criteria` `program-scenario.v1` document into a canonical [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec) and returns `{ doc, changed, prompt_only_steps, refusal?, warnings }` (with `prompt_only_steps: []`, `refusal: null`, and `warnings: []` on a clean compile).
 
-**Valid canonical `program-scenario.v1` documents that already declare explicit `criteria` pass through unchanged with `changed: false`.**
+**Valid canonical `program-scenario.v1` documents that already declare explicit `criteria` pass through unchanged with `changed: false` (unless local `lint_suppress` / `pdd_lint_suppress` metadata is stripped, which returns `changed: true`).**
 
 For a `fixture.lookup` binding in `simulation` or a step's `simulation_overrides`, `world_pointer` selects calls by number. Every case then needs its own explicit, unique `call_index` from `1` through `1024`. Preserve authored indices in any order. Without `world_pointer`, a case with just `args` and `result` can match repeatedly. Never infer a call number from array position.
 
