@@ -24,6 +24,25 @@ fn codex_late_heartbeat_cannot_refresh_or_invalidate_a_replacement() {
 }
 
 #[test]
+fn write_codex_pid_record_with_herdr_records_pane_id_even_when_hooks_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    fs::create_dir_all(&pids).unwrap();
+    write_codex_pid_record_with_herdr(
+        &pids,
+        4242,
+        1_700_000_000_000,
+        Some("lse_codex_1"),
+        false,
+        Some("pane-malformed-hooks"),
+    )
+    .unwrap();
+    let rec: Value = serde_json::from_str(&fs::read_to_string(pids.join("4242")).unwrap()).unwrap();
+    assert_eq!(rec["herdr_pane_id"], "pane-malformed-hooks");
+    assert!(rec.get("herdr").is_none());
+}
+
+#[test]
 fn codex_pid_lease_matching_distinguishes_lease_holders_and_legacy_files() {
     let temp = tempfile::tempdir().unwrap();
     let pids = temp.path().join("pids");

@@ -964,16 +964,17 @@ impl ProxyState {
 
     pub(super) fn invalidate_and_purge_detached(self: &Arc<Self>) {
         // Flip `lease_valid` synchronously so subsequent requests bypass cache immediately,
-        // and detach filesystem lock + cache purge off the upstream 401/403 response path.
+        // purge disk cache first (no lock dependency), and detach warm-lease unlink off the
+        // upstream 401/403 response path.
         self.lease_valid.store(false, Ordering::SeqCst);
         let state = Arc::clone(self);
         drop(tokio::task::spawn_blocking(move || {
-            state.clear_bound_warm_lease_sync();
             if let (Some(ref cache_dir), Some(ref account_id)) =
                 (&state.cache_dir, &state.account_id)
             {
                 purge_account_in_dir(cache_dir, account_id);
             }
+            state.clear_bound_warm_lease_sync();
         }));
     }
 
@@ -1477,7 +1478,7 @@ impl ProxyState {
             let new_x_models_etag = header_str(&up_headers, "x-models-etag");
             let new_last_modified = header_str(&up_headers, "last-modified");
 
-            let refreshed = {
+            let refreshed = if self.lease_valid.load(Ordering::SeqCst) {
                 let dir = cache_dir.to_path_buf();
                 let aid = account_id.to_string();
                 let cp = canonical_path.to_string();
@@ -1501,6 +1502,9 @@ impl ProxyState {
                 .await
                 .ok()
                 .flatten()
+                .filter(|_| self.lease_valid.load(Ordering::SeqCst))
+            } else {
+                None
             };
 
             if let Some(entry) = refreshed {

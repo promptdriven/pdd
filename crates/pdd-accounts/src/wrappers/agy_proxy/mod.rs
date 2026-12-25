@@ -909,16 +909,31 @@ fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
     Ok((TlsAcceptor::from(Arc::new(config)), cert_path))
 }
 
+const FAILED_ROTATION_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct RotationState {
+    in_flight: Option<String>,
+    last_failed: Option<(String, Instant)>,
+}
+
 struct RotationGuard {
-    state: Arc<std::sync::Mutex<Option<String>>>,
+    state: Arc<std::sync::Mutex<RotationState>>,
     done: Arc<tokio::sync::Notify>,
+    failed_lease_id: String,
+    rotated: bool,
 }
 
 impl Drop for RotationGuard {
     fn drop(&mut self) {
         {
             let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
-            *guard = None;
+            guard.in_flight = None;
+            if self.rotated {
+                guard.last_failed = None;
+            } else {
+                guard.last_failed = Some((self.failed_lease_id.clone(), Instant::now()));
+            }
         }
         self.done.notify_waiters();
     }
@@ -935,7 +950,7 @@ struct Router {
     invalidate_lease: Option<LeaseInvalidator>,
     reacquire_lease: Option<LeaseReacquirer>,
     reacquire_lock: Arc<TokioMutex<()>>,
-    in_flight_rotation: Arc<std::sync::Mutex<Option<String>>>,
+    rotation_state: Arc<std::sync::Mutex<RotationState>>,
     rotation_done: Arc<tokio::sync::Notify>,
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
@@ -1068,7 +1083,7 @@ impl SessionProxy {
             invalidate_lease,
             reacquire_lease,
             reacquire_lock: Arc::new(TokioMutex::new(())),
-            in_flight_rotation: Arc::new(std::sync::Mutex::new(None)),
+            rotation_state: Arc::new(std::sync::Mutex::new(RotationState::default())),
             rotation_done: Arc::new(tokio::sync::Notify::new()),
             direct_upstream,
             upstream_proxy,
@@ -1444,9 +1459,10 @@ impl Router {
     async fn wait_for_pending_rotation(&self) {
         loop {
             if self
-                .in_flight_rotation
+                .rotation_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
+                .in_flight
                 .is_none()
             {
                 return;
@@ -1455,9 +1471,10 @@ impl Router {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self
-                .in_flight_rotation
+                .rotation_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
+                .in_flight
                 .is_none()
             {
                 return;
@@ -1577,6 +1594,19 @@ impl Router {
                     .await;
             }
             BoundedBody::Error => return respond(StatusCode::BAD_REQUEST),
+        };
+
+        // Re-sync route and dedupe generation after async body buffering so a rotation that
+        // landed while buffering cannot pair an old lease with the new lease's dedupe generation.
+        self.wait_for_pending_rotation().await;
+        let current = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let start_generation = self.dedupe.generation();
+        let Some(url) = build_gateway_url(&current.route, host, suffix) else {
+            return respond(StatusCode::BAD_REQUEST);
         };
 
         let body_sha = if req_body.is_empty() {
@@ -2166,21 +2196,38 @@ impl Router {
                 return;
             }
         }
+        let mut reacquire = reacquire;
         let rotation_guard = if reacquire.is_some() {
             let mut guard = self
-                .in_flight_rotation
+                .rotation_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if guard.is_some() {
+            if guard.in_flight.is_some() {
                 // Coalesce concurrent rotation triggers into the already-running rotation
                 // so failed reacquisitions never queue N sequential Cloud timeouts.
                 return;
             }
-            *guard = Some(current.lease_id.clone());
-            Some(RotationGuard {
-                state: Arc::clone(&self.in_flight_rotation),
-                done: Arc::clone(&self.rotation_done),
-            })
+            let recently_failed = guard.last_failed.as_ref().is_some_and(|(id, at)| {
+                id == &current.lease_id
+                    && Instant::now().saturating_duration_since(*at) < FAILED_ROTATION_COOLDOWN
+            });
+            if recently_failed {
+                // Suppress immediate redundant reacquisition storms for the same unchanged
+                // failed lease (e.g., released singleflight waiters from the same burst).
+                reacquire = None;
+                if invalidate.is_none() {
+                    return;
+                }
+                None
+            } else {
+                guard.in_flight = Some(current.lease_id.clone());
+                Some(RotationGuard {
+                    state: Arc::clone(&self.rotation_state),
+                    done: Arc::clone(&self.rotation_done),
+                    failed_lease_id: current.lease_id.clone(),
+                    rotated: false,
+                })
+            }
         } else {
             None
         };
@@ -2190,7 +2237,7 @@ impl Router {
         let require_loopback_route = self.direct_upstream.is_some();
         let failed = current.clone();
         drop(tokio::spawn(async move {
-            let _rotation_guard = rotation_guard;
+            let mut rotation_guard = rotation_guard;
             if let Some(invalidate) = invalidate {
                 let failed_lease_id = failed.lease_id.clone();
                 let _ = tokio::task::spawn_blocking(move || invalidate(&failed_lease_id)).await;
@@ -2203,6 +2250,9 @@ impl Router {
                         || cur.grant != failed.grant
                         || cur.route != failed.route
                     {
+                        if let Some(g) = rotation_guard.as_mut() {
+                            g.rotated = true;
+                        }
                         return;
                     }
                 }
@@ -2217,6 +2267,9 @@ impl Router {
                     *write = fresh;
                     drop(write);
                     dedupe.purge(PurgeReason::LeaseRotated);
+                    if let Some(g) = rotation_guard.as_mut() {
+                        g.rotated = true;
+                    }
                 }
             }
         }));

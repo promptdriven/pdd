@@ -545,10 +545,15 @@ pub(crate) fn shared_lease_decision(
         }
         None => {
             let bound_gemini_ok = !extract_group_quota(bound, AgyModelGroup::Gemini).is_depleted();
-            let bound_claude_fallback_ok = plan.used_gemini_fallback
-                && !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted();
+            let bound_claude_ok =
+                !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted();
+            let bound_claude_fallback_ok = plan.used_gemini_fallback && bound_claude_ok;
             if bound_gemini_ok || bound_claude_fallback_ok {
                 SharedLeaseDisposition::Reuse
+            } else if bound_claude_ok {
+                // Bound seat is depleted for Gemini (while another Gemini seat exists),
+                // but still healthy for Claude/GPT windows — preserve its shared lease.
+                SharedLeaseDisposition::SkipPreserveShared
             } else {
                 SharedLeaseDisposition::Invalidate
             }
@@ -795,6 +800,10 @@ mod tests {
         ];
         assert_eq!(
             shared_lease_decision("acc-claude-only", &seats, Some(AgyModelGroup::Gemini), None),
+            SharedLeaseDisposition::SkipPreserveShared
+        );
+        assert_eq!(
+            shared_lease_decision("acc-claude-only", &seats, None, None),
             SharedLeaseDisposition::SkipPreserveShared
         );
     }

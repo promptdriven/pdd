@@ -726,6 +726,8 @@ impl Profile {
         let mut written_keys: Vec<(String, String)> = Vec::new();
         let mut updated_aliases: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
+        let mut externally_matched_aliases: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (workspace, conversation) in latest {
             if previous.get(workspace) != Some(conversation) {
                 let expected = expected_personal
@@ -742,15 +744,17 @@ impl Profile {
                 } else if personal.get(workspace).map(String::as_str) == Some(conversation.as_str())
                 {
                     // Another window already persisted this exact conversation and this window
-                    // resumed it; advance expected_personal so a later conversation change here
-                    // is not blocked by a stale initial baseline.
+                    // resumed it; advance expected_personal for future polls without letting
+                    // this poll's sibling reconciliation overwrite that external edit.
                     expected_personal.insert(workspace.clone(), Some(conversation.clone()));
                     if workspace_aliases.iter().any(|alias| alias == workspace) {
+                        externally_matched_aliases.insert(workspace.clone());
                         for alias in workspace_aliases {
                             if personal.get(alias).map(String::as_str)
                                 == Some(conversation.as_str())
                             {
                                 expected_personal.insert(alias.clone(), Some(conversation.clone()));
+                                externally_matched_aliases.insert(alias.clone());
                             }
                         }
                     }
@@ -763,6 +767,9 @@ impl Profile {
         // simultaneous alias updates converge cleanly while concurrent external edits stay intact).
         if let Some(new_conv) = changed_alias_conversation {
             for alias in workspace_aliases {
+                if externally_matched_aliases.contains(alias) {
+                    continue;
+                }
                 let expected = expected_personal
                     .get(alias)
                     .map(|v| v.as_deref())

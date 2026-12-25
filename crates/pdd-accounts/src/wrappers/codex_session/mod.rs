@@ -476,9 +476,9 @@ fn write_codex_pid_record_with_herdr(
     }
     if herdr {
         payload["herdr"] = Value::Bool(true);
-        if let Some(pane) = herdr_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
-            payload["herdr_pane_id"] = Value::String(pane.to_string());
-        }
+    }
+    if let Some(pane) = herdr_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["herdr_pane_id"] = Value::String(pane.to_string());
     }
     write_atomic_private(
         &pids_dir.join(pid.to_string()),
