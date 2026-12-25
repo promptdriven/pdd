@@ -375,6 +375,153 @@ fn collect_merge_patch_explicit_pointers(
     }
 }
 
+fn is_valid_external_seed_path(raw: &str) -> bool {
+    is_canonical_repo_path(raw)
+        && raw.ends_with(".json")
+        && !raw.starts_with('~')
+        && !raw.contains('#')
+        && !raw
+            .split('/')
+            .next()
+            .is_some_and(|segment| segment.contains(':'))
+}
+
+/// Recursively expand nested `{"$seed": "...", "set"?: {...}}` wrappers inside a resolved
+/// `initial_world` tree (objects and arrays) so downstream simulation container validators and
+/// static check evaluators see the actual seed JSON shapes (arrays, objects, scalars).
+///
+/// Any missing, invalid, malformed, or cyclic nested `$seed` wrapper is left untouched so
+/// `exact_contains_unresolved_seed` keeps `WorldAvailability::Unavailable` and file-seed
+/// diagnostics report the exact error.
+fn resolve_nested_seeds_in_exact_value(
+    val: &mut ExactValue,
+    provenance: &mut WorldProvenance,
+    read_seed: &mut impl FnMut(&str) -> Option<String>,
+    branch_visited: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    if val.get("$seed").is_some() {
+        let valid_wrapper = val
+            .as_object()
+            .is_some_and(|entries| entries.iter().all(|(k, _)| k == "$seed" || k == "set"));
+        if valid_wrapper {
+            let mut cur = val.clone();
+            let mut overrides: Vec<Vec<(String, ExactValue)>> = Vec::new();
+            let mut chain_paths: Vec<String> = Vec::new();
+            let mut ok = true;
+            let mut hops = 0usize;
+            while let Some(raw_val) = cur.get("$seed") {
+                if hops >= 32 {
+                    ok = false;
+                    break;
+                }
+                let only_allowed = cur
+                    .as_object()
+                    .is_some_and(|entries| entries.iter().all(|(k, _)| k == "$seed" || k == "set"));
+                if !only_allowed {
+                    ok = false;
+                    break;
+                }
+                let Some(raw) = raw_val.as_str() else {
+                    ok = false;
+                    break;
+                };
+                if !is_valid_external_seed_path(raw) {
+                    ok = false;
+                    break;
+                }
+                let path = raw.to_owned();
+                if branch_visited.contains(&path) || chain_paths.contains(&path) {
+                    ok = false;
+                    break;
+                }
+                let Some(text) = read_seed(&path) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(set_val) = cur.get("set") {
+                    let Some(set_entries) = set_val.as_object() else {
+                        ok = false;
+                        break;
+                    };
+                    overrides.push(set_entries.to_vec());
+                }
+                let Ok(parsed) = parse_exact_json(&text) else {
+                    ok = false;
+                    break;
+                };
+                chain_paths.push(path);
+                cur = parsed;
+                hops += 1;
+            }
+            if ok && !chain_paths.is_empty() {
+                for set in overrides.into_iter().rev() {
+                    for (pointer, override_val) in set {
+                        if set_exact_seed_pointer(&mut cur, &pointer, override_val).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            if ok && !chain_paths.is_empty() {
+                for path in &chain_paths {
+                    if !provenance.seed_files.contains(path) {
+                        provenance.seed_files.push(path.clone());
+                    }
+                    branch_visited.insert(path.clone());
+                }
+                *val = cur;
+                resolve_nested_seeds_in_exact_value(
+                    val,
+                    provenance,
+                    read_seed,
+                    branch_visited,
+                    depth + 1,
+                );
+                for path in &chain_paths {
+                    branch_visited.remove(path);
+                }
+                return;
+            }
+        }
+    }
+    match val {
+        ExactValue::Object(entries) => {
+            for (k, v) in entries {
+                if k == "$seed" {
+                    continue;
+                }
+                resolve_nested_seeds_in_exact_value(
+                    v,
+                    provenance,
+                    read_seed,
+                    branch_visited,
+                    depth + 1,
+                );
+            }
+        }
+        ExactValue::Array(items) => {
+            for item in items {
+                resolve_nested_seeds_in_exact_value(
+                    item,
+                    provenance,
+                    read_seed,
+                    branch_visited,
+                    depth + 1,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Canonical alias matching `prompts/cli/scenario-compile.prompt.md`.
 pub use resolve_initial_world_exact as resolve_initial_world;
 
@@ -558,6 +705,15 @@ fn resolve_initial_world_inner(
             }
         }
     }
+
+    let mut nested_visited = visited;
+    resolve_nested_seeds_in_exact_value(
+        &mut world,
+        provenance,
+        &mut read_seed,
+        &mut nested_visited,
+        0,
+    );
 
     let availability = if exact_contains_step_ref(&world) || exact_contains_unresolved_seed(&world)
     {
@@ -787,6 +943,28 @@ mod tests {
                 .explicit_authored_pointers(&res_empty.exact)
                 .is_empty(),
             "empty merge-patch object must not mark inherited settings as authored"
+        );
+
+        // Readable nested `$seed` expands to actual JSON shape while keeping sibling provenance intact.
+        let nested_ok =
+            parse_exact_json(r#"{"events":{"$seed":"contracts/events.json"},"own_key":[1]}"#)
+                .unwrap();
+        let resolved_nested =
+            resolve_initial_world_exact(&nested_ok, Some(&nested_ok), &HashSet::new(), |p| {
+                (p == "contracts/events.json").then(|| r#"{}"#.to_string())
+            });
+        assert_eq!(resolved_nested.availability, WorldAvailability::Known);
+        assert!(resolved_nested.error.is_none());
+        assert_eq!(resolved_nested.value["events"], serde_json::json!({}));
+        assert_eq!(
+            resolved_nested.provenance.seed_files,
+            vec!["contracts/events.json".to_string()]
+        );
+        assert_eq!(
+            resolved_nested
+                .provenance
+                .explicit_authored_pointers(&resolved_nested.exact),
+            vec![("own_key".to_string(), "/own_key".to_string())]
         );
 
         // Missing top-level `$seed` returns `ResolvedWorld` with `WorldAvailability::Unavailable`,

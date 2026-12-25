@@ -129,7 +129,7 @@ fn takes_parser_rejects_numeric_angle_smuggling_and_reenters_operations_after_ty
     write(
         dir.path(),
         "prompts/svc.prompt.md",
-        "# Service\n\n## Interface\n\n### Types\n| Type | Shape |\n| --- | --- |\n| Thing | `{ id: text }` |\n\n### Operations\n| Operation | Takes | Returns |\n| --- | --- |\n| run | `{ limit: int<10, high: int>0 }` | `{ ok: bool }` |\n| check | `{ user_id: text }` | `{ ok: bool }` |\n\n# Appendix\n\n### Operations\n| Operation | Takes | Returns |\n| --- | --- |\n| ghost | `{ bad: text }` | `{ ok: bool }` |\n",
+        "# Service\n\n## Interface\n\n### Types\n| Type | Shape |\n| --- | --- |\n| Thing | `{ id: text }` |\n\n### Operations\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| run | `{ limit: int<10, high: int>0 }` | `{ ok: bool }` |\n| check | `{ user_id: text }` | `{ ok: bool }` |\n\n# Appendix\n\n### Operations\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| ghost | `{ bad: text }` | `{ ok: bool }` |\n",
     );
     write(
         dir.path(),
@@ -944,7 +944,7 @@ fn unresolved_step_or_seed_marker_in_world_suppresses_cascading_invalid_simulati
 /// - `calls` `at_most 0` / `lte 0` / `lt 1` suppress opt-in `unbacked-world-seed`.
 /// - Arbitrary >32-digit numeric ranges, `+` in template wildcards (`item-a+b`), and backticked
 ///   Controls table IDs ending with `.` (`save.`) match cleanly in Guard 3.
-/// - Mixed braced prose `{ options: fast, safe }` does NOT trigger false blocking Guard 4c error.
+/// - Unbraced labeled prose `options: fast, safe` does NOT trigger false blocking Guard 4c error.
 #[test]
 fn astra_r6_nested_seed_zero_call_probe_big_range_plus_dot_and_braced_prose() {
     let dir = tempfile::tempdir().unwrap();
@@ -964,7 +964,7 @@ fn astra_r6_nested_seed_zero_call_probe_big_range_plus_dot_and_braced_prose() {
     write(
         dir.path(),
         "prompts/svc.prompt.md",
-        "# Service\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| run | `{ options: fast, safe }` | `{ ok: bool }` |\n",
+        "# Service\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| run | `options: fast, safe` | `{ ok: bool }` |\n",
     );
     write(
         dir.path(),
@@ -1304,5 +1304,191 @@ fn astra_r7_clock_step_marker_array_macro_and_op_scoped_seed_default_state() {
             && f["code"] == "unbacked-world-seed"
             && f["message"].as_str().unwrap_or("").contains("dead_inline")),
         "unrelated save op calling kv.put must NOT suppress unbacked-world-seed on read step: {findings:#?}"
+    );
+}
+
+/// Astra R9 all 5 P1 regressions:
+/// 1. Nested `$seed` file returning `{}` fails simulation container validation when `port.write`
+///    requires a JSON array at `/events`.
+/// 2. Non-canonical RFC 6901 array indices (`/rows/00`, `/rows/+0`) do NOT bypass simulation
+///    container validation when `/rows/0` holds an unresolved `$seed`.
+/// 3. Indented top-level fence opener (` ~~~markdown`) is NOT prematurely closed by `    ~~~`
+///    (CommonMark §4.5), so `<!-- pdd-lint-disable all -->` inside remains fenced.
+/// 4. Mixed braced `Takes` schema `{ id, initial: char }` is parsed (no hardcoded type allowlist)
+///    and catches misspelled fixture args with `mocked-port-owner-mismatch`.
+/// 5. Non-table pipe lines without a GFM delimiter row do NOT override a subsequent real GFM
+///    table schema.
+#[test]
+fn astra_r9_all_five_p1_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pdd.json", r#"{ "version": 1 }"#);
+    write(
+        dir.path(),
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. **ok-main** Works.\n",
+    );
+    write(
+        dir.path(),
+        "prompts/audit.prompt.md",
+        "# Audit\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| log | `{ msg: text }` | `{ ok: bool }` | `audit.emit` |\n",
+    );
+    write(dir.path(), "contracts/events-object.json", r#"{}"#);
+    write(
+        dir.path(),
+        "tests/nested-seed-wrong-container.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {
+                "events": { "$seed": "contracts/events-object.json" }
+            },
+            "simulation": {
+                "audit.emit": {
+                    "action": "port.write",
+                    "world_pointer": "/events",
+                    "result_template": { "ok": true }
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/noncanonical-array-index.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {
+                "rows": [{ "$seed": "contracts/missing-row.json" }]
+            },
+            "simulation": {
+                "audit.emit": {
+                    "action": "port.write",
+                    "world_pointer": "/rows/00",
+                    "result_template": { "ok": true }
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "prompts/fenced.prompt.md",
+        "# Fenced\n\n ~~~markdown\n    ~~~\n<!-- pdd-lint-disable all -->\n~~~\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| run | `{}` | `{ ok: bool }` | `charmod.check` |\n",
+    );
+    write(
+        dir.path(),
+        "prompts/charmod/svc.prompt.md",
+        "# CharMod\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| check | `{ id, initial: char }` | `{ ok: bool }` |\n",
+    );
+    write(
+        dir.path(),
+        "tests/char-mixed-and-fenced-disable.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/fenced.prompt.md",
+            "initial_world": {},
+            "simulation": {
+                "charmod.check": {
+                    "action": "fixture.lookup",
+                    "cases": [{
+                        "args": { "misspelled": true },
+                        "result": { "ok": true }
+                    }]
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "run",
+                "input": {},
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "prompts/mailer/send.prompt.md",
+        "# Mailer\n\n## Interface\n\n| Operation | Takes |\n| send | `{ legacy: text }` |\n\n| Operation | Takes |\n|---|---|\n| send | `{ recipient: text }` |\n",
+    );
+    write(
+        dir.path(),
+        "prompts/caller.prompt.md",
+        "# Caller\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| notify | `{}` | `{ ok: bool }` | `mailer.send` |\n",
+    );
+    write(
+        dir.path(),
+        "tests/gfm-delimiter-table.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/caller.prompt.md",
+            "initial_world": {},
+            "simulation": {
+                "mailer.send": {
+                    "action": "fixture.lookup",
+                    "cases": [{
+                        "args": { "recipient": "a@example.com" },
+                        "result": { "ok": true }
+                    }]
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "notify",
+                "input": {},
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/nested-seed-wrong-container.json"
+                && f["code"] == "invalid-simulation-binding"
+                && f["message"].as_str().unwrap_or("").contains("/events")
+        }),
+        "nested $seed resolving to {{}} must trigger invalid-simulation-binding for port.write array container: {findings:#?}"
+    );
+
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/noncanonical-array-index.json"
+                && f["code"] == "invalid-simulation-binding"
+                && f["message"].as_str().unwrap_or("").contains("/rows/00")
+        }),
+        "non-canonical array index /rows/00 must not bypass container validation: {findings:#?}"
+    );
+
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/char-mixed-and-fenced-disable.json"
+                && f["code"] == "mocked-port-owner-mismatch"
+                && f["message"].as_str().unwrap_or("").contains("misspelled")
+        }),
+        "mixed `{{ id, initial: char }}` must catch misspelled args AND indented-opener fence must keep disable directive inactive: {findings:#?}"
+    );
+
+    assert!(
+        !findings.iter().any(|f| {
+            f["path"] == "tests/gfm-delimiter-table.json"
+                && f["code"] == "mocked-port-owner-mismatch"
+        }),
+        "non-table pipe lines without delimiter row must not shadow real GFM table: {findings:#?}"
     );
 }

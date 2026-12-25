@@ -166,7 +166,9 @@ fn push_simulation_findings<F>(
             .with_rerun("pdd lint"),
         );
         doc
-    } else if compiled_world.get("$seed").is_some() {
+    } else if compiled_world.get("$seed").is_some()
+        || !resolved_world.provenance.seed_files.is_empty()
+    {
         let mut cloned = doc.clone();
         cloned["initial_world"] = resolved_world.value.clone();
         resolved_doc = cloned;

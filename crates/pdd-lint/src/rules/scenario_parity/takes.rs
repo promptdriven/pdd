@@ -128,108 +128,6 @@ fn strip_type_suffixes(mut s: &str) -> &str {
 /// Validate that the RHS of a braced `{ key: Type }` field is non-empty and does not conceal
 /// a second unseparated field (such as `{ a: text; b: int }` or `{ a: text b: int }`), while
 /// permitting descriptive braced types (`ISO 8601 text`, `int >= 1`, `{ id: text }[]`, `Map<text, text>`).
-/// Recognize unambiguous type expressions (`text[]`, `bool`, `int`, `UserId`, `"a" | "b"`, etc.)
-/// used to disambiguate real mixed PDD schemas (`{ cwd, paths: text[], check: bool, theme }`)
-/// from braced prose lists (`{ options: fast, safe }`).
-fn is_recognizable_schema_type_expr(raw: &str) -> bool {
-    let t = raw.trim().trim_matches('`').trim();
-    if t.is_empty() {
-        return false;
-    }
-    if t.contains('[')
-        || t.contains('{')
-        || t.contains('<')
-        || t.contains('|')
-        || t.contains('"')
-        || t.contains('\'')
-        || t.contains('(')
-        || t.contains('>')
-        || t.ends_with('?')
-    {
-        return true;
-    }
-    let first_word = t.split_whitespace().next().unwrap_or("");
-    if first_word
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_uppercase())
-    {
-        return true;
-    }
-    matches!(
-        first_word.to_ascii_lowercase().as_str(),
-        "text"
-            | "string"
-            | "str"
-            | "int"
-            | "integer"
-            | "float"
-            | "double"
-            | "number"
-            | "num"
-            | "decimal"
-            | "bool"
-            | "boolean"
-            | "object"
-            | "obj"
-            | "record"
-            | "map"
-            | "dict"
-            | "array"
-            | "list"
-            | "set"
-            | "tuple"
-            | "bytes"
-            | "binary"
-            | "blob"
-            | "json"
-            | "value"
-            | "any"
-            | "unknown"
-            | "null"
-            | "none"
-            | "nil"
-            | "void"
-            | "unit"
-            | "never"
-            | "date"
-            | "datetime"
-            | "time"
-            | "timestamp"
-            | "duration"
-            | "uuid"
-            | "ulid"
-            | "id"
-            | "slug"
-            | "path"
-            | "filepath"
-            | "url"
-            | "uri"
-            | "email"
-            | "html"
-            | "css"
-            | "svg"
-            | "markdown"
-            | "md"
-            | "regex"
-            | "enum"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "f32"
-            | "f64"
-    )
-}
-
 fn is_plausible_braced_type_expr(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('`').trim();
     if trimmed.is_empty() {
@@ -479,9 +377,6 @@ pub(crate) fn parse_structured_object_keys(
 
     let mut keys = Vec::new();
     let mut parsed_key_count = 0usize;
-    let mut saw_typed_braced = false;
-    let mut saw_untyped_braced = false;
-    let mut all_braced_rhs_recognizable = true;
     for part in parts {
         let p = part.trim();
         if p.is_empty() {
@@ -492,13 +387,8 @@ pub(crate) fn parse_structured_object_keys(
                 if !is_plausible_braced_type_expr(rhs) {
                     return None;
                 }
-                saw_typed_braced = true;
-                if !is_recognizable_schema_type_expr(rhs) {
-                    all_braced_rhs_recognizable = false;
-                }
                 lhs.trim().trim_matches('`')
             } else {
-                saw_untyped_braced = true;
                 p.trim().trim_matches('`')
             }
         } else {
@@ -527,13 +417,6 @@ pub(crate) fn parse_structured_object_keys(
         } else {
             return None;
         }
-    }
-    // When a braced object mixes `k: v` with bare entries, require every `v` to be a
-    // recognizable schema type expression (e.g. `text[]`, `bool`, `UserId`) so real mixed
-    // schemas like `{ cwd, paths: text[], check: bool, theme }` pass while braced prose like
-    // `{ options: fast, safe }` is safely rejected.
-    if is_braced && saw_typed_braced && saw_untyped_braced && !all_braced_rhs_recognizable {
-        return None;
     }
     if parsed_key_count >= min_keys && !keys.is_empty() {
         Some(keys)
@@ -595,27 +478,52 @@ fn extract_interface_op_cell(
     target_op: &str,
     want_col: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    enum TableState {
+        None,
+        AwaitSeparator {
+            header_line: usize,
+            cols: usize,
+            header_cols: Option<(usize, usize)>,
+        },
+        InBody {
+            prev_line: usize,
+            header_cols: Option<(usize, usize)>,
+        },
+    }
+
+    let parse_header_cols = |cells: &[String]| -> Option<(usize, usize)> {
+        let op_idx = cells.iter().position(|c| {
+            c.eq_ignore_ascii_case("operation")
+                || c.eq_ignore_ascii_case("op")
+                || c.eq_ignore_ascii_case("command")
+                || c.eq_ignore_ascii_case("route")
+        });
+        let target_idx = cells.iter().position(|c| want_col(c));
+        match (op_idx, target_idx) {
+            (Some(o), Some(t)) => Some((o, t)),
+            _ => None,
+        }
+    };
+
     let scan = scan_markdown_lines_and_fences(prompt_text);
     let mut in_interface_h2 = false;
     let mut in_table_section = false;
-    let mut in_table = false;
-    let mut header_cols: Option<(usize, usize)> = None;
+    let mut table_state = TableState::None;
 
     for item in scan.prose_lines() {
+        let line_no = item.line_no();
         let trimmed = item.text().trim();
         if trimmed.starts_with("# ") {
             in_interface_h2 = false;
             in_table_section = false;
-            in_table = false;
-            header_cols = None;
+            table_state = TableState::None;
             continue;
         }
         if trimmed.starts_with("## ") {
             let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
             in_interface_h2 = is_interface_h2_heading(&h);
             in_table_section = in_interface_h2;
-            in_table = false;
-            header_cols = None;
+            table_state = TableState::None;
             continue;
         }
         if trimmed.starts_with("### ") {
@@ -625,47 +533,79 @@ fn extract_interface_op_cell(
             } else {
                 in_table_section = false;
             }
-            in_table = false;
-            header_cols = None;
+            table_state = TableState::None;
             continue;
         }
         if !in_table_section {
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
-            in_table = false;
-            header_cols = None;
+            table_state = TableState::None;
             continue;
         }
         let cells = table_cells(trimmed);
-        if is_separator_row(&cells) {
-            continue;
-        }
-        if !in_table {
-            in_table = true;
-            let op_idx = cells.iter().position(|c| {
-                c.eq_ignore_ascii_case("operation")
-                    || c.eq_ignore_ascii_case("op")
-                    || c.eq_ignore_ascii_case("command")
-                    || c.eq_ignore_ascii_case("route")
-            });
-            let target_idx = cells.iter().position(|c| want_col(c));
-            if let (Some(o), Some(t)) = (op_idx, target_idx) {
-                header_cols = Some((o, t));
+        // Any skipped fenced block between prose lines breaks a GFM table.
+        match table_state {
+            TableState::AwaitSeparator { header_line, .. } if line_no != header_line + 1 => {
+                table_state = TableState::None;
             }
-            continue;
+            TableState::InBody { prev_line, .. } if line_no != prev_line + 1 => {
+                table_state = TableState::None;
+            }
+            _ => {}
         }
-        let Some((oi, ti)) = header_cols else {
-            continue;
-        };
-        let op_cell = cells
-            .get(oi)
-            .map(|s| s.trim_matches('`').trim())
-            .unwrap_or("");
-        if op_cell != target_op {
-            continue;
+        match table_state {
+            TableState::None => {
+                if !is_separator_row(&cells) && !cells.is_empty() {
+                    table_state = TableState::AwaitSeparator {
+                        header_line: line_no,
+                        cols: cells.len(),
+                        header_cols: parse_header_cols(&cells),
+                    };
+                }
+                continue;
+            }
+            TableState::AwaitSeparator {
+                cols, header_cols, ..
+            } => {
+                if is_separator_row(&cells) && cells.len() == cols {
+                    table_state = TableState::InBody {
+                        prev_line: line_no,
+                        header_cols,
+                    };
+                } else if !is_separator_row(&cells) && !cells.is_empty() {
+                    // Previous pipe line had no GFM delimiter row; treat this line as a fresh candidate header.
+                    table_state = TableState::AwaitSeparator {
+                        header_line: line_no,
+                        cols: cells.len(),
+                        header_cols: parse_header_cols(&cells),
+                    };
+                } else {
+                    table_state = TableState::None;
+                }
+                continue;
+            }
+            TableState::InBody { header_cols, .. } => {
+                table_state = TableState::InBody {
+                    prev_line: line_no,
+                    header_cols,
+                };
+                if is_separator_row(&cells) {
+                    continue;
+                }
+                let Some((oi, ti)) = header_cols else {
+                    continue;
+                };
+                let op_cell = cells
+                    .get(oi)
+                    .map(|s| s.trim_matches('`').trim())
+                    .unwrap_or("");
+                if op_cell != target_op {
+                    continue;
+                }
+                return Some(cells.get(ti).cloned().unwrap_or_default());
+            }
         }
-        return Some(cells.get(ti).cloned().unwrap_or_default());
     }
     None
 }

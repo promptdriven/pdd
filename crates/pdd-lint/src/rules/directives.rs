@@ -122,7 +122,7 @@ struct OpeningFence<'a> {
     ch: char,
     len: usize,
     bq_depth: usize,
-    open_indent: usize,
+    container_indent: usize,
     list_cols: Vec<usize>,
     tail: &'a str,
 }
@@ -132,16 +132,18 @@ struct OpenFence {
     ch: char,
     len: usize,
     bq_depth: usize,
-    open_indent: usize,
+    container_indent: usize,
     list_min_col: Option<usize>,
 }
 
 /// Detect an opening Markdown code fence (` ``` ` or `~~~`), stripping nested blockquote and
-/// list markers (`- - ~~~html`) while tracking container indentation so closing fences follow
-/// CommonMark's 0..=3-space rule relative to the opening container.
+/// list markers (`- - ~~~html`) while tracking container indentation (NOT the opening fence's
+/// own 0..=3 leading spaces) so closing fences follow CommonMark §4.5's 0..=3-space rule
+/// relative to the enclosing container.
 fn opening_fence_run(line: &str, active_list_base: usize) -> Option<OpeningFence<'_>> {
     let (bq_depth, after_bq) = strip_blockquotes_keep_indent(line);
-    let mut open_indent = 0usize;
+    let mut container_indent = if bq_depth == 0 { active_list_base } else { 0 };
+    let mut col = 0usize;
     let mut cur = after_bq;
     let mut list_cols = Vec::new();
     let mut first_step = true;
@@ -156,13 +158,14 @@ fn opening_fence_run(line: &str, active_list_base: usize) -> Option<OpeningFence
             return None;
         }
         first_step = false;
-        open_indent += indent;
-        let (had_list, marker_width, after_list) =
-            strip_optional_list_marker(no_indent, open_indent);
+        col += indent;
+        let (had_list, marker_width, after_list) = strip_optional_list_marker(no_indent, col);
         if had_list {
-            let base_col = open_indent + marker_width;
-            list_cols.push(list_item_content_col(base_col, after_list));
-            open_indent = base_col;
+            let base_col = col + marker_width;
+            let content_col = list_item_content_col(base_col, after_list);
+            list_cols.push(content_col);
+            container_indent = content_col;
+            col = base_col;
             cur = after_list;
             continue;
         }
@@ -181,7 +184,7 @@ fn opening_fence_run(line: &str, active_list_base: usize) -> Option<OpeningFence
         ch: first,
         len,
         bq_depth,
-        open_indent,
+        container_indent,
         list_cols,
         tail: &cur[len..],
     })
@@ -288,7 +291,13 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
                 // content column closes any unclosed fence opened inside that list item.
                 open_fence = None;
             } else {
-                if closes_open_fence(line, fence.ch, fence.len, fence.bq_depth, fence.open_indent) {
+                if closes_open_fence(
+                    line,
+                    fence.ch,
+                    fence.len,
+                    fence.bq_depth,
+                    fence.container_indent,
+                ) {
                     open_fence = None;
                 }
                 continue;
@@ -322,7 +331,7 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
                     ch: opening.ch,
                     len: opening.len,
                     bq_depth: opening.bq_depth,
-                    open_indent: opening.open_indent,
+                    container_indent: opening.container_indent,
                     list_min_col,
                 });
                 continue;
@@ -494,6 +503,15 @@ mod tests {
             cont_unclosed_fence,
             "mocked-port-owner-mismatch"
         ));
+        // CommonMark §4.5: closing fence indentation is relative to container (0..=3),
+        // NOT relative to the opening fence's own leading spaces (` ~~~` does NOT allow `    ~~~` to close).
+        let indented_opener_4space_closer =
+            " ~~~markdown\n    ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";
+        assert!(!markdown_suppresses_code(
+            indented_opener_4space_closer,
+            "mocked-port-owner-mismatch"
+        ));
+
         let empty_bullet_continuation =
             "-\n  <!-- pdd-lint-disable mocked-port-owner-mismatch -->\n";
         assert!(!markdown_suppresses_code(

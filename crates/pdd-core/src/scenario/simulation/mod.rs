@@ -366,7 +366,8 @@ pub(super) fn pointer_or_ancestor_is_unresolved(world: &Value, ptr: &str) -> boo
         let token = raw_seg.replace("~1", "/").replace("~0", "~");
         let next = match cur {
             Value::Object(map) => map.get(&token),
-            Value::Array(arr) => token.parse::<usize>().ok().and_then(|i| arr.get(i)),
+            Value::Array(arr) => crate::scenario::world_seed::parse_canonical_array_index(&token)
+                .and_then(|i| arr.get(i)),
             _ => None,
         };
         let Some(node) = next else {
