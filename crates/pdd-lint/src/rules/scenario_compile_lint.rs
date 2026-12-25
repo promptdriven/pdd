@@ -333,7 +333,12 @@ fn push_file_seed_findings<F>(
         }
     }
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    for (section, raw_opt) in refs {
+    let mut visited_seed_files: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, String, Option<String>)> = refs
+        .into_iter()
+        .map(|(sec, raw)| (rel_path.to_string(), sec, raw))
+        .collect();
+    while let Some((base_file, section, raw_opt)) = queue.pop_front() {
         if section == "initial_world.$seed" {
             continue;
         }
@@ -355,7 +360,20 @@ fn push_file_seed_findings<F>(
             );
             continue;
         };
-        if read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file).is_some() {
+        if let Some((resolved_seed_path, seed_text)) =
+            read_seed_repo_file(&base_file, &raw_seed, visible_set, read_file)
+        {
+            if visited_seed_files.len() < 256
+                && visited_seed_files.insert(resolved_seed_path.clone())
+            {
+                if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_text) {
+                    let mut nested = Vec::new();
+                    collect_file_seed_refs(&seed_val, &section, &mut nested);
+                    for (nested_sec, nested_raw) in nested {
+                        queue.push_back((resolved_seed_path.clone(), nested_sec, nested_raw));
+                    }
+                }
+            }
             continue;
         }
         if !seen.insert((section.clone(), raw_seed.clone())) {

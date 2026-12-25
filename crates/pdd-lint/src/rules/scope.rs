@@ -796,22 +796,14 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
             // Match canonical `world_seed` / `scenario_compile_lint` resolution order:
             // prefer repo-root path first; fall back to scenario-relative ONLY when
             // no repo-root seed exists in `allowed_set`.
-            if is_canonical_repo_path(clean) && allowed_set.contains(clean) {
-                out.push(clean.to_string());
-                return out;
-            }
-            if !base_dir.is_empty() && base_dir != "." {
-                let rel_joined = normalize_posix_path(&join_posix(base_dir, clean));
-                if is_canonical_repo_path(&rel_joined) && allowed_set.contains(&rel_joined) {
-                    out.push(rel_joined);
-                    return out;
-                }
-            }
-            // When a referenced seed file was deleted or renamed, it is absent from
-            // `allowed_set`; record BOTH repo-root and scenario-relative candidates so
-            // `--diff` deleted/renamed selection matches whichever path was removed.
+            // Always record the canonical repo-root candidate first: deleting the repo-root
+            // seed MUST still select this scenario even if a fallback scenario-relative copy
+            // also exists in `allowed_set`.
             if is_canonical_repo_path(clean) {
                 out.push(clean.to_string());
+                if allowed_set.contains(clean) {
+                    return out;
+                }
             }
             if !base_dir.is_empty() && base_dir != "." {
                 let rel_joined = normalize_posix_path(&join_posix(base_dir, clean));
@@ -845,6 +837,11 @@ pub fn resolve_lint_scope(req: &LintScopeRequest<'_>) -> LintScope {
                     for next_raw in pdd_core::graph::facts::json_seed_refs(&seed_val) {
                         for cand in resolve_seed_candidates(&next_raw, seed_dir) {
                             seed_queue.push(cand);
+                        }
+                        if sc_dir != seed_dir {
+                            for cand in resolve_seed_candidates(&next_raw, sc_dir) {
+                                seed_queue.push(cand);
+                            }
                         }
                     }
                 }

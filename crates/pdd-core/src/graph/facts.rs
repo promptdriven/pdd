@@ -68,9 +68,6 @@ pub fn scenario_prompt_refs(doc: &Value) -> Vec<String> {
     refs
 }
 
-/// Extract external `$seed` file references from `seeds`, `initial_world`, and step inputs.
-/// Preserves clean repo-relative or scenario-relative paths (caller resolves relative to repo root
-/// or scenario directory).
 fn collect_json_seed_refs_inner(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
     match val {
         Value::Object(map) => {
@@ -104,6 +101,9 @@ pub fn json_seed_refs(val: &Value) -> Vec<String> {
     out
 }
 
+/// Extract external `$seed` file references from `seeds`, `initial_world`, and step inputs.
+/// Preserves clean repo-relative or scenario-relative paths (caller resolves relative to repo root
+/// or scenario directory).
 pub fn scenario_seed_refs(doc: &Value) -> Vec<String> {
     fn visit(val: &Value, seen: &mut HashSet<String>, out: &mut Vec<String>) {
         match val {

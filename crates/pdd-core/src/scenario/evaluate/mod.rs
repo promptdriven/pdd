@@ -389,16 +389,19 @@ struct RefSpec<'a> {
     malformed: bool,
 }
 
-fn extract_ref_from_obj(obj: &ExactValue) -> Option<RefSpec<'_>> {
+fn extract_ref_from_obj(obj: &ExactValue, allow_orphan_json_path: bool) -> Option<RefSpec<'_>> {
     let has_t = obj.has_key("ref_target");
     let has_p = obj.has_key("ref_path");
-    let has_jp = obj.has_key("ref_json_path");
-    if !has_t && !has_p && !has_jp {
+    let jp_val = obj
+        .get("ref_json_path")
+        .filter(|v| !matches!(v, ExactValue::Null));
+    let has_jp = jp_val.is_some();
+    if !has_t && !has_p && !(allow_orphan_json_path && has_jp) {
         return None;
     }
     let t_str = obj.get("ref_target").and_then(ExactValue::as_str);
     let p_str = obj.get("ref_path").and_then(ExactValue::as_str);
-    let jp_str = obj.get("ref_json_path").and_then(ExactValue::as_str);
+    let jp_str = jp_val.and_then(ExactValue::as_str);
     let malformed = (has_t && t_str.is_none())
         || (has_p && p_str.is_none())
         || (has_jp && jp_str.is_none())
@@ -412,11 +415,14 @@ fn extract_ref_from_obj(obj: &ExactValue) -> Option<RefSpec<'_>> {
 }
 
 fn extract_ref_spec(check: &ExactValue) -> Option<RefSpec<'_>> {
-    if let Some(rs) = extract_ref_from_obj(check) {
+    if let Some(rs) = extract_ref_from_obj(check, true) {
         return Some(rs);
     }
+    // Inside `check.value`, only treat an object as a reference when it carries `ref_target`
+    // or `ref_path` so literal JSON objects like `{"ref_json_path":"/meta","name":"x"}` are
+    // never mistaken for malformed references.
     if let Some(val) = check.get("value").filter(|v| v.is_object()) {
-        if let Some(rs) = extract_ref_from_obj(val) {
+        if let Some(rs) = extract_ref_from_obj(val, false) {
             return Some(rs);
         }
     }
@@ -679,12 +685,16 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
     let mut ref_found = true;
     if let Some(ref rs) = ref_spec {
         if op != CheckOp::IntegerRelation {
-            match read_target_value(rs.target, rs.path, rs.json_path, obs) {
-                TargetRead::Unavailable(reason) => {
-                    return build_result(check, "not run", expected, None, Some(reason));
+            if rs.malformed {
+                ref_found = false;
+            } else {
+                match read_target_value(rs.target, rs.path, rs.json_path, obs) {
+                    TargetRead::Unavailable(reason) => {
+                        return build_result(check, "not run", expected, None, Some(reason));
+                    }
+                    TargetRead::Found(v) => expected = v,
+                    _ => ref_found = false,
                 }
-                TargetRead::Found(v) => expected = v,
-                _ => ref_found = false,
             }
         }
     }
@@ -706,7 +716,7 @@ pub fn evaluate_code_check(check: &ExactValue, obs: &StepObservation<'_>) -> Cod
     match op {
         CheckOp::Exists => {
             let want = expected.truthy();
-            let passed = !invalid_json && present == want;
+            let passed = ref_found && !invalid_json && present == want;
             let actual = if invalid_json {
                 ExactValue::Object(vec![("invalid_json".to_string(), ExactValue::Bool(true))])
             } else {
@@ -1128,6 +1138,11 @@ pub fn collect_check_world_pointers(check: &ExactValue) -> Vec<String> {
 }
 
 fn literal_operand_valid_for_op(op: CheckOp, check: &ExactValue) -> bool {
+    if let Some(v) = check.get("value") {
+        if exact_contains_step_ref(v) || exact_contains_unresolved_seed(v) {
+            return false;
+        }
+    }
     match op {
         CheckOp::Equals | CheckOp::NotEquals => check.has_key("value"),
         CheckOp::Exists => match check.get("value") {
@@ -1210,7 +1225,7 @@ pub fn collect_world_check_dependencies(
     deps.world_pointers.push(path.to_string());
 
     if let Some(rs) = extract_ref_spec(check) {
-        if rs.malformed || op == CheckOp::IntegerRelation {
+        if rs.malformed || matches!(op, CheckOp::IntegerRelation | CheckOp::Exists) {
             return None;
         }
         if !SUPPORTED_TARGETS.contains(&rs.target) || !is_valid_json_pointer(rs.path) {
@@ -1321,8 +1336,10 @@ fn int_expr_hits_string_leaf(
 /// Evaluate a compiled `target == "world"` check statically against an unchanged
 /// `initial_world` snapshot, returning `Holds`, `CannotHold`, or `Unknown`.
 /// Always returns `Unknown` when the world contains unresolved seed/step markers,
-/// when non-world references or `/clock` are involved, when `contains`/`not_contains`
-/// inspects a non-string value, or when `integer_relation` hits a string leaf.
+/// when dynamic/non-world references (`result`, `error`, `calls`, or step `input` containing
+/// `$step_result`/`$seed` markers; fully resolved literal step `input` refs are evaluated
+/// statically) or `/clock` are involved, when `contains`/`not_contains` inspects a non-string
+/// value, or when `integer_relation` hits a string leaf.
 pub fn evaluate_world_check_static(
     check: &ExactValue,
     initial_world: &ExactValue,
@@ -1741,6 +1758,72 @@ mod tests {
         assert_eq!(
             evaluate_world_check_static(&str_rel, &str_world, None),
             StaticVerdict::Unknown
+        );
+
+        // Literal JSON object containing `"ref_json_path"` inside `check.value` must NOT be
+        // misclassified as a malformed reference.
+        let lit_world =
+            parse_exact_json(r#"{"obj":{"ref_json_path":"/meta","name":"x"}}"#).unwrap();
+        let lit_chk = parse_exact_json(
+            r#"{"target":"world","path":"/obj","op":"equals","value":{"ref_json_path":"/meta","name":"x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&lit_chk, &lit_world, None),
+            StaticVerdict::Holds
+        );
+
+        // `exists` paired with a ref fails statically open (`Unknown`) and requires `ref_found` at runtime.
+        let exists_ref = parse_exact_json(
+            r#"{"target":"world","path":"/missing","op":"exists","ref_target":"world","ref_path":"/absent_flag"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&exists_ref, &world, None),
+            StaticVerdict::Unknown
+        );
+        let empty_inp = ExactValue::Object(Vec::new());
+        let obs_world_only = StepObservation {
+            result: None,
+            error: None,
+            has_error: false,
+            input: &empty_inp,
+            world: Some(&world),
+            calls: None,
+            world_available: true,
+            calls_available: false,
+        };
+        assert_eq!(
+            evaluate_code_check(&exists_ref, &obs_world_only).status,
+            "failed"
+        );
+
+        // Dynamic `$step_result` / `$seed` inside check `value` must fail open (`Unknown`).
+        let dyn_val_chk = parse_exact_json(
+            r#"{"target":"world","path":"/stock/base","op":"equals","value":{"$step_result":"s1","path":"/n"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&dyn_val_chk, &world, None),
+            StaticVerdict::Unknown
+        );
+        let seed_val_chk = parse_exact_json(
+            r#"{"target":"world","path":"/stock/base","op":"equals","value":{"$seed":"contracts/x.json"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&seed_val_chk, &world, None),
+            StaticVerdict::Unknown
+        );
+
+        // Explicit `"ref_json_path": null` on a valid ref check stays valid (matches runtime).
+        let null_rjp = parse_exact_json(
+            r#"{"target":"world","path":"/stock/base","op":"equals","ref_target":"world","ref_path":"/stock/base","ref_json_path":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_world_check_static(&null_rjp, &world, None),
+            StaticVerdict::Holds
         );
     }
 }

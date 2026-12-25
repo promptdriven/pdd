@@ -476,11 +476,26 @@ fn suite2_docs_examples_and_vector_export_output_lint_clean() {
         .to_string(),
     );
 
-    // 2c. `ui-and-screens.md` range example (`button#cell-0` .. `button#cell-8` clicking `cell-4`)
+    // 2c. Real `skills/pdd/references/ui-and-screens.md` Controls range row
+    let ws_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let ui_ref = fs::read_to_string(ws_root.join("skills/pdd/references/ui-and-screens.md"))
+        .expect("read skills/pdd/references/ui-and-screens.md");
+    let board_row = ui_ref
+        .lines()
+        .find(|line| line.contains("button#cell-0") && line.contains("button#cell-8"))
+        .expect(
+            "skills/pdd/references/ui-and-screens.md must document button#cell-0 .. button#cell-8",
+        );
     write(
         root,
         "prompts/ttt.prompt.md",
-        "# TicTacToe\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{}` | `{ html: text }` |\n| `handle_event` | `{ event: object }` | `{ html: text }` |\n\n## Controls\n\n| Control | Element |\n|---|---|\n| Board cells | `button#cell-0` .. `button#cell-8` |\n",
+        &format!(
+            "# TicTacToe\n\n## Interface\n\n| Operation | Takes | Returns |\n|---|---|---|\n| `render` | `{{}}` | `{{ html: text }}` |\n| `handle_event` | `{{ event: object }}` | `{{ html: text }}` |\n\n## Controls\n\n| Control | Element | Event | Reads | Notes |\n|---|---|---|---|---|\n{board_row}\n"
+        ),
     );
     write(
         root,

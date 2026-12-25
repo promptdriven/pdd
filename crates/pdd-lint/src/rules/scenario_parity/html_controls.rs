@@ -12,24 +12,151 @@ use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
-/// Declared element IDs extracted from a UI screen prompt (literals + parameterized templates).
+/// Compact matcher for documented 1D numeric control ranges (`button#row-0 .. button#row-300`)
+/// so arbitrarily large ranges match in O(1) without memory blowup or false positives.
+#[derive(Debug)]
+pub(super) struct NumericRange1D {
+    prefix: String,
+    start: usize,
+    end: usize,
+    pad_width: Option<usize>,
+}
+
+impl NumericRange1D {
+    fn matches(&self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(n) = rest.parse::<usize>() else {
+            return false;
+        };
+        if n < self.start || n > self.end {
+            return false;
+        }
+        match self.pad_width {
+            Some(w) => format!("{n:0>w$}") == rest,
+            None => n.to_string() == rest,
+        }
+    }
+}
+
+/// Compact matcher for documented 2D numeric grid control ranges (`button#cell-0-0 .. button#cell-19-19`).
+#[derive(Debug)]
+pub(super) struct NumericRange2D {
+    prefix: String,
+    r1: usize,
+    r2: usize,
+    c1: usize,
+    c2: usize,
+    r_pad: Option<usize>,
+    c_pad: Option<usize>,
+}
+
+impl NumericRange2D {
+    fn matches(&self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(&self.prefix) else {
+            return false;
+        };
+        let Some((rs, cs)) = rest.split_once('-') else {
+            return false;
+        };
+        if rs.is_empty()
+            || cs.is_empty()
+            || !rs.bytes().all(|b| b.is_ascii_digit())
+            || !cs.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let (Ok(r), Ok(c)) = (rs.parse::<usize>(), cs.parse::<usize>()) else {
+            return false;
+        };
+        if r < self.r1 || r > self.r2 || c < self.c1 || c > self.c2 {
+            return false;
+        }
+        let r_ok = match self.r_pad {
+            Some(w) => format!("{r:0>w$}") == rs,
+            None => r.to_string() == rs,
+        };
+        let c_ok = match self.c_pad {
+            Some(w) => format!("{c:0>w$}") == cs,
+            None => c.to_string() == cs,
+        };
+        r_ok && c_ok
+    }
+}
+
+/// Declared element IDs extracted from a UI screen prompt (literals, numeric ranges, templates).
 #[derive(Debug, Default)]
 pub(super) struct DeclaredUiIds {
-    pub(super) is_ui_prompt: bool,
-    pub(super) literals: HashSet<String>,
-    pub(super) templates: Vec<Regex>,
+    is_ui_prompt: bool,
+    literals: HashSet<String>,
+    templates: Vec<Regex>,
+    ranges_1d: Vec<NumericRange1D>,
+    ranges_2d: Vec<NumericRange2D>,
 }
 
 impl DeclaredUiIds {
+    pub(super) fn is_ui_prompt(&self) -> bool {
+        self.is_ui_prompt
+    }
+
+    fn mark_ui_prompt(&mut self) {
+        self.is_ui_prompt = true;
+    }
+
+    fn insert_literal(&mut self, id: String) {
+        self.literals.insert(id);
+    }
+
+    fn push_range_1d(&mut self, range: NumericRange1D) {
+        self.ranges_1d.push(range);
+    }
+
+    fn push_range_2d(&mut self, range: NumericRange2D) {
+        self.ranges_2d.push(range);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.literals.is_empty()
+            && self.templates.is_empty()
+            && self.ranges_1d.is_empty()
+            && self.ranges_2d.is_empty()
+    }
+
     pub(super) fn matches(&self, id: &str) -> bool {
         if self.literals.contains(id) {
+            return true;
+        }
+        if self.ranges_1d.iter().any(|r| r.matches(id)) {
+            return true;
+        }
+        if self.ranges_2d.iter().any(|r| r.matches(id)) {
             return true;
         }
         self.templates.iter().any(|re| re.is_match(id))
     }
 
-    /// Add a literal or template ID without CSS `.class` stripping (for `id="save.v2"`,
-    /// `[id="save.v2"]`, and `## Controls` table cells where `.` is part of the HTML ID).
+    /// Add an exact HTML attribute ID (`id="save."`, `[id="save@home"]`) preserving trailing
+    /// punctuation such as `.` verbatim.
+    fn add_exact_attr_id(&mut self, raw: &str) {
+        let id_part = raw.trim();
+        if id_part.is_empty() {
+            return;
+        }
+        if id_part.contains('<') || id_part.contains('{') || id_part.contains('*') {
+            if let Some(re) = compile_template_id_regex(id_part) {
+                self.templates.push(re);
+            }
+        } else {
+            self.literals.insert(id_part.to_string());
+        }
+    }
+
+    /// Add a literal or template ID from prose / `## Controls` table cells, trimming trailing
+    /// sentence punctuation while preserving internal dots such as `save.v2`.
     fn add_literal_or_template_id(&mut self, raw: &str) {
         let id_part = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
         if id_part.is_empty() {
@@ -138,6 +265,103 @@ fn is_bare_control_ident(raw: &str) -> bool {
     })
 }
 
+fn is_html_tag_or_custom_element(tag: &str) -> bool {
+    if tag.contains('-') {
+        return true;
+    }
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "a" | "abbr"
+            | "address"
+            | "article"
+            | "aside"
+            | "audio"
+            | "b"
+            | "blockquote"
+            | "body"
+            | "button"
+            | "canvas"
+            | "caption"
+            | "cite"
+            | "code"
+            | "data"
+            | "datalist"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "i"
+            | "iframe"
+            | "img"
+            | "input"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "legend"
+            | "li"
+            | "main"
+            | "mark"
+            | "menu"
+            | "meter"
+            | "nav"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "output"
+            | "p"
+            | "picture"
+            | "pre"
+            | "progress"
+            | "q"
+            | "s"
+            | "samp"
+            | "search"
+            | "section"
+            | "select"
+            | "slot"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "time"
+            | "tr"
+            | "u"
+            | "ul"
+            | "var"
+            | "video"
+    )
+}
+
 fn is_file_extension_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
@@ -232,7 +456,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
     if detect_ui_marker {
         let ops = extract_prose_operations(text);
         if ops.contains("render") || ops.contains("handle_event") {
-            out.is_ui_prompt = true;
+            out.mark_ui_prompt();
         }
     }
 
@@ -246,7 +470,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             in_controls_section = ctrl_heading_re.is_match(trimmed);
             in_controls_table = false;
             if detect_ui_marker && in_controls_section {
-                out.is_ui_prompt = true;
+                out.mark_ui_prompt();
             }
         }
         let line = strip_markdown_link_targets_linear(raw_line);
@@ -275,9 +499,21 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                                 let rs = format_padded(r, &cap[2]);
                                 for c in c1..=c2 {
                                     let cs = format_padded(c, &cap[3]);
-                                    out.literals.insert(format!("{p1}{rs}-{cs}"));
+                                    out.insert_literal(format!("{p1}{rs}-{cs}"));
                                 }
                             }
+                        } else {
+                            out.push_range_2d(NumericRange2D {
+                                prefix: p1.to_string(),
+                                r1,
+                                r2,
+                                c1,
+                                c2,
+                                r_pad: (cap[2].starts_with('0') && cap[2].len() > 1)
+                                    .then_some(cap[2].len()),
+                                c_pad: (cap[3].starts_with('0') && cap[3].len() > 1)
+                                    .then_some(cap[3].len()),
+                            });
                         }
                     }
                 }
@@ -291,10 +527,19 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                 && cap[4].len() <= MAX_RANGE_DIGIT_LEN
             {
                 if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
-                    if end.checked_sub(start).is_some_and(|d| d <= 256) {
-                        for n in start..=end {
-                            out.literals
-                                .insert(format!("{p1}{}", format_padded(n, &cap[2])));
+                    if let Some(d) = end.checked_sub(start) {
+                        if d <= 256 {
+                            for n in start..=end {
+                                out.insert_literal(format!("{p1}{}", format_padded(n, &cap[2])));
+                            }
+                        } else {
+                            out.push_range_1d(NumericRange1D {
+                                prefix: p1.to_string(),
+                                start,
+                                end,
+                                pad_width: (cap[2].starts_with('0') && cap[2].len() > 1)
+                                    .then_some(cap[2].len()),
+                            });
                         }
                     }
                 }
@@ -311,6 +556,11 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             if m.start() > 0 && matches!(line_bytes[m.start() - 1], b'/' | b'.' | b'\\' | b'_') {
                 continue;
             }
+            // Outside explicit UI control sections, require a standard HTML tag name or custom
+            // element (`x-foo`) so general prose like `issue#12` or `pr#42` never activates Guard 3.
+            if !in_controls_section && !is_html_tag_or_custom_element(tag) {
+                continue;
+            }
             out.add_css_shorthand_id(&cap[2]);
         }
         for cap in backtick_hash_re.captures_iter(&line) {
@@ -321,12 +571,12 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
         }
         for cap in html_id_re.captures_iter(&line) {
             if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
-                out.add_literal_or_template_id(m.as_str());
+                out.add_exact_attr_id(m.as_str());
             }
         }
         for cap in bracket_id_re.captures_iter(&line) {
             if let Some(m) = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)) {
-                out.add_literal_or_template_id(m.as_str());
+                out.add_exact_attr_id(m.as_str());
             }
         }
         // Under `## Controls` / `## Screen` / `## Layout` / `## Views` / `## Appearance`,
@@ -406,9 +656,9 @@ pub(super) fn extract_target_id_candidates(raw: &str) -> (String, String) {
         let stripped = full.split('.').next().unwrap_or("").trim().to_string();
         (full, stripped)
     } else {
-        let full = trimmed.trim_start_matches('#').trim().to_string();
-        let stripped = full.split('.').next().unwrap_or("").trim().to_string();
-        (full, stripped)
+        // Bare event target ID (no `#`) is a literal element ID, never a CSS class selector.
+        let full = trimmed.to_string();
+        (full.clone(), full)
     }
 }
 

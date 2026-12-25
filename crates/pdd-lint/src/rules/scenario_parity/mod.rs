@@ -41,7 +41,7 @@ use pdd_core::scenario::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use takes::{
-    collect_mocked_port_takes_findings, extract_interface_required_return_keys,
+    collect_mocked_port_takes_findings, ext_ports_declares, extract_interface_required_return_keys,
     normalize_prompt_path, prompt_matches_port_prefix, prompt_part_dir, FixtureArgCheck,
 };
 
@@ -341,10 +341,99 @@ where
     callers
 }
 
+/// Check whether `(entry_prompt, entry_op)` reaches any unreadable prompt, hits the traversal
+/// budget, or invokes an unbound default-state port (`kv.*`/`world.*`) along its ACTUALLY
+/// reachable operation call graph (never polluted by unused adapters or unrelated operations!).
+fn step_has_unbound_default_state_or_unknown<F>(
+    entry_prompt: &str,
+    entry_op: Option<&str>,
+    eff_bindings: &EffectiveStepBindings<'_>,
+    visible_set: &HashSet<String>,
+    cache: &mut PromptTextCache<'_, F>,
+    preflight_cache: &mut PreflightCache,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    const MAX_NODES: usize = 256;
+    let Some(op) = entry_op else {
+        let mut fallback: BTreeSet<String> = BTreeSet::new();
+        fallback.insert(entry_prompt.to_string());
+        for (_, b) in eff_bindings.iter_effects() {
+            if b.kind == BindingKind::Adapter {
+                if let Some((tp, _)) = &b.adapter_target {
+                    fallback.insert(tp.clone());
+                }
+            }
+        }
+        return fallback.iter().any(|p| {
+            cache
+                .get(p)
+                .is_none_or(|text| prompt_uses_unbound_default_state_port(&text, eff_bindings))
+        });
+    };
+    let mut visited: HashSet<NodeKey> = HashSet::new();
+    let mut queue: VecDeque<NodeKey> = VecDeque::new();
+    let start = (entry_prompt.to_string(), op.to_string());
+    visited.insert(start.clone());
+    queue.push_back(start);
+    while let Some((cur_prompt, cur_op)) = queue.pop_front() {
+        let Some(text) = cache.get(&cur_prompt) else {
+            return true;
+        };
+        let (declared_ports, edges) = reachable_call_edges(
+            &cur_prompt,
+            &cur_op,
+            eff_bindings,
+            visible_set,
+            cache,
+            preflight_cache,
+        );
+        if declared_ports
+            .iter()
+            .any(|p| DEFAULT_STATE_PORTS.contains(&p.as_str()) && eff_bindings.get(p).is_none())
+        {
+            return true;
+        }
+        // If the prompt declares an unbound default-state port in `## External ports` without
+        // scoping that port exclusively to OTHER operations in a `Calls` column (for example,
+        // a prompt whose `## Interface` omits a `Calls` column or has prose-only specs), fail open.
+        let ext_ports = parse_plain_markdown_ports(&text);
+        let all_calls = parse_plain_markdown_calls(&text);
+        if DEFAULT_STATE_PORTS.iter().any(|p| {
+            ext_ports.contains(*p)
+                && eff_bindings.get(p).is_none()
+                && !{
+                    let mut saw_any = false;
+                    let mut all_other_ops = true;
+                    for c in &all_calls {
+                        if c.valid && c.full == *p {
+                            saw_any = true;
+                            if c.source_operation().is_none_or(|src| src == cur_op) {
+                                all_other_ops = false;
+                                break;
+                            }
+                        }
+                    }
+                    saw_any && all_other_ops
+                }
+        }) {
+            return true;
+        }
+        for (next_node, _) in edges {
+            if visited.len() >= MAX_NODES {
+                return true;
+            }
+            if visited.insert(next_node.clone()) {
+                queue.push_back(next_node);
+            }
+        }
+    }
+    false
+}
+
 /// Collect all prompts reachable from `(entry_prompt, entry_op)` via local calls,
-/// direct peer calls, and effective adapter bindings (always including `entry_prompt`).
-/// Returns `(prompts, truncated)` where `truncated == true` means the traversal hit
-/// the node budget before exhausting the call graph so callers must fail open (`Unknown`).
+/// direct peer calls, and actually-called effective adapter bindings.
 fn collect_reachable_prompts<F>(
     entry_prompt: &str,
     entry_op: Option<&str>,
@@ -359,14 +448,14 @@ where
     const MAX_NODES: usize = 256;
     let mut prompts: BTreeSet<String> = BTreeSet::new();
     prompts.insert(entry_prompt.to_string());
-    for (_, b) in eff_bindings.iter_effects() {
-        if b.kind == BindingKind::Adapter {
-            if let Some((tp, _)) = &b.adapter_target {
-                prompts.insert(tp.clone());
+    let Some(op) = entry_op else {
+        for (_, b) in eff_bindings.iter_effects() {
+            if b.kind == BindingKind::Adapter {
+                if let Some((tp, _)) = &b.adapter_target {
+                    prompts.insert(tp.clone());
+                }
             }
         }
-    }
-    let Some(op) = entry_op else {
         return (prompts.into_iter().collect(), false);
     };
     let mut visited: HashSet<NodeKey> = HashSet::new();
@@ -557,13 +646,20 @@ where
                     rev_path.push(p);
                     cur = p;
                 }
-                rev_path.push(u);
                 rev_path.reverse();
-                let formatted: Vec<String> = rev_path
+                // Canonicalize cycle rotation (lexicographically smallest `prompt#op` first) so
+                // steps entering different nodes of the same cycle deduplicate cleanly.
+                let mut ring: Vec<String> = rev_path
                     .into_iter()
                     .map(|idx| format!("{}#{}", id_to_node[idx].0, id_to_node[idx].1))
                     .collect();
-                return Some(formatted.join(" -> "));
+                if let Some((min_pos, _)) = ring.iter().enumerate().min_by(|a, b| a.1.cmp(b.1)) {
+                    ring.rotate_left(min_pos);
+                }
+                if let Some(first) = ring.first().cloned() {
+                    ring.push(first);
+                }
+                return Some(ring.join(" -> "));
             }
         }
     }
@@ -637,7 +733,10 @@ fn scenario_has_zero_call_negative_probe(steps: &[ExactValue]) -> bool {
 #[derive(Debug, Clone)]
 enum MockOrigin {
     TopLevel,
-    Step { step_entry: Option<String> },
+    Step {
+        step_idx: usize,
+        step_entry: Option<String>,
+    },
 }
 
 /// Run all deterministic offline runtime-parity guards on a typed compiled v1 scenario.
@@ -672,11 +771,13 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         .map(|s| step_entry_of(s, fallback_entry.as_deref()))
         .collect();
     let mut all_entry_prompts: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref ep) = fallback_entry {
-        all_entry_prompts.insert(ep.clone());
-    }
     for ep in step_entries.iter().flatten() {
         all_entry_prompts.insert(ep.clone());
+    }
+    if all_entry_prompts.is_empty() {
+        if let Some(ref ep) = fallback_entry {
+            all_entry_prompts.insert(ep.clone());
+        }
     }
 
     let step_suppressed =
@@ -882,23 +983,14 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             let Some(ep) = step_entry else {
                 break;
             };
-            let (reachable_prompts, truncated) = collect_reachable_prompts(
+            if step_has_unbound_default_state_or_unknown(
                 ep,
                 step_op.as_deref(),
                 &eff,
                 visible_set,
                 &mut cache,
                 &mut preflight_cache,
-            );
-            if truncated {
-                break;
-            }
-            let has_unreadable_or_unbound_state = reachable_prompts.iter().any(|p| {
-                cache
-                    .get(p)
-                    .is_none_or(|text| prompt_uses_unbound_default_state_port(&text, &eff))
-            });
-            if has_unreadable_or_unbound_state {
+            ) {
                 break;
             }
 
@@ -1120,10 +1212,10 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             let declared = ui_cache.entry(step_entry.to_string()).or_insert_with(|| {
                 collect_declared_ui_ids(step_entry, visible_set, &mut |p| cache.get(p))
             });
-            let Some(ui_ids) = declared.as_ref().filter(|u| u.is_ui_prompt) else {
+            let Some(ui_ids) = declared.as_ref().filter(|u| u.is_ui_prompt()) else {
                 continue;
             };
-            if ui_ids.literals.is_empty() && ui_ids.templates.is_empty() {
+            if ui_ids.is_empty() {
                 continue;
             }
 
@@ -1279,6 +1371,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                     pb,
                     *raw_val,
                     MockOrigin::Step {
+                        step_idx: idx,
                         step_entry: se.clone(),
                     },
                 ));
@@ -1363,39 +1456,29 @@ pub(crate) fn collect_scenario_parity_findings<F>(
         let mut scope_entries_per_mock: Vec<Vec<String>> = Vec::with_capacity(mock_entries.len());
         let mut callers_by_mock_entry: Vec<HashMap<String, BTreeSet<String>>> =
             Vec::with_capacity(mock_entries.len());
-        let mut step_override_idx_cursor: HashMap<(String, String), usize> = HashMap::new();
-        for (scope_label, port_name, _, _, origin) in &mock_entries {
+        for (_, port_name, _, _, origin) in &mock_entries {
             let mut ep_callers: HashMap<String, BTreeSet<String>> = HashMap::new();
             let entries = match origin {
-                MockOrigin::Step { step_entry } => {
+                MockOrigin::Step {
+                    step_idx,
+                    step_entry,
+                } => {
                     if let Some(ep) = step_entry.as_deref() {
-                        // Match the originating step index for this override scope label.
-                        let cur = step_override_idx_cursor
-                            .entry((scope_label.clone(), port_name.clone()))
-                            .or_insert(0);
-                        for idx in *cur..steps.len() {
-                            if step_entries[idx].as_deref() == Some(ep)
-                                && step_overrides[idx].iter().any(|(p, _, _)| p == port_name)
-                            {
-                                *cur = idx + 1;
-                                if let Some(op) = step_op_of(&steps[idx]).as_deref() {
-                                    let eff = EffectiveStepBindings {
-                                        top: &top_bindings,
-                                        overrides: &step_overrides[idx],
-                                    };
-                                    let found = collect_port_callers(
-                                        ep,
-                                        op,
-                                        port_name,
-                                        &eff,
-                                        visible_set,
-                                        &mut cache,
-                                        &mut preflight_cache,
-                                    );
-                                    ep_callers.entry(ep.to_string()).or_default().extend(found);
-                                }
-                                break;
-                            }
+                        if let Some(op) = step_op_of(&steps[*step_idx]).as_deref() {
+                            let eff = EffectiveStepBindings {
+                                top: &top_bindings,
+                                overrides: &step_overrides[*step_idx],
+                            };
+                            let found = collect_port_callers(
+                                ep,
+                                op,
+                                port_name,
+                                &eff,
+                                visible_set,
+                                &mut cache,
+                                &mut preflight_cache,
+                            );
+                            ep_callers.entry(ep.to_string()).or_default().extend(found);
                         }
                     }
                     step_entry.iter().cloned().collect()
@@ -1503,14 +1586,14 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 matching_shadow
                     .iter()
                     .any(|(_, _, ext_ports, called_ports, _)| {
-                        ext_ports.contains(port_name.as_str())
+                        ext_ports_declares(ext_ports, port_name.as_str())
                             || called_ports.contains(port_name.as_str())
                     })
                     || scope_entries.iter().any(|ep| {
                         prompt_matches_port_prefix(ep, prefix)
                             && ext_ports_by_entry
                                 .get(ep)
-                                .is_some_and(|s| s.contains(port_name.as_str()))
+                                .is_some_and(|s| ext_ports_declares(s, port_name.as_str()))
                     });
 
             let list_sup_4a = scenario_list_suppresses_code_with_overrides(
@@ -1540,7 +1623,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             for ep in scope_entries {
                 let ep_declares_ext = ext_ports_by_entry
                     .get(ep)
-                    .is_some_and(|set| set.contains(port_name.as_str()));
+                    .is_some_and(|set| ext_ports_declares(set, port_name.as_str()));
                 // If `ep` does not directly call `port_name` and EVERY reachable prompt that
                 // actually calls `port_name` declares it in `## External ports`, respect the
                 // callee's boundary declaration instead of falsely flagging `ep` for shadowing.
@@ -1552,7 +1635,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                         && callers.iter().all(|caller| {
                             ext_ports_by_prompt
                                 .get(caller.as_str())
-                                .is_some_and(|s| s.contains(port_name.as_str()))
+                                .is_some_and(|s| ext_ports_declares(s, port_name.as_str()))
                         })
                 });
                 let mut ep_shadow_owner: Option<&str> = None;

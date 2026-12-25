@@ -159,9 +159,11 @@ fn is_plausible_braced_type_expr(raw: &str) -> bool {
                 depth -= 1;
             }
             '<' => {
-                let next_eq = bytes.get(i + 1) == Some(&b'=');
                 let prev_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-                if !next_eq && prev_ident {
+                let next_is_type_start = bytes.get(i + 1).is_some_and(|&b| {
+                    b.is_ascii_alphabetic() || matches!(b, b'_' | b'{' | b'[' | b'(' | b'"' | b'\'')
+                });
+                if prev_ident && next_is_type_start {
                     angle_depth += 1;
                 }
             }
@@ -172,7 +174,10 @@ fn is_plausible_braced_type_expr(raw: &str) -> bool {
                     angle_depth -= 1;
                 }
             }
-            ';' | ':' if depth == 0 && angle_depth == 0 => return false,
+            // Reject unquoted `:` at brace depth 0 even inside `<...>` so numeric constraints like
+            // `int<10, high: int>0` can never smuggle a second field inside a supposed generic!
+            ':' if depth == 0 => return false,
+            ';' if depth == 0 && angle_depth == 0 => return false,
             _ => {}
         }
     }
@@ -323,9 +328,11 @@ pub(crate) fn parse_structured_object_keys(
                 }
             }
             '<' => {
-                let next_eq = bytes.get(i + 1) == Some(&b'=');
                 let prev_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-                if !next_eq && prev_ident {
+                let next_is_type_start = bytes.get(i + 1).is_some_and(|&b| {
+                    b.is_ascii_alphabetic() || matches!(b, b'_' | b'{' | b'[' | b'(' | b'"' | b'\'')
+                });
+                if prev_ident && next_is_type_start {
                     stack.push('<');
                 }
             }
@@ -405,44 +412,75 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
     parse_structured_object_keys(takes_cell, true)
 }
 
-/// Extract required top-level `Returns` keys from a prompt's `## Interface`, `## Commands`,
-/// or `## Routes` table for `target_op`, reusing `pdd-core::markdown::table_cells` and the
-/// hardened structured object cell parser (handles escaped `\|`, single-key `{ id: text }`,
-/// multi-table resets, and safely rejects prose, unions, and open `...` objects).
-pub(crate) fn extract_interface_required_return_keys(
+/// Match exact interface H2 titles (plus non-example parenthetical qualifiers like
+/// `## Interface (public)` or `## Operations (v1)`) while rejecting `## Interface Examples`
+/// or `## Interface Notes`.
+fn is_interface_h2_heading(raw_lower: &str) -> bool {
+    let base = match raw_lower.split_once('(') {
+        Some((prefix, tail)) => {
+            if !tail.trim_end().ends_with(')')
+                || tail.contains("example")
+                || tail.contains("sample")
+                || tail.contains("mock")
+                || tail.contains("demo")
+            {
+                return false;
+            }
+            prefix.trim()
+        }
+        None => raw_lower.trim(),
+    };
+    matches!(
+        base,
+        "interface" | "public interface" | "commands" | "routes" | "operations"
+    )
+}
+
+/// Shared Markdown interface-table extractor used by both `Takes` (Guard 4c) and `Returns`
+/// (Guard 4b) so heading state transitions and column parsing never drift.
+fn extract_interface_op_cell(
     prompt_text: &str,
     target_op: &str,
-) -> Option<Vec<String>> {
+    want_col: impl Fn(&str) -> bool,
+) -> Option<String> {
     let scan = scan_markdown_lines_and_fences(prompt_text);
+    let mut in_interface_h2 = false;
     let mut in_table_section = false;
     let mut in_table = false;
     let mut header_cols: Option<(usize, usize)> = None;
 
     for item in scan.prose_lines() {
         let trimmed = item.text().trim();
+        if trimmed.starts_with("# ") {
+            in_interface_h2 = false;
+            in_table_section = false;
+            in_table = false;
+            header_cols = None;
+            continue;
+        }
         if trimmed.starts_with("## ") {
             let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_table_section = matches!(
-                h.as_str(),
-                "interface" | "public interface" | "commands" | "routes" | "operations"
-            );
+            in_interface_h2 = is_interface_h2_heading(&h);
+            in_table_section = in_interface_h2;
+            in_table = false;
+            header_cols = None;
+            continue;
+        }
+        if trimmed.starts_with("### ") {
+            if in_interface_h2 {
+                let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
+                in_table_section = matches!(
+                    sub.as_str(),
+                    "operations" | "operation" | "commands" | "command" | "routes" | "route"
+                );
+            } else {
+                in_table_section = false;
+            }
             in_table = false;
             header_cols = None;
             continue;
         }
         if !in_table_section {
-            continue;
-        }
-        if trimmed.starts_with("### ") {
-            let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            if !matches!(
-                sub.as_str(),
-                "operations" | "operation" | "commands" | "command" | "routes" | "route"
-            ) {
-                in_table_section = false;
-            }
-            in_table = false;
-            header_cols = None;
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
@@ -462,90 +500,8 @@ pub(crate) fn extract_interface_required_return_keys(
                     || c.eq_ignore_ascii_case("command")
                     || c.eq_ignore_ascii_case("route")
             });
-            let ret_idx = cells.iter().position(|c| {
-                c.eq_ignore_ascii_case("returns") || c.eq_ignore_ascii_case("output")
-            });
-            if let (Some(o), Some(r)) = (op_idx, ret_idx) {
-                header_cols = Some((o, r));
-            }
-            continue;
-        }
-        let Some((oi, ri)) = header_cols else {
-            continue;
-        };
-        let op_cell = cells
-            .get(oi)
-            .map(|s| s.trim_matches('`').trim())
-            .unwrap_or("");
-        if op_cell != target_op {
-            continue;
-        }
-        let ret_cell = cells.get(ri).map(String::as_str).unwrap_or("");
-        return parse_structured_object_keys(ret_cell, false);
-    }
-    None
-}
-
-/// Extract all declared top-level `Takes` keys (required and optional `?`) from a prompt's
-/// `## Interface`, `## Commands`, or `## Routes` table for `target_op`.
-/// Returns `None` for prose, contract links, union objects, empty `{}`, or open `...` objects
-/// so callers never produce false positives on untyped cells.
-fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Vec<String>> {
-    let scan = scan_markdown_lines_and_fences(prompt_text);
-    let mut in_table_section = false;
-    let mut in_table = false;
-    let mut header_cols: Option<(usize, usize)> = None; // (op_col, takes_col)
-
-    for item in scan.prose_lines() {
-        let trimmed = item.text().trim();
-        if trimmed.starts_with("## ") {
-            let h = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            in_table_section = matches!(
-                h.as_str(),
-                "interface" | "public interface" | "commands" | "routes" | "operations"
-            );
-            in_table = false;
-            header_cols = None;
-            continue;
-        }
-        if !in_table_section {
-            continue;
-        }
-        if trimmed.starts_with("### ") {
-            let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-            if !matches!(
-                sub.as_str(),
-                "operations" | "operation" | "commands" | "command" | "routes" | "route"
-            ) {
-                in_table_section = false;
-            }
-            in_table = false;
-            header_cols = None;
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains('|') {
-            in_table = false;
-            header_cols = None;
-            continue;
-        }
-        let cells = table_cells(trimmed);
-        if is_separator_row(&cells) {
-            continue;
-        }
-        if !in_table {
-            in_table = true;
-            let op_idx = cells.iter().position(|c| {
-                c.eq_ignore_ascii_case("operation")
-                    || c.eq_ignore_ascii_case("op")
-                    || c.eq_ignore_ascii_case("command")
-                    || c.eq_ignore_ascii_case("route")
-            });
-            let takes_idx = cells.iter().position(|c| {
-                c.eq_ignore_ascii_case("takes")
-                    || c.eq_ignore_ascii_case("input")
-                    || c.eq_ignore_ascii_case("inputs")
-            });
-            if let (Some(o), Some(t)) = (op_idx, takes_idx) {
+            let target_idx = cells.iter().position(|c| want_col(c));
+            if let (Some(o), Some(t)) = (op_idx, target_idx) {
                 header_cols = Some((o, t));
             }
             continue;
@@ -560,10 +516,45 @@ fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Ve
         if op_cell != target_op {
             continue;
         }
-        let takes_cell = cells.get(ti).map(String::as_str).unwrap_or("");
-        return parse_structured_takes_cell(takes_cell);
+        return Some(cells.get(ti).cloned().unwrap_or_default());
     }
     None
+}
+
+/// True when `ext_ports` declares `port_name` either verbatim (`mailer.send`) or by bare module
+/// name (`mailer`), matching `preflight/mod.rs` external-port resolution.
+pub(super) fn ext_ports_declares(ext_ports: &HashSet<String>, port_name: &str) -> bool {
+    ext_ports.contains(port_name)
+        || port_name
+            .split_once('.')
+            .is_some_and(|(module, _)| ext_ports.contains(module))
+}
+
+/// Extract required top-level `Returns` keys from a prompt's `## Interface`, `## Commands`,
+/// or `## Routes` table for `target_op`, reusing `pdd-core::markdown::table_cells` and the
+/// hardened structured object cell parser (handles escaped `\|`, single-key `{ id: text }`,
+/// multi-table resets, and safely rejects prose, unions, and open `...` objects).
+pub(crate) fn extract_interface_required_return_keys(
+    prompt_text: &str,
+    target_op: &str,
+) -> Option<Vec<String>> {
+    let cell = extract_interface_op_cell(prompt_text, target_op, |c| {
+        c.eq_ignore_ascii_case("returns") || c.eq_ignore_ascii_case("output")
+    })?;
+    parse_structured_object_keys(&cell, false)
+}
+
+/// Extract all declared top-level `Takes` keys (required and optional `?`) from a prompt's
+/// `## Interface`, `## Commands`, or `## Routes` table for `target_op`.
+/// Returns `None` for prose, contract links, union objects, empty `{}`, or open `...` objects
+/// so callers never produce false positives on untyped cells.
+fn extract_interface_takes_keys(prompt_text: &str, target_op: &str) -> Option<Vec<String>> {
+    let cell = extract_interface_op_cell(prompt_text, target_op, |c| {
+        c.eq_ignore_ascii_case("takes")
+            || c.eq_ignore_ascii_case("input")
+            || c.eq_ignore_ascii_case("inputs")
+    })?;
+    parse_structured_takes_cell(&cell)
 }
 
 fn is_excluded_owner_path(path: &str) -> bool {
@@ -667,7 +658,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             // in `## External ports` explicitly marks `port_name` as an external boundary for
             // this scenario (without letting an unrelated non-entry sibling prompt globally
             // turn off Guard 4c for other scenarios!).
-            if entry_prompts.contains(cand) && ext_ports.contains(port_name.as_str()) {
+            if entry_prompts.contains(cand) && ext_ports_declares(&ext_ports, port_name.as_str()) {
                 wrapper_exempts_port = true;
                 break;
             }
@@ -678,7 +669,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             // Any matching prompt (entry or linked) owning `<op>` that declares `port_name` in
             // `## External ports` or explicitly calls `port_name` wraps an external boundary of
             // the same name — exempt `port_name` cleanly without manufacturing a bogus owner.
-            if ext_ports.contains(port_name.as_str())
+            if ext_ports_declares(&ext_ports, port_name.as_str())
                 || parse_plain_markdown_calls(text)
                     .into_iter()
                     .any(|c| c.valid && c.full == port_name)

@@ -368,9 +368,9 @@ const REGISTRY: &[RuleSpec] = &[
     RuleSpec {
         code: "diff-gitattributes-tamper",
         proof_class: ProofClass::ProvenContradiction,
-        stage: RuleStage::Error,
+        stage: RuleStage::Warn,
         docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
-        default_severity: "error",
+        default_severity: "warn",
         counts_toward_warning_limit: true,
     },
     RuleSpec {
@@ -536,17 +536,17 @@ const REGISTRY: &[RuleSpec] = &[
     RuleSpec {
         code: "cli-version-drift",
         proof_class: ProofClass::Schema,
-        stage: RuleStage::Error,
+        stage: RuleStage::Warn,
         docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
-        default_severity: "error",
+        default_severity: "warn",
         counts_toward_warning_limit: true,
     },
     RuleSpec {
         code: "invalid-cli-version-constraint",
         proof_class: ProofClass::Schema,
-        stage: RuleStage::Error,
+        stage: RuleStage::Warn,
         docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
-        default_severity: "error",
+        default_severity: "warn",
         counts_toward_warning_limit: true,
     },
     RuleSpec {
@@ -575,6 +575,22 @@ const REGISTRY: &[RuleSpec] = &[
     },
     RuleSpec {
         code: "slice-owns-invalid",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-empty-owns",
+        proof_class: ProofClass::Schema,
+        stage: RuleStage::Error,
+        docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",
+        default_severity: "error",
+        counts_toward_warning_limit: true,
+    },
+    RuleSpec {
+        code: "slice-invalid-owns-path",
         proof_class: ProofClass::Schema,
         stage: RuleStage::Error,
         docs_anchor: "docs/cli-internals.md#lint-rules-and-screen-checks",

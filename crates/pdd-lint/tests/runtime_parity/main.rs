@@ -1,6 +1,7 @@
 mod guards_4358;
 mod helpers;
 mod invariants;
+mod r5_regressions;
 
 use helpers::*;
 use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};

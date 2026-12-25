@@ -332,13 +332,18 @@ pub(super) fn validate_result_slot(
     Ok(())
 }
 
-pub(super) fn world_has_unresolved_seed(world: &Value) -> bool {
-    world.as_object().is_some_and(|o| {
-        o.contains_key("$seed")
-            || o.contains_key("$use")
-            || o.contains_key("$from")
-            || o.contains_key("$ref")
-    })
+pub(super) fn world_has_unresolved_seed(val: &Value) -> bool {
+    match val {
+        Value::Object(o) => {
+            o.contains_key("$seed")
+                || o.contains_key("$use")
+                || o.contains_key("$from")
+                || o.contains_key("$ref")
+                || o.values().any(world_has_unresolved_seed)
+        }
+        Value::Array(arr) => arr.iter().any(world_has_unresolved_seed),
+        _ => false,
+    }
 }
 
 pub(super) fn lookup_world_value<'a>(world: &'a Value, ptr: &str) -> Option<&'a Value> {
@@ -469,12 +474,16 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                     .strip_prefix("./")
                     .unwrap_or(target_raw.trim());
                 if let Some((p, op)) = norm_target.split_once('#') {
-                    adapter_target = Some((
-                        p.trim().strip_prefix("./").unwrap_or(p.trim()).to_string(),
-                        op.trim().to_string(),
-                    ));
+                    let clean_p = p.trim().strip_prefix("./").unwrap_or(p.trim());
+                    let clean_op = op.trim();
+                    if !clean_p.is_empty() && !clean_op.is_empty() {
+                        adapter_target = Some((clean_p.to_string(), clean_op.to_string()));
+                    }
                 } else if let Some(op) = obj.get("operation").and_then(Value::as_str) {
-                    adapter_target = Some((norm_target.to_string(), op.trim().to_string()));
+                    let clean_op = op.trim();
+                    if !norm_target.is_empty() && !clean_op.is_empty() {
+                        adapter_target = Some((norm_target.to_string(), clean_op.to_string()));
+                    }
                 }
             }
             if adapter_target.is_none() {
@@ -554,6 +563,9 @@ pub fn analyze_compiled_binding(val: &Value) -> Option<BindingEffects> {
                     read_pointers.push(log_p.clone());
                     write_pointers.push(log_p);
                 }
+            }
+            if obj.get("cases").is_some_and(|c| !c.is_array()) {
+                has_unknown_effects = true;
             }
             if let Some(cases) = obj.get("cases").and_then(Value::as_array) {
                 for case in cases {

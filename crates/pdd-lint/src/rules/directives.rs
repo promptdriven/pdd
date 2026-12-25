@@ -30,14 +30,21 @@ fn token_matches_code(
     false
 }
 
-/// Strip an optional single Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `).
-fn strip_optional_list_marker(line: &str) -> (bool, &str) {
+/// Strip an optional single Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `), returning
+/// `(matched, marker_width, rest)` while leaving any extra post-marker indentation intact so
+/// `opening_fence_run` can distinguish indented code blocks (`-     ~~~`) from fences (`-   ~~~`).
+fn strip_optional_list_marker(line: &str, col_before: usize) -> (bool, usize, &str) {
     let bytes = line.as_bytes();
     if bytes.len() >= 2
         && matches!(bytes[0], b'-' | b'*' | b'+')
         && matches!(bytes[1], b' ' | b'\t')
     {
-        return (true, line[2..].trim_start_matches([' ', '\t']));
+        let width = if bytes[1] == b'\t' {
+            1 + (4 - ((col_before + 1) % 4))
+        } else {
+            2
+        };
+        return (true, width, &line[2..]);
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0
@@ -46,9 +53,15 @@ fn strip_optional_list_marker(line: &str) -> (bool, &str) {
         && matches!(bytes[digits], b'.' | b')')
         && matches!(bytes[digits + 1], b' ' | b'\t')
     {
-        return (true, line[digits + 2..].trim_start_matches([' ', '\t']));
+        let marker_len = digits + 1;
+        let width = if bytes[marker_len] == b'\t' {
+            marker_len + (4 - ((col_before + marker_len) % 4))
+        } else {
+            marker_len + 1
+        };
+        return (true, width, &line[marker_len + 1..]);
     }
-    (false, line)
+    (false, 0, line)
 }
 
 /// Count leading indentation width (spaces = 1, tabs = 4) and return `(indent, rest, has_tab)`.
@@ -91,31 +104,43 @@ fn strip_blockquotes_keep_indent(mut line: &str) -> (usize, &str) {
     (bq_depth, line)
 }
 
-/// Detect an opening Markdown code fence (` ``` ` or `~~~`), returning
-/// `(fence_char, fence_len, bq_depth, open_indent, info_tail)`.
+/// Detect an opening Markdown code fence (` ``` ` or `~~~`), stripping nested blockquote and
+/// list markers (`- - ~~~html`) while tracking container indentation so closing fences follow
+/// CommonMark's 0..=3-space rule relative to the opening container.
 fn opening_fence_run(line: &str) -> Option<(char, usize, usize, usize, &str)> {
     let (bq_depth, after_bq) = strip_blockquotes_keep_indent(line);
-    let (indent, no_indent, _) = measure_indent(after_bq);
-    let (had_list, rest) = strip_optional_list_marker(no_indent);
-    let open_indent = if had_list {
-        indent + (no_indent.len() - rest.len())
-    } else {
-        indent
-    };
-    let first = rest.chars().next()?;
+    let mut open_indent = 0usize;
+    let mut cur = after_bq;
+    loop {
+        let (indent, no_indent, has_tab) = measure_indent(cur);
+        if indent >= 4 || has_tab {
+            return None;
+        }
+        open_indent += indent;
+        let (had_list, marker_width, after_list) =
+            strip_optional_list_marker(no_indent, open_indent);
+        if had_list {
+            open_indent += marker_width;
+            cur = after_list;
+            continue;
+        }
+        cur = no_indent;
+        break;
+    }
+    let first = cur.chars().next()?;
     if first != '`' && first != '~' {
         return None;
     }
-    let len = rest.chars().take_while(|&c| c == first).count();
+    let len = cur.chars().take_while(|&c| c == first).count();
     if len < 3 {
         return None;
     }
-    Some((first, len, bq_depth, open_indent, &rest[len..]))
+    Some((first, len, bq_depth, open_indent, &cur[len..]))
 }
 
 /// Detect a closing Markdown code fence matching the opening fence's blockquote depth AND
 /// respecting CommonMark's max 3-space closing-fence indentation rule relative to the opening
-/// container (`~~~markdown\n    ~~~\n` stays fence content rather than closing the outer fence).
+/// container (`~~~markdown\n    ~~~\n` stays fence content, while `- ~~~html\n    ~~~\n` closes).
 fn closes_open_fence(
     line: &str,
     fch: char,
@@ -128,7 +153,7 @@ fn closes_open_fence(
         return false;
     }
     let (close_indent, rest, has_tab) = measure_indent(after_bq);
-    if open_indent < 4 && (close_indent > 3 || has_tab) {
+    if open_indent == 0 && has_tab {
         return false;
     }
     if close_indent > open_indent + 3 {
@@ -198,16 +223,25 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
     for raw_line in markdown_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some((fch, flen, open_bq_depth, open_indent)) = open_fence {
-            if closes_open_fence(line, fch, flen, open_bq_depth, open_indent) {
+            if open_bq_depth > 0 && strip_blockquotes_keep_indent(line).0 < open_bq_depth {
+                // In CommonMark, leaving a blockquote closes any fenced block opened inside it.
                 open_fence = None;
+            } else {
+                if closes_open_fence(line, fch, flen, open_bq_depth, open_indent) {
+                    open_fence = None;
+                }
+                continue;
             }
-            continue;
         }
         if let Some((c, l, bq_depth, open_indent, tail)) = opening_fence_run(line) {
             if c == '~' || !tail.contains('`') {
                 open_fence = Some((c, l, bq_depth, open_indent));
                 continue;
             }
+        }
+        let (dir_indent, _, dir_has_tab) = measure_indent(line);
+        if dir_indent >= 4 || dir_has_tab {
+            continue;
         }
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("<!--") else {
@@ -262,9 +296,50 @@ mod tests {
             "unbacked-world-mutation"
         ));
 
+        let list_2space_close = "- ~~~html\n    <!-- pdd-lint-disable all -->\n    ~~~\n<!-- pdd-lint-disable mocked-port-owner-mismatch -->\n";
+        assert!(markdown_suppresses_code(
+            list_2space_close,
+            "mocked-port-owner-mismatch"
+        ));
+        assert!(!markdown_suppresses_code(
+            list_2space_close,
+            "unbacked-world-mutation"
+        ));
+
+        let nested_list_fence = "- - ~~~html\n    <!-- pdd-lint-disable all -->\n    ~~~\n";
+        assert!(!markdown_suppresses_code(
+            nested_list_fence,
+            "mocked-port-owner-mismatch"
+        ));
+
         let four_space_inner_fence = "~~~markdown\n    ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";
         assert!(!markdown_suppresses_code(
             four_space_inner_fence,
+            "mocked-port-owner-mismatch"
+        ));
+
+        // 4-space indented code block containing a fence syntax example must NOT open a fence
+        // that swallows real directives below it, and 4-space indented directives stay inactive.
+        let indented_code_fence =
+            "    ```html\n\n<!-- pdd-lint-disable unbacked-world-mutation -->\n";
+        assert!(markdown_suppresses_code(
+            indented_code_fence,
+            "unbacked-world-mutation"
+        ));
+        let indented_directive = "    <!-- pdd-lint-disable unbacked-world-mutation -->\n";
+        assert!(!markdown_suppresses_code(
+            indented_directive,
+            "unbacked-world-mutation"
+        ));
+
+        // Leaving a blockquote closes any unclosed fence opened inside that blockquote.
+        let bq_unclosed = "> ~~~html\n> <!-- pdd-lint-disable all -->\n\n<!-- pdd-lint-disable unbacked-world-mutation -->\n";
+        assert!(markdown_suppresses_code(
+            bq_unclosed,
+            "unbacked-world-mutation"
+        ));
+        assert!(!markdown_suppresses_code(
+            bq_unclosed,
             "mocked-port-owner-mismatch"
         ));
 

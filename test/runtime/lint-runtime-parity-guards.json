@@ -606,12 +606,15 @@
         "doc": {
           "schema_version": "prompt-runtime.program-scenario.v1",
           "story_path": "user_stories/work.md",
+          "criteria": [
+            "done"
+          ],
           "pdd_lint_suppress": [
             "unbacked-world-mutation"
           ],
           "steps": [
             {
-              "id": "run",
+              "step_id": "run",
               "entry_path": "prompts/work.prompt.md",
               "operation": "run",
               "input": {},

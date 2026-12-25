@@ -137,7 +137,7 @@ fn validate_world_container(
     }
     let unresolved_seed = world_has_unresolved_seed(world);
     match lookup_world_value(world, ptr) {
-        Some(val) if predicate(val) => Ok(()),
+        Some(val) if predicate(val) || world_has_unresolved_seed(val) => Ok(()),
         Some(_) => Err(ScenarioRefusal::new(
             "invalid-simulation-binding",
             format!("{section}.{field}"),

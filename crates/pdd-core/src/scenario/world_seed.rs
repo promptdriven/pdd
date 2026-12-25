@@ -48,7 +48,7 @@ impl WorldProvenance {
                 if ptr.is_empty() {
                     continue;
                 }
-                let label = ptr.trim_start_matches('/').to_string();
+                let label = ptr.strip_prefix('/').unwrap_or(ptr).to_string();
                 out.push((label, ptr.clone()));
             }
             return out;
@@ -65,7 +65,7 @@ impl WorldProvenance {
             if ptr.is_empty() {
                 continue;
             }
-            let label = ptr.trim_start_matches('/').to_string();
+            let label = ptr.strip_prefix('/').unwrap_or(ptr).to_string();
             out.push((label, ptr.clone()));
         }
         out
@@ -198,6 +198,117 @@ fn escape_pointer_token(token: &str) -> String {
 /// Recursively collect explicit pointers authored by an RFC 7396 merge `patch` object.
 /// Null values delete keys rather than authoring surviving data, and nested objects
 /// recurse so patching one child key never taints inherited sibling keys.
+fn authored_subtree_contains_inherited_seed(
+    val: &ExactValue,
+    local_seed_names: &HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if authored_world_uses_local_macro(val, local_seed_names) || val.get("$seed").is_some() {
+        return true;
+    }
+    match val {
+        ExactValue::Object(entries) => entries
+            .iter()
+            .any(|(_, v)| authored_subtree_contains_inherited_seed(v, local_seed_names, depth + 1)),
+        ExactValue::Array(items) => items
+            .iter()
+            .any(|v| authored_subtree_contains_inherited_seed(v, local_seed_names, depth + 1)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inline_provenance_for_node(
+    top_key: &str,
+    node_ptr: &str,
+    resolved_node: &ExactValue,
+    authored_node: Option<&ExactValue>,
+    local_seed_names: &HashSet<String>,
+    resolved_world: &ExactValue,
+    provenance: &mut WorldProvenance,
+    is_top_level: bool,
+    depth: usize,
+) {
+    let Some(av) = authored_node else {
+        if is_top_level {
+            provenance
+                .explicit_inline_top_keys
+                .insert(top_key.to_string());
+        } else {
+            provenance
+                .explicit_override_pointers
+                .push(node_ptr.to_string());
+        }
+        return;
+    };
+    let directly_inherited =
+        authored_world_uses_local_macro(av, local_seed_names) || av.get("$seed").is_some();
+    if directly_inherited {
+        if let Some(set_entries) = av.get("set").and_then(ExactValue::as_object) {
+            for (ptr, _) in set_entries {
+                if ptr.is_empty() {
+                    if is_top_level {
+                        provenance
+                            .explicit_inline_top_keys
+                            .insert(top_key.to_string());
+                    } else {
+                        provenance
+                            .explicit_override_pointers
+                            .push(node_ptr.to_string());
+                    }
+                } else if is_valid_json_pointer(ptr) {
+                    provenance
+                        .explicit_override_pointers
+                        .push(format!("{node_ptr}{ptr}"));
+                }
+            }
+        }
+        if let Some(patch_val) = av.get("patch") {
+            collect_merge_patch_explicit_pointers(
+                patch_val,
+                node_ptr,
+                resolved_world,
+                &mut provenance.explicit_override_pointers,
+            );
+        }
+        return;
+    }
+    if depth < 32
+        && authored_subtree_contains_inherited_seed(av, local_seed_names, depth)
+        && resolved_node.is_object()
+    {
+        if let Some(entries) = resolved_node.as_object() {
+            for (child_k, child_v) in entries {
+                let child_ptr = format!("{node_ptr}{}", encode_root_key_pointer(child_k));
+                collect_inline_provenance_for_node(
+                    top_key,
+                    &child_ptr,
+                    child_v,
+                    av.get(child_k),
+                    local_seed_names,
+                    resolved_world,
+                    provenance,
+                    false,
+                    depth + 1,
+                );
+            }
+        }
+        return;
+    }
+    if is_top_level {
+        provenance
+            .explicit_inline_top_keys
+            .insert(top_key.to_string());
+    } else {
+        provenance
+            .explicit_override_pointers
+            .push(node_ptr.to_string());
+    }
+}
+
 fn collect_merge_patch_explicit_pointers(
     patch_val: &ExactValue,
     prefix: &str,
@@ -373,36 +484,20 @@ pub fn resolve_initial_world_exact(
 
     if !provenance.inherited_external && !provenance.inherited_local_macro {
         if let Some(entries) = world.as_object() {
-            for (k, _) in entries {
+            for (k, v) in entries {
                 let authored_child = authored_world.and_then(|aw| aw.get(k));
-                let nested_inherited = authored_child.is_some_and(|av| {
-                    authored_world_uses_local_macro(av, authored_local_seed_names)
-                        || av.get("$seed").is_some()
-                });
-                if !nested_inherited {
-                    provenance.explicit_inline_top_keys.insert(k.clone());
-                } else if let Some(av) = authored_child {
-                    let key_ptr = encode_root_key_pointer(k);
-                    if let Some(set_entries) = av.get("set").and_then(ExactValue::as_object) {
-                        for (ptr, _) in set_entries {
-                            if ptr.is_empty() {
-                                provenance.explicit_inline_top_keys.insert(k.clone());
-                            } else if is_valid_json_pointer(ptr) {
-                                provenance
-                                    .explicit_override_pointers
-                                    .push(format!("{key_ptr}{ptr}"));
-                            }
-                        }
-                    }
-                    if let Some(patch_val) = av.get("patch") {
-                        collect_merge_patch_explicit_pointers(
-                            patch_val,
-                            &key_ptr,
-                            &world,
-                            &mut provenance.explicit_override_pointers,
-                        );
-                    }
-                }
+                let key_ptr = encode_root_key_pointer(k);
+                collect_inline_provenance_for_node(
+                    k,
+                    &key_ptr,
+                    v,
+                    authored_child,
+                    authored_local_seed_names,
+                    &world,
+                    &mut provenance,
+                    true,
+                    0,
+                );
             }
         }
     }
