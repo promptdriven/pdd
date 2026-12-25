@@ -9,7 +9,8 @@ use self::sessions::{selection_state_for_seat, LiveSeatUsage};
 
 use super::format::{
     account_provider_email, compute_left_percent, extract_credit_balance,
-    extract_extra_credits_display, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
+    extract_effective_reauth_reason, extract_extra_credits_display, humanize_reauth_reason,
+    reauth_reason_action_hint, sanitize_label, sanitize_status_text, ExtraCreditsIndicator,
     SeatCheckAges,
 };
 use super::reset_advisory::extract_account_reset_credits;
@@ -292,6 +293,8 @@ struct OwnedReauthSeat {
     display_label: String,
     safe_label: Option<String>,
     email: Option<String>,
+    reason_label: Option<String>,
+    action_hint: Option<String>,
 }
 
 fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
@@ -305,9 +308,20 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
         }
     }
     let seat_word = if seats.len() == 1 { "seat" } else { "seats" };
-    let seat_display = |seat: &OwnedReauthSeat| match seat.email.as_deref() {
-        Some(email) if seats.len() > 1 => format!("{} ({email})", seat.display_label),
-        _ => seat.display_label.clone(),
+    let seat_display = |seat: &OwnedReauthSeat| {
+        if seats.len() == 1 {
+            match seat.reason_label.as_deref() {
+                Some(reason) => format!("{} — {reason}", seat.display_label),
+                None => seat.display_label.clone(),
+            }
+        } else {
+            match (seat.email.as_deref(), seat.reason_label.as_deref()) {
+                (Some(email), Some(reason)) => format!("{} ({email}; {reason})", seat.display_label),
+                (Some(email), None) => format!("{} ({email})", seat.display_label),
+                (None, Some(reason)) => format!("{} ({reason})", seat.display_label),
+                (None, None) => seat.display_label.clone(),
+            }
+        }
     };
     let labels_list = if providers_in_order.len() == 1 {
         seats
@@ -341,7 +355,7 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
     } else {
         String::new()
     };
-    let line = if all_supported_same_provider && seats.len() == 1 {
+    let mut line = if all_supported_same_provider && seats.len() == 1 {
         let prov = &seats[0].provider;
         let label_arg = seats[0].safe_label.as_deref().unwrap_or("<label>");
         format!(
@@ -359,6 +373,16 @@ fn format_owned_reauth_hint(seats: &[OwnedReauthSeat]) -> Option<String> {
     } else {
         format!("Sign-in required for your {seat_word} ({labels_list}).{single_email_note}")
     };
+    let mut seen_hints: Vec<&str> = Vec::new();
+    for seat in seats {
+        if let Some(hint) = seat.action_hint.as_deref() {
+            if !seen_hints.contains(&hint) {
+                seen_hints.push(hint);
+                line.push_str("\n  Hint: ");
+                line.push_str(hint);
+            }
+        }
+    }
     Some(line)
 }
 
@@ -769,6 +793,14 @@ pub fn render_accounts_table_with_usage(
                         .trim()
                         .to_string();
                     let display_label = redact_secrets(&row.label, &[]).trim().to_string();
+                    let raw_reason = extract_effective_reauth_reason(account, true);
+                    let reason_label = raw_reason
+                        .as_deref()
+                        .map(humanize_reauth_reason)
+                        .filter(|s| !s.is_empty());
+                    let action_hint = raw_reason
+                        .as_deref()
+                        .and_then(|r| reauth_reason_action_hint(r, Some(provider)));
                     owned_reauth.push(OwnedReauthSeat {
                         provider: if clean_provider.is_empty() {
                             "-".to_string()
@@ -783,6 +815,8 @@ pub fn render_accounts_table_with_usage(
                         },
                         safe_label,
                         email: email.map(|value| redact_secrets(&value, &[])),
+                        reason_label,
+                        action_hint,
                     });
                 }
                 let group_rows: Vec<_> = row

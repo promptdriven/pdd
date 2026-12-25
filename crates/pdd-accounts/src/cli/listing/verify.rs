@@ -1,7 +1,9 @@
 // Prompt: prompts/cli/accounts-cli.prompt.md
 
 use crate::cli::format::{
-    account_email_metadata, sanitize_status_text, with_left_percent_fields, SeatCheckAges,
+    account_email_metadata, account_provider_email, extract_effective_reauth_reason,
+    humanize_reauth_reason, insert_reauth_json_fields, reauth_reason_action_hint,
+    sanitize_status_text, with_left_percent_fields, SeatCheckAges,
 };
 use crate::cli::share::is_owned_account;
 use crate::cli::{opt_flag, AccountsCliInput, AccountsCliResult};
@@ -126,13 +128,20 @@ impl<'a> VerifiedSeat<'a> {
 
     fn into_json(self) -> Value {
         let mut fields = self.account.as_object().expect("validated seat").clone();
-        if !is_owned_account(self.account) {
+        let owned = is_owned_account(self.account);
+        if !owned {
             fields.insert("provider_email".into(), Value::Null);
             fields.remove("last_refresh_error");
             fields.remove("shared_with");
         } else if let Some(email) = account_email_metadata(self.account) {
             fields.insert("provider_email".into(), email);
         }
+        let state = self
+            .account
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        insert_reauth_json_fields(&mut fields, self.account, state, owned);
         fields.insert("verify_error_message".into(), json!(self.diagnostic));
         self.ages.insert_json_fields(&mut fields);
         fields.insert("stale".into(), json!(self.stale));
@@ -149,6 +158,24 @@ impl<'a> VerifiedSeat<'a> {
         );
         if self.stale {
             line.push_str(" · cached quota");
+        }
+        if self.outcome == "sign in" {
+            let owned = is_owned_account(self.account)
+                || account_provider_email(self.account).is_some();
+            if let Some(raw_reason) = extract_effective_reauth_reason(self.account, owned) {
+                let human = humanize_reauth_reason(&raw_reason);
+                if !human.is_empty() {
+                    line.push_str(&format!(
+                        " — Provider rejected sign-in ({human}). Sign in again."
+                    ));
+                    if let Some(hint) = reauth_reason_action_hint(&raw_reason, Some(self.provider))
+                    {
+                        line.push(' ');
+                        line.push_str(&hint);
+                    }
+                    return line;
+                }
+            }
         }
         if let Some(diagnostic) = self.diagnostic {
             line.push_str(" — ");

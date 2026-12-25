@@ -1,0 +1,320 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {"unused": []},
+  "simulation": {
+    "credentials.read_bundle": "port.write(/unused)",
+    "fs.lock": "port.write(/unused)",
+    "fs.read": "port.write(/unused)",
+    "fs.write": "port.write(/unused)",
+    "fs.unlink_shared_lease": "port.write(/unused)",
+    "fs.clear_reauth": "port.write(/unused)",
+    "http.accounts_request": "port.write(/unused)",
+    "process.spawn": "port.write(/unused)",
+    "clock.now": {"action": "port.write", "world_pointer": "/unused", "result_template": {"now_ms": 1797249600000}},
+    "agy.sign_in": "port.write(/unused)",
+    "accounts_cloud.list": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "status": 200,
+        "accounts": [
+          {
+            "account_id": "cx-reused",
+            "label": "maya-work",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": "refresh_token_reused",
+            "reauth_at": "2026-12-14T10:30:00Z",
+            "last_refresh_error": "refresh_token_reused"
+          },
+          {
+            "account_id": "cx-legacy",
+            "label": "maya-legacy",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": null,
+            "reauth_at": null
+          },
+          {
+            "account_id": "cx-borrowed",
+            "label": "team-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": false,
+            "owner_login": "owner-b",
+            "reauth_reason": "token_revoked",
+            "reauth_at": "2026-12-14T09:00:00Z",
+            "last_refresh_error": "secret_owner_detail"
+          },
+          {
+            "account_id": "cx-ready",
+            "label": "maya-ready",
+            "provider": "codex",
+            "state": "ready",
+            "is_owner": true,
+            "weekly_used_percent": 10,
+            "reauth_reason": null,
+            "reauth_at": null
+          }
+        ],
+        "pending_invites": []
+      }
+    },
+    "accounts_cloud.upload": "port.write(/unused)",
+    "accounts_state.read": {
+      "action": "port.write",
+      "world_pointer": "/unused",
+      "result_template": {
+        "state": {
+          "version": 1,
+          "enrolled": true,
+          "providers": ["codex"],
+          "active": {},
+          "reauth": {}
+        }
+      }
+    },
+    "accounts_state.write": "port.write(/unused)",
+    "cloud.release_lease": "port.write(/unused)",
+    "credentials.read_token": "port.write(/unused)",
+    "fs.read_shared_lease": "port.write(/unused)",
+    "fs.unlink": "port.write(/unused)",
+    "fs.write_shared_lease": "port.write(/unused)",
+    "http.request": "port.write(/unused)"
+  },
+  "steps": [
+    {
+      "id": "table-reused-and-org-hints",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "cx-reused",
+            "label": "maya-work",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": "refresh_token_reused",
+            "reauth_at": "2026-12-14T10:30:00Z"
+          },
+          {
+            "account_id": "cx-org",
+            "label": "maya-org",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": "oauth_not_allowed_for_organization",
+            "reauth_at": "2026-12-14T11:00:00Z"
+          }
+        ],
+        "pending_invites": [],
+        "active": {},
+        "live_seats": {},
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "owned-reauth-table-hint": [
+          ["result", "/text", "!=", ""],
+          ["result", "/text", "contains", "sign in"],
+          ["result", "/text", "contains", "refresh token reused"],
+          ["result", "/text", "contains", "Check for older pdd versions or stock codex logins on machines sharing this seat."],
+          ["result", "/text", "contains", "org OAuth not allowed"],
+          ["result", "/text", "contains", "Check organization/workspace OAuth settings."],
+          ["result", "/text", "not_contains", "sign in ("]
+        ]
+      }
+    },
+    {
+      "id": "table-borrowed-only-and-legacy-null",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "cx-borrowed",
+            "label": "team-seat",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": false,
+            "owner_login": "owner-b",
+            "reauth_reason": "refresh_token_reused",
+            "last_refresh_error": "secret_owner_detail"
+          }
+        ],
+        "pending_invites": [],
+        "active": {},
+        "live_seats": {},
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "owned-reauth-table-hint": [
+          ["result", "/text", "!=", ""],
+          ["result", "/text", "contains", "sign in"],
+          ["result", "/text", "not_contains", "Re-sign in"],
+          ["result", "/text", "not_contains", "secret_owner_detail"]
+        ]
+      }
+    },
+    {
+      "id": "table-legacy-null-footer",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "cx-legacy",
+            "label": "maya-legacy",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": null,
+            "reauth_at": null
+          }
+        ],
+        "pending_invites": [],
+        "active": {},
+        "live_seats": {},
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "owned-reauth-table-hint": [
+          ["result", "/text", "!=", ""],
+          ["result", "/text", "contains", "Re-sign in your seat (maya-legacy): pdd accounts add --provider codex --label maya-legacy --replace"],
+          ["result", "/text", "not_contains", "Hint:"]
+        ]
+      }
+    },
+    {
+      "id": "table-sanitizes-unknown-ansi-and-secrets",
+      "op": "render_accounts_table",
+      "input": {
+        "accounts": [
+          {
+            "account_id": "cx-future",
+            "label": "maya-future",
+            "provider": "codex",
+            "state": "reauth_required",
+            "is_owner": true,
+            "reauth_reason": "\u001b[31mfuture_policy_block\u001b[0m\nAuthorization: Bearer ghp_SYNTHETIC_FIXTURE"
+          }
+        ],
+        "pending_invites": [],
+        "active": {},
+        "live_seats": {},
+        "now_ms": 1797249600000,
+        "color": false
+      },
+      "checks": {
+        "sanitize-unknown-reason": [
+          ["result", "/text", "!=", ""],
+          ["result", "/text", "contains", "future policy block"],
+          ["result", "/text", "not_contains", "\u001b"],
+          ["result", "/text", "not_contains", "SYNTHETIC_FIXTURE"]
+        ]
+      }
+    },
+    {
+      "id": "list-json-exposes-reauth-fields",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.list",
+        "operands": [],
+        "options": {"--json": true},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"}
+      },
+      "checks": {
+        "list-json-exposes-reauth-fields": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/0/reauth_reason", "=", "refresh_token_reused"],
+          ["result", "/message#json:/accounts/0/reauth_at", "=", "2026-12-14T10:30:00Z"],
+          ["result", "/message#json:/accounts/0/last_refresh_error", "=", "refresh_token_reused"],
+          ["result", "/message#json:/accounts/1/reauth_reason", "=", null],
+          ["result", "/message#json:/accounts/1/reauth_at", "=", null],
+          ["result", "/message#json:/accounts/2/reauth_reason", "=", "token_revoked"],
+          ["result", "/message#json:/accounts/3/reauth_reason", "=", null],
+          ["result", "/message", "not_contains", "secret_owner_detail"]
+        ]
+      }
+    },
+    {
+      "id": "why-text-shows-reauth-reason-and-fallback",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.why",
+        "operands": [],
+        "options": {"--provider": "codex"},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"}
+      },
+      "checks": {
+        "why-shows-reauth-reason-and-json": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "sign in required (refresh token reused)"],
+          ["result", "/message", "contains", "Check for older pdd versions or stock codex logins on machines sharing this seat."],
+          ["result", "/message", "contains", "maya-legacy"]
+        ]
+      }
+    },
+    {
+      "id": "why-json-exposes-reauth-fields",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.why",
+        "operands": [],
+        "options": {"--provider": "codex", "--json": true},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"}
+      },
+      "checks": {
+        "why-shows-reauth-reason-and-json": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/accounts/1/reauth_reason", "=", "refresh_token_reused"],
+          ["result", "/message#json:/accounts/1/reauth_at", "=", "2026-12-14T10:30:00Z"],
+          ["result", "/message#json:/accounts/2/reauth_reason", "=", null],
+          ["result", "/message#json:/accounts/2/reasons/0", "=", "sign in required"]
+        ]
+      }
+    },
+    {
+      "id": "status-text-and-json-surface-reauth-reason",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.status",
+        "operands": [],
+        "options": {},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"}
+      },
+      "checks": {
+        "status-surfaces-reauth-reason": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Action Required"],
+          ["result", "/message", "contains", "Reason: refresh token reused"],
+          ["result", "/message", "contains", "Check for older pdd versions or stock codex logins on machines sharing this seat."]
+        ]
+      }
+    },
+    {
+      "id": "status-json-includes-reauth-fields",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.status",
+        "operands": [],
+        "options": {"--json": true},
+        "cwd": "/work",
+        "env": {"TZ": "UTC"}
+      },
+      "checks": {
+        "status-surfaces-reauth-reason": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/reauth_required/0/reauth_reason", "=", "refresh_token_reused"],
+          ["result", "/message#json:/reauth_required/0/reauth_at", "=", "2026-12-14T10:30:00Z"]
+        ]
+      }
+    }
+  ]
+}

@@ -96,7 +96,9 @@ Writer: prompts/cli/login-pool.prompt.md. One enrolled PDD Cloud seat for Codex,
 | quota_as_of | text | no | RFC 3339 UTC time of Cloud's last successful quota check for the seat. A quota timestamp carries no credential generation or rejection ordering. |
 | last_refresh_at | text | no | RFC 3339 UTC time of Cloud's last successful sign-in renewal; older replies send `refreshed_at` instead. |
 | access_token_expires_at | text | no | RFC 3339 UTC expiry of the seat's current provider access token; always printed as `[redacted]`. |
-| last_refresh_error | text | no | Current sign-in renewal error code, such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. Null when the last renewal worked. |
+| last_refresh_error | text | no | Current sign-in renewal error code, such as `agy_oauth_invalid_grant` or `refresh_token_invalidated`. Null when the last renewal worked; owner-only (omitted for borrowed seats). |
+| reauth_reason | text | no | Closed sanitized sign-in reason when `status` is `reauth_required` (`refresh_token_reused`, `refresh_token_invalidated`, `refresh_token_expired`, `token_revoked`, `invalid_grant`, `oauth_not_allowed_for_organization`, `refresh_outcome_uncertain`, `oauth_unauthorized`, `unknown`, or a future sanitized code); null otherwise. |
+| reauth_at | text | no | RFC 3339 UTC time when the seat entered `reauth_required`, cleared to null on re-enrollment or replacement; null for legacy rows. |
 | quota_checked_at | text | no | Last successful quota check as UTC ISO with milliseconds, or null when unknown. For older list and detail responses that omit the field, the CLI uses `quota_as_of`. |
 | quota_age_seconds | int | no | Added with `quota_checked_at`: whole seconds since that time (`>= 0`), or null when unknown. |
 | signin_verified_at | text | no | Last successful sign-in verification as UTC ISO with milliseconds, or null when unknown. For older list and detail responses that omit the field, the CLI uses `last_refresh_at` (else `refreshed_at`). |
