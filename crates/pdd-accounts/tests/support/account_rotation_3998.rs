@@ -805,7 +805,7 @@ fn account_removal_drops_the_cooling_pin_entry() {
             "state": "cooling", "auto_rotate": false, "pinned_while_cooling": true,
         }),
     );
-    sync_state_after_account_removal(&account("cool-1", "cooling"), &[], &env);
+    sync_state_after_account_removal(&account("cool-1", "cooling"), &[], &env).unwrap();
     let saved = read_cloud_accounts_state(&env);
     assert!(saved.active_for("codex").is_none());
 }

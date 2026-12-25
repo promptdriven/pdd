@@ -15,6 +15,10 @@ use std::fs;
 use std::io::Cursor;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 const VERSION: &str = "9.8.7-fixture+local";
 const ORIGIN: &str = "https://formal-metadata.invalid";
 const TOKEN: &str = "FORMAL-PRIVATE-TOKEN";
@@ -246,14 +250,11 @@ fn setup_init_doctor_and_release_helpers_work_cleanly() {
     fs::create_dir_all(&fake_bin).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         for (name, body) in [
             ("git", "#!/bin/sh\nexit 0\n"),
             ("node", "#!/bin/sh\necho v22.16.0\n"),
         ] {
-            let p = fake_bin.join(name);
-            fs::write(&p, body).unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            test_executable::write_executable(&fake_bin.join(name), body, 0o755);
         }
     }
     let mut env = BTreeMap::new();

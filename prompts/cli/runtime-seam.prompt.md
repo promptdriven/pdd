@@ -23,10 +23,13 @@ Hosted commands send repository prompts and scenarios over the network with the 
 | `resolve_runtime_runner` | `{ env, package_root?, current_exe? }` | `{ runner_path: text, materialized: bool }` | `runner_missing` | `fs.stat`, `fs.write` |
 | `run_runtime_command` | `{ command: "test" \| "run" \| "lint" \| "jobs" \| "mcp", args: text[], cwd, env }` | `{ exit_code: int }` | `invalid_flags`, `auth_missing`, `runtime_unavailable` | `process.spawn`, `command-catalog.command_names`, `secret-redaction.redactSecrets`, `test-selection.selectTests`, `test-ergonomics.preflight_authored_suites`, `story-test-plan.plan`, `story-test-plan.summarize`, `scenario-only-check.validate_scenario_only_invocation`, `scenario-only-check.reconcile_split_story_outcome`, `agent-timing-sync.sync_agent_turns` |
 | `plan_headless_call` | `{ target: text, operation: text, input_json?: text, input_file?: text, stdin?: bool, prompt?: text, fresh?: bool, new_session?: bool, max_calls?: int, json?: bool, quiet?: bool }` | `{ ok: bool, input_source?: text, prompt?: text, fresh?: bool, new_session?: bool, json?: bool, quiet?: bool, error_code?: text, exit_code: int }` | — | — |
+| `validate_max_calls_budget` | `{ mode: "try" \| "check" \| "lint", max_calls?: int, auto_rollover?: bool, serve?: bool }` | `{ ok: bool, ceiling: int, max_calls?: int, forward_auto_rollover: bool, error_code?: text, exit_code: int }` | — | — |
 | `classify_plain_ui_serve` | `{ has_app_map: bool, has_http_routes: bool, has_surfaces: bool, has_ui_render: bool, has_ui_controls: bool }` | `{ mode: "plain_ui" \| "delegate" }` | — | — |
 | `plan_arch_graph_attachment` | `{ command: "check" \| "try" \| "lint" \| "jobs" \| "mcp", flags?: text[], has_git_root?: bool }` | `{ attach: bool, path?: text }` | — | — |
 | `parse_product_world_writers` | `{ world_text: text }` | `{ writers: { key: text, writer: text, line: int }[] }` | — | — |
+| `resolve_authored_line_count` | `{ path: text, root: text, forwarded_counts?: object, pre_overlay_counts?: object }` | `{ count: int or null }` | — | — |
 | `runtime_origin` | `{ env }` | `{ valid: bool, origin: text }` | `invalid_origin` | — |
+| `plan_runtime_state_dir` | `{ explicit_state_dir?: text, home?: text, tmpdir?: text, uid?: text, explicit_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir" \| "inside_repo", default_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir", fallback_state?: "writable" \| "unwritable" \| "symlink" \| "not_dir" \| "inside_repo" \| "absent", needs_write: bool, quiet?: bool }` | `{ ok: bool, state_dir?: text, used_fallback: bool, warning?: text, error_code?: text, exit_code: int, hint?: text }` | — | — |
 
 ## Shared state
 
@@ -49,6 +52,7 @@ Hosted commands send repository prompts and scenarios over the network with the 
 - [Story test plan](story-test-plan.prompt.md)
 - [Scenario-only split Story checks](scenario-only-check.prompt.md)
 - [Runtime upload scope](runtime-upload-scope.prompt.md)
+- [Local proof decisions](live-local.prompt.md)
 - [Agent time upload](agent-timing-sync.prompt.md)
 - [RuntimeBinding](../../contracts/cli.md#runtimebinding)
 - [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec)
@@ -143,11 +147,15 @@ Delegates one hosted command (`test`, `run`, `lint`, `jobs`, or `mcp`) through t
 
 With `pdd test --affected --base REF`, the hosted check uses the same Git merge-base anchor as the offline preview. The runner passes that commit to the runtime client's affected planner. The planner keeps its historical baseline report and conservative full-coverage fallback. For example, a comparison with `origin/release` uses the shared ancestor even if new commits have advanced that branch.
 
-The bridge attaches PDD's shared secret redactor, the shared Story test plan (keeping raw authored line counts for complexity checks and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
+The bridge attaches PDD's shared secret redactor, the shared Story test plan (measuring and forwarding root-relative POSIX authored Story line counts in `authored_line_counts` before installing the compiled scenario overlay so `@promptdriven/runtime-client` evaluates Story size advice via `authoredLineCount(path, root)` and `authoredLineCounts` from both repository root and nested subdirectories instead of counting expanded compiled v1 text, binding `localLintSourcePort` from `runtimeMod.sourceFilePort` when exported so offline local lint runs cleanly through the runner, and keeping unselected sibling tests out of upload archives), `--affected --files`, bounded fail-open stale-reservation auto-reconciliation, `--fresh`, `--reconcile`, `--reconcile-stale`, `--serve [PORT]`, uncited-clause reporting after check batches, and stable launcher paths for `.pdd/try/bin/<program>` shims. It never rewrites MCP JSON-RPC `stdout` or user program `stdout`.
 
-When root `pdd.json` configures `"runtime"` (`runtime.root` and/or `runtime.upload_allowlist`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces that upload scope fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress. Any symlinked `pdd.json`, malformed `"runtime"` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine, while `pdd-bindings.json` stays readable locally at the repository root. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
+For a selected scenario with a missing indexed `fixture.lookup` call number, preserve the compiler’s `invalid-simulation-binding` refusal, field path and repair advice in ordinary checks, `--step`, `--files`, `--live-local` and `--lf` when the scope contains just one Story. Exit `4` before upload. A malformed unselected fixture must not block a valid selection.
 
-Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. On Unix, send check requests separately from standard input so `--live-local --allow-live-writes` can ask for confirmation at the terminal. Keep the Windows transport available. Redact secrets from human output even when collecting a Story summary.
+When root `pdd.json` configures `"runtime"` (`runtime.root`, `runtime.upload_allowlist`, and/or `runtime.include`), every hosted command (`pdd test`, `pdd test --files`, `pdd test --affected --files`, `pdd lint --remote`, `pdd <PROMPT.md|STORY|.>`, `pdd mcp`, and the hosted half of `pdd test --target both`) enforces upload scoping fail-closed across bridge preflight, source discovery and capture, and HTTP upload egress, and surfaces `runtime.include` through a read-only virtual `pdd-source.json` overlay without writing to the repository. Legacy root `pdd-source.json` remains readable for backward compatibility with a single soft deprecation warning on `stderr` (ignored with a deprecation warning when `pdd.json` defines `runtime.include`). Any symlinked `pdd.json` or `pdd-source.json`, malformed `"runtime"` or `pdd-source.json` config, symlinked source file or ancestor directory, or path outside the allowlist (intersected with `pdd-workspace.json` when present) stops the hosted command with exit `4` before any bytes leave the machine. Standard repositories without `pdd.json` or `pdd-source.json` run with zero config warnings, and legacy `pdd-bindings.json` remains separate at the repository root for `pdd migrate`. Local offline repo-root commands (`pdd lint`, `pdd lint --diff`, `pdd lint --ai`, `pdd prove`, `pdd status`, `pdd owner`, and `pdd test --target code`) remain unscoped at the repository root.
+
+Bare `pdd test` skips fixture subprojects. Explicit paths can still select them. Redact secrets from human output even when collecting a Story summary.
+
+The local controller owns [local proof decisions](live-local.prompt.md) on test and direct-run routes. The hosted interpreter supplies simulation or session work only. Hosted input cannot run a local binary by providing a command or target. Any authorized local step uses the controller's approved selection and disposable sandbox. Keep local manifests, host paths, approval answers, `test-api` secrets, signed keychain helper operations, server-signed passkey verifications, `--real` target approvals, and capability probes strictly local and out of uploads. On Unix, keep check requests separate from standard input so repo approval, `pdd connect`, and the optional manifest write confirmation can use the terminal. Keep the existing Windows hosted transport.
 
 Every `pdd test --json` report omits `requested_model` at the top level and in every entry of `rows`. This covers named and legacy criteria, including `--read`, `--retry` and `--request`. A saved check read with `--request` also omits the field from the row sent to the human renderer. Include the value for internal telemetry only when `PDD_INTERNAL_TELEMETRY` is exactly `1`.
 
@@ -164,11 +172,12 @@ When `try_save_case` saves a check for an established Story, it writes grouped S
 - `--single-request` forwards `"--single-request": true` to `@promptdriven/runtime-client` without altering `--no-restart-replacement` or normal proven-zero-work capacity recovery, and refuses non-new-check options (`--lint`, `--local`, `--files`, `--read`, `--retry`, `--reconcile`, `--reconcile-stale`, `--explain-bindings`) with exit `2` before starting Node. Before calling `runCheck`, the runner verifies `mod?.runCheck?.supportsSingleRequest === true`; if the loaded `@promptdriven/runtime-client` lacks that capability, it fails closed with exit `5` and a clear diagnostic on `stderr` pointing to `pdd update`, without calling `runCheck` or silently dropping the flag.
 - `--lf` with `--fresh` or `--cache-clear` exits `2` before Node starts, because clearing the cache would drop `--lf` without a word.
 - `--retry-unresolved` exits `2` before Node starts, because the runtime client would run every Story again.
+- Try commands (`pdd <PROMPT.md|STORY|.>`, `--serve`, `--cli`, `--page`, `--call`) accept explicit `--max-calls` from `1` through `10000` (forwarded unchanged to `@promptdriven/runtime-client`, where the server enforces its configured ceiling while keeping the `400` initial allowance and `1000` default owner ceiling unchanged). Check (`pdd test`) and `pdd lint --remote` keep `--max-calls` within `1` through `1000`. `--auto-rollover` is forwarded on `--serve` sessions for owner-only same-session rollover after exhaustion.
 - `--serve PORT` accepts `0` to `65535` and forwards the port as text, so `"0"` asks for a free port. A bare `--serve` forwards `true`, and the runtime client then uses `8080`. When the target is a plain-prose UI Story or `.prompt.md` with no named HTTP routes, no surface registry, and no Screen app map, the runner serves the UI locally on `http://127.0.0.1:<port>` using the open Try session's `render` and `handle_event` operations so Playwright and `pdd test --screen` can drive live DOM transitions without a bespoke HTTP bridge. The local UI server binds only to `127.0.0.1`, enforces `Host` and `Origin` checks (honoring `--allow-origins`, `--trust-proxy`, `--serve-token`, and `--serve-header`), serves the rendered HTML at `GET /`, serves the interactive event bridge at `GET /__pdd/ui/bridge.js`, handles interactive clicks, form submissions, links, and keys via serialized `POST /__pdd/ui/event`, exposes read-only `GET /__pdd/ui/state` and `POST /__pdd/ui/reset`, and keeps private hosted session URLs out of stdout, stderr, and HTTP responses.
 - `pdd <STORY|PROMPT.md> --call <operation>` reuses (or opens with `--new`) the target's session without opening a browser or printing private hosted session URLs, resolves the operation (using `--prompt REL_PATH` when multiple prompts in a Story share an operation name), calls `runDoorCall` with the parsed JSON input (default `{}`) and optional `fresh: true` (`--fresh`), and prints the result. In `--json` mode, stdout receives one JSON object (`{"ok": true, "result": ...}` on exit `0` or `{"ok": false, "error": ...}` on non-zero exit), and both stdout and stderr stay free of private session URLs and tokens. Program refusals exit `1`, invalid input/flags exit `2`, unknown outcomes exit `3`, preflight or target refusals exit `4`, and auth or runtime unavailability exits `5`.
 - The bridge leaves out `--no-open` only when the runtime client runs the prompt as a direct program: the first word is a `.prompt.md` file, and program arguments, `--show-data`, `-q`, or `--quiet` follow. The runtime client refuses `--no-open` there. A `--data FILE` run with no program arguments keeps the person's `--no-open`, because the runtime client may open it as a browser session. For example: `pdd --data world.json prompts/app.prompt.md --no-open` keeps `--no-open`, while `pdd --no-open prompts/calc.prompt.md add 1 2` leaves it out.
 
-When `~/.pdd/runtime` is read-only in a sandbox, the bridge falls back to a private temporary state folder outside the repository. When an explicit `PDD_STATE_DIR` is unwritable, it exits with code `2`.
+Before spawning the runtime bridge (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd --call`, `pdd lint --remote`, `pdd jobs`, `pdd mcp`, or saved-evidence reads), the bridge resolves the state directory through `plan_runtime_state_dir` and sets `PDD_STATE_DIR` in the child environment so `@promptdriven/runtime-client` never attempts a raw `mkdir` under a read-only `$HOME`. When `PDD_STATE_DIR` is explicitly set and writable, it is used unchanged with no warning. When `~/.pdd/runtime` is read-only in a sandbox (`EACCES`, `EPERM`, `EROFS`, `ENOENT`, or `ENOTDIR`), the bridge falls back to a private `0700` non-symlink `<tmpdir>/pdd-runtime-<uid>` folder outside the repository and prints a one-line `PDD_STATE_DIR` note to `stderr` (when writing and not quiet). When an explicit `PDD_STATE_DIR` is unwritable, or when both `~/.pdd/runtime` and `$TMPDIR` are unwritable during a write operation, it fails closed with exit `2` and actionable `PDD_STATE_DIR` recovery guidance instead of a raw `EACCES` or `ENOENT` error. Embedded runner materialization and local `runtime-jit` helpers (`runtime-runner.mjs`, `cache.mjs`, `headless-call.mjs`) honor the same `TMPDIR` fallback on read-only `HOME`.
 
 When `pdd <PROMPT.md|STORY|.>` opens a hosted session in the browser, it uses `open` on macOS, `cmd /c start` on Windows and `xdg-open` elsewhere. By default it opens the hosted session link itself. It opens the website handoff link instead only when `PDD_WEB_ORIGIN` is set to `https://promptdriven.ai`, one of its sub-domains, or a loopback address; any other value is ignored and the session link opens directly. Only the default HTTPS port counts. The handoff link carries the session token, the GitHub `owner/name` and only the story name, never a local path. When the owner ends the session from the website, it prints `This session was closed from the website.` and exits `0`; otherwise its exit code is unchanged. Each job submit carries the repository and the story title. The story file is `user_stories/<name>.md` for `tests/<name>.json`, `tests/runtime/<name>.json` and their `.recorded.json` forms, or the seed itself when it is already `user_stories/<scope>/<name>.md`. The title is sent only when that file is inside the repository and is one of the files the job uploads.
 
@@ -203,11 +212,26 @@ It says no with `ok: false` and `exit_code: 2` in the first of these cases that 
 1. `target` or `operation` is blank after trimming → `error_code: "missing_target_or_operation"`
 2. more than one of `input_json`, `input_file`, or `stdin: true` is provided → `error_code: "conflicting_input_sources"`
 3. `prompt` is provided and is blank, absolute (starts with `/` or a Windows drive letter), contains `..` path segments, or contains control characters → `error_code: "invalid_prompt_path"`
-4. `max_calls` is provided and is outside `1..1000` → `error_code: "invalid_max_calls"`
+4. `max_calls` is provided and is outside `1..10000` → `error_code: "invalid_max_calls"`
 
 Otherwise it returns `ok: true`, `exit_code: 0`, `input_source` as `"inline"` (`input_json` set), `"file"` (`input_file` set), `"stdin"` (`stdin: true`), or `"default"` (none set, meaning `{}`), normalized `prompt` (stripping a leading `./` and converting `\` to `/`), and boolean flags `fresh`, `new_session`, `json`, and `quiet` (defaulting to `false`).
 
 For example: Maya passes both `input_json: "{}"` and `stdin: true`; `plan_headless_call` returns `{ ok: false, error_code: "conflicting_input_sources", exit_code: 2 }`.
+
+### `validate_max_calls_budget`
+
+Validates an explicit `--max-calls` budget and `--auto-rollover` flag against the command mode (`"try"`, `"check"`, or `"lint"`) before spawning Node or calling the network.
+
+**Try routes allow explicit `--max-calls` up to `10000` for servers configured above `1000`, while Check and Lint remain capped at `1000`.**
+
+Evaluate these rules in order:
+
+1. Determine `ceiling`: `10000` when `mode == "try"`, and `1000` when `mode` is `"check"` or `"lint"`.
+2. If `auto_rollover == true` and (`mode != "try"` or `serve != true`) → return `{ ok: false, ceiling, forward_auto_rollover: false, error_code: "auto_rollover_requires_serve", exit_code: 2 }`.
+3. If `max_calls` is provided and (`max_calls < 1` or `max_calls > ceiling`) → return `{ ok: false, ceiling, forward_auto_rollover: false, error_code: "invalid_max_calls", exit_code: 2 }`.
+4. Otherwise return `{ ok: true, ceiling, forward_auto_rollover: auto_rollover == true, exit_code: 0 }`, including `max_calls` when provided.
+
+For example: `mode: "try"` with `max_calls: 2000`, `serve: true`, and `auto_rollover: true` returns `{ ok: true, ceiling: 10000, max_calls: 2000, forward_auto_rollover: true, exit_code: 0 }`, while `mode: "check"` with `max_calls: 1001` returns `{ ok: false, ceiling: 1000, forward_auto_rollover: false, error_code: "invalid_max_calls", exit_code: 2 }`.
 
 ### `classify_plain_ui_serve`
 
@@ -248,3 +272,60 @@ Parses the `Key` and `Writer` Markdown table from `contracts/world.md` text and 
 - For each remaining row in that table, append `{ key, writer, line }` using the `1`-based line number from `world_text` whenever both cells are non-empty and not equal to `"-"`.
 
 For example: a single table with header `| Key | Writer |` on line `1`, separator on line `2`, and `` | `orders` | `prompts/orders.prompt.md` | `` on line `3` returns `{ writers: [{ key: "orders", writer: "prompts/orders.prompt.md", line: 3 }] }`.
+
+### `resolve_authored_line_count`
+
+Resolves the authored line count for a scenario path from forwarded root-relative counts or pre-overlay disk counts, returning `{ count }` for `@promptdriven/runtime-client` Story size advice.
+
+**Forwarded root-relative authored counts override expanded compiled scenario text from both repository root and nested subdirectories.**
+
+- Normalize `path` by replacing `\` with `/` and stripping a single leading `./`. If `path` is empty, starts with `/`, begins with a Windows drive prefix (`<letter>:`), or contains a `..` segment, return `{ count: null }`.
+- Check `forwarded_counts` first using own properties only: try `normalized`, then `./<normalized>`. If that value is a non-negative integer (`int >= 0`), return `{ count: value }`.
+- Otherwise, when `root` is a non-empty string, trim trailing `/` or `\` from `root` (keeping a bare `/` root intact), form `<root>/<normalized>` using `/` separators, and look it up in `pre_overlay_counts` using own properties only. If that value is a non-negative integer (`int >= 0`), return `{ count: value }`.
+- If neither lookup yields a non-negative integer, return `{ count: null }` so `@promptdriven/runtime-client` falls back to counting the scenario text itself.
+
+For example: `path: "./tests/app.json"`, `root: "/repo"`, and `forwarded_counts: { "tests/app.json": 103 }` returns `{ count: 103 }`; omitting `forwarded_counts` with `pre_overlay_counts: { "/repo/tests/app.json": 1004 }` returns `{ count: 1004 }`; and `path: "../outside.json"` returns `{ count: null }`.
+
+## Runtime state directory fallback
+
+### `plan_runtime_state_dir`
+
+Chooses the runtime state directory for a bridge command before Node starts, preserving an explicit `PDD_STATE_DIR` override and falling back to a private temporary directory outside the repository when `$HOME` is read-only.
+
+**An explicit `PDD_STATE_DIR` never falls back silently, and a read-only `$HOME` falls back only to a writable user-owned directory outside the repository.**
+
+```mermaid
+flowchart TD
+    start["Check explicit PDD_STATE_DIR"] --> has_explicit{"Override set?"}
+    has_explicit -->|Yes| check_exp["Verify override directory"]
+    has_explicit -->|No| check_home["Verify default home runtime dir"]
+    check_exp -->|Writable| ok_exp["Use explicit directory"]
+    check_exp -->|Invalid or unwritable| fail_exp["Fail closed with guidance"]
+    check_home -->|Writable| ok_home["Use default directory"]
+    check_home -->|Unwritable| try_tmp["Check private tmpdir fallback"]
+    try_tmp -->|Writable outside repo| ok_tmp["Use fallback and warn"]
+    try_tmp -->|Unavailable| fail_or_read["Fail on write or keep default on read"]
+```
+
+Evaluate these rules in order (trimming `explicit_state_dir`, `home`, `tmpdir`, and `uid`; treat blank strings as omitted, and default `quiet` to `false` and `uid` to `"user"`):
+
+1. When `explicit_state_dir` is set:
+   - `explicit_state == "symlink"` → `{ ok: false, used_fallback: false, error_code: "symlink_refused", exit_code: 5, hint: "Set PDD_STATE_DIR to a real directory (not a symlink) outside the repository." }`
+   - `explicit_state == "not_dir"` → `{ ok: false, used_fallback: false, error_code: "not_a_directory", exit_code: 5, hint: "Set PDD_STATE_DIR to a directory outside the repository." }`
+   - `explicit_state == "inside_repo"` → `{ ok: false, used_fallback: false, error_code: "state_dir_inside_repo", exit_code: 2, hint: "Set PDD_STATE_DIR to a writable folder outside this repository and rerun." }`
+   - `needs_write == true` and `explicit_state == "unwritable"` → `{ ok: false, used_fallback: false, error_code: "explicit_state_dir_unwritable", exit_code: 2, hint: "Point PDD_STATE_DIR to a writable folder outside this repository and rerun." }`
+   - Otherwise → `{ ok: true, state_dir: explicit_state_dir, used_fallback: false, exit_code: 0 }` (omitting `warning`, `error_code`, and `hint`).
+2. When `explicit_state_dir` is omitted:
+   - If `home` is omitted → `{ ok: false, used_fallback: false, error_code: "home_missing", exit_code: 5, hint: "Set HOME or PDD_STATE_DIR to a writable folder outside this repository." }`.
+   - Compute `default_dir` as `<home>/.pdd/runtime` (without duplicate slashes).
+   - `default_state == "symlink"` → `{ ok: false, used_fallback: false, error_code: "symlink_refused", exit_code: 5, hint: "Remove the symlink or set PDD_STATE_DIR to a real directory outside the repository." }`
+   - `default_state == "not_dir"` → `{ ok: false, used_fallback: false, error_code: "not_a_directory", exit_code: 5, hint: "Set PDD_STATE_DIR to a directory outside the repository." }`
+   - `default_state == "writable"` (or omitted) → `{ ok: true, state_dir: default_dir, used_fallback: false, exit_code: 0 }`.
+   - When `default_state == "unwritable"`:
+     - Candidate fallback path is `<tmpdir>/pdd-runtime-<uid>` when `tmpdir` is provided.
+     - If `tmpdir` is provided and `fallback_state == "writable"` (an existing writable private directory on read-only calls, or creatable/writable on write calls):
+       - Return `{ ok: true, state_dir: "<tmpdir>/pdd-runtime-<uid>", used_fallback: true, exit_code: 0 }`, including `warning: "Note: <default_dir> is not writable; using <fallback_dir> for PDD runtime state (override with PDD_STATE_DIR)."` only when `needs_write == true` and `quiet == false` (omit `warning` when `needs_write == false` or `quiet == true`).
+     - Otherwise, if `needs_write == false` → return `{ ok: true, state_dir: default_dir, used_fallback: false, exit_code: 0 }` (read-only commands like `pdd jobs` or `pdd test --read` exit cleanly without creating directories).
+     - Otherwise (`needs_write == true` and fallback is missing, unwritable, symlinked, not a directory, or inside the repository) → `{ ok: false, used_fallback: false, error_code: "state_dir_unwritable", exit_code: 2, hint: "Set PDD_STATE_DIR to a writable folder outside this repository and rerun." }`.
+
+For example: inside a sandbox where `home: "/sandbox/home"` has `default_state: "unwritable"`, `tmpdir: "/tmp/rw"`, `uid: "1000"`, `fallback_state: "writable"`, and `needs_write: true`, `plan_runtime_state_dir` returns `{ ok: true, state_dir: "/tmp/rw/pdd-runtime-1000", used_fallback: true, warning: "Note: /sandbox/home/.pdd/runtime is not writable; using /tmp/rw/pdd-runtime-1000 for PDD runtime state (override with PDD_STATE_DIR).", exit_code: 0 }`.

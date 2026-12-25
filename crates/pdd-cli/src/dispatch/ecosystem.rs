@@ -987,13 +987,10 @@ mod tests {
             std::fs::create_dir_all(&empty_bin).unwrap();
 
             let fake_codex = empty_bin.join("codex");
-            std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
-            }
+            crate::test_executable::write_executable(&fake_codex, "#!/bin/sh\nexit 0\n", 0o755);
+            #[cfg(not(unix))]
+            std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
 
             let mut env = BTreeMap::new();
             env.insert("HOME".to_string(), home.to_string_lossy().into_owned());

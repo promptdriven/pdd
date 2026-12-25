@@ -25,6 +25,9 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 /// A table row without its trailing `CHECKED` cell.
 fn before_checked(line: &str) -> &str {
     line.rsplit_once("  quota ")
@@ -1416,15 +1419,14 @@ fn codex_and_claude_add_replace_clear_the_mark_and_keep_the_cooling_pin() {
     }
     let root = tempdir().unwrap();
     let fake_codex = root.path().join("codex");
-    fs::write(
+    test_executable::write_executable(
         &fake_codex,
         r#"#!/bin/sh
 [ "$1" = login ] || exit 0
 cp "$FIXTURE_AUTH" "$CODEX_HOME/auth.json"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let auth = root.path().join("fixture-auth.json");
     write_fake_codex_auth(&auth, "", "fixture-subject", "fixture-refresh");
     let env = BTreeMap::from([

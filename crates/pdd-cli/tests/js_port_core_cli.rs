@@ -1661,7 +1661,7 @@ fn migrate_preserves_long_v1_context_and_interleaved_checks() {
             {"id": "AC2", "text": "Store the order total."}
         ],
         "initial_world": {"orders": {}, "clock": {"now": "2030-01-01T00:00:00Z"}},
-        "simulation": {"clock.now": {"action": "clock.now", "result_template": {"now": null}, "result_value_pointer": "/now"}},
+        "simulation": {"clock.now": {"action": "clock.now", "result_template": {"now": null}, "result_value_pointer": "/now"}, "orders.write": {"action": "world.write", "world_pointer": "/orders", "result_template": {"ok": true}, "result_value_pointer": "/ok"}},
         "context": ["notes/menu.md"],
         "steps": [
             {

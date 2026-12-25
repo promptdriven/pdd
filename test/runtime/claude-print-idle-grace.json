@@ -1,0 +1,210 @@
+{
+  "entry_path": "prompts/cli/pdd-claude.prompt.md",
+  "initial_world": {
+    "released_leases": [],
+    "lease_requests": [],
+    "shared_leases": {
+      "claude": {
+        "lease_id": "fixture-lease-a",
+        "account_id": "fixture-a",
+        "label": "glt-claude1",
+        "provider": "claude",
+        "expires_at": "2030-01-01T00:20:00Z",
+        "auto_rotate": true,
+        "pinned": false,
+        "holder_id": "pdd-claude",
+        "isolated_home": "/fixture/runtime",
+        "gateway_bearer_token": "synthetic-fixture-grant",
+        "selected_account_id": "fixture-a",
+        "billing_mode": "included"
+      }
+    },
+    "unlinks": [],
+    "writes": [],
+    "lock_calls": [],
+    "read_calls": [],
+    "spawn_calls": []
+  },
+  "simulation": {
+    "cloud.release_lease": {
+      "action": "port.write",
+      "world_pointer": "/released_leases",
+      "result_template": {"ok": true}
+    },
+    "login-pool.lease_cloud_account": {
+      "action": "port.write",
+      "world_pointer": "/lease_requests",
+      "result_template": {
+        "ok": true,
+        "state": "leased",
+        "account": {
+          "account_id": "fixture-b",
+          "label": "glt-claude2",
+          "provider": "claude",
+          "state": "ready",
+          "status": "ready",
+          "is_owner": true,
+          "interpreter_enabled": false
+        },
+        "seat": {
+          "account_id": "fixture-b",
+          "label": "glt-claude2",
+          "provider": "claude",
+          "state": "ready",
+          "status": "ready",
+          "is_owner": true,
+          "interpreter_enabled": false
+        },
+        "lease": {
+          "lease_id": "fixture-lease-b",
+          "account_id": "fixture-b",
+          "label": "glt-claude2",
+          "provider": "claude",
+          "expires_at": "2030-01-01T00:30:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-claude",
+          "isolated_home": "/fixture/runtime",
+          "gateway_bearer_token": "synthetic-fixture-grant-2"
+        }
+      }
+    },
+    "fs.lock": {
+      "action": "port.write",
+      "world_pointer": "/lock_calls",
+      "result_template": {"ok": true}
+    },
+    "fs.read": {
+      "action": "port.write",
+      "world_pointer": "/read_calls",
+      "result_template": {"value": null}
+    },
+    "fs.read_shared_lease": "kv.get(/shared_leases, key=/provider)",
+    "fs.write_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "fs.unlink": {
+      "action": "port.write",
+      "world_pointer": "/unlinks",
+      "result_template": {"ok": true}
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/writes",
+      "result_template": {"ok": true}
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawn_calls",
+      "result_template": {"exit_code": 0, "stdout": "", "stderr": ""}
+    }
+  },
+  "steps": [
+    {
+      "id": "print-exit-keeps-warm-grace",
+      "op": "release_shared_claude_session",
+      "input": {
+        "env": {},
+        "lease_id": "fixture-lease-a",
+        "settings_path": "/fixture/runtime/sessions/settings-42-abc.json",
+        "live_lease_ids": [],
+        "print_mode": true,
+        "now": "2030-01-01T00:00:00Z"
+      },
+      "checks": {
+        "print-exit-keeps-warm-grace-and-unlinks-settings": [
+          ["result", "", "=", null],
+          ["calls", "cloud.release_lease", "=", 0],
+          ["calls", "fs.unlink", "=", 1],
+          ["calls", "fs.write_shared_lease", "=", 1],
+          ["world", "/shared_leases/claude/lease_id", "=", "fixture-lease-a"],
+          ["world", "/shared_leases/claude/idle_grace_until", "=", "2030-01-01T00:02:00Z"]
+        ]
+      }
+    },
+    {
+      "id": "sequential-print-reuses-within-grace",
+      "op": "acquire_shared_claude_session",
+      "input": {
+        "env": {},
+        "now": "2030-01-01T00:00:30Z",
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "sequential-print-reuses-within-grace": [
+          ["result", "/lease_id", "=", "fixture-lease-a"],
+          ["result", "/account_id", "=", "fixture-a"],
+          ["calls", "login-pool.lease_cloud_account", "=", 0],
+          ["world", "/shared_leases/claude/idle_grace_until", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "expired-grace-acquires-fresh",
+      "op": "acquire_shared_claude_session",
+      "input": {
+        "env": {},
+        "now": "2030-01-01T00:02:01Z",
+        "cached_lease": {
+          "lease_id": "fixture-lease-a",
+          "account_id": "fixture-a",
+          "label": "glt-claude1",
+          "provider": "claude",
+          "expires_at": "2030-01-01T00:20:00Z",
+          "idle_grace_until": "2030-01-01T00:02:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-claude",
+          "isolated_home": "/fixture/runtime",
+          "gateway_bearer_token": "synthetic-fixture-grant",
+          "selected_account_id": "fixture-a",
+          "billing_mode": "included"
+        },
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "expired-grace-acquires-fresh": [
+          ["result", "/lease_id", "=", "fixture-lease-b"],
+          ["result", "/account_id", "=", "fixture-b"],
+          ["calls", "fs.unlink", "=", 1],
+          ["calls", "login-pool.lease_cloud_account", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "crash-orphan-without-grace",
+      "op": "acquire_shared_claude_session",
+      "input": {
+        "env": {},
+        "now": "2030-01-01T00:00:30Z",
+        "cached_lease": {
+          "lease_id": "fixture-lease-a",
+          "account_id": "fixture-a",
+          "label": "glt-claude1",
+          "provider": "claude",
+          "expires_at": "2030-01-01T00:20:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-claude",
+          "isolated_home": "/fixture/runtime",
+          "gateway_bearer_token": "synthetic-fixture-grant",
+          "selected_account_id": "fixture-a",
+          "billing_mode": "included"
+        },
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "crash-orphan-without-grace-acquires-fresh": [
+          ["result", "/lease_id", "=", "fixture-lease-b"],
+          ["result", "/account_id", "=", "fixture-b"],
+          ["calls", "fs.unlink", "=", 1],
+          ["calls", "login-pool.lease_cloud_account", "=", 1]
+        ]
+      }
+    }
+  ]
+}

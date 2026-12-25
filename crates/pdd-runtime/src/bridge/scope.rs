@@ -1,8 +1,10 @@
 // Prompt: prompts/cli/runtime-upload-scope.prompt.md
 
 use pdd_core::runtime_scope::{
-    check_regular_no_symlink, load_runtime_upload_policy, RuntimeScopeError, RuntimeUploadPolicy,
+    check_regular_no_symlink, load_runtime_include, load_runtime_upload_policy,
+    validate_runtime_include_paths, RuntimeScopeError, RuntimeUploadPolicy,
 };
+use pdd_core::workspace::load_workspace_policy;
 use pdd_infra::git::git_root;
 use pdd_infra::path::{is_canonical_repo_path, rel_posix};
 use pdd_infra::subprocess::write_stdout_epipe_safe;
@@ -45,6 +47,17 @@ pub(crate) fn load_runtime_policy_for_cwd(
     let root = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let real_root = fs::canonicalize(&root).unwrap_or(root);
     let policy = load_runtime_upload_policy(&real_root)?;
+    let include_res = load_runtime_include(&real_root, &policy)?;
+    if let Some(ref include_paths) = include_res.include {
+        let workspace = if policy.is_configured() {
+            let ws = load_workspace_policy(&real_root)
+                .map_err(|err| RuntimeScopeError::new(err.code(), err.message()))?;
+            ws.is_configured().then_some(ws)
+        } else {
+            None
+        };
+        validate_runtime_include_paths(&real_root, &policy, workspace.as_ref(), include_paths)?;
+    }
     Ok((real_root, policy))
 }
 

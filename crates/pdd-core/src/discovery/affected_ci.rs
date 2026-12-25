@@ -49,6 +49,7 @@ pub fn is_shared_config_manifest(raw: &str) -> bool {
             | "Cargo.lock"
             | "pdd.json"
             | "pdd-workspace.json"
+            | "pdd-source.json"
             | "pyproject.toml"
             | "go.mod"
             | "go.sum"
@@ -244,6 +245,7 @@ mod tests {
     fn shared_config_and_unowned_code_fallback_to_code_full() {
         for path in [
             "pdd.json",
+            "pdd-source.json",
             "Cargo.toml",
             "package.json",
             "pyproject.toml",

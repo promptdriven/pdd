@@ -6,12 +6,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
 
 // ---------------------------------------------------------------------------
 // Fake PDD Cloud with a small in-memory account list
@@ -285,8 +287,7 @@ impl Sandbox {
 
     pub fn bin(&self, name: &str, body: &str) -> PathBuf {
         let p = self.root.join("bin").join(name);
-        fs::write(&p, body).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        test_executable::write_executable(&p, body, 0o755);
         p
     }
 

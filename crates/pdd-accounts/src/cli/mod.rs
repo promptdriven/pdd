@@ -30,17 +30,24 @@ use format::{
     quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
     with_left_percent_fields, SeatCheckAges,
 };
-use listing::render_accounts_table;
+use listing::render_accounts_table_with_usage;
+use listing::sessions::{
+    collect_live_local_sessions, run_whoami_command, selection_state_for_seat,
+    summarize_live_seats, LiveLocalSession,
+};
 use policy::{run_policy_command, PolicyCommandInput};
 use pty_rotate::run_interactive_codex_with_auto_rotate;
 use reset::{run_reset_command, ResetCommandInput};
 use share::{
-    apply_share_payloads_to_accounts, build_unshare_payloads, fetch_accounts_list,
-    is_owned_account, parse_with_targets, resolve_account, resolve_share_payloads,
+    apply_share_payloads_to_accounts, build_unshare_payloads, confirm_seat_absent_remotely,
+    fetch_accounts_list, format_cleanup_failure_message, format_non_owner_remove_hint,
+    is_non_owner_account, is_non_owner_delete_error, is_owned_account, parse_with_targets,
+    resolve_account, resolve_account_from_listed, resolve_share_payloads,
 };
 use status_sync::{
-    accessible_accounts, reconcile_listed_state, run_status_command, run_sync_command,
-    sync_state_after_account_removal, SyncCommandInput,
+    accessible_accounts, find_local_stale_account_for_cleanup, has_local_reference_to_account,
+    reconcile_listed_state, run_status_command, run_sync_command,
+    sync_state_after_account_removal_with_retry, SyncCommandInput,
 };
 use why::render_accounts_why;
 
@@ -57,11 +64,12 @@ use crate::cloud::state::{
     write_cloud_accounts_state, write_locked_cloud_accounts_state, SaveLeaseMetadataOptions,
     StateUpdate,
 };
+use crate::codex_proxy::purge_codex_catalog_cache_for_account_checked;
 use crate::config::claude_gateway::restore_local_claude_gateway_config;
 use crate::config::codex_gateway::restore_local_codex_gateway_config;
 use crate::core::types::{now_epoch_ms, parse_iso_to_epoch_ms, CloudAccountsError};
 use crate::leases::{lease_cloud_account, LeaseRequest};
-use crate::wrappers::agy::invalidate_shared_agy_lease;
+use crate::wrappers::agy::{invalidate_shared_agy_lease, purge_idle_agy_leases_for_account};
 use crate::wrappers::claude::invalidate_shared_claude_lease;
 use crate::wrappers::codex_session::invalidate_shared_codex_lease;
 use pdd_infra::redact::{redact_json_value, redact_secrets};
@@ -162,6 +170,91 @@ fn invalidate_all_seat_runtimes(env: &BTreeMap<String, String>) {
     for provider in crate::core::types::CLOUD_PROVIDERS {
         invalidate_seat_runtime(provider, env);
     }
+}
+
+fn cleanup_local_state_after_account_removal(
+    account: &Value,
+    accounts: &[Value],
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut provider_failures = Vec::new();
+    let provider = account["provider"].as_str().unwrap_or("");
+    let acc_id = account["account_id"].as_str().unwrap_or("");
+    let lease_res = match provider {
+        "agy" => invalidate_shared_agy_lease(env),
+        "claude" => invalidate_shared_claude_lease(env),
+        "codex" => invalidate_shared_codex_lease(env),
+        _ => Ok(()),
+    };
+    if lease_res.is_err() {
+        provider_failures.push(format!("shared {provider} lease cache"));
+    }
+    if provider == "codex" && purge_codex_catalog_cache_for_account_checked(env, acc_id).is_err() {
+        provider_failures.push("Codex catalog cache".to_string());
+    } else if provider == "agy" && purge_idle_agy_leases_for_account(env, acc_id).is_err() {
+        provider_failures.push("idle Antigravity lease cache".to_string());
+    }
+    let mut failures = Vec::new();
+    if let Err(mut state_failures) = sync_state_after_account_removal_with_retry(
+        account,
+        accounts,
+        env,
+        !provider_failures.is_empty(),
+    ) {
+        failures.append(&mut state_failures);
+    }
+    failures.append(&mut provider_failures);
+    failures
+}
+
+fn finish_removal_cleanup(
+    action: &str,
+    already_remote: bool,
+    account: &Value,
+    accounts: &[Value],
+    provider_filter: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> AccountsCliResult {
+    let acc_id = account
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lbl = account
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(acc_id);
+    let failures = cleanup_local_state_after_account_removal(account, accounts, env);
+    if !failures.is_empty() {
+        let force_id = find_local_stale_account_for_cleanup(lbl, provider_filter, env).is_none()
+            && !acc_id.is_empty()
+            && find_local_stale_account_for_cleanup(acc_id, provider_filter, env).is_some();
+        return AccountsCliResult::new(
+            1,
+            format_cleanup_failure_message(
+                action,
+                already_remote,
+                account,
+                accounts,
+                provider_filter,
+                &failures,
+                force_id,
+            ),
+        );
+    }
+    let msg = match (action, already_remote) {
+        ("leave", true) => {
+            format!(
+                "Account \"{lbl}\" was already left in PDD Cloud; cleared remaining local state."
+            )
+        }
+        ("leave", false) => format!("Left shared account \"{lbl}\"."),
+        (_, true) => {
+            format!("Account \"{lbl}\" was already removed from PDD Cloud; cleared remaining local state.")
+        }
+        (_, false) => format!("Removed account \"{lbl}\"."),
+    };
+    AccountsCliResult::new(0, msg)
 }
 
 fn opt_str<'a>(options: &'a BTreeMap<String, AccountsOptionValue>, key: &str) -> Option<&'a str> {
@@ -1131,19 +1224,19 @@ fn dispatch_accounts_inner(
             } else {
                 reconcile_listed_state(&accounts, input.env, now_ms, Some(fetch_started_ms))
             };
+            let live_sessions = collect_live_local_sessions(input.env, now_ms);
+            let live_usage = summarize_live_seats(&live_sessions);
             let normalized_accounts: Vec<Value> = accessible
                 .iter()
                 .map(|acc| {
                     let prov = acc.get("provider").and_then(Value::as_str).unwrap_or("");
-                    let mut obj = acc.as_object().cloned().unwrap_or_default();
-                    obj.insert(
-                        "state".to_string(),
-                        Value::String(account_display_state_with_saved_marks(
-                            acc,
-                            updated.active_for(prov),
-                            Some(updated.reauth()),
-                        )),
+                    let disp_state = account_display_state_with_saved_marks(
+                        acc,
+                        updated.active_for(prov),
+                        Some(updated.reauth()),
                     );
+                    let mut obj = acc.as_object().cloned().unwrap_or_default();
+                    obj.insert("state".to_string(), Value::String(disp_state.clone()));
                     if let Some(email) = account_email_metadata(acc) {
                         obj.insert("provider_email".to_string(), email);
                     }
@@ -1157,6 +1250,22 @@ fn dispatch_accounts_inner(
                     );
                     if json_output {
                         SeatCheckAges::of(acc, now_ms).insert_json_fields(&mut obj);
+                        let acc_id = acc
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let usage = acc_id.and_then(|id| live_usage.get(prov)?.get(id));
+                        let active_count = usage.map_or(0, |u| u.count);
+                        let active_pids: Vec<u32> = usage.map_or_else(Vec::new, |u| u.pids.clone());
+                        let active_entry = updated.active().get(prov).filter(|entry| {
+                            acc_id.is_some()
+                                && entry.get("account_id").and_then(Value::as_str) == acc_id
+                        });
+                        let sel_state =
+                            selection_state_for_seat(&disp_state, active_entry, active_count);
+                        obj.insert("active_sessions".to_string(), json!(active_count));
+                        obj.insert("active_pids".to_string(), json!(active_pids));
+                        obj.insert("selection_state".to_string(), json!(sel_state));
                     }
                     with_left_percent_fields(&Value::Object(obj))
                 })
@@ -1169,16 +1278,17 @@ fn dispatch_accounts_inner(
                     "accounts": normalized_accounts,
                     "pending_invites": pending_invites,
                     "active": with_left_percent_active_map(updated.active(), &normalized_accounts),
+                    "live_sessions": live_sessions.iter().map(LiveLocalSession::to_json).collect::<Vec<_>>(),
                     "list_source": if stale { "saved" } else { "live" },
                 });
                 serde_json::to_string_pretty(&redact_json_value(&payload, &[]))
                     .unwrap_or_else(|_| "{}".to_string())
             } else {
-                render_accounts_table(
+                render_accounts_table_with_usage(
                     &normalized_accounts,
                     &pending_invites,
                     updated.active(),
-                    &crate::wrappers::live_seats::live_session_seats(input.env, now_ms),
+                    &live_usage,
                     now_ms,
                     input.stdout_is_tty && input.env.get("NO_COLOR").is_none_or(String::is_empty),
                 )
@@ -1198,6 +1308,12 @@ fn dispatch_accounts_inner(
             );
             Ok(AccountsCliResult::new(code, msg))
         }
+        "whoami" | "current" => Ok(run_whoami_command(
+            opt_str(input.options, "--provider"),
+            opt_flag(input.options, "--json"),
+            input.env,
+            now_epoch_ms(),
+        )),
         "add" => {
             let provider_opt = opt_str(input.options, "--provider");
             let device_auth = opt_flag(input.options, "--device-auth");
@@ -1555,23 +1671,42 @@ fn dispatch_accounts_inner(
         }
         "leave" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
-            let resolved = resolve_account(
-                input.operands.first().map(String::as_str),
-                input.cwd,
-                input.env,
-                provider_filter,
-            )?;
+            let target = input.operands.first().map(|s| s.trim()).unwrap_or("");
+            if target.is_empty() {
+                return Err(
+                    CloudAccountsError::new("Account label is required.", "missing_label")
+                        .with_exit_code(2),
+                );
+            }
+            let listed = fetch_accounts_list(input.cwd, input.env, false)?;
+            let remaining_snapshot = listed.accounts().to_vec();
+            let resolved = match resolve_account_from_listed(Some(target), listed, provider_filter)
+            {
+                Ok(resolved) => resolved,
+                Err(err) if err.code() == "not_found" => {
+                    if let Some(local_account) =
+                        find_local_stale_account_for_cleanup(target, provider_filter, input.env)
+                    {
+                        return Ok(finish_removal_cleanup(
+                            "leave",
+                            true,
+                            &local_account,
+                            &remaining_snapshot,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let account = resolved.account();
             let acc_id = account
                 .get("account_id")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let lbl = account
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or(acc_id);
             let empty_body = json!({});
-            cloud_accounts_request(
+            match cloud_accounts_request(
                 "POST",
                 &format!("/v1/accounts/{}/leave", encode_path_segment(acc_id)),
                 &CloudRequestOptions {
@@ -1582,32 +1717,89 @@ fn dispatch_accounts_inner(
                     max_retries: None,
                     deadline_ms: None,
                 },
-            )?;
-            sync_state_after_account_removal(account, resolved.accounts(), input.env);
-            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
-            Ok(AccountsCliResult::new(
-                0,
-                format!("Left shared account \"{lbl}\"."),
-            ))
+            ) {
+                Ok(_) => Ok(finish_removal_cleanup(
+                    "leave",
+                    false,
+                    account,
+                    resolved.accounts(),
+                    provider_filter,
+                    input.env,
+                )),
+                Err(err)
+                    if (err.status() == 404 || err.code() == "not_found")
+                        && has_local_reference_to_account(account, input.env) =>
+                {
+                    if let Some(remaining) =
+                        confirm_seat_absent_remotely(acc_id, input.cwd, input.env)
+                    {
+                        return Ok(finish_removal_cleanup(
+                            "leave",
+                            true,
+                            account,
+                            &remaining,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
         }
         "remove" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());
-            let resolved = resolve_account(
-                input.operands.first().map(String::as_str),
-                input.cwd,
-                input.env,
-                provider_filter,
-            )?;
+            let target = input.operands.first().map(|s| s.trim()).unwrap_or("");
+            if target.is_empty() {
+                return Err(
+                    CloudAccountsError::new("Account label is required.", "missing_label")
+                        .with_exit_code(2),
+                );
+            }
+            let listed = fetch_accounts_list(input.cwd, input.env, false)?;
+            let remaining_snapshot = listed.accounts().to_vec();
+            let resolved = match resolve_account_from_listed(Some(target), listed, provider_filter)
+            {
+                Ok(resolved) => resolved,
+                Err(err) if err.code() == "not_found" => {
+                    if let Some(local_account) =
+                        find_local_stale_account_for_cleanup(target, provider_filter, input.env)
+                    {
+                        if is_non_owner_account(&local_account) {
+                            return Ok(AccountsCliResult::new(
+                                1,
+                                format_non_owner_remove_hint(
+                                    &local_account,
+                                    &remaining_snapshot,
+                                    provider_filter,
+                                ),
+                            ));
+                        }
+                        return Ok(finish_removal_cleanup(
+                            "remove",
+                            true,
+                            &local_account,
+                            &remaining_snapshot,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             let account = resolved.account();
+            if is_non_owner_account(account) {
+                return Ok(AccountsCliResult::new(
+                    1,
+                    format_non_owner_remove_hint(account, resolved.accounts(), provider_filter),
+                ));
+            }
             let acc_id = account
                 .get("account_id")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let lbl = account
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or(acc_id);
-            cloud_accounts_request(
+            match cloud_accounts_request(
                 "DELETE",
                 &format!("/v1/accounts/{}", encode_path_segment(acc_id)),
                 &CloudRequestOptions {
@@ -1618,13 +1810,39 @@ fn dispatch_accounts_inner(
                     max_retries: None,
                     deadline_ms: None,
                 },
-            )?;
-            sync_state_after_account_removal(account, resolved.accounts(), input.env);
-            invalidate_seat_runtime(account["provider"].as_str().unwrap_or(""), input.env);
-            Ok(AccountsCliResult::new(
-                0,
-                format!("Removed account \"{lbl}\"."),
-            ))
+            ) {
+                Ok(_) => Ok(finish_removal_cleanup(
+                    "remove",
+                    false,
+                    account,
+                    resolved.accounts(),
+                    provider_filter,
+                    input.env,
+                )),
+                Err(err) if is_non_owner_delete_error(&err, account) => Ok(AccountsCliResult::new(
+                    1,
+                    format_non_owner_remove_hint(account, resolved.accounts(), provider_filter),
+                )),
+                Err(err)
+                    if (err.status() == 404 || err.code() == "not_found")
+                        && has_local_reference_to_account(account, input.env) =>
+                {
+                    if let Some(remaining) =
+                        confirm_seat_absent_remotely(acc_id, input.cwd, input.env)
+                    {
+                        return Ok(finish_removal_cleanup(
+                            "remove",
+                            true,
+                            account,
+                            &remaining,
+                            provider_filter,
+                            input.env,
+                        ));
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
         }
         "log" => {
             let provider_filter = opt_str(input.options, "--provider").filter(|s| !s.is_empty());

@@ -8,10 +8,13 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -29,8 +32,7 @@ fn read(path: &Path) -> String {
 }
 
 fn make_exec(path: &Path, body: &str) {
-    write(path, body);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 
 struct Sandbox {
