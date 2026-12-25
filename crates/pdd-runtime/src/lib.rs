@@ -5,6 +5,7 @@ pub mod agent_timing;
 pub mod agent_timing_sync;
 pub mod bridge;
 pub mod client;
+pub mod code_jit;
 pub mod compiled_test;
 pub mod jit;
 pub mod manager;

@@ -1,0 +1,717 @@
+// Prompt: prompts/cli/code-space-jit-promote.prompt.md
+
+use pdd_core::code_jit::*;
+use pdd_runtime::code_jit::{
+    builder::*, cache::revision, frequency::*, patch_store::accept_pending_patch,
+};
+use std::{
+    fs, io,
+    path::Path,
+    process::Command,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use tempfile::TempDir;
+const OWNER: &str = "prompts/add.prompt.md";
+const TARGET: &str = "math/add.py";
+fn binding() -> Binding {
+    Binding {
+        kind: "cli".into(),
+        start: vec!["python3".into(), TARGET.into()],
+        build: vec![],
+        env: vec![],
+    }
+}
+fn open(root: &Path, home: &Path) -> Workspace {
+    Workspace::at(root, home, [(OWNER.into(), binding())].into()).unwrap()
+}
+fn project() -> (TempDir, Workspace, Unit) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("live");
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    for (p, s) in [
+        (OWNER, "1\n"),
+        ("contract", "integer"),
+        ("helper", "uncommitted"),
+        ("pdd.json", "{}"),
+    ] {
+        fs::write(root.join(p), s).unwrap();
+        fs::File::open(root.join(p))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+    for dir in [".git", "target", "node_modules"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let ws = open(&root, &tmp.path().join("home"));
+    let unit = Unit::new(
+        Some(OWNER.into()),
+        ["contract".into()].into(),
+        Default::default(),
+        ["helper".into(), "pdd.json".into()].into(),
+    );
+    (tmp, ws, unit)
+}
+fn explicit() -> Options {
+    Options {
+        explicit: true,
+        ..Default::default()
+    }
+}
+
+// A tiny integer-prompt compiler and executable Story suite. The Python program
+// must actually return the right value for every input before it can land.
+#[derive(Default)]
+struct Calculator {
+    calls: AtomicUsize,
+    suites: AtomicUsize,
+    requests: Mutex<Vec<serde_json::Value>>,
+    config: bool,
+    broken: bool,
+    modules: bool,
+    extra_input: Option<&'static str>,
+    verify_edit: Option<&'static str>,
+    edit: Option<std::path::PathBuf>,
+}
+impl Adapter for Calculator {
+    fn generate(&self, copy: &Path, r: &Request, _: &dyn Fn() -> bool) -> io::Result<Generated> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(serde_json::to_value(r)?);
+        assert_eq!(fs::read_to_string(copy.join(OWNER))?, r.prompt);
+        assert_eq!(fs::read_to_string(copy.join("helper"))?, "uncommitted");
+        for dir in [".git", "target", "node_modules"] {
+            assert!(!copy.join(dir).exists())
+        }
+        let n = r.prompt.trim().parse::<i32>().unwrap() + i32::from(self.broken);
+        let mut files = std::collections::BTreeMap::from([(
+            TARGET.into(),
+            format!("# Prompt: {OWNER}\nimport sys\nprint(int(sys.argv[1])+{n})\n"),
+        )]);
+        if self.modules {
+            assert!(!copy.join(".venv").exists() && !copy.join("unrelated-link").exists());
+            files.insert(
+                "math/offset.py".into(),
+                format!("# Prompt: {OWNER}\nvalue = {n}\n"),
+            );
+            files.insert(
+                TARGET.into(),
+                format!(
+                    "# Prompt: {OWNER}\nimport sys, offset\nprint(int(sys.argv[1])+offset.value)\n"
+                ),
+            );
+        }
+        if self.config {
+            files.insert(
+                "pdd.json".into(),
+                serde_json::json!({"code":{"commands":{(OWNER):["python3",TARGET]}}}).to_string(),
+            );
+        }
+        if let Some(input) = self.extra_input {
+            files.insert("pdd.json".into(),serde_json::json!({"code":{"targets":{(OWNER):{"kind":"cli","start":["python3",TARGET],"inputs":[input]}}}}).to_string());
+        }
+        if let Some(path) = &self.edit {
+            fs::write(path, "developer edit")?;
+        }
+        Ok(Generated {
+            files,
+            binding: binding(),
+            needs_package: false,
+        })
+    }
+    fn verify(
+        &self,
+        _owner: &str,
+        copy: &Path,
+        local: bool,
+        answers: &Path,
+        _: &dyn Fn() -> bool,
+    ) -> io::Result<Proof> {
+        self.suites.fetch_add(1, Ordering::SeqCst);
+        let offset = fs::read_to_string(copy.join(OWNER))?
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let mut passed = 0;
+        for n in [-3, 0, 4] {
+            let result = Command::new("python3")
+                .env_remove("PYTHONDONTWRITEBYTECODE")
+                .env_remove("PYTHONPYCACHEPREFIX")
+                .current_dir(copy)
+                .args([TARGET, &n.to_string()])
+                .output()?;
+            if result.status.success() && result.stdout == format!("{}\n", offset + n).as_bytes() {
+                passed += 1;
+            }
+        }
+        if self.modules {
+            assert!(fs::read_dir(copy.join("math/__pycache__"))?.any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "pyc")));
+        }
+        let answer = answers.join("answer");
+        if !local && !answer.exists() {
+            let reference =
+                fs::read_to_string(copy.join("reference")).unwrap_or_else(|_| offset.to_string());
+            fs::write(&answer, reference)?;
+        }
+        if let Some(path) = self.verify_edit {
+            fs::write(copy.join(path), "modified after verification")?;
+        }
+        Ok(Proof {
+            stories: 3,
+            passed,
+            parity: !local && passed == 3 && fs::read_to_string(answer)? == offset.to_string(),
+        })
+    }
+}
+#[test]
+fn frequency_is_local_for_first_and_stale_with_quiet_window_and_pins() {
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    for (id, action) in [
+        ("a", "wait"),
+        ("a", "wait"),
+        ("b", "wait"),
+        ("c", "publish"),
+    ] {
+        let opts = Options {
+            run_id: Some(id.into()),
+            compile_hints: Some(Hint {
+                revision: revision(&pin),
+                count: 100,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(promote(&ws, &pin, &opts, &calc).unwrap().action, action);
+        assert_eq!(calc.calls.load(Ordering::SeqCst), usize::from(id == "c"));
+    }
+    unit.add_owned(TARGET.into());
+    fs::write(ws.root().join(OWNER), "2\n").unwrap();
+    let pin = unit.capture(ws.root()).unwrap();
+    for id in 1..=3 {
+        let opts = Options {
+            run_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        assert_eq!(promote(&ws, &pin, &opts, &calc).unwrap().action, "wait");
+    }
+    let opts = Options {
+        model: Some("selected".into()),
+        effort: Some("high".into()),
+        ..explicit()
+    };
+    let review = promote(&ws, &pin, &opts, &calc).unwrap();
+    assert_eq!(review.saved, [TARGET]);
+    let log = calc.requests.lock().unwrap();
+    assert!(log[0]["prompt_diff"].is_null());
+    assert_eq!(log[1]["model"], "selected");
+    assert_eq!(log[1]["effort"], "high");
+    assert_eq!(
+        log[1]["prompt_diff"],
+        format!("--- a/{OWNER}\n+++ b/{OWNER}\n@@ -1 +1 @@\n-1\n+2\n")
+    );
+    assert_eq!(
+        log[1]["existing"][TARGET],
+        fs::read_to_string(ws.root().join(TARGET)).unwrap()
+    );
+    drop(log);
+    accept_pending_patch(&ws, OWNER).unwrap();
+    fs::write(ws.root().join(OWNER), "3\n").unwrap();
+    let pin = unit.capture(ws.root()).unwrap();
+    promote(
+        &ws,
+        &pin,
+        &Options {
+            fresh: true,
+            ..explicit()
+        },
+        &calc,
+    )
+    .unwrap();
+    assert!(calc.requests.lock().unwrap()[2]["prompt_diff"].is_null());
+}
+#[test]
+fn saved_config_and_existing_code_are_fenced_and_only_accepted_together() {
+    let (tmp, ws, mut unit) = project();
+    let calc = Calculator {
+        config: true,
+        ..Default::default()
+    };
+    let review = promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
+    assert_eq!(review.written, [TARGET]);
+    assert_eq!(review.saved, ["pdd.json"]);
+    let patch = review.patch.unwrap();
+    assert!(patch.starts_with(ws.state_dir()));
+    assert!(fs::read_to_string(patch)
+        .unwrap()
+        .contains("+++ b/pdd.json"));
+    assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+    assert!(!ws.root().join("src").exists() && !ws.root().join(".pdd").exists());
+    assert!(ws.root().join(TARGET).exists());
+    unit.add_owned(TARGET.into());
+    assert!(ws
+        .workspace_trust(OWNER, &unit.capture(ws.root()).unwrap())
+        .unwrap()
+        .receipt
+        .is_none());
+    fs::write(ws.root().join("helper"), "concurrent").unwrap();
+    assert!(accept_pending_patch(&ws, OWNER).is_err());
+    fs::write(ws.root().join("helper"), "uncommitted").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER).unwrap().written,
+        [TARGET, "pdd.json"]
+    );
+    let ws = open(ws.root(), &tmp.path().join("home"));
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(ws.workspace_trust(OWNER, &pin).unwrap().route, Route::Local);
+    fs::write(ws.root().join(TARGET), "manual").unwrap();
+    assert_eq!(
+        promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc)
+            .unwrap()
+            .action,
+        "reverse-sync"
+    );
+    assert_eq!(
+        ws.history(OWNER).unwrap().unwrap().phase,
+        reverse_sync::Phase::Queued
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn conflicts_preserve_edits_and_failures_survive_restart() {
+    for path in [OWNER, "contract", "helper", "pdd.json", TARGET] {
+        let (_tmp, ws, unit) = project();
+        fs::create_dir(ws.root().join("math")).unwrap();
+        let calc = Calculator {
+            edit: Some(ws.root().join(path)),
+            ..Default::default()
+        };
+        let pin = unit.capture(ws.root()).unwrap();
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc)
+                .unwrap_err()
+                .to_string(),
+            "conflict"
+        );
+        assert_eq!(fs::read(ws.root().join(path)).unwrap(), b"developer edit");
+        if path != TARGET {
+            assert!(!ws.root().join(TARGET).exists())
+        }
+        if path == OWNER {
+            assert_eq!(calc.suites.load(Ordering::SeqCst), 0)
+        }
+    }
+    let (tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    let calc = Calculator {
+        broken: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "stories"
+    );
+    let ws = open(ws.root(), &tmp.path().join("home"));
+    for id in 0..5 {
+        assert_eq!(
+            promote(
+                &ws,
+                &pin,
+                &Options {
+                    run_id: Some(id.to_string()),
+                    ..Default::default()
+                },
+                &calc
+            )
+            .unwrap()
+            .action,
+            "skip"
+        );
+    }
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert!(!ws.root().join("math").exists());
+    assert_eq!(
+        fs::read_dir(tmp.path().join("home/pdd/jit-work"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(pin.current(ws.root()));
+}
+#[test]
+fn ten_concurrent_consumers_one_build_and_local_teammate_proof() {
+    let (tmp, ws, mut unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    let calc = Calculator::default();
+    let start = Barrier::new(10);
+    thread::scope(|s| {
+        let workers: Vec<_> = (0..10)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    let r = promote(&ws, &pin, &explicit(), &calc).unwrap();
+                    assert!(matches!(r.action, "reuse" | "publish"));
+                    assert!(fs::read_to_string(ws.root().join(TARGET))
+                        .unwrap()
+                        .contains("print("));
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+    let now = Instant::now();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "reuse"
+    );
+    let elapsed = now.elapsed();
+    eprintln!("10/10 verified, warm hit {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(5));
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    unit.add_owned(TARGET.into());
+    let pin = unit.capture(ws.root()).unwrap();
+    let other = open(ws.root(), &tmp.path().join("second-user"));
+    assert!(verify_local(&other, &pin, &calc).is_err());
+    other.approve().unwrap();
+    assert_eq!(
+        verify_local(&other, &pin, &calc).unwrap().action,
+        "verify-local"
+    );
+    assert_eq!(verify_local(&other, &pin, &calc).unwrap().action, "reuse");
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 2);
+}
+#[test]
+fn policy_grid_and_reserved_cap() {
+    for (k, v) in [("CI", "true"), ("PDD_AGENT_ROLE", "swarm")] {
+        let mut env = std::collections::BTreeMap::from([(k.into(), v.into())]);
+        assert!(consumer(&env, true));
+        env.insert("PDD_JIT_OPT_IN".into(), "1".into());
+        assert!(!consumer(&env, false));
+    }
+    assert!(consumer(&Default::default(), false));
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    for state in [State::PromptOnly, State::Stale] {
+        for id in 1..=3 {
+            let gate = observe(
+                &ws,
+                &pin,
+                state,
+                &Options {
+                    run_id: Some(id.to_string()),
+                    ..Default::default()
+                },
+                30,
+                1,
+                false,
+            )
+            .unwrap();
+            assert_eq!(gate.action, "wait");
+        }
+        for bits in 0..32 {
+            let o = Options {
+                explicit: bits & 1 != 0,
+                disabled: bits & 2 != 0,
+                consumer: bits & 4 != 0,
+                excluded: bits & 8 != 0,
+                cap: (bits & 16 != 0).then_some(0),
+                ..Default::default()
+            };
+            let gate = observe(&ws, &pin, state, &o, 31, 1, false).unwrap();
+            assert_eq!(gate.action == "build", matches!(bits, 0 | 1 | 3 | 5 | 7));
+        }
+    }
+    let o = Options {
+        cap: Some(1),
+        ..explicit()
+    };
+    assert_eq!(
+        observe(&ws, &pin, State::Stale, &o, 31, 1, true)
+            .unwrap()
+            .action,
+        "build"
+    );
+    assert_eq!(
+        observe(&ws, &pin, State::Stale, &o, 31, 1, true)
+            .unwrap()
+            .action,
+        "skip"
+    );
+}
+
+#[test]
+fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
+    unit.add_owned(TARGET.into());
+    let original = fs::read(ws.root().join(TARGET)).unwrap();
+    for offset in [2, 3] {
+        fs::write(ws.root().join(OWNER), format!("{offset}\n")).unwrap();
+        let pin = unit.capture(ws.root()).unwrap();
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+            "review"
+        );
+        assert_eq!(fs::read(ws.root().join(TARGET)).unwrap(), original);
+    }
+    assert!(calc.requests.lock().unwrap()[2]["prompt_diff"]
+        .as_str()
+        .unwrap()
+        .ends_with("-1\n+3\n"));
+    accept_pending_patch(&ws, OWNER).unwrap();
+    assert!(fs::read_to_string(ws.root().join(TARGET))
+        .unwrap()
+        .contains("+3)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn prompt_edit_stops_a_real_inflight_process() {
+    use pdd_runtime::code_jit::process::ProcessAdapter;
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, ws, unit) = project();
+    let compiler = tmp.path().join("compiler");
+    fs::write(&compiler, "#!/bin/sh\ntouch \"$0.started\"\nsleep 20\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let adapter = ProcessAdapter {
+        builder: Some(compiler.clone()),
+        pdd: tmp.path().join("unused"),
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
+        let start = Instant::now();
+        while !compiler.with_extension("started").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(ws.root().join(OWNER), "edited").unwrap();
+        assert_eq!(worker.join().unwrap().unwrap_err().to_string(), "conflict");
+        assert!(start.elapsed() < Duration::from_secs(6));
+    });
+    assert!(!ws.root().join(TARGET).exists());
+    assert_eq!(
+        fs::read_dir(tmp.path().join("home/pdd/jit-work"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn strict_parity_reuses_the_same_answers_on_explicit_retry() {
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    let calc = Calculator::default();
+    let options = explicit();
+    let answers = ws.state_dir().join("cache");
+    // Use an independent saved reference to exercise a strict mismatch even
+    // when every executable Story passes.
+    fs::write(ws.root().join("reference"), "9").unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
+        "parity"
+    );
+    assert!(!ws.root().join(TARGET).exists());
+    let entry = fs::read_dir(answers)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("answers/answer");
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "9");
+    fs::remove_file(ws.root().join("reference")).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
+        "parity"
+    );
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn unrelated_edits_survive_generation_review_and_apply() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("tools/build")).unwrap();
+    fs::write(ws.root().join("tools/build/version.py"), "version = 1").unwrap();
+    unit.add_input("tools/build/version.py".into());
+    fs::write(ws.root().join("tools/build/constants.py"), "value = 2").unwrap();
+    let readme = ws.root().join("README.md");
+    fs::write(&readme, "initial").unwrap();
+    let calc = Calculator {
+        extra_input: Some("tools/build/constants.py"),
+        edit: Some(readme.clone()),
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "review"
+    );
+    fs::write(ws.root().join("notes.txt"), "notes").unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "review"
+    );
+    for path in [
+        OWNER,
+        "contract",
+        "helper",
+        "tools/build/version.py",
+        "tools/build/constants.py",
+        TARGET,
+        "pdd.json",
+    ] {
+        let file = ws.root().join(path);
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, "changed").unwrap();
+        assert_eq!(
+            accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+            "conflict"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"changed");
+        fs::write(file, original).unwrap();
+        assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+    }
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(fs::read(readme).unwrap(), b"developer edit");
+    assert_eq!(fs::read(ws.root().join("notes.txt")).unwrap(), b"notes");
+}
+
+#[cfg(unix)]
+#[test]
+fn python_import_cache_and_unrelated_links_do_not_poison_verification() {
+    use std::os::unix::fs::symlink;
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join(".venv/bin")).unwrap();
+    for link in [".venv/bin/python", "unrelated-link"] {
+        symlink("/usr/bin/python3", ws.root().join(link)).unwrap();
+    }
+    let calc = Calculator {
+        modules: true,
+        config: true,
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    let result = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(result.written, [TARGET, "math/offset.py"]);
+    assert_eq!(result.saved, ["pdd.json"]);
+    assert!(!ws.root().join("math/__pycache__").exists());
+    assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn automatic_cache_consumers_never_install_missing_files() {
+    let (tmp, ws, unit) = project();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    promote(&ws, &pin, &explicit(), &calc).unwrap();
+    let other = tmp.path().join("other");
+    fs::create_dir_all(other.join("prompts")).unwrap();
+    for path in [OWNER, "contract", "helper", "pdd.json"] {
+        fs::copy(ws.root().join(path), other.join(path)).unwrap();
+    }
+    let ws = open(&other, &tmp.path().join("home"));
+    for disabled in [false, true] {
+        let opts = Options {
+            disabled,
+            consumer: !disabled,
+            ..Default::default()
+        };
+        assert!(promote(&ws, &pin, &opts, &calc).unwrap().written.is_empty());
+        assert!(!other.join("math").exists());
+    }
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().written,
+        [TARGET]
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_at_destinations_and_their_parents_are_never_treated_as_absent() {
+    use std::os::unix::fs::symlink;
+    for path in ["math", TARGET] {
+        let (tmp, ws, unit) = project();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = ws.root().join(path);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(
+            if path == TARGET {
+                outside.join("missing")
+            } else {
+                outside.clone()
+            },
+            &link,
+        )
+        .unwrap();
+        let pin = unit.capture(ws.root()).unwrap();
+        let calc = Calculator {
+            config: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc)
+                .unwrap_err()
+                .to_string(),
+            "conflict"
+        );
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+        assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    }
+}
+
+#[test]
+fn verification_cannot_change_scoped_files_or_add_unsafe_inputs() {
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    for path in [OWNER, "contract", "helper", TARGET, "pdd.json"] {
+        let calc = Calculator {
+            config: true,
+            verify_edit: Some(path),
+            ..Default::default()
+        };
+        assert_eq!(
+            promote(&ws, &pin, &explicit(), &calc)
+                .unwrap_err()
+                .to_string(),
+            "conflict"
+        );
+        assert!(pin.current(ws.root()));
+        assert!(!ws.root().join(TARGET).exists());
+        assert!(status(&ws, &pin).unwrap()["failure"].is_null());
+    }
+    let calc = Calculator {
+        extra_input: Some("math/../helper"),
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "unsafe target input"
+    );
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 0);
+    assert!(pin.current(ws.root()));
+    assert!(!ws.root().join(TARGET).exists());
+}

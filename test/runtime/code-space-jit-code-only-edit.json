@@ -1,0 +1,98 @@
+{
+  "entry_path": "prompts/cli/code-space-jit.prompt.md",
+  "steps": [
+    {
+      "id": "save",
+      "op": "reconcile_edit",
+      "input": {"prior": {"unit":"cart","callers":["checkout"],"code":"c1","prompt":"p1","state":"ready","phase":"idle","regular":1000,"charges":0}, "event":"save", "code":"c2"},
+      "checks": {
+        "save-first": [
+          ["result","/snapshot/state","=","unverified"],
+          ["result","/snapshot/phase","=","queued"],
+          ["result","/snapshot/code","=","c2"],
+          ["result","/invalidated","=",["cart","checkout"]],
+          ["result","/cancel_build","=",true],
+          ["result","/jobs","=",["reverse-sync"]],
+          ["result","/writes","=",[]],
+          ["result","/proof","=",false]
+        ]
+      }
+    },
+    {
+      "id": "try-pinned",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"save#/snapshot"}, "event":"dispatch", "bound":true, "granted":true},
+      "checks": {
+        "save-first": [
+          ["result","/route","=","local-dev"],
+          ["result","/snapshot/state","=","unverified"],
+          ["result","/snapshot/code","=","c2"],
+          ["result","/proof","=",false],
+          ["result","/jobs","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "fresh-cases",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"try-pinned#/snapshot"}, "event":"capture", "worker_code":"c2"},
+      "checks": {
+        "review-refactor": [
+          ["result","/jobs","=",["observe","challenge","refresh-owner","refresh-links","refresh-vectors"]],
+          ["result","/snapshot/phase","=","capturing"],
+          ["result","/snapshot/charges","=",1],
+          ["result","/writes","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "same-price",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"fresh-cases#/snapshot"}, "event":"compare", "worker_code":"c2", "cart":"regular", "observed":1000},
+      "checks": {
+        "review-refactor": [
+          ["result","/snapshot/phase","=","review"],
+          ["result","/snapshot/prompt","=","p1"],
+          ["result","/jobs","=",["refresh-provenance"]],
+          ["result","/proof","=",false],
+          ["result","/writes","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "regular-regression",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"fresh-cases#/snapshot"}, "event":"compare", "worker_code":"c2", "cart":"regular", "observed":900},
+      "checks": {
+        "price-control": [
+          ["result","/snapshot/phase","=","blocked"],
+          ["result","/reason","=","intent-required"],
+          ["result","/failure","=",{"cart":"regular","expected":1000,"observed":900}],
+          ["result","/proposal","=",900],
+          ["result","/snapshot/regular","=",1000],
+          ["result","/snapshot/prompt","=","p1"],
+          ["result","/proof","=",false],
+          ["result","/writes","=",[]]
+        ]
+      }
+    },
+    {
+      "id": "known-broken",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"regular-regression#/snapshot"}, "event":"dispatch", "bound":true, "granted":true},
+      "checks": {"price-control": [["result","/route","=","blocked"], ["result","/proof","=",false], ["result","/jobs","=",[]]]}
+    },
+    {
+      "id": "premium-approved",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"fresh-cases#/snapshot"}, "event":"compare", "worker_code":"c2", "cart":"premium", "approved_premium":900, "observed":900},
+      "checks": {"price-control": [["result","/snapshot/phase","=","review"], ["result","/snapshot/regular","=",1000], ["result","/writes","=",[]]]}
+    },
+    {
+      "id": "premium-does-not-cover-regular",
+      "op": "reconcile_edit",
+      "input": {"prior":{"$step":"fresh-cases#/snapshot"}, "event":"compare", "worker_code":"c2", "cart":"regular", "approved_premium":900, "observed":900},
+      "checks": {"price-control": [["result","/snapshot/phase","=","blocked"], ["result","/failure/expected","=",1000], ["result","/proof","=",false]]}
+    }
+  ]
+}

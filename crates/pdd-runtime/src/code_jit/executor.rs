@@ -1,0 +1,575 @@
+// Prompt: prompts/cli/code-space-jit.prompt.md
+
+use pdd_core::code_jit::{reverse_sync::Outcome, *};
+use reqwest::blocking::Client;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+pub(super) fn error(reason: &str) -> io::Error {
+    io::Error::other(reason.to_owned())
+}
+fn validate(binding: &Binding) -> io::Result<()> {
+    match binding.kind.as_str() {
+        "cli" | "http" | "door" | "mcp" => {}
+        "page" => return Err(error("reserved-page")),
+        _ => return Err(error("unsupported-boundary")),
+    }
+    let first = binding
+        .start
+        .first()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| error("missing-binding"))?;
+    let name = Path::new(first)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    if matches!(name.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
+        && binding
+            .start
+            .iter()
+            .skip(1)
+            .any(|s| s == "run" || s == "run-script")
+    {
+        return Err(error("indirect-start"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Plan {
+    pub execute: bool,
+    pub commands: Vec<Vec<String>>,
+    pub fast_path: bool,
+    pub reason: Option<String>,
+    pub lifetime: &'static str,
+    pub transport: &'static str,
+    pub network: bool,
+    pub server_flag: bool,
+    pub plugin: bool,
+    pub ai_calls: u32,
+    pub probe: Option<&'static str>,
+    pub restart_on: &'static [&'static str],
+    pub hooks: &'static [&'static str],
+    pub protocol: Option<&'static str>,
+    pub pool: Option<&'static str>,
+}
+pub fn plan_execute_real_dispatch(
+    states: &[State],
+    binding: &Binding,
+    warm: bool,
+    shell: bool,
+) -> Plan {
+    let (lifetime, transport) = match binding.kind.as_str() {
+        "cli" => ("turn", if shell { "tty" } else { "pipe" }),
+        "http" => ("session", "http"),
+        "mcp" => ("session", "JSON-RPC"),
+        "door" => ("session", "NDJSON"),
+        _ => ("", ""),
+    };
+    let reason = validate(binding).err().map(|e| e.to_string()).or_else(|| {
+        (states.is_empty()
+            || states
+                .iter()
+                .any(|s| !matches!(s, State::Ready | State::DeclaredUnowned)))
+        .then(|| "not-ready".into())
+    });
+    let mut commands = vec![];
+    if reason.is_none() {
+        if !warm && !binding.build.is_empty() {
+            commands.push(binding.build.clone())
+        }
+        commands.push(binding.start.clone())
+    }
+    Plan {
+        execute: reason.is_none(),
+        fast_path: reason.is_none() && states.iter().all(|s| *s == State::Ready),
+        probe: (transport == "http").then_some("ready"),
+        restart_on: if transport == "http" {
+            &["story", "code"]
+        } else {
+            &[]
+        },
+        hooks: if transport == "http" {
+            &["state.load", "state.dump"]
+        } else {
+            &[]
+        },
+        protocol: (transport == "NDJSON").then_some("pdd.door.v2"),
+        pool: (transport == "NDJSON").then_some("DoorPool"),
+        reason,
+        commands,
+        lifetime,
+        transport,
+        network: false,
+        server_flag: false,
+        plugin: false,
+        ai_calls: 0,
+    }
+}
+
+/// Required units are pinned by the host after discovery. Every use reopens local
+/// grants and checks the on-disk bytes, including for already running processes.
+#[derive(Clone, Debug)]
+pub struct Required {
+    pub stem: String,
+    pub snapshot: Snapshot,
+    pub policy: Policy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Verified,
+    Stories,
+    Unowned,
+    Development,
+}
+pub struct Executor {
+    workspace: Workspace,
+    units: Vec<Required>,
+    usage: Use,
+    env: BTreeMap<String, String>,
+    scratch: TempDir,
+    artifact: Option<String>,
+}
+impl Executor {
+    pub fn verified(workspace: Workspace, units: Vec<Required>) -> io::Result<Self> {
+        Self::open(workspace, units, Use::Verified)
+    }
+    pub fn stories(workspace: Workspace, unit: Required) -> io::Result<Self> {
+        Self::open(workspace, vec![unit], Use::Stories)
+    }
+    pub fn unowned(workspace: Workspace, unit: Required) -> io::Result<Self> {
+        Self::open(workspace, vec![unit], Use::Unowned)
+    }
+    pub fn development(
+        workspace: Workspace,
+        unit: Required,
+        outcome: &Outcome,
+    ) -> io::Result<Self> {
+        if workspace.history(&unit.stem)?.as_ref() != Some(&outcome.snapshot)
+            || outcome.snapshot.unit != unit.stem
+            || !outcome.development_allowed(&unit.snapshot.code_revision())
+        {
+            return Err(error("permission"));
+        }
+        Self::open(workspace, vec![unit], Use::Development)
+    }
+    fn open(workspace: Workspace, units: Vec<Required>, usage: Use) -> io::Result<Self> {
+        let first = units.first().ok_or_else(|| error("missing-binding"))?;
+        let binding = workspace.binding(&first.stem)?;
+        validate(binding)?;
+        let scratch = tempfile::tempdir()?;
+        let ambient = binding
+            .env
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
+            .collect();
+        let env = try_environment(&binding.env, &ambient, scratch.path());
+        let mut host = Self {
+            artifact: None,
+            workspace,
+            units,
+            usage,
+            env,
+            scratch,
+        };
+        host.check()?;
+        host.artifact = host.build()?;
+        host.check()?;
+        Ok(host)
+    }
+    pub fn usage(&self) -> Use {
+        self.usage
+    }
+    pub fn fast_path(&self) -> bool {
+        self.usage == Use::Verified
+    }
+    pub(super) fn check(&self) -> io::Result<()> {
+        for unit in &self.units {
+            let now = &unit.snapshot;
+            let trust = self.workspace.workspace_trust(&unit.stem, now)?;
+            if matches!(trust.route, Route::Interpreter | Route::Blocked)
+                || !now.current(self.workspace.root())
+            {
+                return Err(error("permission"));
+            }
+            if self.usage == Use::Development
+                && self
+                    .workspace
+                    .history(&unit.stem)?
+                    .is_none_or(|h| h.code != now.code_revision() || h.prompt != now.prompt_hash)
+            {
+                return Err(error("obsolete"));
+            }
+            let receipt = trust.receipt.as_ref();
+            let decision = classify_code_unit_freshness(
+                receipt.map(Receipt::baseline),
+                Ok(now),
+                receipt,
+                unit.policy,
+            );
+            let allowed = match self.usage {
+                Use::Verified => decision.state == State::Ready && trust.route == Route::Local,
+                Use::Unowned => decision.state == State::DeclaredUnowned,
+                Use::Stories | Use::Development => {
+                    now.unit().has_owner()
+                        && !now.unit().owned().is_empty()
+                        && !unit.policy.interpret_only
+                        && !unit.policy.private_newer
+                        && !matches!(decision.state, State::Stale | State::Conflict)
+                }
+            };
+            if !allowed {
+                return Err(error(decision.reason));
+            }
+        }
+        Ok(())
+    }
+    fn binding(&self) -> &Binding {
+        self.workspace.binding(&self.units[0].stem).unwrap()
+    }
+    // Resolve the script or jar against the checkout before switching to scratch.
+    fn artifact_index(&self) -> Option<usize> {
+        let args = &self.binding().start;
+        let program = Path::new(&args[0]);
+        let name = program.file_stem()?.to_str()?;
+        match name {
+            "java" => args
+                .iter()
+                .position(|arg| arg == "-jar")
+                .and_then(|i| args.get(i + 1).map(|_| i + 1)),
+            "node" | "python" | "python3" | "deno" | "ruby" | "bash" | "sh" => {
+                let mut options = args.iter().enumerate().skip(1);
+                while let Some((i, arg)) = options.next() {
+                    match arg.as_str() {
+                        "-c" | "-e" | "--eval" | "-m" | "-" => return None,
+                        "-r" | "--require" | "--import" | "--loader" | "-W" | "-X" => {
+                            options.next()?;
+                        }
+                        "--" => return options.next().map(|(i, _)| i),
+                        "run" if name == "deno" => continue,
+                        _ if arg.starts_with('-') => continue,
+                        _ => return Some(i),
+                    }
+                }
+                None
+            }
+            _ if program.components().count() > 1 => Some(0),
+            _ => None,
+        }
+    }
+    fn artifact_path(&self) -> Option<PathBuf> {
+        self.artifact_index()
+            .map(|i| self.workspace.root().join(&self.binding().start[i]))
+    }
+    fn artifact_digest(&self) -> io::Result<Option<String>> {
+        let Some(path) = self.artifact_path() else {
+            return Ok(None);
+        };
+        let mut hash = Sha256::new();
+        io::copy(&mut File::open(path)?, &mut hash)?;
+        Ok(Some(hex::encode(hash.finalize())))
+    }
+    fn command(&self, args: &[String], build: bool) -> Command {
+        let path = Path::new(&args[0]);
+        let mut cmd = Command::new(if path.components().count() > 1 {
+            self.workspace.root().join(path)
+        } else {
+            path.to_owned()
+        });
+        for (i, arg) in args.iter().enumerate().skip(1) {
+            if !build && self.artifact_index() == Some(i) {
+                cmd.arg(self.workspace.root().join(arg));
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        cmd.env_clear().envs(&self.env).current_dir(if build {
+            self.workspace.root()
+        } else {
+            self.scratch.path()
+        });
+        cmd
+    }
+    fn build(&self) -> io::Result<Option<String>> {
+        let build = &self.binding().build;
+        if build.is_empty() {
+            return self.artifact_digest();
+        }
+        let first = &self.units[0];
+        let dir = self.workspace.build_dir(&first.stem);
+        fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("lock"))?;
+        lock.lock()?;
+        self.check()?;
+        let proofs: Vec<_> = self
+            .units
+            .iter()
+            .map(|unit| (&unit.stem, &unit.snapshot.proof_hash))
+            .collect();
+        let marker = dir.join("build.json");
+        if let Ok(bytes) = fs::read(&marker) {
+            if let Ok(artifact) = self.artifact_digest() {
+                if serde_json::to_vec(&(&proofs, &artifact))? == bytes {
+                    return Ok(artifact);
+                }
+            }
+        }
+        fs::write(&marker, "")?;
+        if !self
+            .command(build, true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err(error("build-failed"));
+        }
+        self.check()?;
+        let artifact = self.artifact_digest()?;
+        fs::write(marker, serde_json::to_vec(&(&proofs, &artifact))?)?;
+        Ok(artifact)
+    }
+    fn start(&self, kind: &str) -> io::Result<Command> {
+        self.check()?;
+        if self.artifact_digest()? != self.artifact {
+            return Err(error("artifact-changed"));
+        }
+        if self.binding().kind != kind {
+            return Err(error("wrong-boundary"));
+        }
+        Ok(self.command(&self.binding().start, false))
+    }
+    pub fn cli(&self, argv: &[String], stdin: &[u8]) -> io::Result<Output> {
+        let mut child = self
+            .start("cli")?
+            .args(argv)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut pipe = child.stdin.take().unwrap();
+        thread::scope(|s| {
+            let writer = s.spawn(move || pipe.write_all(stdin));
+            let output = child.wait_with_output()?;
+            if let Err(e) = writer.join().unwrap() {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(e);
+                }
+            }
+            Ok(output)
+        })
+    }
+    pub fn shell(&self, argv: &[String]) -> io::Result<std::process::ExitStatus> {
+        use std::io::IsTerminal;
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(error("tty-required"));
+        }
+        self.start("cli")?.args(argv).status()
+    }
+    pub fn mcp(self) -> io::Result<Mcp> {
+        Ok(Mcp {
+            wire: Wire::new(self, "mcp")?,
+            id: 0,
+        })
+    }
+    pub fn http(self, port: u16, ready: &str) -> io::Result<Http> {
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(io::Error::other)?;
+        let child = self
+            .start("http")?
+            .env("PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut http = Http {
+            child: Process(child),
+            host: self,
+            client,
+            base: format!("http://127.0.0.1:{port}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if http.child.0.try_wait()?.is_some() {
+                break;
+            }
+            if http
+                .client
+                .get(http.url(ready)?)
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return Ok(http);
+            }
+            thread::sleep(Duration::from_millis(25))
+        }
+        Err(error("http-not-ready"))
+    }
+}
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+pub struct Http {
+    child: Process,
+    host: Executor,
+    client: Client,
+    base: String,
+}
+impl Http {
+    fn url(&self, path: &str) -> io::Result<String> {
+        self.host.check()?;
+        if !path.starts_with('/') {
+            return Err(error("invalid-path"));
+        }
+        Ok(format!("{}{path}", self.base))
+    }
+    pub fn request(&self, path: &str, body: Option<&Value>) -> io::Result<Value> {
+        let url = self.url(path)?;
+        let request = match body {
+            Some(v) => self.client.post(url).json(v),
+            None => self.client.get(url),
+        };
+        request
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(io::Error::other)
+    }
+    pub fn load(&self, state: &Value) -> io::Result<Value> {
+        self.request("/state.load", Some(state))
+    }
+    pub fn dump(&self) -> io::Result<Value> {
+        self.request("/state.dump", None)
+    }
+    pub fn restart(self, next: Executor, port: u16, ready: &str) -> io::Result<Self> {
+        drop(self);
+        next.http(port, ready)
+    }
+}
+
+// Decode the envelope before converting it to a JSON map. Deserializing straight
+// into Value would silently retain the last of two conflicting frame IDs.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DoorFrame {
+    Result { id: u64, result: Value },
+    Error { id: u64, error: Value },
+    Invoke { id: u64, invoke: Value },
+    Port { id: u64, port: Value },
+}
+
+pub(super) struct Wire {
+    process: Process,
+    host: Executor,
+    lines: mpsc::Receiver<io::Result<Value>>,
+}
+impl Wire {
+    pub fn new(host: Executor, kind: &str) -> io::Result<Self> {
+        let mut child = host
+            .start(kind)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let door = kind == "door";
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = mpsc::sync_channel(1);
+        thread::spawn(move || loop {
+            let mut line = vec![];
+            if !matches!(
+                reader.by_ref().take(262145).read_until(b'\n', &mut line),
+                Ok(1..=262144)
+            ) || !line.ends_with(b"\n")
+            {
+                break;
+            }
+            let decoded = if door {
+                serde_json::from_slice::<DoorFrame>(&line).and_then(serde_json::to_value)
+            } else {
+                serde_json::from_slice(&line)
+            };
+            if tx
+                .send(decoded.map_err(|_| error("door-invalid-frame")))
+                .is_err()
+            {
+                break;
+            }
+        });
+        Ok(Self {
+            process: Process(child),
+            host,
+            lines,
+        })
+    }
+    pub fn send(&mut self, frame: Value) -> io::Result<()> {
+        self.host.check()?;
+        let mut bytes = serde_json::to_vec(&frame)?;
+        bytes.push(b'\n');
+        if bytes.len() > 262144 {
+            return Err(error("door-invalid-frame"));
+        }
+        self.process.0.stdin.as_mut().unwrap().write_all(&bytes)
+    }
+    pub fn read(&self) -> io::Result<Value> {
+        self.lines
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| error("door-invalid-frame"))?
+    }
+}
+pub struct Mcp {
+    wire: Wire,
+    id: u64,
+}
+impl Mcp {
+    pub fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
+        self.wire
+            .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+    }
+    pub fn request(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.id += 1;
+        self.wire
+            .send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))?;
+        for _ in 0..256 {
+            let reply = self.wire.read()?;
+            if reply["jsonrpc"] != "2.0" {
+                break;
+            }
+            if reply.get("id").is_none() && reply["method"].is_string() {
+                continue;
+            }
+            if reply["id"] == self.id
+                && (reply.get("result").is_some() ^ reply.get("error").is_some())
+            {
+                return Ok(reply);
+            }
+            break;
+        }
+        Err(error("invalid-json-rpc"))
+    }
+}

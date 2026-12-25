@@ -1,0 +1,12 @@
+# Build frequently used prompts without losing local edits
+
+As a developer iterating on a billing tool, I want PDD to verify generated code separately so that I can keep working and review changes to my files.
+
+## Acceptance criteria
+
+1. **build-on-use** In PDD, first builds and stale rebuilds wait for 3 distinct local runs of the same revision and 30 quiet seconds. Cross-user hints are advisory. `pdd jit compile` starts immediately with my model and effort.
+2. **protect-work** Code-only edits queue reverse sync. Conflicts, offline, `--no-jit`, `--interpreter-only`, `interpret-only`, parity checks, the off-switch and the spend cap prevent background generation.
+3. **share-build** Even 200 agents share one build. CI and swarms only consume the cache by default. A teammate verifies committed code once locally with zero AI calls before reuse.
+4. **edit-copy** Build in a temporary copy including uncommitted changes. Keep the project path and ownership header, edit existing code from the exact prompt diff unless I request `--fresh`, ask before installing packages and reuse Interpreter answers on retry.
+5. **stop-safely** A failed Story or strict parity mismatch leaves my files untouched and prevents automatic retries of that revision. Cancel on prompt edits. Concurrent edits to prompts, contracts, targets or helpers cause a conflict without writes.
+6. **review-diff** After all Stories and strict parity pass, add new files in place. Save edits to existing files including `pdd.json` outside Git until I accept them. Only matching installed code gets a usable local receipt.

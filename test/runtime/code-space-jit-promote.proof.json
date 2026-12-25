@@ -1,0 +1,71 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "one-story-failed",
+      "op": "admit_promoted_code",
+      "input": {"revision":"r","stories":5,"passed":4,"parity":true,"new_files":["billing/tax.ts"],"existing_files":["pdd.json"]},
+      "checks": {"stop-safely":[["result","/action","=","failed"],["result","/reason","=","stories"],["result","/failed_revision","=","r"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "remember-failure",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","failed_revision":{"$step":"one-story-failed#/failed_revision"},"quiet_seconds":60,"runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"stop-safely":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "fixed-revision",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"s","failed_revision":{"$step":"one-story-failed#/failed_revision"},"quiet_seconds":60,"runs":[{"revision":"s","id":"1"},{"revision":"s","id":"2"},{"revision":"s","id":"3"}]},
+      "checks": {"stop-safely":[["result","/action","=","build"],["result","/builds","=",1]]}
+    },
+    {
+      "id": "strict-mismatch",
+      "op": "admit_promoted_code",
+      "input": {"revision":"s","stories":5,"passed":5,"parity":false,"new_files":["billing/tax.ts"],"existing_files":["pdd.json"]},
+      "checks": {"stop-safely":[["result","/action","=","failed"],["result","/reason","=","parity"],["result","/failed_revision","=","s"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "prompt-edit",
+      "op": "admit_promoted_code",
+      "input": {"revision":"t","stories":5,"passed":2,"parity":false,"changed":"prompt","new_files":["billing/tax.ts"],"existing_files":["pdd.json"]},
+      "checks": {"stop-safely":[["result","/action","=","cancel"],["result","/state","=","conflict"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "contract-edit",
+      "op": "admit_promoted_code",
+      "input": {"revision":"t","stories":5,"passed":5,"parity":true,"changed":"contracts","new_files":["billing/tax.ts"],"existing_files":["pdd.json"]},
+      "checks": {"stop-safely":[["result","/action","=","conflict"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"]]}
+    },
+    {
+      "id": "target-edit-after-review",
+      "op": "admit_promoted_code",
+      "input": {"revision":"t","stories":5,"passed":5,"parity":true,"changed":"target","new_files":[],"existing_files":["billing/tax.ts"],"accepted":true},
+      "checks": {"stop-safely":[["result","/action","=","conflict"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"]]}
+    },
+    {
+      "id": "helper-edit",
+      "op": "admit_promoted_code",
+      "input": {"revision":"t","stories":5,"passed":5,"parity":true,"changed":"helper","new_files":["billing/tax.ts"],"existing_files":["pdd.json"]},
+      "checks": {"stop-safely":[["result","/action","=","conflict"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"]]}
+    },
+    {
+      "id": "new-only",
+      "op": "admit_promoted_code",
+      "input": {"revision":"t","stories":5,"passed":5,"parity":true,"new_files":["billing/tax.ts"],"existing_files":[]},
+      "checks": {"review-diff":[["result","/action","=","publish"],["result","/written","=",["billing/tax.ts"]],["result","/saved","=",[]],["result","/receipt","=","local"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "mixed-files",
+      "op": "admit_promoted_code",
+      "input": {"revision":"u","stories":5,"passed":5,"parity":true,"new_files":["billing/rates.ts"],"existing_files":["billing/tax.ts","pdd.json"]},
+      "checks": {"review-diff":[["result","/action","=","review"],["result","/written","=",["billing/rates.ts"]],["result","/saved","=",["billing/tax.ts","pdd.json"]],["result","/receipt","=","candidate"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "apply-reviewed",
+      "op": "admit_promoted_code",
+      "input": {"revision":"u","stories":5,"passed":5,"parity":true,"new_files":[],"existing_files":{"$step":"mixed-files#/saved"},"accepted":true},
+      "checks": {"review-diff":[["result","/action","=","publish"],["result","/written","=",["billing/tax.ts","pdd.json"]],["result","/saved","=",[]],["result","/receipt","=","local"]]}
+    }
+  ]
+}

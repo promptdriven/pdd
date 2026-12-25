@@ -1456,7 +1456,7 @@ fn execute_code_test(
     }
 }
 
-fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
+pub(crate) fn checked_scenarios(report: &ExactValue) -> BTreeSet<String> {
     let steps = report
         .get("stories")
         .and_then(ExactValue::as_array)
