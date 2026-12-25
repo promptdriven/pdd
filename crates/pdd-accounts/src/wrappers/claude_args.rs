@@ -477,16 +477,13 @@ pub fn inspect_claude_invocation(claude_args: &[String]) -> ClaudeInvocation {
             i += 1;
             continue;
         }
-        if token.starts_with('-')
-            && !token.starts_with("--")
-            && token.len() > 2
-            && !token.contains('=')
-        {
+        if token.starts_with('-') && !token.starts_with("--") && token.len() > 2 {
             let cluster = &token[1..];
             // Only recognize clusters composed exclusively of Claude top-level short flags
             // (`-p`, `-c`, `-v`, `-h`, optionally terminated by a value-taking short option
-            // `-r`, `-d`, `-w`, `-n`) so subcommand attached values like `mcp add -sproject`
-            // or `-thttp` are never misclassified as `--print`.
+            // `-r`, `-d`, `-w`, `-n` whose attached value may contain `=`, e.g. `-pnjob=nightly`)
+            // so subcommand attached values like `mcp add -sproject` or `-thttp` and malformed
+            // `-p=foo` tokens are never misclassified as `--print`.
             let mut saw_p = false;
             let mut valid_cluster = true;
             for ch in cluster.chars() {
@@ -841,6 +838,17 @@ mod tests {
                 "offline mcp command must remain pass_through for {argv:?}"
             );
         }
+        // Combined print + value-taking short option whose attached value contains `=`
+        // (e.g. `-pnjob=nightly --resume sess-42`) must still detect `-p` and suppress Herdr.
+        let combined_eq = inspect_claude_invocation(&[
+            "-pnjob=nightly".to_string(),
+            "--resume".to_string(),
+            "sess-42".to_string(),
+        ]);
+        assert!(combined_eq.has_print_flag);
+        assert!(!combined_eq.allows_herdr_resume_reporting());
+        // Malformed `-p=foo` is not a valid combined boolean cluster.
+        assert!(!inspect_claude_invocation(&["-p=foo".to_string()]).has_print_flag);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
 use super::super::agy_proxy::is_loopback_url;
 use super::launch_policy::{should_sweep_session_dir, ORPHAN_METADATA_LESS_GRACE_MS};
 use super::{clean, clear_shared_group, io_error, is_valid_session_name, write_json, CLEANUP_FLAG};

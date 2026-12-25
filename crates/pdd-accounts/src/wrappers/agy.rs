@@ -52,10 +52,12 @@ mod selection;
 use self::launch_policy::*;
 #[cfg(test)]
 use self::lifecycle::sweep_orphaned_session_dir_at;
+#[cfg(unix)]
+use self::lifecycle::LauncherWatch;
 use self::lifecycle::{
     agy_pid_record, allocate_short_session_dir, changed_workspace_conversation,
     lookup_workspace_conversation, parse_direct_upstream_override, remove_session_dir,
-    sweep_orphaned_runtime_dirs, workspace_resume_keys, CleanupProcess, LauncherWatch,
+    sweep_orphaned_runtime_dirs, workspace_resume_keys, CleanupProcess,
 };
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";

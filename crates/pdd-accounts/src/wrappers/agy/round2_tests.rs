@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
 use super::*;
 
 #[test]

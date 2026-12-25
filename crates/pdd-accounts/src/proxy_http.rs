@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
 //! Shared HTTP/1.1 + HTTP/2 upstream error classification, retry policy, URL/secret
 //! redaction, bounded unknown-length GET/HEAD buffering, and tunnel local-IO tracking
 //! used by both `codex_proxy` and `wrappers::agy_proxy`.

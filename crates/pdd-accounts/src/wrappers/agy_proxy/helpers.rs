@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
 use super::dedupe::{replay_headers_with_content_length, CachedResponse};
 use super::{ProxyBody, BLOCKED_HOSTS, LOOPBACK_NO_PROXY_ENTRIES, PLACEHOLDER, TLS_HOSTS};
 use bytes::Bytes;

@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/herdr-resume.prompt.md
+
 use super::*;
 
 #[test]

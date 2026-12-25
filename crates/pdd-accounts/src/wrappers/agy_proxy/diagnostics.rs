@@ -1,3 +1,5 @@
+// Prompt: prompts/cli/pdd-agy.prompt.md
+
 use super::{respond_with_body, ProxyBody};
 use crate::proxy_http::{sanitize_single_line_detail, StderrRateLimiter, UpstreamErrorKind};
 use bytes::Bytes;
