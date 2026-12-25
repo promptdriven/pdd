@@ -910,15 +910,17 @@ fn session_tls(dir: &Path) -> io::Result<(TlsAcceptor, PathBuf)> {
 }
 
 struct RotationGuard {
-    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    state: Arc<std::sync::Mutex<Option<String>>>,
     done: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for RotationGuard {
     fn drop(&mut self) {
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.done.notify_waiters();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            *guard = None;
         }
+        self.done.notify_waiters();
     }
 }
 
@@ -933,7 +935,7 @@ struct Router {
     invalidate_lease: Option<LeaseInvalidator>,
     reacquire_lease: Option<LeaseReacquirer>,
     reacquire_lock: Arc<TokioMutex<()>>,
-    rotation_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    in_flight_rotation: Arc<std::sync::Mutex<Option<String>>>,
     rotation_done: Arc<tokio::sync::Notify>,
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
@@ -1066,7 +1068,7 @@ impl SessionProxy {
             invalidate_lease,
             reacquire_lease,
             reacquire_lock: Arc::new(TokioMutex::new(())),
-            rotation_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            in_flight_rotation: Arc::new(std::sync::Mutex::new(None)),
             rotation_done: Arc::new(tokio::sync::Notify::new()),
             direct_upstream,
             upstream_proxy,
@@ -1441,13 +1443,23 @@ impl Router {
 
     async fn wait_for_pending_rotation(&self) {
         loop {
-            if self.rotation_in_flight.load(Ordering::Acquire) == 0 {
+            if self
+                .in_flight_rotation
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .is_none()
+            {
                 return;
             }
             let notified = self.rotation_done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.rotation_in_flight.load(Ordering::Acquire) == 0 {
+            if self
+                .in_flight_rotation
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .is_none()
+            {
                 return;
             }
             notified.await;
@@ -1608,7 +1620,9 @@ impl Router {
                     return cached_response_to_http(cached);
                 }
                 // Waiter released (non-stored completion, purge, leader disconnect, or timeout):
-                // forward directly upstream under the active lease without re-entering singleflight.
+                // if the leader triggered a detached lease rotation, wait for it so this fallback
+                // request dials the fresh rotated lease instead of reusing the failed grant.
+                self.wait_for_pending_rotation().await;
                 let latest = self
                     .lease_route
                     .read()
@@ -1720,13 +1734,15 @@ impl Router {
             response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
 
         if response_decision.invalidate_lease {
+            // Schedule detached invalidation/rotation BEFORE releasing singleflight waiters so
+            // `in_flight_rotation` is already registered when waiters wake and check it.
+            self.commit_lease_invalidation(current, response_decision);
             leader_guard.finish_without_storing(
                 status.as_u16(),
                 lease_invalid_header,
                 false,
                 false,
             );
-            self.commit_lease_invalidation(current, response_decision);
             return self.stream_gateway_response(
                 upstream,
                 status,
@@ -2128,7 +2144,8 @@ impl Router {
     ) {
         // Truly detach invalidation + reacquisition off the response path so the
         // already-received 401/429/403 response is delivered immediately, while
-        // `rotation_in_flight` coordinates subsequent gateway requests cleanly.
+        // `in_flight_rotation` coalesces concurrent rotations and coordinates
+        // subsequent gateway requests and released singleflight waiters cleanly.
         let invalidate = self.invalidate_lease.clone();
         let reacquire = response_decision
             .reacquire_lease
@@ -2137,13 +2154,36 @@ impl Router {
         if invalidate.is_none() && reacquire.is_none() {
             return;
         }
-        let rotation_guard = reacquire.as_ref().map(|_| {
-            self.rotation_in_flight.fetch_add(1, Ordering::AcqRel);
-            RotationGuard {
-                in_flight: Arc::clone(&self.rotation_in_flight),
-                done: Arc::clone(&self.rotation_done),
+        {
+            let cur = self
+                .lease_route
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            if cur.lease_id != current.lease_id
+                || cur.grant != current.grant
+                || cur.route != current.route
+            {
+                return;
             }
-        });
+        }
+        let rotation_guard = if reacquire.is_some() {
+            let mut guard = self
+                .in_flight_rotation
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if guard.is_some() {
+                // Coalesce concurrent rotation triggers into the already-running rotation
+                // so failed reacquisitions never queue N sequential Cloud timeouts.
+                return;
+            }
+            *guard = Some(current.lease_id.clone());
+            Some(RotationGuard {
+                state: Arc::clone(&self.in_flight_rotation),
+                done: Arc::clone(&self.rotation_done),
+            })
+        } else {
+            None
+        };
         let lock = Arc::clone(&self.reacquire_lock);
         let lease_route = Arc::clone(&self.lease_route);
         let dedupe = Arc::clone(&self.dedupe);
@@ -4138,7 +4178,10 @@ mod tests {
             Some(Arc::new(move |failed_lease_id: &str| {
                 assert_eq!(failed_lease_id, "lse_old");
                 let _ = entered_tx.send(());
-                let _ = release_rx.lock().unwrap().recv();
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
                 Some(LeaseRoute {
                     lease_id: "lse_new".into(),
                     route: route_new.clone(),
@@ -4309,5 +4352,272 @@ mod tests {
         // Unblock second accept if server is still waiting.
         let _ = std::net::TcpStream::connect(upstream_addr);
         let _ = gw.join();
+    }
+
+    #[test]
+    fn concurrent_failed_rotations_coalesce_to_single_reacquire_attempt() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let gw_addr = rt.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let service = service_fn(move |_req: Request<Incoming>| async move {
+                            let mut resp = Response::new(
+                                Full::new(Bytes::from_static(b"{\"error\":\"expired\"}"))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                            );
+                            *resp.status_mut() = StatusCode::UNAUTHORIZED;
+                            resp.headers_mut().insert(
+                                LEASE_INVALID_HEADER,
+                                hyper::header::HeaderValue::from_static("1"),
+                            );
+                            Ok::<_, Infallible>(resp)
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            addr
+        });
+
+        let reacquire_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reacquire_calls_cb = Arc::clone(&reacquire_calls);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let dir = tempfile::tempdir().unwrap();
+        let route = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_coalesce")).unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            "grant_coalesce".into(),
+            None,
+            Some(Arc::new(move |_failed_lease_id: &str| {
+                reacquire_calls_cb.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                None // Simulate failed reacquisition (route unchanged!)
+            })),
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+
+        let ca_cert = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca_cert)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Fire 4 concurrent POSTs that all get 401 + X-PDD-Lease-Invalid: 1 while
+            // the first failed reacquire is still running; all 4 must coalesce into 1 attempt!
+            let futs: Vec<_> = (0..4)
+                .map(|_| {
+                    let c = client.clone();
+                    tokio::spawn(async move {
+                        c.post(
+                            "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+                        )
+                        .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                        .body("{}")
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                    })
+                })
+                .collect();
+            for f in futs {
+                assert_eq!(f.await.unwrap(), StatusCode::UNAUTHORIZED);
+            }
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first reacquire must start");
+            let _ = release_tx.send(());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        assert_eq!(
+            reacquire_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent 401s must coalesce to one reacquire attempt even when reacquire returns None"
+        );
+        drop(proxy);
+    }
+
+    #[test]
+    fn singleflight_waiter_waits_for_pending_rotation_after_leader_401() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let release_leader = Arc::new(tokio::sync::Notify::new());
+        let leader_entered_srv = Arc::clone(&leader_entered);
+        let release_leader_srv = Arc::clone(&release_leader);
+
+        let (gw_addr, hit_paths) = rt.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hit_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hit_paths_srv = Arc::clone(&hit_paths);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let hit_paths_conn = Arc::clone(&hit_paths_srv);
+                    let le = Arc::clone(&leader_entered_srv);
+                    let rl = Arc::clone(&release_leader_srv);
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let hit_paths_req = Arc::clone(&hit_paths_conn);
+                            let le_req = Arc::clone(&le);
+                            let rl_req = Arc::clone(&rl);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                hit_paths_req.lock().unwrap().push(path.clone());
+                                if path.starts_with("/v1/agy-gateway/lse_sf_old/") {
+                                    le_req.notify_one();
+                                    rl_req.notified().await;
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(b"{\"error\":\"expired\"}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::UNAUTHORIZED;
+                                    resp.headers_mut().insert(
+                                        LEASE_INVALID_HEADER,
+                                        hyper::header::HeaderValue::from_static("1"),
+                                    );
+                                    Ok::<_, Infallible>(resp)
+                                } else {
+                                    Ok::<_, Infallible>(Response::new(
+                                        Full::new(Bytes::from_static(b"{\"ok\":true}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    ))
+                                }
+                            }
+                        });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+            (addr, hit_paths)
+        });
+
+        let (reacq_entered_tx, reacq_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (reacq_release_tx, reacq_release_rx) = std::sync::mpsc::channel::<()>();
+        let reacq_release_rx = Arc::new(std::sync::Mutex::new(reacq_release_rx));
+        let route_old = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_sf_old")).unwrap();
+        let route_new = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/lse_sf_new")).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route_old,
+            "grant_sf_old".into(),
+            None,
+            Some(Arc::new(move |_failed_lease_id: &str| {
+                let _ = reacq_entered_tx.send(());
+                let _ = reacq_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Some(LeaseRoute {
+                    lease_id: "lse_sf_new".into(),
+                    route: route_new.clone(),
+                    grant: "grant_sf_new".into(),
+                })
+            })),
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+
+        let ca_cert = reqwest::Certificate::from_pem(&fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca_cert)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let c1 = client.clone();
+            let f1 = tokio::spawn(async move {
+                c1.get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(3), leader_entered.notified())
+                .await
+                .expect("leader must reach upstream");
+
+            let c2 = client.clone();
+            let f2 = tokio::spawn(async move {
+                c2.get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            release_leader.notify_one();
+
+            // Leader gets 401 immediately while rotation is still blocked!
+            let r1 = tokio::time::timeout(Duration::from_secs(2), f1)
+                .await
+                .expect("leader must receive 401 immediately")
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+            reacq_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("rotation must start");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = reacq_release_tx.send(());
+
+            // Waiter must have waited for rotation and hit lse_sf_new with 200 OK!
+            let r2 = tokio::time::timeout(Duration::from_secs(3), f2)
+                .await
+                .expect("singleflight waiter must resume after rotation")
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+            assert_eq!(r2.text().await.unwrap(), "{\"ok\":true}");
+        });
+
+        let paths = hit_paths.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec![
+                "/v1/agy-gateway/lse_sf_old/aicode.googleapis.com/v1alpha:fetchConfig",
+                "/v1/agy-gateway/lse_sf_new/aicode.googleapis.com/v1alpha:fetchConfig",
+            ]
+        );
+        drop(proxy);
     }
 }

@@ -511,7 +511,13 @@ pub(crate) fn shared_lease_decision(
     match requested {
         Some(AgyModelGroup::Gemini) => {
             if extract_group_quota(bound, AgyModelGroup::Gemini).is_depleted() {
-                SharedLeaseDisposition::Invalidate
+                // If the shared lease is still healthy for Claude/GPT, preserve it
+                // for Claude/GPT sessions while leasing a Gemini-capable seat here.
+                if !extract_group_quota(bound, AgyModelGroup::ClaudeGpt).is_depleted() {
+                    SharedLeaseDisposition::SkipPreserveShared
+                } else {
+                    SharedLeaseDisposition::Invalidate
+                }
             } else {
                 SharedLeaseDisposition::Reuse
             }
@@ -768,6 +774,28 @@ mod tests {
         assert_eq!(
             parse_requested_model_group(&to_vec(&["--model", "claude-sonnet", "--print", "hi"])),
             Some(AgyModelGroup::ClaudeGpt)
+        );
+    }
+
+    #[test]
+    fn gemini_request_preserves_shared_lease_when_bound_seat_is_still_healthy_for_claude() {
+        let seats = vec![
+            agy_seat(
+                "acc-claude-only",
+                "claude-only",
+                (100.0, 0.0, "2026-12-14T00:00:00Z"),
+                (15.0, 85.0, "2026-12-14T00:00:00Z"),
+            ),
+            agy_seat(
+                "acc-gemini",
+                "gemini",
+                (10.0, 90.0, "2026-12-14T00:00:00Z"),
+                (10.0, 90.0, "2026-12-14T00:00:00Z"),
+            ),
+        ];
+        assert_eq!(
+            shared_lease_decision("acc-claude-only", &seats, Some(AgyModelGroup::Gemini), None),
+            SharedLeaseDisposition::SkipPreserveShared
         );
     }
 }

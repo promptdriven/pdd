@@ -717,13 +717,17 @@ impl Profile {
             return Ok(());
         };
         let mut changed = false;
-        let mut changed_alias_conversation: Option<String> = None;
+        // Prefer canonical alias priority order (matching `changed_workspace_conversation`) so
+        // if multiple aliases changed in the same poll interval, all converge to the reported ID.
+        let changed_alias_conversation = workspace_aliases.iter().find_map(|alias| {
+            let new_id = latest.get(alias)?;
+            (previous.get(alias) != Some(new_id)).then(|| new_id.clone())
+        });
         let mut written_keys: Vec<(String, String)> = Vec::new();
+        let mut updated_aliases: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (workspace, conversation) in latest {
             if previous.get(workspace) != Some(conversation) {
-                if workspace_aliases.iter().any(|alias| alias == workspace) {
-                    changed_alias_conversation = Some(conversation.clone());
-                }
                 let expected = expected_personal
                     .get(workspace)
                     .map(|v| v.as_deref())
@@ -731,6 +735,9 @@ impl Profile {
                 if personal.get(workspace).map(String::as_str) == expected {
                     personal.insert(workspace.clone(), conversation.clone());
                     written_keys.push((workspace.clone(), conversation.clone()));
+                    if workspace_aliases.iter().any(|alias| alias == workspace) {
+                        updated_aliases.insert(workspace.clone());
+                    }
                     changed = true;
                 } else if personal.get(workspace).map(String::as_str) == Some(conversation.as_str())
                 {
@@ -751,9 +758,9 @@ impl Profile {
             }
         }
         // Reconcile equivalent workspace keys (canonical, raw, validated logical $PWD) that
-        // already exist in personal `last_conversations.json` and still match the last value
-        // this launcher observed/persisted (so repeated updates A -> B -> C succeed while a
-        // genuine concurrent external edit stays intact).
+        // already exist in personal `last_conversations.json` and either match our expected
+        // baseline or were just updated by this session (so repeated updates A -> B -> C and
+        // simultaneous alias updates converge cleanly while concurrent external edits stay intact).
         if let Some(new_conv) = changed_alias_conversation {
             for alias in workspace_aliases {
                 let expected = expected_personal
@@ -761,7 +768,8 @@ impl Profile {
                     .map(|v| v.as_deref())
                     .unwrap_or_else(|| previous.get(alias).map(String::as_str));
                 if personal.contains_key(alias)
-                    && personal.get(alias).map(String::as_str) == expected
+                    && (personal.get(alias).map(String::as_str) == expected
+                        || updated_aliases.contains(alias))
                     && personal.get(alias).map(String::as_str) != Some(new_conv.as_str())
                 {
                     personal.insert(alias.clone(), new_conv.clone());

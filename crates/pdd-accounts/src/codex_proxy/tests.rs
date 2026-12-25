@@ -445,14 +445,21 @@ fn live_loopback_proxy_caches_gzip_dedupes_revalidates_304_purges_401_and_tunnel
         .unwrap();
     assert_eq!(resp5.status(), 401);
     assert!(!proxy.state.lease_valid.load(Ordering::SeqCst));
-    let remaining_entries: Vec<_> = fs::read_dir(codex_cache_dir_path(&env))
-        .unwrap()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.ends_with(".json") && n != CACHE_EPOCHS_FILE
-        })
-        .collect();
+    let mut remaining_entries = Vec::new();
+    for _ in 0..40 {
+        remaining_entries = fs::read_dir(codex_cache_dir_path(&env))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.ends_with(".json") && n != CACHE_EPOCHS_FILE
+            })
+            .collect();
+        if remaining_entries.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
     assert!(remaining_entries.is_empty());
 
     drop(proxy);
@@ -1132,4 +1139,90 @@ fn non_websocket_or_bodied_upgrade_requests_never_drop_body_or_enter_ws_retry_pa
             "upstream ConnectionReset after clean local half-close must still be logged"
         );
     });
+}
+
+#[test]
+fn invalidate_lease_hook_never_self_deadlocks_under_runtime_lock_and_401_is_non_blocking() {
+    use crate::core::lock::{with_directory_lock, DirectoryLockOptions};
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    let tmp = tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(&rt_dir).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert(
+        "PDD_STATE_DIR".to_string(),
+        tmp.path().join("state").to_string_lossy().into_owned(),
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let up_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"error\":\"expired\"}",
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let grant = "pddg_codex_lock_test";
+    let mut stderr = Vec::new();
+    let proxy = CodexCatalogProxy::start(
+        CodexCatalogProxyConfig {
+            upstream_backend_api_url: format!("http://{up_addr}/v1/codex-gateway/backend-api"),
+            grant_token: grant.to_string(),
+            lease_id: Some("lse_lock_test".to_string()),
+            account_id: Some("acc_lock_test".to_string()),
+            plan_type: Some("pro".to_string()),
+            owner_solo_mode: false,
+            runtime_dir: Some(rt_dir.clone()),
+            env: env.clone(),
+        },
+        &mut stderr,
+    )
+    .unwrap();
+    let hook = proxy.invalidate_lease_hook();
+
+    // Hold the EXACT same runtime directory lock that heartbeat invalidation holds!
+    let lock_opts = DirectoryLockOptions::standard("lock", "lock_timeout", "PDD Codex runtime");
+    let elapsed_hook = with_directory_lock(&rt_dir, &lock_opts, || {
+        let start = Instant::now();
+        hook();
+        Ok(start.elapsed())
+    })
+    .unwrap();
+    assert!(
+        elapsed_hook < std::time::Duration::from_secs(2),
+        "invalidate_lease_hook must not recursively re-acquire runtime lock, took {elapsed_hook:?}"
+    );
+    assert!(!proxy.state.lease_valid.load(Ordering::SeqCst));
+
+    // Also verify an upstream 401 response is delivered immediately while runtime lock is held!
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let elapsed_401 = with_directory_lock(&rt_dir, &lock_opts, || {
+        let start = Instant::now();
+        let resp = client
+            .get(format!("{}/models", proxy.local_backend_api_url()))
+            .bearer_auth(grant)
+            .send()
+            .expect("401 must return immediately without blocking on runtime directory lock");
+        assert_eq!(resp.status(), 401);
+        Ok(start.elapsed())
+    })
+    .unwrap();
+    assert!(
+        elapsed_401 < std::time::Duration::from_secs(2),
+        "401 response path must detach lock acquisition, took {elapsed_401:?}"
+    );
+
+    drop(proxy);
+    let _ = up_thread.join();
 }

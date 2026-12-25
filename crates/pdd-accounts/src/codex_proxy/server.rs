@@ -537,7 +537,9 @@ impl CodexCatalogProxy {
     pub fn invalidate_lease_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
         let state = Arc::clone(&self.state);
         Arc::new(move || {
-            state.invalidate_and_purge_sync();
+            // Heartbeat invalidation already holds the runtime directory lock and unlinks
+            // `lease.json`; never recursively re-acquire the runtime lock here.
+            state.mark_lease_invalid_and_purge_cache_sync();
         })
     }
 }
@@ -953,26 +955,26 @@ impl ProxyState {
         });
     }
 
-    pub(super) fn invalidate_and_purge_sync(&self) {
+    pub(super) fn mark_lease_invalid_and_purge_cache_sync(&self) {
         self.lease_valid.store(false, Ordering::SeqCst);
-        self.clear_bound_warm_lease_sync();
         if let (Some(ref cache_dir), Some(ref account_id)) = (&self.cache_dir, &self.account_id) {
             purge_account_in_dir(cache_dir, account_id);
         }
     }
 
-    pub(super) async fn invalidate_and_purge_async(self: &Arc<Self>) {
+    pub(super) fn invalidate_and_purge_detached(self: &Arc<Self>) {
+        // Flip `lease_valid` synchronously so subsequent requests bypass cache immediately,
+        // and detach filesystem lock + cache purge off the upstream 401/403 response path.
         self.lease_valid.store(false, Ordering::SeqCst);
         let state = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
+        drop(tokio::task::spawn_blocking(move || {
             state.clear_bound_warm_lease_sync();
             if let (Some(ref cache_dir), Some(ref account_id)) =
                 (&state.cache_dir, &state.account_id)
             {
                 purge_account_in_dir(cache_dir, account_id);
             }
-        })
-        .await;
+        }));
     }
 
     pub(super) async fn purge_plugins_async(self: &Arc<Self>) {
@@ -1150,7 +1152,7 @@ impl ProxyState {
             cached_models_etag,
         });
         if decision.purge_account_cache {
-            self.invalidate_and_purge_async().await;
+            self.invalidate_and_purge_detached();
         } else if decision.mark_models_stale {
             self.mark_models_stale_async().await;
         }
@@ -1448,9 +1450,9 @@ impl ProxyState {
         let status_u16 = status.as_u16();
         let up_headers = upstream.headers().clone();
 
-        // Handle 401/403 immediately.
+        // Handle 401/403 immediately without blocking response delivery on runtime lock I/O.
         if matches!(status_u16, 401 | 403) {
-            self.invalidate_and_purge_async().await;
+            self.invalidate_and_purge_detached();
             let body = match upstream.bytes().await {
                 Ok(bytes) => bytes,
                 Err(err) => {

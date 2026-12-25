@@ -319,61 +319,68 @@ pub(in crate::wrappers) fn activate_stable_herdr_hooks(
     let user_hooks = session.user_codex_home().join("hooks.json");
     let runtime_hooks = runtime.join("hooks.json");
     with_codex_runtime_lock(runtime, || {
-        let mut settings = match fs::read(&user_hooks) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(v) => v,
-                Err(_) => return Ok(false),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
-            Err(_) => return Ok(false),
-        };
-        let injected_index = if hooks_already_contain_herdr(&settings) {
-            None
-        } else {
-            let index = settings
-                .pointer("/hooks/SessionStart")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            if crate::wrappers::herdr_socket::append_hook(&mut settings, "codex").is_none() {
-                return Ok(false);
-            }
-            Some(index)
-        };
-        // Replace the mirror symlink itself atomically. Never write through it to personal hooks.
-        if write_atomic_private(
-            &runtime_hooks,
-            settings.to_string().as_bytes(),
-            0o700,
-            0o600,
-        )
-        .is_err()
-        {
-            return Ok(false);
-        }
-        // Record the injected hook group so writeback strips only its approval.
-        let marker = runtime.join(STABLE_HERDR_HOOK_MARKER_FILE);
-        match injected_index {
-            Some(index) => {
-                if write_atomic_private(&marker, format!("{index}\n").as_bytes(), 0o700, 0o600)
-                    .is_err()
-                {
-                    restore_hooks_symlink_unlocked(session.user_codex_home(), runtime);
-                    return Ok(false);
+        let installed = (|| {
+            let mut settings = match fs::read(&user_hooks) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+                Err(_) => return false,
+            };
+            let injected_index = if hooks_already_contain_herdr(&settings) {
+                None
+            } else {
+                let index = settings
+                    .pointer("/hooks/SessionStart")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if crate::wrappers::herdr_socket::append_hook(&mut settings, "codex").is_none() {
+                    return false;
                 }
+                Some(index)
+            };
+            // Replace the mirror symlink itself atomically. Never write through it to personal hooks.
+            if write_atomic_private(
+                &runtime_hooks,
+                settings.to_string().as_bytes(),
+                0o700,
+                0o600,
+            )
+            .is_err()
+            {
+                return false;
             }
-            None => unlink_quiet(&marker),
+            // Record the injected hook group so writeback strips only its approval.
+            let marker = runtime.join(STABLE_HERDR_HOOK_MARKER_FILE);
+            match injected_index {
+                Some(index) => {
+                    if write_atomic_private(&marker, format!("{index}\n").as_bytes(), 0o700, 0o600)
+                        .is_err()
+                    {
+                        restore_hooks_symlink_unlocked(session.user_codex_home(), runtime);
+                        return false;
+                    }
+                }
+                None => unlink_quiet(&marker),
+            }
+            true
+        })();
+        // Always record `herdr_pane_id` for `pdd accounts whoami` even if hook injection
+        // failed (e.g., malformed personal `hooks.json`), keeping `herdr` accurate.
+        if installed || pane_id.is_some() {
+            let pids_dir = runtime.join("pids");
+            let _ = write_codex_pid_record_with_herdr(
+                &pids_dir,
+                session.pid(),
+                now_epoch_ms(),
+                session.lease_id(),
+                installed,
+                pane_id,
+            );
         }
-        let pids_dir = runtime.join("pids");
-        let _ = write_codex_pid_record_with_herdr(
-            &pids_dir,
-            session.pid(),
-            now_epoch_ms(),
-            session.lease_id(),
-            true,
-            pane_id,
-        );
         let _ = uid;
-        Ok(true)
+        Ok(installed)
     })
     .unwrap_or(false)
 }

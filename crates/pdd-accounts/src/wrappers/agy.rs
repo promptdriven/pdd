@@ -383,6 +383,39 @@ impl Lease {
                 .is_some_and(|expiry| expiry - now_epoch_ms() > MIN_REUSABLE_LEASE_REMAINING_MS)
     }
 
+    fn compatible_replacement(
+        &self,
+        requested_group: Option<AgyModelGroup>,
+        require_loopback_route: bool,
+    ) -> bool {
+        if !self.reusable()
+            || self.account_id.trim().is_empty()
+            || (require_loopback_route && !is_loopback_url(&self.route))
+        {
+            return false;
+        }
+        let Some(ref pool_state) = self.cached_pool_state else {
+            return requested_group.is_none();
+        };
+        match requested_group {
+            Some(AgyModelGroup::Gemini) => {
+                pool_state.gemini_depleted == Some(false)
+                    || (pool_state.pool.as_deref() == Some("gemini")
+                        && pool_state.gemini_depleted != Some(true))
+            }
+            Some(AgyModelGroup::ClaudeGpt) => {
+                pool_state.claude_gpt_depleted == Some(false)
+                    || (pool_state.pool.as_deref() == Some("claude_gpt")
+                        && pool_state.claude_gpt_depleted != Some(true))
+            }
+            None => {
+                pool_state.gemini_depleted != Some(true)
+                    || (pool_state.used_gemini_fallback
+                        && pool_state.claude_gpt_depleted != Some(true))
+            }
+        }
+    }
+
     fn placeholder_email(&self) -> &str {
         if self.email.trim().is_empty() {
             "agy@pdd.invalid"
@@ -898,12 +931,14 @@ fn lease_reacquirer(
             if let Some(ref current_member) = old_member {
                 if !failed_lease_id.is_empty() && current_member.lease_id != failed_lease_id {
                     // Another rotation already replaced `failed_lease_id` in `membership.json`.
-                    // Never invalidate the replacement lease; reconcile the caller's in-memory route if reusable.
+                    // Never invalidate the replacement lease; reconcile the caller's in-memory route
+                    // only when `lease.json` matches `membership.json` and our requested pool policy.
                     let replacement_lease = read_json::<Lease>(
                         &group_dir(&root, current_member.group).join("lease.json"),
                     )
                     .filter(|l| {
-                        l.reusable() && (!require_loopback_route || is_loopback_url(&l.route))
+                        l.id == current_member.lease_id
+                            && l.compatible_replacement(requested_group, require_loopback_route)
                     });
                     if let Some(lease) = replacement_lease {
                         remember_secret(&lease.grant);
@@ -911,7 +946,7 @@ fn lease_reacquirer(
                             Some((
                                 Membership {
                                     group: current_member.group,
-                                    lease_id: current_member.lease_id.clone(),
+                                    lease_id: lease.id.clone(),
                                     pid: current_member.pid,
                                 },
                                 LeaseRoute {
@@ -934,27 +969,27 @@ fn lease_reacquirer(
                 if !failed_lease_id.is_empty() && lease.id != failed_lease_id {
                     // Another process replaced `groups/<group>/lease.json` in place with a
                     // newer lease; never clear `shared.json` or invalidate that replacement.
-                    if lease.reusable()
-                        && (!require_loopback_route || is_loopback_url(&lease.route))
-                    {
-                        remember_secret(&lease.grant);
+                    if lease.compatible_replacement(requested_group, require_loopback_route) {
                         let reconciled_member = Membership {
                             group,
                             lease_id: lease.id.clone(),
                             pid,
                         };
-                        let _ = write_json(&session.join("membership.json"), &reconciled_member);
-                        return Ok((
-                            Some((
-                                reconciled_member,
-                                LeaseRoute {
-                                    lease_id: lease.id.clone(),
-                                    route: lease.route.clone(),
-                                    grant: lease.grant.clone(),
-                                },
-                            )),
-                            None,
-                        ));
+                        if write_json(&session.join("membership.json"), &reconciled_member).is_ok()
+                        {
+                            remember_secret(&lease.grant);
+                            return Ok((
+                                Some((
+                                    reconciled_member,
+                                    LeaseRoute {
+                                        lease_id: lease.id.clone(),
+                                        route: lease.route.clone(),
+                                        grant: lease.grant.clone(),
+                                    },
+                                )),
+                                None,
+                            ));
+                        }
                     }
                     return Ok((None, None));
                 }
@@ -2367,9 +2402,16 @@ mod round2_unit_tests {
             "route": "http://127.0.0.1:9/v1/agy-gateway/lse_replacement_b",
             "grant": "grant_replacement_b",
             "email": "b@example.test",
+            "account_id": "acc_replacement_b",
             "invalidated": false,
             "expires_at": "2099-01-01T00:00:00Z",
-            "last_heartbeat_at": "2099-01-01T00:00:00Z"
+            "last_heartbeat_at": "2099-01-01T00:00:00Z",
+            "cached_pool_state": {
+                "pool": "gemini",
+                "gemini_depleted": false,
+                "claude_gpt_depleted": false,
+                "used_gemini_fallback": false
+            }
         });
         write_json(&dir_b.join("lease.json"), &lease_b).unwrap();
         write_json(&root.join("shared.json"), &SharedGroup { group: group_b }).unwrap();
