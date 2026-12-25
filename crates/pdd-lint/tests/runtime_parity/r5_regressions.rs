@@ -145,11 +145,11 @@ fn takes_parser_rejects_numeric_angle_smuggling_and_reenters_operations_after_ty
             "simulation": {
                 "svc.run": {
                     "action": "fixture.lookup",
-                    "cases": [{ "args": { "limit": 5, "high": 2 }, "reply": { "ok": true } }]
+                    "cases": [{ "args": { "limit": 5, "high": 2 }, "result": { "ok": true } }]
                 },
                 "svc.check": {
                     "action": "fixture.lookup",
-                    "cases": [{ "args": { "wrong_key": "u1" }, "reply": { "ok": true } }]
+                    "cases": [{ "args": { "wrong_key": "u1" }, "result": { "ok": true } }]
                 }
             },
             "steps": [
@@ -612,46 +612,53 @@ fn nested_seed_in_initial_world_does_not_emit_fake_invalid_simulation_binding() 
     );
 }
 
-/// Opus R5 P1 #2 (part 2) & P2 #7:
-/// - `## Interface (public)` is recognized for Guard 4c Takes parity.
-/// - Bare-module external port declaration (`- mailer` in `## External ports`) exempts `mailer.send`.
+/// Opus R6 P1-1, P1-2, P1-5:
+/// - `## Interface (public)` and arbitrary normative H3 (`### Billing operations`) are parsed by Guard 4c.
+/// - Declaring `- billing.charge` in `## External ports` must NOT exempt `billing.closeInvoice`!
+/// - Declaring exact `- mailer.send` in `## External ports` exempts `mailer.send` across 4a/4b/4c.
+/// - Prose apostrophes (`{ customer_id: customer's id, order_id: customer's order id }`) must NOT
+///   swallow `order_id` and falsely reject a valid mock.
 #[test]
-fn interface_parenthetical_heading_and_bare_module_external_port() {
+fn opus_r6_exact_external_port_arbitrary_h3_and_apostrophe_takes() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
-        "prompts/entry.prompt.md",
-        "# Entry\n\nUses [svc](svc.prompt.md) and [mailer](mailer.prompt.md).\n\n## Interface (public)\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| go | `{}` | `{}` | `svc.run`, `mailer.send` |\n",
+        "prompts/web/entry.prompt.md",
+        "# Entry\n\n## Interface (public)\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| go | `{}` | `{}` | `billing.closeInvoice`, `billing.lookup`, `mailer.send` |\n",
     );
     write(
         dir.path(),
-        "prompts/svc.prompt.md",
-        "# Service\n\n## Interface (public)\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| run | `{ expected_key: text }` | `{ ok: bool }` |\n",
+        "prompts/billing/invoices.prompt.md",
+        "# Invoices\n\n## Interface (public)\n\n### Billing operations\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| closeInvoice | `{ invoice_id: text }` | `{ closed: bool }` |\n| lookup | `{ customer_id: customer's id, order_id: customer's order id }` | `{ found: bool }` |\n\n## External ports\n- `billing.charge`\n",
     );
     write(
         dir.path(),
-        "prompts/mailer.prompt.md",
-        "# Mailer\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| send | `{ to: text }` | `{ sent: bool }` |\n\n## External ports\n- `mailer`\n",
+        "prompts/mail/mailer.prompt.md",
+        "# Mailer\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| send | `{ to: text }` | `{ sent: bool }` |\n\n## External ports\n- `mailer.send`\n",
     );
     write(
         dir.path(),
         "user_stories/s.md",
-        "# S\n\n## Acceptance criteria\n\n1. **ok** Works.\n",
+        "# S\n\n## Acceptance criteria\n\n1. **ok-s** Works.\n",
     );
     write(
         dir.path(),
-        "tests/parens-and-bare-port.json",
+        "tests/opus-r6-takes.json",
         &serde_json::to_string_pretty(&json!({
             "story_path": "user_stories/s.md",
-            "entry_path": "prompts/entry.prompt.md",
+            "entry_path": "prompts/web/entry.prompt.md",
             "simulation": {
-                "svc.run": {
+                "billing.closeInvoice": {
                     "action": "fixture.lookup",
-                    "cases": [{ "args": { "wrong_key": "x" }, "reply": { "ok": true } }]
+                    "cases": [{ "args": { "invoiceId": "inv-1" }, "result": { "closed": true } }]
+                },
+                "billing.lookup": {
+                    "action": "fixture.lookup",
+                    "cases": [{ "args": { "order_id": "ord-1" }, "result": { "found": true } }]
                 },
                 "mailer.send": {
                     "action": "fixture.lookup",
-                    "cases": [{ "args": { "anything": "x" }, "reply": { "sent": true } }]
+                    "cases": [{ "args": { "anything": "x" }, "result": { "wrong_ret": true } }]
                 }
             },
             "steps": [
@@ -659,7 +666,7 @@ fn interface_parenthetical_heading_and_bare_module_external_port() {
                     "id": "s1",
                     "op": "go",
                     "input": {},
-                    "checks": { "ok": [["result", "/ok", "=", true]] }
+                    "checks": { "ok-s": [["result", "/ok", "=", true]] }
                 }
             ]
         }))
@@ -667,21 +674,35 @@ fn interface_parenthetical_heading_and_bare_module_external_port() {
     );
 
     let (_, report) = lint(dir.path());
-    let msgs: Vec<String> = report["findings"]
-        .as_array()
-        .unwrap()
+    let findings = report["findings"].as_array().unwrap();
+    let mismatch_msgs: Vec<String> = findings
         .iter()
         .filter(|f| f["code"] == "mocked-port-owner-mismatch")
         .map(|f| f["message"].as_str().unwrap_or("").to_string())
         .collect();
     assert!(
-        msgs.iter()
-            .any(|m| m.contains("svc.run") && m.contains("wrong_key")),
-        "## Interface (public) must be parsed by Guard 4c: {report:#}"
+        mismatch_msgs
+            .iter()
+            .any(|m| m.contains("billing.closeInvoice") && m.contains("invoiceId")),
+        "- billing.charge must NOT exempt billing.closeInvoice, and ### Billing operations must be parsed: {report:#}"
     );
     assert!(
-        !msgs.iter().any(|m| m.contains("mailer.send")),
-        "bare module `- mailer` in ## External ports must exempt mailer.send: {report:#}"
+        !mismatch_msgs.iter().any(|m| m.contains("billing.lookup")),
+        "prose apostrophes must NOT swallow order_id: {mismatch_msgs:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| {
+            f["message"].as_str().unwrap_or("").contains("mailer.send")
+                && matches!(
+                    f["code"].as_str(),
+                    Some(
+                        "mocked-port-owner-mismatch"
+                            | "mocked-port-return-shape"
+                            | "mocked-port-owner-shadow"
+                    )
+                )
+        }),
+        "exact - mailer.send must exempt mailer.send across 4a, 4b, and 4c: {findings:#?}"
     );
 }
 
@@ -730,8 +751,9 @@ fn prose_issue_hash_number_does_not_activate_guard3() {
     );
 }
 
-/// Opus R5 P2 #14: Nested local seed macro (`{"kv":{"stock":{"$use":"base"}}}`) must mark `/kv/stock`
-/// as inherited so opt-in `unbacked-world-seed` does NOT falsely flag inherited macro data.
+/// Opus R5 P2 #14 + Opus R6 P2-9: Nested local seed macro (`{"kv":{"stock":{"$use":"base"}}}`)
+/// must mark `/kv/stock` as inherited so opt-in `unbacked-world-seed` does NOT falsely flag
+/// inherited macro data (using `store.read` so Guard 2b actually executes provenance checks!).
 #[test]
 fn nested_local_seed_macro_provenance_does_not_flag_inherited_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -746,12 +768,12 @@ fn nested_local_seed_macro_provenance_does_not_flag_inherited_data() {
     write(
         dir.path(),
         "prompts/app.prompt.md",
-        "# App\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| go | `{}` | `{}` | `kv.get` |\n",
+        "# App\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| go | `{}` | `{}` | `store.read` |\n\n## External ports\n- `store.read`\n",
     );
     write(
         dir.path(),
         "user_stories/app.md",
-        "# App\n\n## Acceptance criteria\n\n1. **ok** Works.\n",
+        "# App\n\n## Acceptance criteria\n\n1. **ok-m** Works.\n",
     );
     write(
         dir.path(),
@@ -763,19 +785,25 @@ fn nested_local_seed_macro_provenance_does_not_flag_inherited_data() {
                 "base": { "apples": 5 }
             },
             "initial_world": {
+                "other": 1,
                 "kv": {
                     "stock": { "$use": "base" }
                 }
             },
             "simulation": {
-                "kv.get": { "action": "world.read", "world_pointer": "/other" }
+                "store.read": {
+                    "action": "world.read",
+                    "world_pointer": "/other",
+                    "result_template": { "v": null },
+                    "result_value_pointer": "/v"
+                }
             },
             "steps": [
                 {
                     "id": "s1",
                     "op": "go",
                     "input": {},
-                    "checks": { "ok": [["result", "/ok", "=", true]] }
+                    "checks": { "ok-m": [["result", "/ok", "=", true]] }
                 }
             ]
         }))
@@ -791,5 +819,354 @@ fn nested_local_seed_macro_provenance_does_not_flag_inherited_data() {
     assert!(
         seed_warns.is_empty(),
         "nested $use macro under /kv/stock must be treated as inherited, not authored: {seed_warns:#?}"
+    );
+}
+
+/// Astra R6 #1 + Opus R6 P1-3:
+/// - Target or ancestor `$step` / `$seed` markers fail open in `validate_scenario_simulation_with_context`.
+/// - Unrelated missing containers or plain JSON Schema `$ref` (`#/defs/y`) STILL emit `invalid-simulation-binding`!
+#[test]
+fn unresolved_step_or_seed_marker_in_world_suppresses_cascading_invalid_simulation_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "prompts/app.prompt.md",
+        "# App\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| emit | `{}` | `{}` | `audit.log` |\n\n## External ports\n- `audit.log`\n",
+    );
+    let story_path = "user_stories/app.md";
+    let crit = "Emits event.";
+    let cid = criterion_content_id(crit, story_path);
+    write(
+        dir.path(),
+        story_path,
+        "# App\n\n## Acceptance criteria\n\n1. Emits event.\n",
+    );
+    write(
+        dir.path(),
+        "tests/step-marker-world.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "criteria": [{"id": cid, "text": crit}],
+            "initial_world": {
+                "events": { "$step": "s0:/events" }
+            },
+            "simulation": {
+                "audit.log": { "action": "port.write", "world_pointer": "/events" }
+            },
+            "steps": [{
+                "step_id": "s1",
+                "entry_path": "prompts/app.prompt.md",
+                "operation": "emit",
+                "input": {},
+                "checks": [{"criterion_id": cid, "target": "result", "path": "/ok", "op": "equals", "value": true}]
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/ancestor-seed-world.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "criteria": [{"id": cid, "text": crit}],
+            "initial_world": {
+                "kv": { "$seed": "contracts/missing.json" }
+            },
+            "simulation": {
+                "audit.log": { "action": "port.write", "world_pointer": "/kv/events" }
+            },
+            "steps": [{
+                "step_id": "s1",
+                "entry_path": "prompts/app.prompt.md",
+                "operation": "emit",
+                "input": {},
+                "checks": [{"criterion_id": cid, "target": "result", "path": "/ok", "op": "equals", "value": true}]
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/unrelated-sibling-missing.json",
+        &serde_json::to_string_pretty(&json!({
+            "schema_version": "prompt-runtime.program-scenario.v1",
+            "story_path": story_path,
+            "criteria": [{"id": cid, "text": crit}],
+            "initial_world": {
+                "schemas": { "x": { "$ref": "#/defs/y" } }
+            },
+            "simulation": {
+                "audit.log": { "action": "port.write", "world_pointer": "/log" }
+            },
+            "steps": [{
+                "step_id": "s1",
+                "entry_path": "prompts/app.prompt.md",
+                "operation": "emit",
+                "input": {},
+                "checks": [{"criterion_id": cid, "target": "result", "path": "/ok", "op": "equals", "value": true}]
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let invalid_files: Vec<String> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "invalid-simulation-binding")
+        .map(|f| f["path"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        !invalid_files
+            .iter()
+            .any(|f| f == "tests/step-marker-world.json"),
+        "target $step marker must fail open: {invalid_files:?}"
+    );
+    assert!(
+        !invalid_files
+            .iter()
+            .any(|f| f == "tests/ancestor-seed-world.json"),
+        "ancestor $seed marker must fail open: {invalid_files:?}"
+    );
+    assert!(
+        invalid_files
+            .iter()
+            .any(|f| f == "tests/unrelated-sibling-missing.json"),
+        "plain JSON Schema $ref must NOT silence missing /log container: {invalid_files:?}"
+    );
+}
+
+/// Astra R6 #3, #4, #5, #6, #7, #9, #10:
+/// - Nested missing `$seed` inside `initial_world.$seed` external file emits `seed-file-missing`.
+/// - `calls` `at_most 0` / `lte 0` / `lt 1` suppress opt-in `unbacked-world-seed`.
+/// - Arbitrary >32-digit numeric ranges, `+` in template wildcards (`item-a+b`), and backticked
+///   Controls table IDs ending with `.` (`save.`) match cleanly in Guard 3.
+/// - Mixed braced prose `{ options: fast, safe }` does NOT trigger false blocking Guard 4c error.
+#[test]
+fn astra_r6_nested_seed_zero_call_probe_big_range_plus_dot_and_braced_prose() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "pdd.json",
+        &serde_json::to_string_pretty(&json!({
+            "lint": { "rules": { "unbacked-world-seed": "warn" } }
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "prompts/app.prompt.md",
+        "# App\n\nUses [svc](svc.prompt.md).\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| render | `{}` | `{ html: text }` | - |\n| handle_event | `{ event: object }` | `{ ok: bool }` | `svc.run` |\n\n## Controls\n| Control | Element |\n| --- | --- |\n| `save.` | Save button |\n| Huge range | `button#id-10000000000000000000000000000000000 .. button#id-10000000000000000000000000000000099` |\n| Plus template | `button#item-<id>` |\n",
+    );
+    write(
+        dir.path(),
+        "prompts/svc.prompt.md",
+        "# Service\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| run | `{ options: fast, safe }` | `{ ok: bool }` |\n",
+    );
+    write(
+        dir.path(),
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. **ok-main** Works.\n",
+    );
+    write(
+        dir.path(),
+        "contracts/outer-world.json",
+        r#"{"nested": {"$seed": "missing-inner.json"}}"#,
+    );
+    write(
+        dir.path(),
+        "tests/outer-nested-missing.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/app.prompt.md",
+            "initial_world": { "$seed": "contracts/outer-world.json" },
+            "steps": [{
+                "id": "s1",
+                "op": "render",
+                "input": {},
+                "checks": { "ok-main": [["result", "/html", "exists", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/controls-and-probes.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/app.prompt.md",
+            "initial_world": { "unused_inline": { "k": 1 } },
+            "simulation": {
+                "svc.run": {
+                    "action": "fixture.lookup",
+                    "cases": [{ "args": { "arbitrary": 1 }, "result": { "ok": true } }]
+                }
+            },
+            "steps": [
+                {
+                    "id": "big_id",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "id-10000000000000000000000000000000042" } },
+                    "checks": { "ok-main": [["calls", "svc.run", "<=", 0]] }
+                },
+                {
+                    "id": "plus_id",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "item-a+b" } },
+                    "checks": {}
+                },
+                {
+                    "id": "dot_id",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "save." } },
+                    "checks": {}
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["code"] == "seed-file-missing"
+            && f["path"] == "tests/outer-nested-missing.json"
+            && f["message"].as_str().unwrap_or("").contains("missing-inner.json")),
+        "nested missing seed inside initial_world.$seed external file must emit seed-file-missing: {findings:#?}"
+    );
+    let bad_codes: Vec<_> = findings
+        .iter()
+        .filter(|f| {
+            f["path"] == "tests/controls-and-probes.json"
+                && matches!(
+                    f["code"].as_str(),
+                    Some(
+                        "undeclared-screen-action"
+                            | "unbacked-world-seed"
+                            | "mocked-port-owner-mismatch"
+                    )
+                )
+        })
+        .collect();
+    assert!(
+        bad_codes.is_empty(),
+        "35-digit range, item-a+b, backticked save., calls <= 0, and braced prose must have zero false findings: {bad_codes:#?}"
+    );
+}
+
+/// Opus R6 P1-6 & P1-7:
+/// - Prose hex colors (`#2563eb`), `#4358`, `1` to `5`, `report-{date}.csv`, `follow-up#12`, and
+///   linked `product/design.md` palettes must NOT activate Guard 3 when no controls are declared.
+/// - Greedy range prefix splitting handles `button#p1-cell-0 .. button#p1-cell-8` and
+///   `button#2024-row-1 .. button#2024-row-5` while rejecting prose `` `button#plan-1` — 10 seats ``.
+#[test]
+fn opus_r6_guard3_prose_isolation_and_greedy_range_prefix_matching() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "product/design.md",
+        "# Design\n\nPrimary accent: `#2563eb`. Track `#4358`. Rating `1` to `5`. Export `report-{date}.csv`.\n",
+    );
+    write(
+        dir.path(),
+        "prompts/no-controls.prompt.md",
+        "# Screen\n\nSee [design](../product/design.md) and follow-up#12. Accent `#2563eb`.\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| render | `{}` | `{ html: text }` |\n| handle_event | `{ event: object }` | `{}` |\n",
+    );
+    write(
+        dir.path(),
+        "prompts/multi-num.prompt.md",
+        "# MultiNum\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| render | `{}` | `{ html: text }` |\n| handle_event | `{ event: object }` | `{}` |\n\n## Controls\n- `button#p1-cell-0 .. button#p1-cell-8`\n- `button#2024-row-1 .. button#2024-row-5`\n- `button#plan-1` — 10 seats\n",
+    );
+    write(
+        dir.path(),
+        "user_stories/ui.md",
+        "# UI\n\n## Acceptance criteria\n\n1. **ui-ok** Works.\n",
+    );
+    write(
+        dir.path(),
+        "tests/no-controls.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/ui.md",
+            "entry_path": "prompts/no-controls.prompt.md",
+            "steps": [{
+                "id": "click",
+                "op": "handle_event",
+                "input": { "event": { "kind": "button", "target": "any-btn" } },
+                "checks": { "ui-ok": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/multi-num.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/ui.md",
+            "entry_path": "prompts/multi-num.prompt.md",
+            "steps": [
+                {
+                    "id": "s_p1",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "p1-cell-3" } },
+                    "checks": {}
+                },
+                {
+                    "id": "s_2024",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "2024-row-4" } },
+                    "checks": {}
+                },
+                {
+                    "id": "s_plan1",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "plan-1" } },
+                    "checks": {}
+                },
+                {
+                    "id": "s_plan9",
+                    "op": "handle_event",
+                    "input": { "event": { "kind": "button", "target": "plan-9" } },
+                    "checks": { "ui-ok": [["result", "/ok", "=", true]] }
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+    let no_ctrl_g3: Vec<_> = findings
+        .iter()
+        .filter(|f| {
+            f["path"] == "tests/no-controls.json" && f["code"] == "undeclared-screen-action"
+        })
+        .collect();
+    assert!(
+        no_ctrl_g3.is_empty(),
+        "linked design.md hex palette, #4358, 1 to 5, follow-up#12 must NOT activate Guard 3: {no_ctrl_g3:#?}"
+    );
+    let multi_msgs: Vec<String> = findings
+        .iter()
+        .filter(|f| f["path"] == "tests/multi-num.json" && f["code"] == "undeclared-screen-action")
+        .map(|f| f["message"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        !multi_msgs.iter().any(|m| m.contains("p1-cell-3")),
+        "p1-cell-3 in range: {multi_msgs:?}"
+    );
+    assert!(
+        !multi_msgs.iter().any(|m| m.contains("2024-row-4")),
+        "2024-row-4 in range: {multi_msgs:?}"
+    );
+    assert!(
+        !multi_msgs.iter().any(|m| m.contains("plan-1")),
+        "plan-1 literal declared: {multi_msgs:?}"
+    );
+    assert!(
+        multi_msgs.iter().any(|m| m.contains("plan-9")),
+        "em-dash prose `button#plan-1` — 10 seats must NOT declare plan-9: {multi_msgs:?}"
     );
 }

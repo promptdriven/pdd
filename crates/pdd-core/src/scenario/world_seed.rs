@@ -195,9 +195,6 @@ fn escape_pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-/// Recursively collect explicit pointers authored by an RFC 7396 merge `patch` object.
-/// Null values delete keys rather than authoring surviving data, and nested objects
-/// recurse so patching one child key never taints inherited sibling keys.
 fn authored_subtree_contains_inherited_seed(
     val: &ExactValue,
     local_seed_names: &HashSet<String>,
@@ -309,6 +306,9 @@ fn collect_inline_provenance_for_node(
     }
 }
 
+/// Recursively collect explicit pointers authored by an RFC 7396 merge `patch` object.
+/// Null values delete keys rather than authoring surviving data, and nested objects
+/// recurse so patching one child key never taints inherited sibling keys.
 fn collect_merge_patch_explicit_pointers(
     patch_val: &ExactValue,
     prefix: &str,

@@ -12,13 +12,54 @@ use serde_json::{Map, Value};
 use std::collections::{HashSet, VecDeque};
 use std::sync::OnceLock;
 
-/// Compact matcher for documented 1D numeric control ranges (`button#row-0 .. button#row-300`)
-/// so arbitrarily large ranges match in O(1) without memory blowup or false positives.
+fn canonical_decimal(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0"
+    } else {
+        trimmed
+    }
+}
+
+fn cmp_canonical_decimal(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn decimal_token_matches_range(
+    raw_token: &str,
+    start_canon: &str,
+    end_canon: &str,
+    pad_width: Option<usize>,
+) -> bool {
+    if raw_token.is_empty() || !raw_token.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let canon = canonical_decimal(raw_token);
+    if cmp_canonical_decimal(canon, start_canon) == std::cmp::Ordering::Less
+        || cmp_canonical_decimal(canon, end_canon) == std::cmp::Ordering::Greater
+    {
+        return false;
+    }
+    match pad_width {
+        Some(w) => {
+            let expected_len = w.max(canon.len());
+            raw_token.len() == expected_len
+                && raw_token.ends_with(canon)
+                && raw_token.as_bytes()[..expected_len - canon.len()]
+                    .iter()
+                    .all(|&b| b == b'0')
+        }
+        None => raw_token == canon,
+    }
+}
+
+/// Compact arbitrary-precision matcher for documented 1D numeric control ranges
+/// (`button#row-0 .. button#row-300`, or even >32-digit numeric IDs) in O(len) time and O(1) space.
 #[derive(Debug)]
 pub(super) struct NumericRange1D {
     prefix: String,
-    start: usize,
-    end: usize,
+    start_canon: String,
+    end_canon: String,
     pad_width: Option<usize>,
 }
 
@@ -27,30 +68,19 @@ impl NumericRange1D {
         let Some(rest) = id.strip_prefix(&self.prefix) else {
             return false;
         };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let Ok(n) = rest.parse::<usize>() else {
-            return false;
-        };
-        if n < self.start || n > self.end {
-            return false;
-        }
-        match self.pad_width {
-            Some(w) => format!("{n:0>w$}") == rest,
-            None => n.to_string() == rest,
-        }
+        decimal_token_matches_range(rest, &self.start_canon, &self.end_canon, self.pad_width)
     }
 }
 
-/// Compact matcher for documented 2D numeric grid control ranges (`button#cell-0-0 .. button#cell-19-19`).
+/// Compact arbitrary-precision matcher for documented 2D numeric grid control ranges
+/// (`button#cell-0-0 .. button#cell-19-19`, or arbitrarily large indices).
 #[derive(Debug)]
 pub(super) struct NumericRange2D {
     prefix: String,
-    r1: usize,
-    r2: usize,
-    c1: usize,
-    c2: usize,
+    r1_canon: String,
+    r2_canon: String,
+    c1_canon: String,
+    c2_canon: String,
     r_pad: Option<usize>,
     c_pad: Option<usize>,
 }
@@ -63,28 +93,8 @@ impl NumericRange2D {
         let Some((rs, cs)) = rest.split_once('-') else {
             return false;
         };
-        if rs.is_empty()
-            || cs.is_empty()
-            || !rs.bytes().all(|b| b.is_ascii_digit())
-            || !cs.bytes().all(|b| b.is_ascii_digit())
-        {
-            return false;
-        }
-        let (Ok(r), Ok(c)) = (rs.parse::<usize>(), cs.parse::<usize>()) else {
-            return false;
-        };
-        if r < self.r1 || r > self.r2 || c < self.c1 || c > self.c2 {
-            return false;
-        }
-        let r_ok = match self.r_pad {
-            Some(w) => format!("{r:0>w$}") == rs,
-            None => r.to_string() == rs,
-        };
-        let c_ok = match self.c_pad {
-            Some(w) => format!("{c:0>w$}") == cs,
-            None => c.to_string() == cs,
-        };
-        r_ok && c_ok
+        decimal_token_matches_range(rs, &self.r1_canon, &self.r2_canon, self.r_pad)
+            && decimal_token_matches_range(cs, &self.c1_canon, &self.c2_canon, self.c_pad)
     }
 }
 
@@ -105,10 +115,6 @@ impl DeclaredUiIds {
 
     fn mark_ui_prompt(&mut self) {
         self.is_ui_prompt = true;
-    }
-
-    fn insert_literal(&mut self, id: String) {
-        self.literals.insert(id);
     }
 
     fn push_range_1d(&mut self, range: NumericRange1D) {
@@ -196,7 +202,7 @@ fn compile_template_id_regex(raw: &str) -> Option<Regex> {
     while i < chars.len() {
         if chars[i] == '<' {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                pattern.push_str("[A-Za-z0-9_.:/@-]+");
+                pattern.push_str("[A-Za-z0-9_.:/@+-]+");
                 has_wildcard = true;
                 i += end + 2;
                 continue;
@@ -204,14 +210,14 @@ fn compile_template_id_regex(raw: &str) -> Option<Regex> {
         }
         if chars[i] == '{' {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                pattern.push_str("[A-Za-z0-9_.:/@-]+");
+                pattern.push_str("[A-Za-z0-9_.:/@+-]+");
                 has_wildcard = true;
                 i += end + 2;
                 continue;
             }
         }
         if chars[i] == '*' {
-            pattern.push_str("[A-Za-z0-9_.:/@-]*");
+            pattern.push_str("[A-Za-z0-9_.:/@+-]*");
             has_wildcard = true;
             i += 1;
             continue;
@@ -224,25 +230,6 @@ fn compile_template_id_regex(raw: &str) -> Option<Regex> {
     }
     pattern.push('$');
     Regex::new(&pattern).ok()
-}
-
-const MAX_RANGE_DIGIT_LEN: usize = 32;
-
-fn format_padded(n: usize, sample_raw: &str) -> String {
-    let digits = n.to_string();
-    if sample_raw.starts_with('0')
-        && sample_raw.len() > digits.len()
-        && sample_raw.len() <= MAX_RANGE_DIGIT_LEN
-    {
-        let mut out = String::with_capacity(sample_raw.len());
-        for _ in 0..(sample_raw.len() - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-        out
-    } else {
-        digits
-    }
 }
 
 fn is_bare_control_ident(raw: &str) -> bool {
@@ -265,10 +252,82 @@ fn is_bare_control_ident(raw: &str) -> bool {
     })
 }
 
-fn is_html_tag_or_custom_element(tag: &str) -> bool {
-    if tag.contains('-') {
+fn looks_like_hex_color_or_issue_ref(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
         return true;
     }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(t.len(), 3 | 4 | 6 | 8) && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn split_trailing_1d(token: &str) -> Option<(&str, &str)> {
+    let idx = token
+        .bytes()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |p| p + 1);
+    if idx >= token.len() {
+        return None;
+    }
+    Some((&token[..idx], &token[idx..]))
+}
+
+fn split_trailing_2d(token: &str) -> Option<(&str, &str, &str)> {
+    let (before_c, c) = split_trailing_1d(token)?;
+    let before_dash = before_c.strip_suffix('-')?;
+    let (prefix, r) = split_trailing_1d(before_dash)?;
+    Some((prefix, r, c))
+}
+
+fn add_documented_numeric_range(
+    lhs: &str,
+    rhs: &str,
+    has_hash_prefix: bool,
+    out: &mut DeclaredUiIds,
+) {
+    if let (Some((p1, r1, c1)), Some((p2, r2, c2))) =
+        (split_trailing_2d(lhs), split_trailing_2d(rhs))
+    {
+        if (p1 == p2 && (!p1.is_empty() || has_hash_prefix)) || (p2.is_empty() && !p1.is_empty()) {
+            let r1_c = canonical_decimal(r1);
+            let c1_c = canonical_decimal(c1);
+            let r2_c = canonical_decimal(r2);
+            let c2_c = canonical_decimal(c2);
+            if cmp_canonical_decimal(r1_c, r2_c) != std::cmp::Ordering::Greater
+                && cmp_canonical_decimal(c1_c, c2_c) != std::cmp::Ordering::Greater
+            {
+                out.push_range_2d(NumericRange2D {
+                    prefix: p1.to_string(),
+                    r1_canon: r1_c.to_string(),
+                    r2_canon: r2_c.to_string(),
+                    c1_canon: c1_c.to_string(),
+                    c2_canon: c2_c.to_string(),
+                    r_pad: (r1.starts_with('0') && r1.len() > 1).then_some(r1.len()),
+                    c_pad: (c1.starts_with('0') && c1.len() > 1).then_some(c1.len()),
+                });
+                return;
+            }
+        }
+    }
+    if let (Some((p1, n1)), Some((p2, n2))) = (split_trailing_1d(lhs), split_trailing_1d(rhs)) {
+        if (p1 == p2 && (!p1.is_empty() || has_hash_prefix)) || (p2.is_empty() && !p1.is_empty()) {
+            let start_c = canonical_decimal(n1);
+            let end_c = canonical_decimal(n2);
+            if cmp_canonical_decimal(start_c, end_c) != std::cmp::Ordering::Greater {
+                out.push_range_1d(NumericRange1D {
+                    prefix: p1.to_string(),
+                    start_canon: start_c.to_string(),
+                    end_canon: end_c.to_string(),
+                    pad_width: (n1.starts_with('0') && n1.len() > 1).then_some(n1.len()),
+                });
+            }
+        }
+    }
+}
+
+fn is_standard_html_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
         "a" | "abbr"
@@ -399,8 +458,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
     static BACKTICK_TMPL_ID_RE: OnceLock<Regex> = OnceLock::new();
     static HTML_ID_ATTR_RE: OnceLock<Regex> = OnceLock::new();
     static BRACKET_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static NUMERIC_RANGE_2D_RE: OnceLock<Regex> = OnceLock::new();
-    static NUMERIC_RANGE_1D_RE: OnceLock<Regex> = OnceLock::new();
+    static RANGE_EXPR_RE: OnceLock<Regex> = OnceLock::new();
     static CTRL_HEADING_RE: OnceLock<Regex> = OnceLock::new();
 
     let tag_hash_re = TAG_HASH_RE.get_or_init(|| {
@@ -431,17 +489,13 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
     let bracket_id_re = BRACKET_ID_RE.get_or_init(|| {
         Regex::new(r#"\[\s*id\s*=\s*(?:"([^"\s]+)"|'([^'\s]+)'|([^\s\]"']+))\s*\]"#).expect("re")
     });
-    // 2D documented grid range forms (never split on bare `-`):
-    let range_2d_re = NUMERIC_RANGE_2D_RE.get_or_init(|| {
+    // Documented range forms under `## Controls` (`..`, `…`, `–`, `through`, `to` — excluding
+    // em-dash `—` prose separators like `` `button#plan-1` — 10 seats ``). Greedy prefix splitting
+    // is performed in plain Rust so multi-number prefixes like `p1-cell-0 .. p1-cell-8` and
+    // `2024-row-1 .. 2024-row-5` parse unambiguously.
+    let range_expr_re = RANGE_EXPR_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?",
-        )
-        .expect("re")
-    });
-    // 1D documented range forms (never split on bare `-`; preserves zero-padding):
-    let range_1d_re = NUMERIC_RANGE_1D_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)`?",
+            r"(?i)(`?(?:[a-z][a-z0-9-]*#|#))?(`)?([A-Za-z0-9_:-]*[0-9]+)`?(?:\s*(?:\.\.|…|–)\s*|\s+(?:through|to)\s+)(?:`?(?:[a-z][a-z0-9-]*#|#))?(`)?([A-Za-z0-9_:-]*[0-9]+)`?",
         )
         .expect("re")
     });
@@ -474,78 +528,38 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             }
         }
         let line = strip_markdown_link_targets_linear(raw_line);
-        for cap in range_2d_re.captures_iter(&line) {
-            let p1 = &cap[1];
-            let p2 = &cap[4];
-            if (p1 == p2 || p2.is_empty())
-                && cap[2].len() <= MAX_RANGE_DIGIT_LEN
-                && cap[3].len() <= MAX_RANGE_DIGIT_LEN
-                && cap[5].len() <= MAX_RANGE_DIGIT_LEN
-                && cap[6].len() <= MAX_RANGE_DIGIT_LEN
-            {
-                if let (Ok(r1), Ok(c1), Ok(r2), Ok(c2)) = (
-                    cap[2].parse::<usize>(),
-                    cap[3].parse::<usize>(),
-                    cap[5].parse::<usize>(),
-                    cap[6].parse::<usize>(),
-                ) {
-                    // Checked arithmetic prevents overflow panic or wrap-to-zero OOM on huge indices.
-                    if let (Some(dr), Some(dc)) = (
-                        r2.checked_sub(r1).and_then(|d| d.checked_add(1)),
-                        c2.checked_sub(c1).and_then(|d| d.checked_add(1)),
-                    ) {
-                        if dr.checked_mul(dc).is_some_and(|count| count <= 256) {
-                            for r in r1..=r2 {
-                                let rs = format_padded(r, &cap[2]);
-                                for c in c1..=c2 {
-                                    let cs = format_padded(c, &cap[3]);
-                                    out.insert_literal(format!("{p1}{rs}-{cs}"));
-                                }
-                            }
-                        } else {
-                            out.push_range_2d(NumericRange2D {
-                                prefix: p1.to_string(),
-                                r1,
-                                r2,
-                                c1,
-                                c2,
-                                r_pad: (cap[2].starts_with('0') && cap[2].len() > 1)
-                                    .then_some(cap[2].len()),
-                                c_pad: (cap[3].starts_with('0') && cap[3].len() > 1)
-                                    .then_some(cap[3].len()),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        for cap in range_1d_re.captures_iter(&line) {
-            let p1 = &cap[1];
-            let p2 = &cap[3];
-            if (p1 == p2 || p2.is_empty())
-                && cap[2].len() <= MAX_RANGE_DIGIT_LEN
-                && cap[4].len() <= MAX_RANGE_DIGIT_LEN
-            {
-                if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
-                    if let Some(d) = end.checked_sub(start) {
-                        if d <= 256 {
-                            for n in start..=end {
-                                out.insert_literal(format!("{p1}{}", format_padded(n, &cap[2])));
-                            }
-                        } else {
-                            out.push_range_1d(NumericRange1D {
-                                prefix: p1.to_string(),
-                                start,
-                                end,
-                                pad_width: (cap[2].starts_with('0') && cap[2].len() > 1)
-                                    .then_some(cap[2].len()),
-                            });
-                        }
-                    }
-                }
-            }
-        }
         let line_bytes = line.as_bytes();
+        // Per `scenario-hygiene.prompt.md`, documented numeric ranges, bare `#id`, and backtick
+        // template IDs are extracted only under `## Controls` / `## Screen` / `## Layout` /
+        // `## Views` / `## Appearance` so general prose (hex colors `#2563eb`, `#4358`, `1` to `5`,
+        // `report-{date}.csv`, linked `product/design.md` palettes) never falsely activates Guard 3.
+        if in_controls_section {
+            for cap in range_expr_re.captures_iter(&line) {
+                let m = cap.get(0).expect("match");
+                let has_hash_prefix = cap.get(1).is_some();
+                let has_backtick = cap.get(2).is_some();
+                if !has_hash_prefix && !has_backtick {
+                    continue;
+                }
+                if m.end() < line_bytes.len()
+                    && (line_bytes[m.end()].is_ascii_alphanumeric()
+                        || matches!(line_bytes[m.end()], b'_' | b'-' | b':'))
+                {
+                    continue;
+                }
+                let lhs = &cap[3];
+                let rhs = &cap[5];
+                add_documented_numeric_range(lhs, rhs, has_hash_prefix, out);
+            }
+            for cap in backtick_hash_re.captures_iter(&line) {
+                if !looks_like_hex_color_or_issue_ref(&cap[1]) {
+                    out.add_css_shorthand_id(&cap[1]);
+                }
+            }
+            for cap in backtick_tmpl_id_re.captures_iter(&line) {
+                out.add_exact_attr_id(&cap[1]);
+            }
+        }
         for cap in tag_hash_re.captures_iter(&line) {
             let m = cap.get(0).expect("match");
             let tag = &cap[1];
@@ -556,18 +570,12 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
             if m.start() > 0 && matches!(line_bytes[m.start() - 1], b'/' | b'.' | b'\\' | b'_') {
                 continue;
             }
-            // Outside explicit UI control sections, require a standard HTML tag name or custom
-            // element (`x-foo`) so general prose like `issue#12` or `pr#42` never activates Guard 3.
-            if !in_controls_section && !is_html_tag_or_custom_element(tag) {
+            // Outside explicit UI control sections, require a standard HTML5 tag name (never
+            // arbitrary prose like `issue#12` or `follow-up#12`).
+            if !in_controls_section && !is_standard_html_tag(tag) {
                 continue;
             }
             out.add_css_shorthand_id(&cap[2]);
-        }
-        for cap in backtick_hash_re.captures_iter(&line) {
-            out.add_css_shorthand_id(&cap[1]);
-        }
-        for cap in backtick_tmpl_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
         }
         for cap in html_id_re.captures_iter(&line) {
             if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
@@ -596,7 +604,7 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
                         {
                             let bare = inner.trim().trim_start_matches('#');
                             if !bare.contains('#') && is_bare_control_ident(bare) {
-                                out.add_literal_or_template_id(bare);
+                                out.add_exact_attr_id(bare);
                             }
                         }
                     }

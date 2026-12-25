@@ -41,7 +41,7 @@ use pdd_core::scenario::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use takes::{
-    collect_mocked_port_takes_findings, ext_ports_declares, extract_interface_required_return_keys,
+    collect_mocked_port_takes_findings, extract_interface_required_return_keys,
     normalize_prompt_path, prompt_matches_port_prefix, prompt_part_dir, FixtureArgCheck,
 };
 
@@ -401,7 +401,11 @@ where
         let ext_ports = parse_plain_markdown_ports(&text);
         let all_calls = parse_plain_markdown_calls(&text);
         if DEFAULT_STATE_PORTS.iter().any(|p| {
-            ext_ports.contains(*p)
+            let bare_mod_only = p.split_once('.').is_some_and(|(m, _)| {
+                let prefix = format!("{m}.");
+                ext_ports.contains(m) && !ext_ports.iter().any(|k| k.starts_with(&prefix))
+            });
+            (ext_ports.contains(*p) || bare_mod_only)
                 && eff_bindings.get(p).is_none()
                 && !{
                     let mut saw_any = false;
@@ -713,16 +717,17 @@ fn scenario_has_zero_call_negative_probe(steps: &[ExactValue]) -> bool {
             continue;
         };
         for chk in checks {
-            if chk.get("target").and_then(ExactValue::as_str) == Some("calls")
-                && matches!(
-                    chk.get("op").and_then(ExactValue::as_str),
-                    Some("equals" | "count")
-                )
-                && chk
-                    .get("value")
-                    .and_then(ExactValue::as_exact_bigint)
-                    .is_some_and(|bi| bi.is_zero())
-            {
+            if chk.get("target").and_then(ExactValue::as_str) != Some("calls") {
+                continue;
+            }
+            let op = chk.get("op").and_then(ExactValue::as_str);
+            let val = chk.get("value").and_then(ExactValue::as_exact_bigint);
+            let is_zero_probe = match (op, val) {
+                (Some("equals" | "count" | "at_most" | "lte"), Some(bi)) => bi.is_zero(),
+                (Some("lt"), Some(bi)) => bi == pdd_core::scenario::exact_json::BigInt::from_u64(1),
+                _ => false,
+            };
+            if is_zero_probe {
                 return true;
             }
         }
@@ -1586,14 +1591,14 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                 matching_shadow
                     .iter()
                     .any(|(_, _, ext_ports, called_ports, _)| {
-                        ext_ports_declares(ext_ports, port_name.as_str())
+                        ext_ports.contains(port_name.as_str())
                             || called_ports.contains(port_name.as_str())
                     })
                     || scope_entries.iter().any(|ep| {
                         prompt_matches_port_prefix(ep, prefix)
                             && ext_ports_by_entry
                                 .get(ep)
-                                .is_some_and(|s| ext_ports_declares(s, port_name.as_str()))
+                                .is_some_and(|s| s.contains(port_name.as_str()))
                     });
 
             let list_sup_4a = scenario_list_suppresses_code_with_overrides(
@@ -1623,7 +1628,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             for ep in scope_entries {
                 let ep_declares_ext = ext_ports_by_entry
                     .get(ep)
-                    .is_some_and(|set| ext_ports_declares(set, port_name.as_str()));
+                    .is_some_and(|set| set.contains(port_name.as_str()));
                 // If `ep` does not directly call `port_name` and EVERY reachable prompt that
                 // actually calls `port_name` declares it in `## External ports`, respect the
                 // callee's boundary declaration instead of falsely flagging `ep` for shadowing.
@@ -1635,7 +1640,7 @@ pub(crate) fn collect_scenario_parity_findings<F>(
                         && callers.iter().all(|caller| {
                             ext_ports_by_prompt
                                 .get(caller.as_str())
-                                .is_some_and(|s| ext_ports_declares(s, port_name.as_str()))
+                                .is_some_and(|s| s.contains(port_name.as_str()))
                         })
                 });
                 let mut ep_shadow_owner: Option<&str> = None;

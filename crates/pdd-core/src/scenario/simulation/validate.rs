@@ -4,9 +4,9 @@ use super::adapter::validate_adapter_binding_offline;
 use super::sql::validate_sql_binding_offline;
 use super::{
     first_nonfinite_float, format_field_list, lookup_world_value, normalize_port_write_binding,
-    require_pointer, validate_result_slot, validate_template_value, world_has_unresolved_seed,
-    BindingKind, FileReader, OpExtractor, BLOB_FIELDS, COMPUTE_FIELDS, FIXTURE_FIELDS,
-    OVERRIDE_FIELDS, PORT_FIELDS, STATE_FIELDS, UNUSED_PORT_POINTERS,
+    pointer_or_ancestor_is_unresolved, require_pointer, validate_result_slot,
+    validate_template_value, BindingKind, FileReader, OpExtractor, BLOB_FIELDS, COMPUTE_FIELDS,
+    FIXTURE_FIELDS, OVERRIDE_FIELDS, PORT_FIELDS, STATE_FIELDS, UNUSED_PORT_POINTERS,
 };
 use crate::scenario::checks::ScenarioRefusal;
 use regex::Regex;
@@ -135,9 +135,11 @@ fn validate_world_container(
     if !world.is_object() {
         return Ok(());
     }
-    let unresolved_seed = world_has_unresolved_seed(world);
+    if pointer_or_ancestor_is_unresolved(world, ptr) {
+        return Ok(());
+    }
     match lookup_world_value(world, ptr) {
-        Some(val) if predicate(val) || world_has_unresolved_seed(val) => Ok(()),
+        Some(val) if predicate(val) => Ok(()),
         Some(_) => Err(ScenarioRefusal::new(
             "invalid-simulation-binding",
             format!("{section}.{field}"),
@@ -145,7 +147,6 @@ fn validate_world_container(
             None,
             step,
         )),
-        None if unresolved_seed => Ok(()),
         None => Err(ScenarioRefusal::new(
             "invalid-simulation-binding",
             format!("{section}.{field}"),

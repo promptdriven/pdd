@@ -136,7 +136,8 @@ fn push_simulation_findings<F>(
     let authored_world = authored_exact.and_then(|a| a.get("initial_world"));
 
     let resolved_doc;
-    let (doc_for_sim, resolved_world) = match resolve_initial_world_exact(
+    let mut initial_world_seed_ok = true;
+    let (doc_for_sim, mut resolved_world) = match resolve_initial_world_exact(
         compiled_world,
         authored_world,
         &authored_local_seed_names,
@@ -160,6 +161,7 @@ fn push_simulation_findings<F>(
             }
         }
         Err((code, detail)) => {
+            initial_world_seed_ok = false;
             findings.push(
                 RawFinding::new(
                     rel_path,
@@ -177,7 +179,16 @@ fn push_simulation_findings<F>(
         }
     };
 
-    push_file_seed_findings(doc_for_sim, rel_path, visible_set, read_file, findings);
+    if push_file_seed_findings(
+        doc,
+        rel_path,
+        initial_world_seed_ok,
+        visible_set,
+        read_file,
+        findings,
+    ) {
+        resolved_world = ResolvedWorld::unavailable(compiled_world.clone());
+    }
 
     let declared_deps = if visible_set.is_empty() {
         None
@@ -307,42 +318,59 @@ fn collect_file_seed_refs(val: &Value, section: &str, out: &mut Vec<(String, Opt
     }
 }
 
+/// Recursively validate all `$seed` file references across top-level fields (`$seed`, `seeds`,
+/// `initial_world`, `patch`, `set`), step fields (`input`, `patch`, `set`), and nested `$seed`
+/// references inside external seed JSON files. Returns `true` if transitive seed traversal hit
+/// the 256-file safety bound (emitting a diagnostic and signalling callers to treat world as unavailable).
 fn push_file_seed_findings<F>(
     doc: &Value,
     rel_path: &str,
+    initial_world_seed_ok: bool,
     visible_set: &HashSet<String>,
     read_file: &mut F,
     findings: &mut Vec<RawFinding>,
-) where
+) -> bool
+where
     F: FnMut(&str) -> Option<String>,
 {
+    const MAX_VISITED_SEED_FILES: usize = 256;
     let mut refs = Vec::new();
     if let Some(obj) = doc.as_object() {
         if let Some(top_seed) = obj.get("$seed") {
             refs.push(("$seed".to_string(), top_seed.as_str().map(String::from)));
         }
-        if let Some(iw) = obj.get("initial_world") {
-            collect_file_seed_refs(iw, "initial_world", &mut refs);
+        for top_key in ["seeds", "initial_world", "patch", "set"] {
+            if let Some(v) = obj.get(top_key) {
+                collect_file_seed_refs(v, top_key, &mut refs);
+            }
         }
         if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
             for (idx, step) in steps.iter().enumerate() {
-                if let Some(inp) = step.get("input") {
-                    collect_file_seed_refs(inp, &format!("steps[{idx}].input"), &mut refs);
+                for field in ["input", "patch", "set"] {
+                    if let Some(v) = step.get(field) {
+                        collect_file_seed_refs(v, &format!("steps[{idx}].{field}"), &mut refs);
+                    }
                 }
             }
         }
     }
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut visited_seed_files: HashSet<String> = HashSet::new();
+    let mut truncated = false;
     let mut queue: std::collections::VecDeque<(String, String, Option<String>)> = refs
         .into_iter()
         .map(|(sec, raw)| (rel_path.to_string(), sec, raw))
         .collect();
     while let Some((base_file, section, raw_opt)) = queue.pop_front() {
-        if section == "initial_world.$seed" {
+        let is_top_initial_world_seed = section == "initial_world.$seed";
+        if is_top_initial_world_seed && !initial_world_seed_ok {
+            // `resolve_initial_world_exact` already reported the failure on `initial_world.$seed`.
             continue;
         }
         let Some(raw_seed) = raw_opt else {
+            if is_top_initial_world_seed {
+                continue;
+            }
             findings.push(
                 RawFinding::new(
                     rel_path,
@@ -360,20 +388,53 @@ fn push_file_seed_findings<F>(
             );
             continue;
         };
-        if let Some((resolved_seed_path, seed_text)) =
-            read_seed_repo_file(&base_file, &raw_seed, visible_set, read_file)
-        {
-            if visited_seed_files.len() < 256
-                && visited_seed_files.insert(resolved_seed_path.clone())
-            {
-                if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_text) {
-                    let mut nested = Vec::new();
-                    collect_file_seed_refs(&seed_val, &section, &mut nested);
-                    for (nested_sec, nested_raw) in nested {
-                        queue.push_back((resolved_seed_path.clone(), nested_sec, nested_raw));
-                    }
+        let resolved_opt = read_seed_repo_file(&base_file, &raw_seed, visible_set, read_file)
+            .or_else(|| {
+                if base_file != rel_path {
+                    read_seed_repo_file(rel_path, &raw_seed, visible_set, read_file)
+                } else {
+                    None
+                }
+            });
+        if let Some((resolved_seed_path, seed_text)) = resolved_opt {
+            if visited_seed_files.contains(&resolved_seed_path) {
+                continue;
+            }
+            if visited_seed_files.len() >= MAX_VISITED_SEED_FILES {
+                if !truncated {
+                    truncated = true;
+                    findings.push(
+                        RawFinding::new(
+                            rel_path,
+                            1,
+                            10,
+                            "seed-file-missing",
+                            "scenario",
+                            crate::rules::registry::rule_default_severity("seed-file-missing"),
+                            format!(
+                                "({section}) Transitive $seed graph exceeded {MAX_VISITED_SEED_FILES} files at \"{raw_seed}\"; remaining seed references could not be verified."
+                            ),
+                            Some(
+                                "Flatten deeply chained or fan-out $seed files so transitive seed expansion stays within 256 files."
+                                    .into(),
+                            ),
+                        )
+                        .with_rerun("pdd lint"),
+                    );
+                }
+                continue;
+            }
+            visited_seed_files.insert(resolved_seed_path.clone());
+            if let Ok(seed_val) = serde_json::from_str::<Value>(&seed_text) {
+                let mut nested = Vec::new();
+                collect_file_seed_refs(&seed_val, &section, &mut nested);
+                for (nested_sec, nested_raw) in nested {
+                    queue.push_back((resolved_seed_path.clone(), nested_sec, nested_raw));
                 }
             }
+            continue;
+        }
+        if is_top_initial_world_seed {
             continue;
         }
         if !seen.insert((section.clone(), raw_seed.clone())) {
@@ -391,12 +452,13 @@ fn push_file_seed_findings<F>(
                     "({section}) Referenced $seed file \"{raw_seed}\" does not exist in this repository."
                 ),
                 Some(format!(
-                    "Create \"{raw_seed}\" in the repository or update {section} in {rel_path} to point to an existing seed JSON file."
+                    "Create \"{raw_seed}\" in the repository or update {section} in {base_file} to point to an existing seed JSON file."
                 )),
             )
             .with_rerun("pdd lint"),
         );
     }
+    truncated
 }
 
 fn push_compiled_html_selector_findings(

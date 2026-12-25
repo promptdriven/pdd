@@ -332,18 +332,52 @@ pub(super) fn validate_result_slot(
     Ok(())
 }
 
-pub(super) fn world_has_unresolved_seed(val: &Value) -> bool {
-    match val {
-        Value::Object(o) => {
-            o.contains_key("$seed")
-                || o.contains_key("$use")
-                || o.contains_key("$from")
-                || o.contains_key("$ref")
-                || o.values().any(world_has_unresolved_seed)
-        }
-        Value::Array(arr) => arr.iter().any(world_has_unresolved_seed),
-        _ => false,
+fn is_unresolved_world_marker_obj(val: &Value) -> bool {
+    val.as_object().is_some_and(|o| {
+        o.contains_key("$seed")
+            || o.contains_key("$use")
+            || o.contains_key("$from")
+            || o.contains_key("$step")
+            || o.contains_key("$step_result")
+            || o.get("$ref")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.starts_with("$seed.") || r.starts_with("step:"))
+    })
+}
+
+pub(super) fn world_has_unresolved_seed(world: &Value) -> bool {
+    is_unresolved_world_marker_obj(world)
+}
+
+/// True when `world` root (`""`), any ancestor along RFC 6901 `ptr`, or the target value at `ptr`
+/// is an unresolved `$seed`/`$use`/`$from`/`$step`/`$step_result` (or `$seed.`/`step:` `$ref`) marker.
+pub(super) fn pointer_or_ancestor_is_unresolved(world: &Value, ptr: &str) -> bool {
+    if is_unresolved_world_marker_obj(world) {
+        return true;
     }
+    if ptr.is_empty() {
+        return false;
+    }
+    let Some(rest) = ptr.strip_prefix('/') else {
+        return false;
+    };
+    let mut cur = world;
+    for raw_seg in rest.split('/') {
+        let token = raw_seg.replace("~1", "/").replace("~0", "~");
+        let next = match cur {
+            Value::Object(map) => map.get(&token),
+            Value::Array(arr) => token.parse::<usize>().ok().and_then(|i| arr.get(i)),
+            _ => None,
+        };
+        let Some(node) = next else {
+            return false;
+        };
+        if is_unresolved_world_marker_obj(node) {
+            return true;
+        }
+        cur = node;
+    }
+    false
 }
 
 pub(super) fn lookup_world_value<'a>(world: &'a Value, ptr: &str) -> Option<&'a Value> {

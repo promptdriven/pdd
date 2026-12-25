@@ -128,6 +128,108 @@ fn strip_type_suffixes(mut s: &str) -> &str {
 /// Validate that the RHS of a braced `{ key: Type }` field is non-empty and does not conceal
 /// a second unseparated field (such as `{ a: text; b: int }` or `{ a: text b: int }`), while
 /// permitting descriptive braced types (`ISO 8601 text`, `int >= 1`, `{ id: text }[]`, `Map<text, text>`).
+/// Recognize unambiguous type expressions (`text[]`, `bool`, `int`, `UserId`, `"a" | "b"`, etc.)
+/// used to disambiguate real mixed PDD schemas (`{ cwd, paths: text[], check: bool, theme }`)
+/// from braced prose lists (`{ options: fast, safe }`).
+fn is_recognizable_schema_type_expr(raw: &str) -> bool {
+    let t = raw.trim().trim_matches('`').trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains('[')
+        || t.contains('{')
+        || t.contains('<')
+        || t.contains('|')
+        || t.contains('"')
+        || t.contains('\'')
+        || t.contains('(')
+        || t.contains('>')
+        || t.ends_with('?')
+    {
+        return true;
+    }
+    let first_word = t.split_whitespace().next().unwrap_or("");
+    if first_word
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return true;
+    }
+    matches!(
+        first_word.to_ascii_lowercase().as_str(),
+        "text"
+            | "string"
+            | "str"
+            | "int"
+            | "integer"
+            | "float"
+            | "double"
+            | "number"
+            | "num"
+            | "decimal"
+            | "bool"
+            | "boolean"
+            | "object"
+            | "obj"
+            | "record"
+            | "map"
+            | "dict"
+            | "array"
+            | "list"
+            | "set"
+            | "tuple"
+            | "bytes"
+            | "binary"
+            | "blob"
+            | "json"
+            | "value"
+            | "any"
+            | "unknown"
+            | "null"
+            | "none"
+            | "nil"
+            | "void"
+            | "unit"
+            | "never"
+            | "date"
+            | "datetime"
+            | "time"
+            | "timestamp"
+            | "duration"
+            | "uuid"
+            | "ulid"
+            | "id"
+            | "slug"
+            | "path"
+            | "filepath"
+            | "url"
+            | "uri"
+            | "email"
+            | "html"
+            | "css"
+            | "svg"
+            | "markdown"
+            | "md"
+            | "regex"
+            | "enum"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
 fn is_plausible_braced_type_expr(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('`').trim();
     if trimmed.is_empty() {
@@ -150,7 +252,15 @@ fn is_plausible_braced_type_expr(raw: &str) -> bool {
             continue;
         }
         match ch {
-            '"' | '\'' => in_quote = Some(ch),
+            '"' => in_quote = Some('"'),
+            '\'' => {
+                // An apostrophe immediately after an ASCII letter/digit (e.g. `customer's id`)
+                // signals English prose rather than a quoted string-literal type — fail open.
+                if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+                    return false;
+                }
+                in_quote = Some('\'');
+            }
             '{' | '[' | '(' => depth += 1,
             '}' | ']' | ')' => {
                 if depth == 0 {
@@ -211,7 +321,15 @@ fn is_plausible_unbraced_type_expr(raw: &str) -> bool {
             continue;
         }
         match ch {
-            '"' | '\'' => in_quote = Some(ch),
+            '"' => in_quote = Some('"'),
+            '\'' => {
+                // An apostrophe immediately after an ASCII letter/digit (e.g. `customer's id`)
+                // signals English prose rather than a quoted string-literal type — fail open.
+                if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+                    return false;
+                }
+                in_quote = Some('\'');
+            }
             '{' | '[' | '(' => depth += 1,
             '}' | ']' | ')' => {
                 if depth == 0 {
@@ -314,7 +432,8 @@ pub(crate) fn parse_structured_object_keys(
             continue;
         }
         match ch {
-            '"' | '\'' => in_quote = Some(ch),
+            '"' => in_quote = Some('"'),
+            '\'' if !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) => in_quote = Some('\''),
             '{' | '[' | '(' => stack.push(ch),
             '}' | ']' | ')' => {
                 let expected = match ch {
@@ -360,6 +479,9 @@ pub(crate) fn parse_structured_object_keys(
 
     let mut keys = Vec::new();
     let mut parsed_key_count = 0usize;
+    let mut saw_typed_braced = false;
+    let mut saw_untyped_braced = false;
+    let mut all_braced_rhs_recognizable = true;
     for part in parts {
         let p = part.trim();
         if p.is_empty() {
@@ -370,8 +492,13 @@ pub(crate) fn parse_structured_object_keys(
                 if !is_plausible_braced_type_expr(rhs) {
                     return None;
                 }
+                saw_typed_braced = true;
+                if !is_recognizable_schema_type_expr(rhs) {
+                    all_braced_rhs_recognizable = false;
+                }
                 lhs.trim().trim_matches('`')
             } else {
+                saw_untyped_braced = true;
                 p.trim().trim_matches('`')
             }
         } else {
@@ -401,6 +528,13 @@ pub(crate) fn parse_structured_object_keys(
             return None;
         }
     }
+    // When a braced object mixes `k: v` with bare entries, require every `v` to be a
+    // recognizable schema type expression (e.g. `text[]`, `bool`, `UserId`) so real mixed
+    // schemas like `{ cwd, paths: text[], check: bool, theme }` pass while braced prose like
+    // `{ options: fast, safe }` is safely rejected.
+    if is_braced && saw_typed_braced && saw_untyped_braced && !all_braced_rhs_recognizable {
+        return None;
+    }
     if parsed_key_count >= min_keys && !keys.is_empty() {
         Some(keys)
     } else {
@@ -412,9 +546,9 @@ fn parse_structured_takes_cell(takes_cell: &str) -> Option<Vec<String>> {
     parse_structured_object_keys(takes_cell, true)
 }
 
-/// Match exact interface H2 titles (plus non-example parenthetical qualifiers like
-/// `## Interface (public)` or `## Operations (v1)`) while rejecting `## Interface Examples`
-/// or `## Interface Notes`.
+/// Match interface H2 titles per `scenario-hygiene.prompt.md` (`## Interface`, `## Commands`,
+/// `## Routes`, plus non-example parenthetical qualifiers like `## Interface (public)`) while
+/// rejecting `## Interface Examples` or `## Interface Notes`.
 fn is_interface_h2_heading(raw_lower: &str) -> bool {
     let base = match raw_lower.split_once('(') {
         Some((prefix, tail)) => {
@@ -430,10 +564,28 @@ fn is_interface_h2_heading(raw_lower: &str) -> bool {
         }
         None => raw_lower.trim(),
     };
-    matches!(
-        base,
-        "interface" | "public interface" | "commands" | "routes" | "operations"
-    )
+    matches!(base, "interface" | "commands" | "routes")
+}
+
+fn is_non_normative_h3_subheading(raw_lower: &str) -> bool {
+    let words: Vec<&str> = raw_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "example"
+                | "examples"
+                | "sample"
+                | "samples"
+                | "demo"
+                | "mock"
+                | "mocks"
+                | "notes"
+                | "changelog"
+        )
+    })
 }
 
 /// Shared Markdown interface-table extractor used by both `Takes` (Guard 4c) and `Returns`
@@ -469,10 +621,7 @@ fn extract_interface_op_cell(
         if trimmed.starts_with("### ") {
             if in_interface_h2 {
                 let sub = trimmed.trim_start_matches('#').trim().to_ascii_lowercase();
-                in_table_section = matches!(
-                    sub.as_str(),
-                    "operations" | "operation" | "commands" | "command" | "routes" | "route"
-                );
+                in_table_section = !is_non_normative_h3_subheading(&sub);
             } else {
                 in_table_section = false;
             }
@@ -519,15 +668,6 @@ fn extract_interface_op_cell(
         return Some(cells.get(ti).cloned().unwrap_or_default());
     }
     None
-}
-
-/// True when `ext_ports` declares `port_name` either verbatim (`mailer.send`) or by bare module
-/// name (`mailer`), matching `preflight/mod.rs` external-port resolution.
-pub(super) fn ext_ports_declares(ext_ports: &HashSet<String>, port_name: &str) -> bool {
-    ext_ports.contains(port_name)
-        || port_name
-            .split_once('.')
-            .is_some_and(|(module, _)| ext_ports.contains(module))
 }
 
 /// Extract required top-level `Returns` keys from a prompt's `## Interface`, `## Commands`,
@@ -658,7 +798,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             // in `## External ports` explicitly marks `port_name` as an external boundary for
             // this scenario (without letting an unrelated non-entry sibling prompt globally
             // turn off Guard 4c for other scenarios!).
-            if entry_prompts.contains(cand) && ext_ports_declares(&ext_ports, port_name.as_str()) {
+            if entry_prompts.contains(cand) && ext_ports.contains(port_name.as_str()) {
                 wrapper_exempts_port = true;
                 break;
             }
@@ -669,7 +809,7 @@ pub(crate) fn collect_mocked_port_takes_findings<F>(
             // Any matching prompt (entry or linked) owning `<op>` that declares `port_name` in
             // `## External ports` or explicitly calls `port_name` wraps an external boundary of
             // the same name — exempt `port_name` cleanly without manufacturing a bogus owner.
-            if ext_ports_declares(&ext_ports, port_name.as_str())
+            if ext_ports.contains(port_name.as_str())
                 || parse_plain_markdown_calls(text)
                     .into_iter()
                     .any(|c| c.valid && c.full == port_name)
