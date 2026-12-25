@@ -232,18 +232,130 @@ impl<'a> RepoIndex<'a> {
         if span.contains('/') || self.ci_match(span).is_some() {
             return true;
         }
+        // Bare leading-dot tokens not in the workspace index (such as `.app`,
+        // `.prompt.md`, `.ui.svg`, `.d.ts`) are extension literals, not repo files.
+        if span.starts_with('.') {
+            return false;
+        }
+        const MANIFEST_PREFIXES: &[&str] =
+            &["Dockerfile.", "Caddyfile.", "Containerfile.", "Makefile."];
+        if MANIFEST_PREFIXES.iter().any(|prefix| {
+            span.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        }) {
+            return true;
+        }
         let Some(ext) = Path::new(span).extension().and_then(|e| e.to_str()) else {
             return false;
         };
+        // Match recognized lowercase file extensions exactly so uppercase or
+        // mixed-case dotted symbols (`threading.Lock`, `pkg.JSON`) are skipped
+        // while existing mixed-case repo files are still caught via `ci_match`.
         const FILE_EXTENSIONS: &[&str] = &[
-            "bash", "c", "cjs", "conf", "cpp", "cs", "css", "csv", "cts", "go", "h", "hpp", "htm",
-            "html", "ini", "java", "js", "json", "jsonc", "jsx", "kt", "lock", "md", "mdx", "mjs",
-            "mts", "php", "py", "rb", "rs", "sh", "sql", "svg", "swift", "toml", "ts", "tsx",
-            "txt", "xml", "yaml", "yml",
+            "astro",
+            "bash",
+            "bat",
+            "c",
+            "cabal",
+            "cc",
+            "cfg",
+            "cjs",
+            "cmake",
+            "cmd",
+            "conf",
+            "cpp",
+            "cs",
+            "csproj",
+            "css",
+            "csv",
+            "cts",
+            "cxx",
+            "dart",
+            "erl",
+            "ex",
+            "exs",
+            "fish",
+            "fsproj",
+            "gemspec",
+            "gif",
+            "go",
+            "gql",
+            "gradle",
+            "graphql",
+            "h",
+            "hcl",
+            "hh",
+            "hpp",
+            "htm",
+            "html",
+            "hxx",
+            "ico",
+            "ini",
+            "java",
+            "jpeg",
+            "jpg",
+            "js",
+            "json",
+            "jsonc",
+            "jsx",
+            "kt",
+            "kts",
+            "less",
+            "lock",
+            "lua",
+            "markdown",
+            "md",
+            "mdx",
+            "mjs",
+            "mk",
+            "mod",
+            "mts",
+            "nix",
+            "pdf",
+            "php",
+            "plist",
+            "png",
+            "podspec",
+            "prisma",
+            "properties",
+            "proto",
+            "ps1",
+            "py",
+            "pyi",
+            "pyw",
+            "rb",
+            "rs",
+            "sass",
+            "sbt",
+            "scala",
+            "scss",
+            "service",
+            "sh",
+            "sln",
+            "socket",
+            "sql",
+            "sum",
+            "svelte",
+            "svg",
+            "swift",
+            "tex",
+            "tf",
+            "tfvars",
+            "timer",
+            "toml",
+            "ts",
+            "tsx",
+            "txt",
+            "vue",
+            "wasm",
+            "webp",
+            "xml",
+            "yaml",
+            "yml",
+            "zig",
+            "zsh",
         ];
-        FILE_EXTENSIONS
-            .iter()
-            .any(|known| ext.eq_ignore_ascii_case(known))
+        FILE_EXTENSIONS.contains(&ext)
     }
 }
 
@@ -467,11 +579,13 @@ mod tests {
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/provider.py"), "").unwrap();
         std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
+        std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
         let prompt = "prompts/provider.prompt.md".to_string();
         let files = [
             prompt.clone(),
             "src/provider.py".into(),
             "Manifest.custom".into(),
+            ".eslintrc.json".into(),
         ];
         let text = r#"---
 kind: native-only
@@ -479,9 +593,9 @@ reason: Calls a configured HTTPS provider.
 owns: ../outside.rs
 ---
 # Provider
-Own the adapter (`src/provider.py`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `pkg.AdapterRequest` and `pkg.provider_bridge`.
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, and `pkg.JSON`.
 - Own `src/gone.rs` with `transport.SignedEndpointRequest`.
-Own: `gone.rs`, `manifest.custom` and `./gone.custom`.
+Own: `gone.rs`, `manifest.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
 "#;
         let findings = collect_native_only_stale_path_findings(
             &[prompt],
@@ -492,13 +606,21 @@ Own: `gone.rs`, `manifest.custom` and `./gone.custom`.
             |_| Some(text.into()),
         );
         let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
-        assert_eq!(lines, [4, 8, 9, 9, 9]);
+        assert_eq!(lines, [4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]);
         for (finding, expected) in findings.iter().zip([
             "../outside.rs",
             "src/gone.rs",
             "gone.rs",
             "Manifest.custom",
+            ".eslintrc.json",
             "gone.custom",
+            "go.mod",
+            "queue.service",
+            "logo.png",
+            "main.tf",
+            "schema.proto",
+            "favicon.ico",
+            "Dockerfile.prod",
         ]) {
             assert!(finding.detail.contains(expected), "{}", finding.detail);
         }
