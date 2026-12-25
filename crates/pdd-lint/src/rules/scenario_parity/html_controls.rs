@@ -520,6 +520,11 @@ fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marke
     for item in scan.prose_lines() {
         let raw_line = item.text();
         let trimmed = raw_line.trim();
+        if trimmed.starts_with("# ") {
+            in_controls_section = false;
+            in_controls_table = false;
+            continue;
+        }
         if trimmed.starts_with("## ") {
             in_controls_section = ctrl_heading_re.is_match(trimmed);
             in_controls_table = false;

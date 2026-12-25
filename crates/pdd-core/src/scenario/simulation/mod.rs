@@ -332,7 +332,7 @@ pub(super) fn validate_result_slot(
     Ok(())
 }
 
-fn is_unresolved_world_marker_obj(val: &Value) -> bool {
+pub(super) fn is_unresolved_world_marker_obj(val: &Value) -> bool {
     val.as_object().is_some_and(|o| {
         o.contains_key("$seed")
             || o.contains_key("$use")

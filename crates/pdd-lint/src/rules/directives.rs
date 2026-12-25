@@ -367,25 +367,43 @@ pub(crate) fn markdown_suppresses_code_with_overrides(
         if !active_list_indents.is_empty() || dir_indent >= 4 || dir_has_tab {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("<!--") else {
-            continue;
-        };
-        let Some(inner) = rest.strip_suffix("-->") else {
-            continue;
-        };
-        let inner = inner.trim();
-        let Some(after) = inner.strip_prefix("pdd-lint-disable") else {
-            continue;
-        };
-        if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || c == ':') {
+        if !trimmed.starts_with("<!--") {
             continue;
         }
-        let (tokens, allow_all) = extract_directive_tokens(after);
-        if tokens
-            .iter()
-            .any(|tok| token_matches_code(tok, code, allow_all, explicit_rule_overrides))
-        {
-            return true;
+        // Only accept lines composed exclusively of one or more `<!-- ... -->` comments separated
+        // by whitespace (ignoring any inline prose before, between, or after comments).
+        let mut comments = Vec::new();
+        let mut rem = trimmed;
+        let mut valid_comment_line = true;
+        while !rem.is_empty() {
+            let Some(after_open) = rem.strip_prefix("<!--") else {
+                valid_comment_line = false;
+                break;
+            };
+            let Some((inner, tail)) = after_open.split_once("-->") else {
+                valid_comment_line = false;
+                break;
+            };
+            comments.push(inner.trim());
+            rem = tail.trim_start();
+        }
+        if !valid_comment_line {
+            continue;
+        }
+        for inner in comments {
+            let Some(after) = inner.strip_prefix("pdd-lint-disable") else {
+                continue;
+            };
+            if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace() || c == ':') {
+                continue;
+            }
+            let (tokens, allow_all) = extract_directive_tokens(after);
+            if tokens
+                .iter()
+                .any(|tok| token_matches_code(tok, code, allow_all, explicit_rule_overrides))
+            {
+                return true;
+            }
         }
     }
     false
@@ -509,6 +527,24 @@ mod tests {
             " ~~~markdown\n    ~~~\n<!-- pdd-lint-disable all -->\n~~~\n";
         assert!(!markdown_suppresses_code(
             indented_opener_4space_closer,
+            "mocked-port-owner-mismatch"
+        ));
+
+        // Multiple HTML comment directives on one line are both honored while trailing prose stays ignored.
+        let two_on_one_line =
+            "<!-- pdd-lint-disable unbacked-world-mutation --> <!-- pdd-lint-disable mocked-port-owner-mismatch -->\n";
+        assert!(markdown_suppresses_code(
+            two_on_one_line,
+            "unbacked-world-mutation"
+        ));
+        assert!(markdown_suppresses_code(
+            two_on_one_line,
+            "mocked-port-owner-mismatch"
+        ));
+        let comment_plus_prose =
+            "<!-- pdd-lint-disable mocked-port-owner-mismatch --> trailing prose\n";
+        assert!(!markdown_suppresses_code(
+            comment_plus_prose,
             "mocked-port-owner-mismatch"
         ));
 

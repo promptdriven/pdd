@@ -375,7 +375,7 @@ fn collect_merge_patch_explicit_pointers(
     }
 }
 
-fn is_valid_external_seed_path(raw: &str) -> bool {
+pub fn is_valid_external_seed_path(raw: &str) -> bool {
     is_canonical_repo_path(raw)
         && raw.ends_with(".json")
         && !raw.starts_with('~')
@@ -399,8 +399,9 @@ fn resolve_nested_seeds_in_exact_value(
     read_seed: &mut impl FnMut(&str) -> Option<String>,
     branch_visited: &mut HashSet<String>,
     depth: usize,
+    remaining_expansions: &mut usize,
 ) {
-    if depth >= 32 {
+    if depth >= 32 || *remaining_expansions == 0 {
         return;
     }
     if val.get("$seed").is_some() {
@@ -471,6 +472,7 @@ fn resolve_nested_seeds_in_exact_value(
                 }
             }
             if ok && !chain_paths.is_empty() {
+                *remaining_expansions = remaining_expansions.saturating_sub(1);
                 for path in &chain_paths {
                     if !provenance.seed_files.contains(path) {
                         provenance.seed_files.push(path.clone());
@@ -484,6 +486,7 @@ fn resolve_nested_seeds_in_exact_value(
                     read_seed,
                     branch_visited,
                     depth + 1,
+                    remaining_expansions,
                 );
                 for path in &chain_paths {
                     branch_visited.remove(path);
@@ -504,6 +507,7 @@ fn resolve_nested_seeds_in_exact_value(
                     read_seed,
                     branch_visited,
                     depth + 1,
+                    remaining_expansions,
                 );
             }
         }
@@ -515,6 +519,7 @@ fn resolve_nested_seeds_in_exact_value(
                     read_seed,
                     branch_visited,
                     depth + 1,
+                    remaining_expansions,
                 );
             }
         }
@@ -707,12 +712,14 @@ fn resolve_initial_world_inner(
     }
 
     let mut nested_visited = visited;
+    let mut remaining_expansions = 256usize;
     resolve_nested_seeds_in_exact_value(
         &mut world,
         provenance,
         &mut read_seed,
         &mut nested_visited,
         0,
+        &mut remaining_expansions,
     );
 
     let availability = if exact_contains_step_ref(&world) || exact_contains_unresolved_seed(&world)

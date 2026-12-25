@@ -1492,3 +1492,220 @@ fn astra_r9_all_five_p1_regressions() {
         "non-table pipe lines without delimiter row must not shadow real GFM table: {findings:#?}"
     );
 }
+
+/// Astra R10 P1 + Opus R10 P1 + Opus R10 P2 #3/#4/#5 regressions:
+/// 1. `# ` top-level heading after `## Controls` resets controls scope so later `#id` is NOT
+///    declared (`undeclared-screen-action` still fires).
+/// 2. Broken JSON in nested `initial_world` `$seed` AND step `input` `$seed`, nested seed cycles,
+///    invalid nested `set` pointers, and non-canonical `./` nested world seed paths all fail lint
+///    with exact blocking diagnostics (`invalid-document` / `invalid-pointer` / `seed-file-missing`).
+/// 3. Direct `validate_scenario_simulation` validates explicit `set` overrides on an unresolved
+///    top-level `$seed` wrapper (rejecting wrong container type `{}` for `port.write`).
+/// 4. Multiple `<!-- pdd-lint-disable ... -->` HTML comments on a single line are both honored.
+#[test]
+fn astra_and_opus_r10_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pdd.json", r#"{ "version": 1 }"#);
+    write(
+        dir.path(),
+        "user_stories/app.md",
+        "# App\n\n## Acceptance criteria\n\n1. **ok-main** Works.\n",
+    );
+    write(
+        dir.path(),
+        "prompts/screen.prompt.md",
+        "# Screen\n\n## Interface\n| Operation | Takes | Returns |\n| --- | --- | --- |\n| handle_event | `{ event: object }` | `{ html: text }` |\n\n## Controls\n- `button#save-btn`\n\n# Appendix\n- `#leaked-btn`\n",
+    );
+    write(
+        dir.path(),
+        "tests/controls-h1-reset.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/screen.prompt.md",
+            "initial_world": {},
+            "steps": [{
+                "id": "s1",
+                "op": "handle_event",
+                "input": { "event": { "kind": "button", "target": "leaked-btn" } },
+                "checks": { "ok-main": [["result", "/html", "exists", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "prompts/audit.prompt.md",
+        "# Audit\n\n## Interface\n| Operation | Takes | Returns | Calls |\n| --- | --- | --- | --- |\n| log | `{ msg: text }` | `{ ok: bool }` | - |\n",
+    );
+    write(dir.path(), "contracts/broken-world.json", "[ broken");
+    write(dir.path(), "contracts/broken-input.json", "{ bad");
+    write(
+        dir.path(),
+        "contracts/cycle-a.json",
+        r#"{"b": {"$seed": "contracts/cycle-b.json"}}"#,
+    );
+    write(
+        dir.path(),
+        "contracts/cycle-b.json",
+        r#"{"a": {"$seed": "contracts/cycle-a.json"}}"#,
+    );
+    write(dir.path(), "contracts/plain.json", r#"{"items": []}"#);
+    write(
+        dir.path(),
+        "tests/broken-nested-world-seed.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": { "events": { "$seed": "contracts/broken-world.json" } },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/broken-step-input-seed.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {},
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "$seed": "contracts/broken-input.json" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/cyclic-nested-seed.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": { "loop": { "$seed": "contracts/cycle-a.json" } },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/bad-nested-set-pointer.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": {
+                "data": {
+                    "$seed": "contracts/plain.json",
+                    "set": { "no_leading_slash": 1 }
+                }
+            },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+    write(
+        dir.path(),
+        "tests/dot-slash-nested-world-seed.json",
+        &serde_json::to_string_pretty(&json!({
+            "story_path": "user_stories/app.md",
+            "entry_path": "prompts/audit.prompt.md",
+            "initial_world": { "data": { "$seed": "./contracts/plain.json" } },
+            "steps": [{
+                "id": "s1",
+                "op": "log",
+                "input": { "msg": "hi" },
+                "checks": { "ok-main": [["result", "/ok", "=", true]] }
+            }]
+        }))
+        .unwrap(),
+    );
+
+    let (_, report) = lint(dir.path());
+    let findings = report["findings"].as_array().unwrap();
+
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/controls-h1-reset.json" && f["code"] == "undeclared-screen-action"
+        }),
+        "# Appendix must reset ## Controls scope so leaked-btn triggers undeclared-screen-action: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/broken-nested-world-seed.json"
+                && f["code"] == "invalid-document"
+                && f["message"].as_str().unwrap_or("").contains("invalid JSON")
+        }),
+        "broken nested world seed JSON must emit invalid-document: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/broken-step-input-seed.json"
+                && f["code"] == "invalid-document"
+                && f["message"].as_str().unwrap_or("").contains("invalid JSON")
+        }),
+        "broken step input seed JSON must emit invalid-document: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/cyclic-nested-seed.json"
+                && f["code"] == "invalid-document"
+                && f["message"].as_str().unwrap_or("").contains("cycle")
+        }),
+        "nested seed cycle must emit invalid-document: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/bad-nested-set-pointer.json" && f["code"] == "invalid-pointer"
+        }),
+        "invalid nested set pointer must emit invalid-pointer: {findings:#?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "tests/dot-slash-nested-world-seed.json"
+                && f["code"] == "seed-file-missing"
+        }),
+        "non-canonical ./ nested world seed path must emit seed-file-missing: {findings:#?}"
+    );
+
+    let sim_doc = json!({
+        "initial_world": {
+            "$seed": "contracts/plain.json",
+            "set": { "/events": {} }
+        },
+        "simulation": {
+            "audit.emit": {
+                "action": "port.write",
+                "world_pointer": "/events",
+                "result_template": { "ok": true }
+            }
+        },
+        "steps": [{
+            "step_id": "s1",
+            "entry_path": "prompts/audit.prompt.md",
+            "operation": "log",
+            "input": { "msg": "hi" },
+            "checks": []
+        }]
+    });
+    let refusals = pdd_core::scenario::validate_scenario_simulation(&sim_doc);
+    assert!(
+        refusals.iter().any(|r| r.code() == "invalid-simulation-binding" && r.message().contains("/events")),
+        "direct simulation validator must still reject wrong container type in $seed.set override: {refusals:?}"
+    );
+}
