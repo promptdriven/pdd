@@ -1575,13 +1575,25 @@ impl Router {
                 overflow_chunk,
                 rest,
             } => {
+                // Re-sync route and dedupe generation after async buffering overflow so a
+                // rotation during buffering does not dispatch with a superseded lease grant.
+                self.wait_for_pending_rotation().await;
+                let latest = self
+                    .lease_route
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
+                let latest_gen = self.dedupe.generation();
+                let Some(latest_url) = build_gateway_url(&latest.route, host, suffix) else {
+                    return respond(StatusCode::BAD_REQUEST);
+                };
                 return self
                     .forward_gateway_streaming(
-                        &current,
-                        start_generation,
+                        &latest,
+                        latest_gen,
                         host,
                         suffix,
-                        url,
+                        latest_url,
                         parts.method,
                         headers,
                         GatewayRequestBody::Spilled {
@@ -1995,18 +2007,19 @@ impl Router {
                 // Streaming request body: single attempt only (never double-send after body starts streaming).
                 let needs_known_len = matches!(method, Method::GET | Method::HEAD)
                     && !headers.contains_key(CONTENT_LENGTH);
-                let req_body = match streaming_body {
+                let (req_body, buffered_unknown_len) = match streaming_body {
                     GatewayRequestBody::Incoming(incoming) if needs_known_len => {
                         match buffer_unknown_len_body(incoming, MAX_BUFFERED_UNKNOWN_LEN_GET_BYTES)
                             .await
                         {
-                            Ok(bytes) => reqwest::Body::from(bytes),
+                            Ok(bytes) => (reqwest::Body::from(bytes), true),
                             Err(status) => return respond(status),
                         }
                     }
-                    GatewayRequestBody::Incoming(incoming) => {
-                        reqwest::Body::wrap_stream(BodyDataStream::new(incoming))
-                    }
+                    GatewayRequestBody::Incoming(incoming) => (
+                        reqwest::Body::wrap_stream(BodyDataStream::new(incoming)),
+                        false,
+                    ),
                     GatewayRequestBody::Spilled {
                         prefix,
                         overflow_chunk,
@@ -2028,7 +2041,7 @@ impl Router {
                         )
                         .await
                         {
-                            Ok(bytes) => reqwest::Body::from(bytes),
+                            Ok(bytes) => (reqwest::Body::from(bytes), true),
                             Err(status) => return respond(status),
                         }
                     }
@@ -2042,21 +2055,43 @@ impl Router {
                             Ok::<Bytes, hyper::Error>(overflow_chunk),
                         ]);
                         let combined = head.chain(BodyDataStream::new(rest));
-                        reqwest::Body::wrap_stream(combined)
+                        (reqwest::Body::wrap_stream(combined), false)
                     }
                     GatewayRequestBody::Buffered(_) => unreachable!(),
                 };
+                let (active_route, active_gen, active_url) = if buffered_unknown_len {
+                    // Re-sync route and generation after async unknown-length GET/HEAD buffering
+                    // so a rotation during buffering does not dispatch with a superseded grant.
+                    self.wait_for_pending_rotation().await;
+                    let latest = self
+                        .lease_route
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .clone();
+                    let latest_gen = self.dedupe.generation();
+                    let Some(latest_url) = build_gateway_url(&latest.route, host, suffix) else {
+                        return respond(StatusCode::BAD_REQUEST);
+                    };
+                    (latest, latest_gen, latest_url)
+                } else {
+                    (current.clone(), start_generation, url)
+                };
+                let active_secrets = [
+                    active_route.grant.as_str(),
+                    self.proxy_pass.as_str(),
+                    self.userinfo_token.as_str(),
+                ];
                 let request = self
                     .upstream
-                    .request(method.clone(), url)
+                    .request(method.clone(), active_url)
                     .headers(headers)
-                    .bearer_auth(&current.grant)
+                    .bearer_auth(&active_route.grant)
                     .body(req_body);
                 let upstream = match request.send().await {
                     Ok(resp) => resp,
                     Err(err) => {
                         let (kind, _, _) = classify_upstream_error(&err);
-                        let detail = format_redacted_reqwest_error(&err, &secrets);
+                        let detail = format_redacted_reqwest_error(&err, &active_secrets);
                         return bad_gateway_diagnostic_response(
                             &self.error_log_limiter,
                             "gateway",
@@ -2065,13 +2100,13 @@ impl Router {
                             suffix,
                             kind,
                             &detail,
-                            &secrets,
+                            &active_secrets,
                         );
                     }
                 };
                 return self.finish_gateway_streaming_response(
-                    current,
-                    start_generation,
+                    &active_route,
+                    active_gen,
                     &method,
                     host,
                     suffix,

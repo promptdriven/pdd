@@ -590,19 +590,30 @@ impl Lease {
             }
             // When an explicit target model group is requested and cached pool metadata
             // cannot confirm it is compatible (or knows it is depleted), decline reuse and
-            // preserve the shared lease rather than blindingly reusing a mismatched seat.
-            if let Some(group) = requested {
-                let target_pool = group.requested_pool();
-                let compatible = self.cached_pool_state.as_ref().is_some_and(|state| {
-                    let depleted = match group {
-                        AgyModelGroup::Gemini => state.gemini_depleted,
-                        AgyModelGroup::ClaudeGpt => state.claude_gpt_depleted,
-                    };
-                    depleted == Some(false)
-                        || (depleted.is_none() && state.pool.as_deref() == Some(target_pool))
-                });
-                if !compatible {
-                    return SharedLeaseDisposition::SkipPreserveShared;
+            // preserve the shared lease rather than blindly reusing a mismatched seat.
+            // Likewise, a plain launch must not fail-open onto a known Gemini-depleted seat
+            // without a confirmed fallback.
+            match requested {
+                Some(group) => {
+                    let target_pool = group.requested_pool();
+                    let compatible = self.cached_pool_state.as_ref().is_some_and(|state| {
+                        let depleted = match group {
+                            AgyModelGroup::Gemini => state.gemini_depleted,
+                            AgyModelGroup::ClaudeGpt => state.claude_gpt_depleted,
+                        };
+                        depleted == Some(false)
+                            || (depleted.is_none() && state.pool.as_deref() == Some(target_pool))
+                    });
+                    if !compatible {
+                        return SharedLeaseDisposition::SkipPreserveShared;
+                    }
+                }
+                None => {
+                    if self.cached_pool_state.as_ref().is_some_and(|state| {
+                        state.gemini_depleted == Some(true) && !state.used_gemini_fallback
+                    }) {
+                        return SharedLeaseDisposition::SkipPreserveShared;
+                    }
                 }
             }
             SharedLeaseDisposition::Reuse
@@ -819,11 +830,36 @@ fn find_shared_lease(
                 accounts,
             })
         }
-        SharedLeaseDisposition::SkipPreserveShared => Ok(SharedLookup {
-            reusable: None,
-            preserve_shared: true,
-            accounts,
-        }),
+        SharedLeaseDisposition::SkipPreserveShared => {
+            // Persist any heartbeat rebind updates and refreshed quota flags on the
+            // preserved shared lease so other windows see up-to-date identity and metadata.
+            if let Some(acc) = accounts.as_deref().and_then(|list| lease.summary(list)) {
+                let existing_pool = lease
+                    .cached_pool_state
+                    .as_ref()
+                    .and_then(|s| s.pool.clone());
+                let existing_fallback = lease
+                    .cached_pool_state
+                    .as_ref()
+                    .is_some_and(|s| s.used_gemini_fallback);
+                lease.cached_pool_state = Some(CachedPoolState {
+                    pool: existing_pool,
+                    gemini_depleted: Some(
+                        extract_group_quota(acc, AgyModelGroup::Gemini).is_depleted(),
+                    ),
+                    claude_gpt_depleted: Some(
+                        extract_group_quota(acc, AgyModelGroup::ClaudeGpt).is_depleted(),
+                    ),
+                    used_gemini_fallback: existing_fallback,
+                });
+            }
+            let _ = write_json(&lease_path, &lease);
+            Ok(SharedLookup {
+                reusable: None,
+                preserve_shared: true,
+                accounts,
+            })
+        }
         SharedLeaseDisposition::Invalidate => {
             clear_shared_group(root, current.group);
             Ok(SharedLookup {

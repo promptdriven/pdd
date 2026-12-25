@@ -724,6 +724,7 @@ impl Profile {
             (previous.get(alias) != Some(new_id)).then(|| new_id.clone())
         });
         let mut written_keys: Vec<(String, String)> = Vec::new();
+        let mut deferred_expected: Vec<(String, String)> = Vec::new();
         let mut updated_aliases: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut externally_matched_aliases: std::collections::BTreeSet<String> =
@@ -744,16 +745,16 @@ impl Profile {
                 } else if personal.get(workspace).map(String::as_str) == Some(conversation.as_str())
                 {
                     // Another window already persisted this exact conversation and this window
-                    // resumed it; advance expected_personal for future polls without letting
-                    // this poll's sibling reconciliation overwrite that external edit.
-                    expected_personal.insert(workspace.clone(), Some(conversation.clone()));
+                    // resumed it; defer expectation updates until after this poll finishes so
+                    // neither a later-sorted alias nor sibling reconciliation overwrites it.
+                    deferred_expected.push((workspace.clone(), conversation.clone()));
                     if workspace_aliases.iter().any(|alias| alias == workspace) {
                         externally_matched_aliases.insert(workspace.clone());
                         for alias in workspace_aliases {
                             if personal.get(alias).map(String::as_str)
                                 == Some(conversation.as_str())
                             {
-                                expected_personal.insert(alias.clone(), Some(conversation.clone()));
+                                deferred_expected.push((alias.clone(), conversation.clone()));
                                 externally_matched_aliases.insert(alias.clone());
                             }
                         }
@@ -792,6 +793,9 @@ impl Profile {
             for (k, v) in written_keys {
                 expected_personal.insert(k, Some(v));
             }
+        }
+        for (k, v) in deferred_expected {
+            expected_personal.insert(k, Some(v));
         }
         Ok(())
     }

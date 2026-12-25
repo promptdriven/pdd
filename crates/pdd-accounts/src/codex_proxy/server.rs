@@ -1293,6 +1293,11 @@ impl ProxyState {
                         touch_entry_accessed(&dir, &ck, now_unix_s);
                     })
                     .await;
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     let mut hdrs = Vec::new();
                     if let Some(etag) = entry.etag {
                         hdrs.push(("etag".to_string(), etag));
@@ -1314,6 +1319,11 @@ impl ProxyState {
                         touch_entry_accessed(&dir, &ck, now_unix_s);
                     })
                     .await;
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     let hdrs = entry.safe_headers();
                     return bytes_response(
                         StatusCode::OK,
@@ -1350,6 +1360,11 @@ impl ProxyState {
                     headers,
                     etag,
                 } => {
+                    if !self.lease_valid.load(Ordering::SeqCst) {
+                        return self
+                            .forward_passthrough(req, &rel_path, req_query.as_deref())
+                            .await;
+                    }
                     if if_none_match_weak_matches(client_if_none_match.as_deref(), etag.as_deref())
                     {
                         let hdrs: Vec<(String, String)> = headers
