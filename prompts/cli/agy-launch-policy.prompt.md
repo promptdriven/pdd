@@ -162,13 +162,13 @@ For example: `["-r", "conv-42"]` returns `conversation_id: "conv-42"`, `["--resu
 
 Before launching `agy` inside a Herdr pane, the launcher classifies forwarded arguments before the first `--` to decide whether Herdr `pane.report_agent_session` reporting is disabled (non-interactive or ephemeral run), uses an explicit conversation ID, continues the workspace's existing conversation (`--continue` / `-c`), or watches `last_conversations.json` for a new conversation.
 
-**Non-interactive and ephemeral `agy` invocations (`-p`, `--print`, `--prompt`, `--no-session-persistence`) never report to Herdr; interactive `--continue` and `-c` continue the workspace's recorded conversation.**
+**Non-interactive and ephemeral `agy` invocations (`-p`, `--print`, `--prompt`, `--input-format`, `--output-format`, `--print-timeout`, `--no-session-persistence`) never report to Herdr; interactive `--continue` and `-c` continue the workspace's recorded conversation.**
 
-Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`. When a bare value-taking `agy` flag (`--model`, `-m`, `--effort`, `--agent`, `--mode`, `--project`, `--settings`, `--log-file`, `--add-dir`, `--input-format`, `--output-format`, `--json-schema`, `--hub-port`, `--print-timeout`, `-i`, `--prompt-interactive`, `--conversation`, `--resume`, `-r`) appears without `=`, consume its next token as that flag's value (stopping if the next token is `"--"`) so prompt or option values such as `["-i", "-p"]` are not misclassified as flags. Apply these rules from top to bottom and return the first match:
+Walk `rest_args` from index `0` and stop immediately upon encountering `"--"`. First check whether the current flag token matches a non-interactive or ephemeral flag (before consuming values of other flags). When another bare value-taking `agy` flag (`--model`, `-m`, `--effort`, `--agent`, `--mode`, `--project`, `--settings`, `--log-file`, `--add-dir`, `--json-schema`, `--hub-port`, `-i`, `--prompt-interactive`, `--conversation`, `--resume`, `-r`) appears without `=`, consume its next token as that flag's value (stopping if the next token is `"--"`) so prompt or option values such as `["-i", "-p"]` are not misclassified as flags. Apply these rules from top to bottom and return the first match:
 
 | # | Condition (before `"--"`) | `mode` | `conversation_id` | `continue_latest` |
 |---|---|---|---|---|
-| 1 | Any token is `"-p"`, `"--print"`, `"--prompt"`, or `"--no-session-persistence"`, or starts with `"-p="`, `"--print="`, `"--prompt="`, or `"--no-session-persistence="` (except `"--no-session-persistence=false"`) | `"disabled_ephemeral"` | `null` | `false` |
+| 1 | Any flag token is `"-p"`, `"--print"`, `"--prompt"`, `"--input-format"`, `"--output-format"`, `"--print-timeout"`, or `"--no-session-persistence"`, or starts with `"-p="`, `"--print="`, `"--prompt="`, `"--input-format="`, `"--output-format="`, `"--print-timeout="`, or `"--no-session-persistence="` (except `"--no-session-persistence=false"`) | `"disabled_ephemeral"` | `null` | `false` |
 | 2 | `extract_agy_conversation_id` finds a non-empty `id` via `--conversation`, `--resume`, or `-r` | `"explicit_id"` | `id` | `false` |
 | 3 | Any token is `"--continue"` or `"-c"` | `"continue_workspace"` | `null` | `true` |
 | 4 | Otherwise | `"watch_index"` | `null` | `false` |

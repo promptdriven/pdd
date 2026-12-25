@@ -254,6 +254,41 @@
           ]
         ]
       }
+    },
+    {
+      "id": "herdr-resume-skips-stdin-stream-json-workflow-mode",
+      "op": "classify_agy_herdr_resume",
+      "input": {
+        "rest_args": [
+          "--input-format",
+          "text",
+          "--output-format",
+          "stream-json",
+          "--dangerously-skip-permissions"
+        ]
+      },
+      "checks": {
+        "herdr-resume-skips-ephemeral-and-recognizes-continue": [
+          [
+            "result",
+            "/mode",
+            "=",
+            "disabled_ephemeral"
+          ],
+          [
+            "result",
+            "/conversation_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/continue_latest",
+            "=",
+            false
+          ]
+        ]
+      }
     }
   ]
 }
