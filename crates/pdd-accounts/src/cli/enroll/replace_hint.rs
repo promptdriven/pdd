@@ -105,10 +105,10 @@ fn is_valid_email_domain(domain: &str) -> bool {
         || (tld.len() >= 5 && tld.starts_with("xn--"))
 }
 
-fn looks_token_like(local: &str, email: &str) -> bool {
+fn looks_token_like(local: &str) -> bool {
     if TOKEN_PREFIXES
         .iter()
-        .any(|prefix| local.starts_with(prefix) || email.starts_with(prefix))
+        .any(|prefix| local.starts_with(prefix))
     {
         return true;
     }
@@ -146,7 +146,7 @@ pub fn sanitize_clipboard_email(raw: &str) -> Option<String> {
     if domain.contains('@') || !is_valid_email_local(local) || !is_valid_email_domain(domain) {
         return None;
     }
-    if looks_token_like(local, &email) {
+    if looks_token_like(local) {
         return None;
     }
     Some(email)
@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(matched_claude["account_id"], "a3");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn clipboard_copy_uses_path_shim_fallback_and_timeout() {
         use std::fs;
