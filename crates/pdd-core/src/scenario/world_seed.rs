@@ -5,7 +5,8 @@
 //! overrides, root replacement), and explicit availability reporting.
 
 use super::evaluate::{
-    encode_root_key_pointer, exact_contains_step_ref, exact_contains_unresolved_seed,
+    collect_world_check_dependencies, encode_root_key_pointer, evaluate_world_check_static,
+    exact_contains_step_ref, exact_contains_unresolved_seed, pointers_overlap, StaticVerdict,
 };
 use super::exact_json::{is_valid_json_pointer, parse_exact_json, ExactValue};
 use pdd_infra::path::is_canonical_repo_path;
@@ -378,6 +379,36 @@ pub fn resolve_initial_world_exact(
         provenance,
         availability,
     })
+}
+
+/// Evaluate a compiled `target == "world"` check statically against a `ResolvedWorld`
+/// while enforcing world availability (`Known` vs `Unavailable`) and prior/current
+/// step write coverage (`pointers_overlap`). Returns `Unknown` whenever world state
+/// is unavailable or any referenced world pointer overlaps a write.
+pub fn evaluate_world_check_static_against_world(
+    check: &ExactValue,
+    resolved_world: &ResolvedWorld,
+    covered_writes: &[String],
+    step_input: Option<&ExactValue>,
+) -> StaticVerdict {
+    if resolved_world.availability != WorldAvailability::Known {
+        return StaticVerdict::Unknown;
+    }
+    let Some(deps) = collect_world_check_dependencies(check, step_input) else {
+        return StaticVerdict::Unknown;
+    };
+    if deps.reads_clock || deps.has_unknown_ref {
+        return StaticVerdict::Unknown;
+    }
+    let covered = deps.world_pointers.iter().any(|read_ptr| {
+        covered_writes
+            .iter()
+            .any(|write_ptr| pointers_overlap(write_ptr, read_ptr))
+    });
+    if covered {
+        return StaticVerdict::Unknown;
+    }
+    evaluate_world_check_static(check, &resolved_world.exact, step_input)
 }
 
 #[cfg(test)]

@@ -153,7 +153,6 @@ fn push_simulation_findings<F>(
             if compiled_world.get("$seed").is_some() {
                 let mut cloned = doc.clone();
                 cloned["initial_world"] = resolved.value.clone();
-                push_file_seed_findings(&cloned, rel_path, visible_set, read_file, findings);
                 resolved_doc = cloned;
                 (&resolved_doc, resolved)
             } else {
@@ -177,6 +176,8 @@ fn push_simulation_findings<F>(
             (doc, ResolvedWorld::unavailable(compiled_world.clone()))
         }
     };
+
+    push_file_seed_findings(doc_for_sim, rel_path, visible_set, read_file, findings);
 
     let declared_deps = if visible_set.is_empty() {
         None
@@ -515,7 +516,6 @@ pub(crate) fn collect_planned_scenario_findings(
                 .with_rerun("pdd lint"),
             );
         }
-        push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
         push_simulation_findings(
             &doc,
             &compiled_exact,

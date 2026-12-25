@@ -15,7 +15,7 @@ use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fence
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub const CODE_MOCKED_PORT_OWNER_MISMATCH: &str = "mocked-port-owner-mismatch";
+pub use crate::rules::registry::CODE_MOCKED_PORT_OWNER_MISMATCH;
 
 pub(crate) fn normalize_prompt_path(raw: &str) -> String {
     let trimmed = raw.trim();

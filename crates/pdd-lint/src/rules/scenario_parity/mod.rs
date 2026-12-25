@@ -7,43 +7,43 @@
 use crate::rules::directives::{
     markdown_suppresses_code_with_overrides, scenario_list_suppresses_code_with_overrides,
 };
+mod html_controls;
+mod takes;
+
 use crate::rules::registry::rule_default_severity;
-pub use crate::rules::scenario_takes_parity::CODE_MOCKED_PORT_OWNER_MISMATCH;
-use crate::rules::scenario_takes_parity::{
-    collect_mocked_port_takes_findings, extract_interface_required_return_keys,
-    normalize_prompt_path, prompt_matches_port_prefix, prompt_part_dir, FixtureArgCheck,
+pub use crate::rules::registry::{
+    CODE_MOCKED_PORT_OWNER_MISMATCH, CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
+    CODE_MOCKED_PORT_OWNER_SHADOW, CODE_PORT_PROMPT_CYCLE, CODE_SELF_BOUND_PORT_PROMPT,
+    CODE_UNBACKED_WORLD_MUTATION, CODE_UNBACKED_WORLD_SEED, CODE_UNDECLARED_HTML_SELECTOR,
+    CODE_UNDECLARED_SCREEN_ACTION,
 };
 use crate::rules::RawFinding;
-use pdd_core::discovery::markdown_refs::markdown_context_paths;
+use html_controls::{
+    collect_declared_ui_ids, is_negative_html_check, reply_looks_like_error_envelope,
+    step_expects_error, strip_target_id, DeclaredUiIds,
+};
 use pdd_core::discovery::preflight::{
     extract_prose_operations, parse_plain_markdown_calls, parse_plain_markdown_ports,
     resolve_plain_markdown_call_target, PreflightCache, BUILTIN_STDLIB_PORTS, DEFAULT_STATE_PORTS,
 };
-use pdd_core::markdown::{is_separator_row, strip_markdown_link_targets_linear, table_cells};
-use pdd_core::prompt_meta::{is_native_only_prompt, scan_markdown_lines_and_fences};
+use pdd_core::prompt_meta::is_native_only_prompt;
 use pdd_core::scenario::evaluate::{
-    collect_check_world_pointers, evaluate_world_check_static_against_world, pointer_is_clock,
-    pointers_overlap, StaticVerdict,
+    collect_check_world_pointers, pointer_is_clock, pointers_overlap, StaticVerdict,
 };
 use pdd_core::scenario::exact_json::{resolve_json_pointer, ExactValue, PointerLookup};
-use pdd_core::scenario::world_seed::{ResolvedWorld, WorldAvailability};
+use pdd_core::scenario::world_seed::{
+    evaluate_world_check_static_against_world, ResolvedWorld, WorldAvailability,
+};
 use pdd_core::scenario::{
     analyze_compiled_binding, compose_fixture_reply, extract_html_selector_id, BindingEffects,
     BindingKind,
 };
-use regex::Regex;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
-
-pub const CODE_SELF_BOUND_PORT_PROMPT: &str = "self-bound-port-prompt";
-pub const CODE_PORT_PROMPT_CYCLE: &str = "port-prompt-recursion-cycle";
-pub const CODE_UNBACKED_WORLD_MUTATION: &str = "unbacked-world-mutation";
-pub const CODE_UNBACKED_WORLD_SEED: &str = "unbacked-world-seed";
-pub const CODE_UNDECLARED_HTML_SELECTOR: &str = "undeclared-html-selector";
-pub const CODE_UNDECLARED_SCREEN_ACTION: &str = "undeclared-screen-action";
-pub const CODE_MOCKED_PORT_OWNER_SHADOW: &str = "mocked-port-owner-shadow";
-pub const CODE_MOCKED_PORT_OWNER_RETURN_SHAPE: &str = "mocked-port-return-shape";
+use takes::{
+    collect_mocked_port_takes_findings, extract_interface_required_return_keys,
+    normalize_prompt_path, prompt_matches_port_prefix, prompt_part_dir, FixtureArgCheck,
+};
 
 /// Typed input built from a compiled v1 scenario and its resolved world snapshot.
 /// Authored Short JSON must be compiled by `pdd-core` before entering parity analysis.
@@ -591,462 +591,6 @@ fn scenario_has_zero_call_negative_probe(steps: &[ExactValue]) -> bool {
     false
 }
 
-/// Declared element IDs extracted from a UI screen prompt (literals + parameterized templates).
-#[derive(Debug, Default)]
-struct DeclaredUiIds {
-    is_ui_prompt: bool,
-    literals: HashSet<String>,
-    templates: Vec<Regex>,
-}
-
-impl DeclaredUiIds {
-    fn matches(&self, id: &str) -> bool {
-        if self.literals.contains(id) {
-            return true;
-        }
-        self.templates.iter().any(|re| re.is_match(id))
-    }
-
-    /// Add a literal or template ID without CSS `.class` stripping (for `id="save.v2"`,
-    /// `[id="save.v2"]`, and `## Controls` table cells where `.` is part of the HTML ID).
-    fn add_literal_or_template_id(&mut self, raw: &str) {
-        let id_part = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
-        if id_part.is_empty() {
-            return;
-        }
-        if id_part.contains('<') || id_part.contains('{') || id_part.contains('*') {
-            if let Some(re) = compile_template_id_regex(id_part) {
-                self.templates.push(re);
-            }
-        } else {
-            self.literals.insert(id_part.to_string());
-        }
-    }
-
-    /// Add a CSS shorthand selector ID (`tag#save.primary` or `#save.primary`), stripping
-    /// trailing `.class` suffixes outside template placeholders.
-    fn add_css_shorthand_id(&mut self, raw: &str) {
-        let cleaned = raw.trim().trim_end_matches(['.', ',', ';', ':', ')']);
-        if cleaned.is_empty() {
-            return;
-        }
-        let id_part = if !cleaned.contains('<') && !cleaned.contains('{') && !cleaned.contains('*')
-        {
-            cleaned.split('.').next().unwrap_or(cleaned)
-        } else {
-            cleaned
-        };
-        self.add_literal_or_template_id(id_part);
-    }
-}
-
-fn compile_template_id_regex(raw: &str) -> Option<Regex> {
-    let mut pattern = String::from("^");
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    let mut has_wildcard = false;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                pattern.push_str("[A-Za-z0-9_.:/@-]+");
-                has_wildcard = true;
-                i += end + 2;
-                continue;
-            }
-        }
-        if chars[i] == '{' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                pattern.push_str("[A-Za-z0-9_.:/@-]+");
-                has_wildcard = true;
-                i += end + 2;
-                continue;
-            }
-        }
-        if chars[i] == '*' {
-            pattern.push_str("[A-Za-z0-9_.:/@-]*");
-            has_wildcard = true;
-            i += 1;
-            continue;
-        }
-        pattern.push_str(&regex::escape(&chars[i].to_string()));
-        i += 1;
-    }
-    if !has_wildcard {
-        return None;
-    }
-    pattern.push('$');
-    Regex::new(&pattern).ok()
-}
-
-fn format_padded(n: usize, sample_raw: &str) -> String {
-    if sample_raw.starts_with('0') && sample_raw.len() > 1 {
-        format!("{n:0width$}", width = sample_raw.len())
-    } else {
-        n.to_string()
-    }
-}
-
-fn is_bare_control_ident(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains(char::is_whitespace) {
-        return false;
-    }
-    let mut chars = raw.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphanumeric() || first == '_') {
-        return false;
-    }
-    chars.all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '_' | '-' | ':' | '.' | '/' | '@' | '<' | '>' | '{' | '}' | '*'
-            )
-    })
-}
-
-fn is_file_extension_tag(tag: &str) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "md" | "json" | "txt" | "rs" | "ts" | "js" | "py" | "css" | "yml" | "yaml" | "toml"
-    )
-}
-
-/// Extract raw column-0 text from a Markdown table row before `table_cells` strips backticks.
-fn raw_first_table_cell(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
-        return None;
-    }
-    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let mut escaped = false;
-    for (idx, ch) in body.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '|' {
-            return Some(body[..idx].trim());
-        }
-    }
-    None
-}
-
-fn extract_ui_ids_from_text(text: &str, out: &mut DeclaredUiIds, detect_ui_marker: bool) {
-    static TAG_HASH_RE: OnceLock<Regex> = OnceLock::new();
-    static BACKTICK_HASH_RE: OnceLock<Regex> = OnceLock::new();
-    static BACKTICK_TMPL_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static HTML_ID_ATTR_RE: OnceLock<Regex> = OnceLock::new();
-    static BRACKET_ID_RE: OnceLock<Regex> = OnceLock::new();
-    static NUMERIC_RANGE_2D_RE: OnceLock<Regex> = OnceLock::new();
-    static NUMERIC_RANGE_1D_RE: OnceLock<Regex> = OnceLock::new();
-    static CTRL_HEADING_RE: OnceLock<Regex> = OnceLock::new();
-
-    let tag_hash_re = TAG_HASH_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b([a-z][a-z0-9-]*)#((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_:*\-])+)",
-        )
-        .expect("re")
-    });
-    let backtick_hash_re = BACKTICK_HASH_RE.get_or_init(|| {
-        Regex::new(r"`#((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_:*\-])+)`")
-            .expect("re")
-    });
-    let backtick_tmpl_id_re = BACKTICK_TMPL_ID_RE.get_or_init(|| {
-        Regex::new(
-            r"`([A-Za-z0-9_.-]+(?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\})[A-Za-z0-9_.:<>{}/@-]*)`",
-        )
-        .expect("re")
-    });
-    // Allow literal dots in HTML `id="save.v2"` and `[id="save.v2"]`; require leading
-    // start-of-line/whitespace/`<` so `data-id="foo"` never matches.
-    let html_id_re = HTML_ID_ATTR_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?:^|[\s<])id\s*=\s*["']((?:<[A-Za-z0-9_ .:/@-]+>|\{[A-Za-z0-9_ .:/@-]+\}|[A-Za-z0-9_.:*\-])+)["']"#,
-        )
-        .expect("re")
-    });
-    let bracket_id_re = BRACKET_ID_RE.get_or_init(|| {
-        Regex::new(r#"\[\s*id\s*=\s*["']?([A-Za-z0-9_.:/@-]+)["']?\s*\]"#).expect("re")
-    });
-    // 2D documented grid range forms (never split on bare `-`):
-    let range_2d_re = NUMERIC_RANGE_2D_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)-([0-9]+)`?",
-        )
-        .expect("re")
-    });
-    // 1D documented range forms (never split on bare `-`; preserves zero-padding):
-    let range_1d_re = NUMERIC_RANGE_1D_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:`?[a-z][a-z0-9-]*#|`)([A-Za-z0-9_:-]*?)([0-9]+)`?(?:\s*(?:\.\.|…|–|—)\s*|\s+(?:through|to)\s+)`?(?:[a-z][a-z0-9-]*#)?([A-Za-z0-9_:-]*?)([0-9]+)`?",
-        )
-        .expect("re")
-    });
-    // Match UI control/layout headings without matching `## Screen state`.
-    let ctrl_heading_re = CTRL_HEADING_RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)^##\s+(?:Controls|Screen(?:\s+(?:controls|elements|layout))?|Layout|Views|Appearance)\s*$",
-        )
-        .expect("re")
-    });
-
-    if detect_ui_marker {
-        let ops = extract_prose_operations(text);
-        if ops.contains("render") || ops.contains("handle_event") {
-            out.is_ui_prompt = true;
-        }
-    }
-
-    let scan = scan_markdown_lines_and_fences(text);
-    let mut in_controls_section = false;
-    let mut in_controls_table = false;
-    for item in scan.prose_lines() {
-        let raw_line = item.text();
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("## ") {
-            in_controls_section = ctrl_heading_re.is_match(trimmed);
-            in_controls_table = false;
-            if detect_ui_marker && in_controls_section {
-                out.is_ui_prompt = true;
-            }
-        }
-        let line = strip_markdown_link_targets_linear(raw_line);
-        for cap in range_2d_re.captures_iter(&line) {
-            let p1 = &cap[1];
-            let p2 = &cap[4];
-            if p1 == p2 || p2.is_empty() {
-                if let (Ok(r1), Ok(c1), Ok(r2), Ok(c2)) = (
-                    cap[2].parse::<usize>(),
-                    cap[3].parse::<usize>(),
-                    cap[5].parse::<usize>(),
-                    cap[6].parse::<usize>(),
-                ) {
-                    // Checked arithmetic prevents overflow panic or wrap-to-zero OOM on huge indices.
-                    if let (Some(dr), Some(dc)) = (
-                        r2.checked_sub(r1).and_then(|d| d.checked_add(1)),
-                        c2.checked_sub(c1).and_then(|d| d.checked_add(1)),
-                    ) {
-                        if dr.checked_mul(dc).is_some_and(|count| count <= 256) {
-                            for r in r1..=r2 {
-                                let rs = format_padded(r, &cap[2]);
-                                for c in c1..=c2 {
-                                    let cs = format_padded(c, &cap[3]);
-                                    out.literals.insert(format!("{p1}{rs}-{cs}"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for cap in range_1d_re.captures_iter(&line) {
-            let p1 = &cap[1];
-            let p2 = &cap[3];
-            if p1 == p2 || p2.is_empty() {
-                if let (Ok(start), Ok(end)) = (cap[2].parse::<usize>(), cap[4].parse::<usize>()) {
-                    if end.checked_sub(start).is_some_and(|d| d <= 256) {
-                        for n in start..=end {
-                            out.literals
-                                .insert(format!("{p1}{}", format_padded(n, &cap[2])));
-                        }
-                    }
-                }
-            }
-        }
-        let line_bytes = line.as_bytes();
-        for cap in tag_hash_re.captures_iter(&line) {
-            let m = cap.get(0).expect("match");
-            let tag = &cap[1];
-            // Reject file paths with fragments such as `contracts/roles.md#admin` inside prose or code spans.
-            if is_file_extension_tag(tag) {
-                continue;
-            }
-            if m.start() > 0 && matches!(line_bytes[m.start() - 1], b'/' | b'.' | b'\\' | b'_') {
-                continue;
-            }
-            out.add_css_shorthand_id(&cap[2]);
-        }
-        for cap in backtick_hash_re.captures_iter(&line) {
-            out.add_css_shorthand_id(&cap[1]);
-        }
-        for cap in backtick_tmpl_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
-        }
-        for cap in html_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
-        }
-        for cap in bracket_id_re.captures_iter(&line) {
-            out.add_literal_or_template_id(&cap[1]);
-        }
-        // Under `## Controls` / `## Screen` / `## Layout` / `## Views` / `## Appearance`,
-        // extract single backticked control identifiers from RAW table column 0 (before
-        // `table_cells` strips backticks), preserving dotted IDs such as `save.v2`.
-        if in_controls_section {
-            let stripped_trim = line.trim();
-            if stripped_trim.contains('|') && !stripped_trim.starts_with('#') {
-                let cells = table_cells(stripped_trim);
-                if is_separator_row(&cells) {
-                    in_controls_table = true;
-                } else if in_controls_table {
-                    if let Some(raw_first) = raw_first_table_cell(stripped_trim) {
-                        if let Some(inner) = raw_first
-                            .strip_prefix('`')
-                            .and_then(|s| s.strip_suffix('`'))
-                        {
-                            let bare = inner.trim().trim_start_matches('#');
-                            if !bare.contains('#') && is_bare_control_ident(bare) {
-                                out.add_literal_or_template_id(bare);
-                            }
-                        }
-                    }
-                }
-            } else {
-                in_controls_table = false;
-            }
-        }
-    }
-}
-
-fn collect_declared_ui_ids<F>(
-    entry_prompt: &str,
-    visible_set: &HashSet<String>,
-    cache: &mut PromptTextCache<'_, F>,
-) -> Option<DeclaredUiIds>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    let entry_text = cache.get(entry_prompt)?;
-    let mut out = DeclaredUiIds::default();
-    extract_ui_ids_from_text(&entry_text, &mut out, true);
-    if !out.is_ui_prompt {
-        return Some(out);
-    }
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(entry_prompt.to_string());
-    queue.push_back((entry_prompt.to_string(), entry_text));
-    while let Some((path, text)) = queue.pop_front() {
-        for dep in markdown_context_paths(&text, &path, visible_set) {
-            if !visited.insert(dep.clone()) {
-                continue;
-            }
-            if dep.ends_with(".prompt.md") {
-                if let Some(dep_text) = cache.get(&dep) {
-                    extract_ui_ids_from_text(&dep_text, &mut out, false);
-                    queue.push_back((dep, dep_text));
-                }
-            } else if dep.ends_with(".md") {
-                if let Some(dep_text) = cache.get(&dep) {
-                    extract_ui_ids_from_text(&dep_text, &mut out, false);
-                }
-            }
-        }
-    }
-    Some(out)
-}
-
-fn strip_target_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some((_tag, id)) = trimmed.split_once('#') {
-        id.trim().split('.').next().unwrap_or("").trim().to_string()
-    } else {
-        trimmed.trim_start_matches('#').to_string()
-    }
-}
-
-/// True when a compiled HTML check asserts element ABSENCE (negative polarity).
-fn is_negative_html_check(check: &Value, html_obj: &Map<String, Value>) -> bool {
-    let kind = html_obj.get("kind").and_then(Value::as_str).unwrap_or("");
-    let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
-    let val = check.get("value");
-    let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
-    if matches!(kind, "element" | "exists" | "count") {
-        if op == "exists" && val == Some(&Value::Bool(false)) {
-            return true;
-        }
-        if (op == "equals" && val == Some(&Value::Bool(false)))
-            || (op == "not_equals" && val == Some(&Value::Bool(true)))
-        {
-            return true;
-        }
-        if matches!(
-            (op, num),
-            ("count", Some(0))
-                | ("equals", Some(0))
-                | ("at_most", Some(0))
-                | ("lte", Some(0))
-                | ("lt", Some(1))
-        ) {
-            return true;
-        }
-    }
-    false
-}
-
-/// True when a compiled root-level `error` check (`path == ""`) asserts that NO error
-/// occurred. Non-root checks such as `["error", "/retryable", "=", false]` inspect fields
-/// of a present error object and therefore DO expect an error!
-fn is_error_absence_check(check: &Value) -> bool {
-    let op = check.get("op").and_then(Value::as_str).unwrap_or("equals");
-    let val = check.get("value");
-    // `exists: false` on `error` (root `""` OR non-root `/code`) passes when no error occurred.
-    if op == "exists" && val == Some(&Value::Bool(false)) {
-        return true;
-    }
-    // `equals null/false` or `count 0` indicates error absence ONLY at the error root `""`
-    // (non-root `["error", "/retryable", "=", false]` requires a present error object).
-    let path = check.get("path").and_then(Value::as_str).unwrap_or("");
-    if !path.is_empty() {
-        return false;
-    }
-    let num = val.and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)));
-    (op == "equals" && matches!(val, Some(Value::Null | Value::Bool(false))))
-        || (op == "count" && num == Some(0))
-}
-
-fn step_expects_error(step: &Value) -> bool {
-    if step
-        .get("expected_error")
-        .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-    {
-        return true;
-    }
-    step.get("checks")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|c| {
-                c.get("target").and_then(Value::as_str) == Some("error")
-                    && !is_error_absence_check(c)
-            })
-        })
-}
-
-fn reply_looks_like_error_envelope(ret_obj: &Map<String, Value>) -> bool {
-    if ret_obj
-        .get("error")
-        .is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
-    {
-        return true;
-    }
-    if ret_obj.get("ok") == Some(&Value::Bool(false)) {
-        return true;
-    }
-    if ret_obj
-        .get("status")
-        .and_then(Value::as_i64)
-        .is_some_and(|code| code >= 400)
-    {
-        return true;
-    }
-    false
-}
-
 #[derive(Debug, Clone)]
 enum MockOrigin {
     TopLevel,
@@ -1533,9 +1077,9 @@ pub(crate) fn collect_scenario_parity_findings<F>(
             if !visible_set.is_empty() && !visible_set.contains(step_entry) {
                 continue;
             }
-            let declared = ui_cache
-                .entry(step_entry.to_string())
-                .or_insert_with(|| collect_declared_ui_ids(step_entry, visible_set, &mut cache));
+            let declared = ui_cache.entry(step_entry.to_string()).or_insert_with(|| {
+                collect_declared_ui_ids(step_entry, visible_set, &mut |p| cache.get(p))
+            });
             let Some(ui_ids) = declared.as_ref().filter(|u| u.is_ui_prompt) else {
                 continue;
             };

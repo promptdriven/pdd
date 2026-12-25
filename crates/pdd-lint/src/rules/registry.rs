@@ -8,12 +8,15 @@
 //! - `Preview` rules must NEVER default to `"error"` and must NOT count toward
 //!   `--fail-on-warning` / `--max-warnings`.
 
-use crate::rules::scenario_parity::{
-    CODE_MOCKED_PORT_OWNER_MISMATCH, CODE_MOCKED_PORT_OWNER_RETURN_SHAPE,
-    CODE_MOCKED_PORT_OWNER_SHADOW, CODE_PORT_PROMPT_CYCLE, CODE_SELF_BOUND_PORT_PROMPT,
-    CODE_UNBACKED_WORLD_MUTATION, CODE_UNBACKED_WORLD_SEED, CODE_UNDECLARED_HTML_SELECTOR,
-    CODE_UNDECLARED_SCREEN_ACTION,
-};
+pub const CODE_SELF_BOUND_PORT_PROMPT: &str = "self-bound-port-prompt";
+pub const CODE_PORT_PROMPT_CYCLE: &str = "port-prompt-recursion-cycle";
+pub const CODE_UNBACKED_WORLD_MUTATION: &str = "unbacked-world-mutation";
+pub const CODE_UNBACKED_WORLD_SEED: &str = "unbacked-world-seed";
+pub const CODE_UNDECLARED_HTML_SELECTOR: &str = "undeclared-html-selector";
+pub const CODE_UNDECLARED_SCREEN_ACTION: &str = "undeclared-screen-action";
+pub const CODE_MOCKED_PORT_OWNER_SHADOW: &str = "mocked-port-owner-shadow";
+pub const CODE_MOCKED_PORT_OWNER_RETURN_SHAPE: &str = "mocked-port-return-shape";
+pub const CODE_MOCKED_PORT_OWNER_MISMATCH: &str = "mocked-port-owner-mismatch";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofClass {
@@ -418,8 +421,10 @@ mod tests {
         )
         .expect("re");
         for rel in [
-            "scenario_parity.rs",
-            "scenario_takes_parity.rs",
+            "registry.rs",
+            "scenario_parity/mod.rs",
+            "scenario_parity/html_controls.rs",
+            "scenario_parity/takes.rs",
             "scenario_compile_lint.rs",
         ] {
             let src = std::fs::read_to_string(lint_dir.join(rel))

@@ -12,8 +12,8 @@ mod step_target;
 pub(crate) mod story_criteria;
 pub mod world_seed;
 pub use world_seed::{
-    resolve_initial_world, resolve_initial_world_exact, ResolvedWorld, WorldAvailability,
-    WorldProvenance,
+    evaluate_world_check_static_against_world, resolve_initial_world, resolve_initial_world_exact,
+    ResolvedWorld, WorldAvailability, WorldProvenance,
 };
 
 use checks::{
