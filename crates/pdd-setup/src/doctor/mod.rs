@@ -39,7 +39,7 @@ use crate::install::path_diag::{
 };
 use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
-use cloud::providers_with_local_account;
+use cloud::check_cloud_access_health_with_providers;
 use instructions::{check_instructions_health, format_instructions_section};
 use pdd_core::live_local::{
     load_repo_live_local_declarations, probe_host_readiness_readonly, LiveLocalChecklist,
@@ -1019,14 +1019,15 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
     findings.extend(gh_findings);
 
-    let (cloud_access_check, cloud_access_findings) = check_cloud_access_health_with_hooks(
-        opts.env,
-        &home,
-        gh_check.authenticated,
-        timeout,
-        opts.hosts_override_path,
-        opts.cloud_probe_override,
-    );
+    let (cloud_access_check, cloud_access_findings, local_providers) =
+        check_cloud_access_health_with_providers(
+            opts.env,
+            &home,
+            gh_check.authenticated,
+            timeout,
+            opts.hosts_override_path,
+            opts.cloud_probe_override,
+        );
     findings.extend(cloud_access_findings);
 
     let next_steps = doctor_next_steps(
@@ -1035,6 +1036,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         git_check.working,
         node_supported,
         &gh_check,
+        &local_providers,
     );
 
     let installs_check = DoctorInstallsCheck {
@@ -1132,6 +1134,7 @@ fn doctor_next_steps(
     git_working: bool,
     node_supported: bool,
     gh: &DoctorGhCheck,
+    with_account: &[String],
 ) -> Vec<NextStep> {
     let privilege = detect_privilege(env);
     let mut steps = Vec::new();
@@ -1150,7 +1153,6 @@ fn doctor_next_steps(
         steps.push(step_gh_login());
         steps.push(step_request_access());
     }
-    let with_account = providers_with_local_account(env, home);
     steps.extend(account_steps(&agents, |p| {
         with_account.iter().any(|q| q == p)
     }));

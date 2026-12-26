@@ -14,7 +14,7 @@ pub use pdd_infra::http::{
 use pdd_infra::redact::{
     known_secret_values, redact_secrets, remember_secret, remember_secrets_from_json,
 };
-use pdd_infra::subprocess::run_direct_command;
+use pdd_infra::subprocess::{lookup_env_var, run_direct_command};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -41,7 +41,7 @@ pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
 pub const MAX_CLOUD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn non_blank_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+    lookup_env_var(env, key)
 }
 
 /// Resolves the raw trimmed Cloud Accounts base URL using blank-safe precedence:
@@ -701,7 +701,8 @@ pub(crate) fn cloud_accounts_request_with_status(
         upper_method == "GET" || (upper_method == "POST" && pathname_only == "/v1/accounts/lease");
     let retries = opts
         .max_retries
-        .unwrap_or(if is_idempotent_retryable { 1 } else { 0 });
+        .unwrap_or(if is_idempotent_retryable { 1 } else { 0 })
+        .min(1);
 
     let total_limit = if opts.timeout_ms > 0 {
         opts.timeout_ms

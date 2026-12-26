@@ -5,11 +5,12 @@ use crate::install::path_diag::clean_diag_text;
 use pdd_accounts::cloud::client::resolve_cloud_accounts_raw_url;
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_infra::http::{
-    canonicalize_hostname, diagnose_cloud_transport_error_with_signals, is_loopback_host,
+    canonicalize_hostname, diagnose_cloud_transport_error_with_signals,
     probe_cloud_accounts_url_with_deadline, validate_cloud_accounts_endpoint, CloudProbeOutcome,
     CloudTransportErrorKind, MAX_CLOUD_PROBE_TIMEOUT_MS,
 };
 use pdd_infra::redact::{known_secret_values, redact_secrets};
+use pdd_infra::subprocess::lookup_env_var;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -87,7 +88,7 @@ pub struct DoctorCloudAccessCheck {
 }
 
 fn non_blank_env<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
-    env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+    lookup_env_var(env, key)
 }
 
 fn non_blank_env_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -153,17 +154,8 @@ pub fn resolve_hosts_file_path(env: &BTreeMap<String, String>) -> (PathBuf, Stri
 }
 
 fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('\u{FFFD}') || trimmed.chars().any(char::is_control) {
-        return Err("invalid non-UTF-8 or control characters in URL".to_string());
-    }
-    let parsed = Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("embedded credentials are not allowed".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("query strings and fragments are not allowed".to_string());
-    }
+    let endpoint = validate_cloud_accounts_endpoint(raw).map_err(str::to_string)?;
+    let parsed = Url::parse(&endpoint.request_url).map_err(|_| "invalid URL".to_string())?;
     if !parsed.path().is_empty() && parsed.path() != "/" {
         return Err("path segments are not allowed".to_string());
     }
@@ -171,13 +163,6 @@ fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "missing host".to_string())?;
-    if host.ends_with("..") {
-        return Err("invalid trailing dots in host".to_string());
-    }
-    let loopback = is_loopback_host(host);
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
-        return Err("only https:// or loopback http:// is allowed".to_string());
-    }
     let mut origin = format!("{}://{host}", parsed.scheme());
     if let Some(port) = parsed.port() {
         origin.push_str(&format!(":{port}"));
@@ -229,11 +214,13 @@ fn build_hosts_override(
 /// Streams a hosts file token by token in O(1) working memory without arbitrary line-length or
 /// file-size truncation limits, honoring an optional wall-clock deadline and cancellation flag so
 /// slow filesystems never exceed the doctor budget while preserving already-confirmed matches.
+#[allow(clippy::too_many_arguments)]
 fn inspect_hosts_reader_streaming<R: BufRead>(
     reader: &mut R,
     display_path: &str,
     canonical_target: &str,
     display_host: &str,
+    env_secrets: &[String],
     deadline: Option<Instant>,
     shared_entries: Option<&Mutex<Vec<DoctorHostsOverrideEntry>>>,
     cancel: Option<&AtomicBool>,
@@ -289,7 +276,7 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
                     let addr_str = String::from_utf8_lossy(addr_buf);
                     let entry = DoctorHostsOverrideEntry {
                         line: line_no,
-                        address: clean_diag_text(&addr_str),
+                        address: clean_diag_text(&redact_secrets(&addr_str, env_secrets)),
                     };
                     if let Some(shared) = shared_entries {
                         if let Ok(mut guard) = shared.lock() {
@@ -478,6 +465,7 @@ pub fn parse_hosts_overrides(
         path_display,
         &target,
         &target,
+        &[],
         None,
         None,
         None,
@@ -543,6 +531,7 @@ fn inspect_hosts_file_with_deadline(
     display_path: &str,
     canonical_target: &str,
     display_host: &str,
+    env_secrets: &[String],
     deadline: Option<Instant>,
 ) -> HostsScanOutcome {
     let Some(dl) = deadline else {
@@ -555,21 +544,23 @@ fn inspect_hosts_file_with_deadline(
             display_path,
             canonical_target,
             display_host,
+            env_secrets,
             None,
             None,
             None,
         );
     };
 
-    let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
-        return HostsScanOutcome::TimedOut(None);
-    };
-    if remaining.is_zero() {
+    if dl
+        .checked_duration_since(Instant::now())
+        .is_none_or(|rem| rem.is_zero())
+    {
         return HostsScanOutcome::TimedOut(None);
     }
 
     // Bound potentially blocking open/metadata/read syscalls (e.g. stalled network mounts or
     // huge hosts files) to the single absolute deadline while preserving any confirmed matches.
+    // Never fall back to unbounded synchronous I/O if worker thread creation fails.
     let (tx, rx) = mpsc::sync_channel::<HostsScanOutcome>(1);
     let shared_entries = Arc::new(Mutex::new(Vec::<DoctorHostsOverrideEntry>::new()));
     let shared_entries_c = Arc::clone(&shared_entries);
@@ -579,6 +570,7 @@ fn inspect_hosts_file_with_deadline(
     let display_owned = display_path.to_string();
     let target_owned = canonical_target.to_string();
     let display_host_owned = display_host.to_string();
+    let secrets_owned = env_secrets.to_vec();
 
     let spawn_res = std::thread::Builder::new()
         .name("pdd-doctor-hosts".to_string())
@@ -592,6 +584,7 @@ fn inspect_hosts_file_with_deadline(
                         &display_owned,
                         &target_owned,
                         &display_host_owned,
+                        &secrets_owned,
                         Some(dl),
                         Some(&shared_entries_c),
                         Some(&cancel_c),
@@ -601,22 +594,35 @@ fn inspect_hosts_file_with_deadline(
             let _ = tx.send(outcome);
         });
     if spawn_res.is_err() {
-        let Some(file) = open_hosts_file_readonly(path) else {
-            return HostsScanOutcome::Done(None);
-        };
-        let mut reader = BufReader::new(file);
-        return inspect_hosts_reader_streaming(
-            &mut reader,
-            display_path,
-            canonical_target,
-            display_host,
-            Some(dl),
-            None,
-            None,
-        );
+        return HostsScanOutcome::TimedOut(None);
     }
 
-    match rx.recv_timeout(remaining) {
+    let Some(wait_remaining) = dl.checked_duration_since(Instant::now()) else {
+        cancel.store(true, Ordering::Relaxed);
+        let partial = shared_entries
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        return HostsScanOutcome::TimedOut(build_hosts_override(
+            display_path,
+            display_host,
+            partial,
+        ));
+    };
+    if wait_remaining.is_zero() {
+        cancel.store(true, Ordering::Relaxed);
+        let partial = shared_entries
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        return HostsScanOutcome::TimedOut(build_hosts_override(
+            display_path,
+            display_host,
+            partial,
+        ));
+    }
+
+    match rx.recv_timeout(wait_remaining) {
         Ok(outcome) => outcome,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::Relaxed);
@@ -644,7 +650,7 @@ pub fn inspect_hosts_file_readonly(
     accounts_host: &str,
 ) -> Option<DoctorHostsOverride> {
     let target = canonicalize_hostname(accounts_host);
-    match inspect_hosts_file_with_deadline(path, display_path, &target, &target, None) {
+    match inspect_hosts_file_with_deadline(path, display_path, &target, &target, &[], None) {
         HostsScanOutcome::Done(ov) | HostsScanOutcome::TimedOut(ov) => ov,
     }
 }
@@ -701,6 +707,25 @@ pub fn check_cloud_access_health_with_hooks(
     hosts_override_path: Option<(&Path, Option<&str>)>,
     probe_override: Option<CloudProbeFn<'_>>,
 ) -> (DoctorCloudAccessCheck, Vec<DoctorFinding>) {
+    let (check, findings, _) = check_cloud_access_health_with_providers(
+        env,
+        home,
+        gh_authenticated,
+        probe_timeout_ms,
+        hosts_override_path,
+        probe_override,
+    );
+    (check, findings)
+}
+
+pub(super) fn check_cloud_access_health_with_providers(
+    env: &BTreeMap<String, String>,
+    home: &str,
+    gh_authenticated: bool,
+    probe_timeout_ms: u64,
+    hosts_override_path: Option<(&Path, Option<&str>)>,
+    probe_override: Option<CloudProbeFn<'_>>,
+) -> (DoctorCloudAccessCheck, Vec<DoctorFinding>, Vec<String>) {
     let budget_ms = if probe_timeout_ms == 0 {
         MAX_CLOUD_PROBE_TIMEOUT_MS
     } else {
@@ -713,35 +738,38 @@ pub fn check_cloud_access_health_with_hooks(
     let raw_accounts_url = resolve_cloud_accounts_raw_url(env);
 
     // Bound local state loading to the same single overall deadline so a stalled filesystem
-    // holding `accounts-state.json` cannot push `pdd doctor` past its 1,500 ms budget.
-    let (enrolled_accounts, local_timed_out) = {
+    // holding `accounts-state.json` cannot push `pdd doctor` past its 1,500 ms budget, and return
+    // the loaded provider list so `doctor_next_steps` reuses it without a second unbounded read.
+    let (local_providers, local_timed_out) = {
         let env_cloned = env.clone();
         let home_owned = PathBuf::from(home);
-        match deadline.checked_duration_since(Instant::now()) {
-            None => (0, true),
-            Some(rem) if rem.is_zero() => (0, true),
-            Some(rem) => {
-                let (tx, rx) = mpsc::sync_channel::<usize>(1);
-                let spawn_res = std::thread::Builder::new()
-                    .name("pdd-doctor-state".to_string())
-                    .spawn(move || {
-                        let count = providers_with_local_account(&env_cloned, &home_owned).len();
-                        let _ = tx.send(count);
-                    });
-                match spawn_res {
-                    Ok(_) => match rx.recv_timeout(rem) {
-                        Ok(count) => (count, false),
-                        Err(mpsc::RecvTimeoutError::Timeout) => (0, true),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => (0, false),
+        if deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|rem| rem.is_zero())
+        {
+            (Vec::new(), true)
+        } else {
+            let (tx, rx) = mpsc::sync_channel::<Vec<String>>(1);
+            let spawn_res = std::thread::Builder::new()
+                .name("pdd-doctor-state".to_string())
+                .spawn(move || {
+                    let providers = providers_with_local_account(&env_cloned, &home_owned);
+                    let _ = tx.send(providers);
+                });
+            match spawn_res {
+                Ok(_) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(wait_rem) if !wait_rem.is_zero() => match rx.recv_timeout(wait_rem) {
+                        Ok(providers) => (providers, false),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (Vec::new(), true),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), false),
                     },
-                    Err(_) => (
-                        providers_with_local_account(env, Path::new(home)).len(),
-                        false,
-                    ),
-                }
+                    _ => (Vec::new(), true),
+                },
+                Err(_) => (Vec::new(), true),
             }
         }
     };
+    let enrolled_accounts = local_providers.len();
     let mut findings = Vec::new();
     let mut has_accounts_url_error = false;
 
@@ -802,13 +830,23 @@ pub fn check_cloud_access_health_with_hooks(
                 if hosts_override_path.is_none() && !fs_path.is_absolute() {
                     (None, false)
                 } else {
-                    let safe_display_path =
-                        clean_diag_text(&redact_secrets(&display_path, &env_secrets));
+                    // Fixed OS hosts path constants never carry user secrets; only redact dynamic
+                    // env-derived or injected display paths so short env secrets like `etc` cannot
+                    // mangle `/etc/hosts`.
+                    let safe_display_path = if display_path == "/etc/hosts"
+                        || display_path
+                            .eq_ignore_ascii_case(r"C:\Windows\System32\drivers\etc\hosts")
+                    {
+                        display_path
+                    } else {
+                        clean_diag_text(&redact_secrets(&display_path, &env_secrets))
+                    };
                     match inspect_hosts_file_with_deadline(
                         &fs_path,
                         &safe_display_path,
                         &endpoint.host,
                         &safe_accounts_host,
+                        &env_secrets,
                         Some(deadline),
                     ) {
                         HostsScanOutcome::Done(ov) => (ov, false),
@@ -818,17 +856,14 @@ pub fn check_cloud_access_health_with_hooks(
             };
 
             if let Some(ref ov) = hosts_override {
-                let msg = clean_diag_text(&redact_secrets(
-                    &format_hosts_override_message(ov),
-                    &env_secrets,
-                ));
-                let rem = clean_diag_text(&redact_secrets(
-                    &format!(
-                        "Remove the {} line from {} so PDD reaches the real Cloud Accounts server.",
-                        ov.host, ov.path
-                    ),
-                    &env_secrets,
-                ));
+                // `ov.path`, `ov.host`, and each `entry.address` are already sanitized & redacted
+                // independently; assemble the fixed English message/remediation without a second
+                // pass that could corrupt static prose with short env secrets.
+                let msg = format_hosts_override_message(ov);
+                let rem = format!(
+                    "Remove the {} line from {} so PDD reaches the real Cloud Accounts server.",
+                    ov.host, ov.path
+                );
                 findings.push(DoctorFinding {
                     check: "cloud_access".to_string(),
                     severity: "warn".to_string(),
@@ -983,6 +1018,7 @@ pub fn check_cloud_access_health_with_hooks(
             remediation,
         },
         findings,
+        local_providers,
     )
 }
 
@@ -1109,6 +1145,7 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            &[],
             None,
             None,
             None,
@@ -1134,6 +1171,7 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            &[],
             None,
             None,
             None,
@@ -1239,6 +1277,7 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            &[],
             Some(dl),
             None,
             None,
@@ -1270,6 +1309,7 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            &[],
             None,
             None,
             None,

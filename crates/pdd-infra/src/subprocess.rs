@@ -294,28 +294,74 @@ pub fn run_prepared_command(
     }
 }
 
-const LOSSY_FAIL_CLOSED_ENDPOINT_ENV_KEYS: &[&str] =
+const FAIL_CLOSED_ENDPOINT_ENV_KEYS: &[&str] =
     &["PDD_ACCOUNTS_URL", "PDD_CLOUD_URL", "PDD_RUNTIME_URL"];
 
+fn canonical_endpoint_env_key_for_platform(key: &str, is_windows: bool) -> Option<&'static str> {
+    if is_windows {
+        FAIL_CLOSED_ENDPOINT_ENV_KEYS
+            .iter()
+            .copied()
+            .find(|ek| ek.eq_ignore_ascii_case(key))
+    } else {
+        FAIL_CLOSED_ENDPOINT_ENV_KEYS
+            .iter()
+            .copied()
+            .find(|ek| *ek == key)
+    }
+}
+
+/// Platform-aware trimmed non-blank environment lookup: exact case on Unix, case-insensitive
+/// (preferring exact-case key first) on Windows.
+pub fn lookup_env_var_for_platform<'a>(
+    env: &'a BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) -> Option<&'a str> {
+    if let Some(exact) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return Some(exact);
+    }
+    if is_windows {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+/// Looks up a non-blank trimmed environment variable using the compiled platform's case rules
+/// (`cfg!(windows)` case-insensitive, Unix case-sensitive).
+pub fn lookup_env_var<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    lookup_env_var_for_platform(env, key, cfg!(windows))
+}
+
 pub fn current_env_map() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(k, v)| {
-            let key = k.into_string().ok()?;
-            match v.into_string() {
-                Ok(val) => Some((key, val)),
-                Err(os_val)
-                    if LOSSY_FAIL_CLOSED_ENDPOINT_ENV_KEYS
-                        .iter()
-                        .any(|ek| ek.eq_ignore_ascii_case(&key)) =>
-                {
-                    // Preserve undecodable configured endpoint variables lossily (producing
-                    // U+FFFD) so endpoint validators reject them instead of silently falling back.
-                    Some((key, os_val.to_string_lossy().into_owned()))
-                }
-                Err(_) => None,
+    let mut map = BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        let Ok(raw_key) = k.into_string() else {
+            continue;
+        };
+        let canonical_endpoint = canonical_endpoint_env_key_for_platform(&raw_key, cfg!(windows));
+        let key = if cfg!(windows) {
+            canonical_endpoint.map(str::to_string).unwrap_or(raw_key)
+        } else {
+            raw_key
+        };
+        match v.into_string() {
+            Ok(val) => {
+                map.insert(key, val);
             }
-        })
-        .collect()
+            Err(os_val) if canonical_endpoint.is_some() => {
+                // Preserve undecodable configured endpoint variables lossily (producing
+                // U+FFFD) so endpoint validators reject them instead of silently falling back.
+                map.insert(key, os_val.to_string_lossy().into_owned());
+            }
+            Err(_) => {}
+        }
+    }
+    map
 }
 
 /// Ignore SIGPIPE so piped commands (`pdd files | head -1`, `pdd status | head -1`)

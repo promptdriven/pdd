@@ -218,85 +218,6 @@ fn collect_known_secrets(extra_secrets: &[String]) -> Vec<String> {
     known
 }
 
-fn redact_malformed_url(raw: &str, url_key_re: &Regex) -> String {
-    static MALFORMED_USERINFO_RE: OnceLock<Regex> = OnceLock::new();
-    let userinfo_re = MALFORMED_USERINFO_RE
-        .get_or_init(|| Regex::new(r"(?i)(https?://)[^\s/?#]+@").expect("valid regex"));
-    let stripped = userinfo_re.replace(raw, "${1}[redacted]@").into_owned();
-    let Some(q_idx) = stripped.find('?') else {
-        return stripped;
-    };
-    let (prefix, rest) = stripped.split_at(q_idx + 1);
-    let (query, fragment) = match rest.find('#') {
-        Some(hash_idx) => (&rest[..hash_idx], &rest[hash_idx..]),
-        None => (rest, ""),
-    };
-    let mut changed = false;
-    let redacted_query: Vec<String> = query
-        .split('&')
-        .map(|part| {
-            if let Some((k, _)) = part.split_once('=') {
-                let decoded_k = percent_decode_str(k).decode_utf8_lossy();
-                if url_key_re.is_match(k) || url_key_re.is_match(&decoded_k) {
-                    changed = true;
-                    return format!("{k}=[redacted]");
-                }
-            }
-            part.to_string()
-        })
-        .collect();
-    if changed {
-        format!("{prefix}{}{fragment}", redacted_query.join("&"))
-    } else {
-        stripped
-    }
-}
-
-fn redact_url_secrets(input: &str) -> String {
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re =
-        URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("valid regex"));
-    let url_key_re = URL_KEY_RE.get_or_init(|| {
-        Regex::new(r"(?i)token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature|sig)$")
-            .expect("valid regex")
-    });
-    url_re
-        .replace_all(input, |caps: &regex::Captures<'_>| {
-            let raw = &caps[0];
-            if let Ok(mut parsed) = Url::parse(raw) {
-                let mut changed = false;
-                if !parsed.username().is_empty() || parsed.password().is_some() {
-                    let _ = parsed.set_username("");
-                    let _ = parsed.set_password(None);
-                    changed = true;
-                }
-                let pairs: Vec<(String, String)> = parsed
-                    .query_pairs()
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect();
-                if pairs.iter().any(|(k, _)| url_key_re.is_match(k)) {
-                    let mut qp = parsed.query_pairs_mut();
-                    qp.clear();
-                    for (k, v) in pairs {
-                        if url_key_re.is_match(&k) {
-                            qp.append_pair(&k, "[redacted]");
-                        } else {
-                            qp.append_pair(&k, &v);
-                        }
-                    }
-                    changed = true;
-                }
-                if changed {
-                    return parsed.to_string();
-                }
-                return raw.to_string();
-            }
-            redact_malformed_url(raw, url_key_re)
-        })
-        .into_owned()
-}
-
 fn is_auth_scheme_prose_word(candidate: &str) -> bool {
     let trimmed = candidate.trim_end_matches(|c: char| {
         matches!(
@@ -327,7 +248,141 @@ fn is_auth_scheme_prose_word(candidate: &str) -> bool {
     )
 }
 
-fn redact_token_patterns(input: &str) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedactReplacement {
+    /// Replace span with `"[redacted]"` (highest merge priority).
+    Placeholder,
+    /// Replace separator+value span with `"=[redacted]"`.
+    EqualsPlaceholder,
+    /// Remove valid URL userinfo (`user:pass@`) cleanly.
+    Strip,
+}
+
+impl RedactReplacement {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Placeholder => 0,
+            Self::EqualsPlaceholder => 1,
+            Self::Strip => 2,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Placeholder => "[redacted]",
+            Self::EqualsPlaceholder => "=[redacted]",
+            Self::Strip => "",
+        }
+    }
+}
+
+fn collect_known_secret_spans(
+    value: &str,
+    known: &[String],
+    spans: &mut Vec<(usize, usize, RedactReplacement)>,
+) {
+    const PLACEHOLDER: &str = "[redacted]";
+    if known.is_empty()
+        || !known
+            .iter()
+            .any(|s| !s.is_empty() && value.contains(s.as_str()))
+    {
+        return;
+    }
+    let mut i = 0;
+    while i < value.len() {
+        let rest = &value[i..];
+        if let Some(matched) = known
+            .iter()
+            .find(|s| s.len() > PLACEHOLDER.len() && rest.starts_with(s.as_str()))
+        {
+            spans.push((i, i + matched.len(), RedactReplacement::Placeholder));
+            i += matched.len();
+            continue;
+        }
+        if rest.starts_with(PLACEHOLDER) {
+            i += PLACEHOLDER.len();
+            continue;
+        }
+        if let Some(matched) = known
+            .iter()
+            .find(|s| !s.is_empty() && rest.starts_with(s.as_str()))
+        {
+            spans.push((i, i + matched.len(), RedactReplacement::Placeholder));
+            i += matched.len();
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        i += ch.len_utf8();
+    }
+}
+
+fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    static URL_KEY_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re =
+        URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("valid regex"));
+    let url_key_re = URL_KEY_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature|sig)$",
+        )
+        .expect("valid regex")
+    });
+
+    for m in url_re.find_iter(value) {
+        let url_start = m.start();
+        let url_end = m.end();
+        let raw = m.as_str();
+        let valid_url = Url::parse(raw).is_ok();
+
+        if let Some(scheme_rel) = raw.find("://") {
+            let after_scheme = scheme_rel + 3;
+            let auth_end = raw[after_scheme..]
+                .find(['/', '?', '#'])
+                .map_or(raw.len(), |r| after_scheme + r);
+            if let Some(at_rel) = raw[after_scheme..auth_end].rfind('@') {
+                let u_start = url_start + after_scheme;
+                let u_end = url_start + after_scheme + at_rel;
+                if &value[u_start..u_end] != "[redacted]" {
+                    if valid_url {
+                        spans.push((u_start, u_end + 1, RedactReplacement::Strip));
+                    } else {
+                        spans.push((u_start, u_end, RedactReplacement::Placeholder));
+                    }
+                }
+            }
+        }
+
+        if let Some(q_rel) = raw.find('?') {
+            let q_start = url_start + q_rel + 1;
+            let q_end = raw[q_rel + 1..].find('#').map_or(url_end, |h| q_start + h);
+            let mut seg_start = q_start;
+            while seg_start <= q_end {
+                let seg_end = value[seg_start..q_end]
+                    .find('&')
+                    .map_or(q_end, |rel| seg_start + rel);
+                let seg = &value[seg_start..seg_end];
+                if let Some(eq_rel) = seg.find('=') {
+                    let raw_k = &seg[..eq_rel];
+                    let v_start = seg_start + eq_rel + 1;
+                    let v_end = seg_end;
+                    let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
+                    if (url_key_re.is_match(raw_k) || url_key_re.is_match(&decoded_k))
+                        && &value[v_start..v_end] != "[redacted]"
+                    {
+                        spans.push((v_start, v_end, RedactReplacement::Placeholder));
+                    }
+                }
+                if seg_end == q_end {
+                    break;
+                }
+                seg_start = seg_end + 1;
+            }
+        }
+    }
+}
+
+fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
     static PEM_RE: OnceLock<Regex> = OnceLock::new();
     static AUTH_LINE_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -338,36 +393,90 @@ fn redact_token_patterns(input: &str) -> String {
         Regex::new(r"(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)")
             .expect("valid regex")
     });
-    let out = pem_re.replace_all(input, "[redacted]").into_owned();
+    for m in pem_re.find_iter(value) {
+        spans.push((m.start(), m.end(), RedactReplacement::Placeholder));
+    }
 
     let auth_re = AUTH_LINE_RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(authorization)["']?\s*[:=]\s*[^\r\n]+"#).expect("valid regex")
     });
-    let out = auth_re.replace_all(&out, "$1=[redacted]").into_owned();
+    for caps in auth_re.captures_iter(value) {
+        if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
+            spans.push((key.end(), full.end(), RedactReplacement::EqualsPlaceholder));
+        }
+    }
 
     let tok_re = TOKEN_RE.get_or_init(|| {
         Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|pddg_[A-Za-z0-9_-]{12,}|rt_[A-Za-z0-9_.-]{12,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|ya29\.[A-Za-z0-9_.-]+)\b")
             .expect("valid regex")
     });
-    let out = tok_re.replace_all(&out, "[redacted]").into_owned();
+    for m in tok_re.find_iter(value) {
+        spans.push((m.start(), m.end(), RedactReplacement::Placeholder));
+    }
 
     let bearer_re = BEARER_RE
         .get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+(\S+)").expect("valid regex"));
-    let out = bearer_re
-        .replace_all(&out, |caps: &regex::Captures<'_>| {
-            if is_auth_scheme_prose_word(&caps[1]) {
-                caps[0].to_string()
-            } else {
-                "[redacted]".to_string()
+    for caps in bearer_re.captures_iter(value) {
+        if let (Some(full), Some(arg)) = (caps.get(0), caps.get(1)) {
+            if !is_auth_scheme_prose_word(arg.as_str()) {
+                spans.push((full.start(), full.end(), RedactReplacement::Placeholder));
             }
-        })
-        .into_owned();
+        }
+    }
 
     let kv_re = KV_RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(key|token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
-    kv_re.replace_all(&out, "$1=[redacted]").into_owned()
+    for caps in kv_re.captures_iter(value) {
+        if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
+            spans.push((key.end(), full.end(), RedactReplacement::EqualsPlaceholder));
+        }
+    }
+}
+
+fn apply_merged_redaction_spans(
+    value: &str,
+    mut spans: Vec<(usize, usize, RedactReplacement)>,
+) -> String {
+    if spans.is_empty() {
+        return value.to_string();
+    }
+    spans.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.priority().cmp(&b.2.priority()))
+    });
+
+    let mut merged: Vec<(usize, usize, RedactReplacement)> = Vec::with_capacity(spans.len());
+    for (start, end, repl) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start < last.1 {
+                if end > last.1 {
+                    last.1 = end;
+                    if last.2 == RedactReplacement::Strip {
+                        last.2 = RedactReplacement::Placeholder;
+                    }
+                }
+                continue;
+            }
+        }
+        merged.push((start, end, repl));
+    }
+
+    let mut out = String::with_capacity(value.len());
+    let mut cursor = 0usize;
+    for (start, end, repl) in merged {
+        if start > cursor {
+            out.push_str(&value[cursor..start]);
+        }
+        out.push_str(repl.as_str());
+        cursor = end;
+    }
+    if cursor < value.len() {
+        out.push_str(&value[cursor..]);
+    }
+    out
 }
 
 fn strip_disallowed_control_chars(input: &str) -> String {
@@ -389,54 +498,16 @@ pub fn redact_secrets(value: &str, extra_secrets: &[String]) -> String {
     redact_with_known_secrets(value, &known)
 }
 
-fn replace_known_secrets_single_pass(value: &str, known: &[String]) -> String {
-    const PLACEHOLDER: &str = "[redacted]";
-    if known.is_empty()
-        || !known
-            .iter()
-            .any(|s| !s.is_empty() && value.contains(s.as_str()))
-    {
-        return value.to_string();
-    }
-    let mut out = String::with_capacity(value.len());
-    let mut i = 0;
-    while i < value.len() {
-        let rest = &value[i..];
-        // Match any secret strictly longer than the placeholder first (e.g. a secret starting
-        // with `[redacted]`), then preserve existing `[redacted]` spans verbatim so short
-        // secrets such as `"ed"` never re-match inside already-redacted placeholders.
-        if let Some(matched) = known
-            .iter()
-            .find(|s| s.len() > PLACEHOLDER.len() && rest.starts_with(s.as_str()))
-        {
-            out.push_str(PLACEHOLDER);
-            i += matched.len();
-            continue;
-        }
-        if rest.starts_with(PLACEHOLDER) {
-            out.push_str(PLACEHOLDER);
-            i += PLACEHOLDER.len();
-            continue;
-        }
-        if let Some(matched) = known
-            .iter()
-            .find(|s| !s.is_empty() && rest.starts_with(s.as_str()))
-        {
-            out.push_str(PLACEHOLDER);
-            i += matched.len();
-            continue;
-        }
-        let ch = rest.chars().next().expect("non-empty slice");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
-    let out = replace_known_secrets_single_pass(value, known);
-    let out = redact_url_secrets(&out);
-    let out = redact_token_patterns(&out);
+    // Identify all sensitive spans against the original untouched input BEFORE performing any
+    // substitutions so short known credentials (e.g. `"er"` matching `"Bearer"` or `"ht"`
+    // matching `"https://"`) cannot disrupt URL, Bearer, or Authorization pattern matching,
+    // and existing `[redacted]` placeholders remain idempotent across repeated calls.
+    let mut spans = Vec::new();
+    collect_known_secret_spans(value, known, &mut spans);
+    collect_url_secret_spans(value, &mut spans);
+    collect_token_pattern_spans(value, &mut spans);
+    let out = apply_merged_redaction_spans(value, spans);
     strip_disallowed_control_chars(&out)
 }
 

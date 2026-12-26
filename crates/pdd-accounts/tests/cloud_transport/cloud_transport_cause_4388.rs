@@ -1144,3 +1144,35 @@ fn real_claude_and_reusable_agy_shared_lease_fail_closed_in_one_call_on_tls_erro
         "lease.json must not be marked invalidated on tls_error: {lease_after}"
     );
 }
+
+#[test]
+fn explicit_max_retries_above_one_is_capped_at_one_retry() {
+    let server = ManagedTcpServer::start(|_attempt, stream, _stop| {
+        drop(stream);
+    });
+    let tmp = tempdir().unwrap();
+    let env = cloud_env(
+        &format!("http://{}", server.addr),
+        "tok_cap_retries_4388",
+        tmp.path(),
+    );
+    let err = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            body: None,
+            cwd: tmp.path(),
+            env: &env,
+            timeout_ms: 4_000,
+            max_retries: Some(3),
+            deadline_ms: None,
+        },
+    )
+    .expect_err("dropping server should fail after capped retries");
+    assert_eq!(err.code(), "network_error");
+    assert_eq!(
+        server.hits(),
+        2,
+        "explicit max_retries > 1 must be capped at 1 retry (2 total attempts)"
+    );
+}

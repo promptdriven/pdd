@@ -907,3 +907,71 @@ fn resolve_hosts_file_path_rejects_windows_unc_device_and_traversal_bases() {
     let (_fs_path3, display3) = resolve_hosts_file_path_for_platform(&env, true);
     assert_eq!(display3, r"D:\WinNT\System32\drivers\etc\hosts");
 }
+
+#[test]
+fn doctor_redacts_ipv6_zone_secrets_in_structured_hosts_entries_without_mangling_etc_hosts_with_short_secret(
+) {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let zone_secret = "zone-secret-tok-4388";
+    let hosts_file = tmp.path().join("hosts-zone");
+    fs::write(
+        &hosts_file,
+        format!("fe80::1%{zone_secret} accounts.promptdriven.ai\n"),
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("CUSTOM_API_TOKEN".to_string(), zone_secret.to_string());
+    // Short env secret matching `"etc"` must NOT corrupt fixed `/etc/hosts` or static remediation.
+    env.insert("SHORT_TOKEN".to_string(), "etc".to_string());
+
+    let ok_probe = |_u: &str, _t: u64| CloudProbeOutcome::Reachable { status: 200 };
+    let (check, findings) = check_cloud_access_health_with_hooks(
+        &env,
+        &home.to_string_lossy(),
+        true,
+        1_500,
+        Some((hosts_file.as_path(), Some("/etc/hosts"))),
+        Some(&ok_probe),
+    );
+    let ov = check.hosts_override.as_ref().expect("expected override");
+    assert_eq!(
+        ov.path, "/etc/hosts",
+        "fixed /etc/hosts must not be mangled"
+    );
+    assert!(
+        !ov.entries[0].address.contains(zone_secret),
+        "IPv6 zone secret leaked in structured entry: {:?}",
+        ov.entries[0]
+    );
+    let json_text = serde_json::to_string(&check).unwrap();
+    assert!(!json_text.contains(zone_secret), "{json_text}");
+    let finding = findings
+        .iter()
+        .find(|f| f.code == "cloud-accounts-hosts-override")
+        .expect("override finding");
+    assert!(
+        finding
+            .message
+            .contains("/etc/hosts line 1 overrides accounts.promptdriven.ai to "),
+        "{}",
+        finding.message
+    );
+    assert!(
+        !finding.message.contains(zone_secret),
+        "{}",
+        finding.message
+    );
+    assert!(
+        finding
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Remove the accounts.promptdriven.ai line from /etc/hosts"),
+        "{:?}",
+        finding.remediation
+    );
+}

@@ -76,9 +76,28 @@ pub fn validate_cloud_accounts_endpoint(
     if raw_host.ends_with("..") {
         return Err("invalid trailing dots in host");
     }
-    // Check exact loopback BEFORE canonicalizing dots so `http://localhost.:8080` is rejected
-    // identically across doctor, client, and probe.
-    let is_loopback = is_loopback_host(raw_host);
+    // Extract the untouched authority host substring from `normalized` BEFORE `Url::parse`
+    // IPv4 canonicalization so abbreviated or trailing-dot IPv4 forms (`http://127.1`,
+    // `http://127.0.0.1.`, `http://0x7f.0.0.1`) and `http://localhost.` are rejected identically.
+    let raw_input_host = normalized
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .map(|auth| auth.rsplit_once('@').map_or(auth, |(_, h)| h))
+        .map(|host_port| {
+            if let Some(after_open) = host_port.strip_prefix('[') {
+                after_open
+                    .split_once(']')
+                    .map(|(ipv6, _)| format!("[{ipv6}]"))
+                    .unwrap_or_else(|| host_port.to_string())
+            } else {
+                host_port
+                    .split_once(':')
+                    .map_or(host_port, |(h, _)| h)
+                    .to_string()
+            }
+        })
+        .unwrap_or_default();
+    let is_loopback = is_loopback_host(&raw_input_host) && is_loopback_host(raw_host);
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
         return Err("only https:// or loopback http:// is allowed");
     }
@@ -543,8 +562,9 @@ fn collect_url_embedded_secrets(raw_url: &str) -> Vec<String> {
         )
         .expect("valid regex")
     });
+    let trimmed = raw_url.trim();
     let mut out = Vec::new();
-    if let Ok(parsed) = Url::parse(raw_url.trim()) {
+    if let Ok(parsed) = Url::parse(trimmed) {
         if !parsed.username().is_empty() {
             push_raw_and_decoded(&mut out, parsed.username());
         }
@@ -559,6 +579,34 @@ fn collect_url_embedded_secrets(raw_url: &str) -> Vec<String> {
         // Decode query keys before applying the secret-key matcher, then register both raw
         // (percent-encoded) and percent-decoded values.
         if let Some(raw_query) = parsed.query() {
+            for pair in raw_query.split('&') {
+                if let Some((raw_k, raw_v)) = pair.split_once('=') {
+                    let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
+                    if key_re.is_match(raw_k) || key_re.is_match(&decoded_k) {
+                        push_raw_and_decoded(&mut out, raw_v);
+                    }
+                }
+            }
+        }
+    } else {
+        // Syntactic fallback for malformed URLs so credentials and secret query values that also
+        // appear independently in diagnostic details are still registered for redaction.
+        if let Some((_, after_scheme)) = trimmed.split_once("://") {
+            let auth_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_end];
+            if let Some((userinfo, _)) = authority.rsplit_once('@') {
+                if let Some((user, pass)) = userinfo.split_once(':') {
+                    push_raw_and_decoded(&mut out, user);
+                    push_raw_and_decoded(&mut out, pass);
+                } else {
+                    push_raw_and_decoded(&mut out, userinfo);
+                }
+            }
+        }
+        if let Some((_, after_q)) = trimmed.split_once('?') {
+            let raw_query = after_q.split_once('#').map_or(after_q, |(q, _)| q);
             for pair in raw_query.split('&') {
                 if let Some((raw_k, raw_v)) = pair.split_once('=') {
                     let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
@@ -865,6 +913,21 @@ fn shared_probe_client_with_deadline(
         let spawn_res = std::thread::Builder::new()
             .name("pdd-probe-client-init".to_string())
             .spawn(|| {
+                struct ResetInFlightGuard;
+                impl Drop for ResetInFlightGuard {
+                    fn drop(&mut self) {
+                        let mut guard = INIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.in_flight {
+                            guard.in_flight = false;
+                            if guard.last_error.is_none() && CLIENT.get().is_none() {
+                                guard.last_error =
+                                    Some(vec!["probe HTTP client initialization panicked".into()]);
+                            }
+                            INIT_CONDVAR.notify_all();
+                        }
+                    }
+                }
+                let _reset_guard = ResetInFlightGuard;
                 let res = no_redirect_client_builder()
                     .no_proxy()
                     .pool_max_idle_per_host(0)
@@ -1769,6 +1832,99 @@ mod tests {
         assert_eq!(
             twice, once,
             "redaction must be idempotent for short secrets"
+        );
+    }
+
+    #[test]
+    fn short_known_credential_does_not_break_bearer_auth_or_url_redaction() {
+        let input = "Authorization: Bearer opaque_cred_9999 and Bearer tok_4388 at HTTPS://alice:pw-4388@accounts.example.invalid/?%74oken=q-4388 with er";
+        let secrets = vec!["er".to_string(), "ht".to_string(), "to".to_string()];
+        let once = redact_secrets(input, &secrets);
+        for leak in [
+            "opaque_cred_9999",
+            "tok_4388",
+            "pw-4388",
+            "q-4388",
+            "alice:",
+        ] {
+            assert!(!once.contains(leak), "leaked {leak} in: {once}");
+        }
+        let twice = redact_secrets(&once, &secrets);
+        assert_eq!(twice, once, "combined redaction must be idempotent");
+
+        let bare_bearer = redact_secrets("Bearer opaque_cred_9999 and er", &["er".to_string()]);
+        assert_eq!(bare_bearer, "[redacted] and [redacted]");
+        assert_eq!(
+            redact_secrets(&bare_bearer, &["er".to_string()]),
+            bare_bearer
+        );
+
+        let url_span = redact_secrets(
+            "see https://user:pw@host.invalid/tail-secret-4388 ok",
+            &["user:pw@host.invalid/tail-secret-4388".to_string()],
+        );
+        assert!(!url_span.contains("tail-secret-4388"), "{url_span}");
+        assert!(!url_span.contains("user:pw"), "{url_span}");
+    }
+
+    #[test]
+    fn diagnose_redacts_malformed_url_credentials_repeated_independently_in_detail() {
+        let diag = diagnose_cloud_transport_error(
+            "HTTPS://alice:malformed%20pw-4388@badhost:badport/v1?%74oken=enc%2Ftok-4388",
+            &[
+                "connect failed for user alice with pw malformed pw-4388 and token enc/tok-4388 (raw enc%2Ftok-4388)"
+                    .into(),
+            ],
+            false,
+            &[],
+        );
+        for leak in [
+            "alice",
+            "malformed pw-4388",
+            "malformed%20pw-4388",
+            "enc/tok-4388",
+            "enc%2Ftok-4388",
+        ] {
+            assert!(
+                !diag.message.contains(leak),
+                "malformed URL credential {leak} leaked in diagnosis: {}",
+                diag.message
+            );
+        }
+    }
+
+    #[test]
+    fn shared_endpoint_validator_rejects_abbreviated_and_trailing_dot_ipv4_loopback() {
+        for invalid in [
+            "http://127.1:8080",
+            "http://127.0.0.1.:8080",
+            "http://0x7f.0.0.1:8080",
+            "http://localhost.:8080",
+        ] {
+            assert!(
+                validate_cloud_accounts_endpoint(invalid).is_err(),
+                "non-exact loopback must be rejected: {invalid}"
+            );
+        }
+        assert!(validate_cloud_accounts_endpoint("http://127.0.0.1:8080").is_ok());
+        assert!(validate_cloud_accounts_endpoint("http://localhost:8080").is_ok());
+        assert!(validate_cloud_accounts_endpoint("http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn platform_env_lookup_is_case_insensitive_on_windows_and_case_sensitive_on_unix() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "Pdd_Accounts_Url".to_string(),
+            "https://win.example.invalid".to_string(),
+        );
+        assert_eq!(
+            crate::subprocess::lookup_env_var_for_platform(&env, "PDD_ACCOUNTS_URL", true),
+            Some("https://win.example.invalid")
+        );
+        assert_eq!(
+            crate::subprocess::lookup_env_var_for_platform(&env, "PDD_ACCOUNTS_URL", false),
+            None
         );
     }
 }
