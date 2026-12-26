@@ -1,0 +1,631 @@
+{
+  "entry_path": "prompts/cli/doctor.prompt.md",
+  "initial_world": {
+    "files": {
+      "/etc/hosts": {
+        "kind": "file",
+        "content": "127.0.0.1 localhost\n# 198.51.100.1 accounts.promptdriven.ai\n203.0.113.42 accounts.promptdriven.ai # old test server\n203.0.113.9 my-accounts.promptdriven.ai\n# 203.0.113.88 clean-accounts.example.invalid\n"
+      },
+      "C:\\Windows\\System32\\drivers\\etc\\hosts": {
+        "kind": "file",
+        "content": "# Windows hosts file\n198.51.100.55 ACCOUNTS.PROMPTDRIVEN.AI.\n"
+      },
+      "/home/nora/.local/state/pdd/accounts-state.json": {
+        "kind": "file",
+        "content": "{\"version\":1,\"enrolled\":true,\"providers\":[\"codex\"],\"active\":{\"codex\":{\"account_id\":\"acc-codex-1\"}}}"
+      },
+      "/home/nora/.agents/skills": {
+        "kind": "directory",
+        "entries": [
+          "pdd",
+          "autopilot"
+        ]
+      },
+      "/home/nora/.agents/skills/pdd/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: pdd\nmetadata:\n  pdd-skills: 0.2.11\n---\n# pdd\n"
+      },
+      "/home/nora/.agents/skills/autopilot/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: autopilot\nmetadata:\n  pdd-skills: 0.2.11\n---\n# autopilot\n"
+      },
+      "/opt/pdd/bin/pdd.mjs": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/opt/pdd/package.json": {
+        "kind": "file",
+        "content": "{\"name\":\"@promptdriven/pdd\",\"version\":\"0.2.11\"}"
+      },
+      "/opt/pdd/skills": {
+        "kind": "directory",
+        "entries": [
+          "pdd",
+          "autopilot"
+        ]
+      },
+      "/opt/pdd/skills/pdd/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: pdd\nmetadata:\n  pdd-skills: 0.2.11\n---\n# pdd\n"
+      },
+      "/opt/pdd/skills/autopilot/SKILL.md": {
+        "kind": "file",
+        "content": "---\nname: autopilot\nmetadata:\n  pdd-skills: 0.2.11\n---\n# autopilot\n"
+      },
+      "/usr/bin/node": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/usr/bin/git": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      },
+      "/usr/bin/gh": {
+        "kind": "file",
+        "executable": true,
+        "mode": 493
+      }
+    },
+    "access_checks": [],
+    "git_checks": [],
+    "unused_calls": []
+  },
+  "simulation": {
+    "access.get": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {
+        "status": "approved"
+      }
+    },
+    "cloud_access.check": {
+      "action": "port.write",
+      "world_pointer": "/access_checks",
+      "result_template": {
+        "status": "approved",
+        "stdout": ""
+      }
+    },
+    "cloud_accounts.probe": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "url": "https://accounts.promptdriven.ai",
+            "timeout_ms": 1500
+          },
+          "result": {
+            "reachable": false,
+            "error_chain": [
+              "error sending request for url (https://accounts.promptdriven.ai)",
+              "invalid peer certificate: no alternative certificate subject name matches target host name 'accounts.promptdriven.ai'"
+            ],
+            "is_timeout": false
+          }
+        },
+        {
+          "args": {
+            "url": "https://clean-accounts.example.invalid",
+            "timeout_ms": 1500
+          },
+          "result": {
+            "reachable": true,
+            "status": 200
+          }
+        },
+        {
+          "args": {
+            "url": "https://dns-fail.example.invalid",
+            "timeout_ms": 1500
+          },
+          "result": {
+            "reachable": false,
+            "error_chain": [
+              "error sending request for url (https://dns-fail.example.invalid)",
+              "dns error: failed to lookup address information: Name or service not known"
+            ],
+            "is_timeout": false
+          }
+        }
+      ]
+    },
+    "http.request": {
+      "action": "port.write",
+      "world_pointer": "/unused_calls",
+      "result_template": {
+        "status": 200,
+        "data": {}
+      }
+    },
+    "credentials.read_token": {
+      "action": "port.write",
+      "world_pointer": "/unused_calls",
+      "result_template": {
+        "token": "fixture-unused"
+      }
+    },
+    "fs.read": "kv.get(/files, key=/path)",
+    "fs.write": "kv.put(/files, key=/path, value=/file)",
+    "process.spawn": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "command": "git",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "git version 2.45.0\n"
+          }
+        },
+        {
+          "args": {
+            "command": "node",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "v22.23.2\n"
+          }
+        },
+        {
+          "args": {
+            "command": "gh",
+            "args": [
+              "--version"
+            ]
+          },
+          "result": {
+            "exit_code": 0,
+            "stdout": "gh version 2.80.0\n"
+          }
+        }
+      ]
+    },
+    "git.root": {
+      "action": "port.write",
+      "world_pointer": "/git_checks",
+      "result_template": {
+        "root": "/repo"
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "doctor-unix-hosts-and-bad-cert",
+      "op": "run_doctor",
+      "input": {
+        "cwd": "/repo",
+        "home": "/home/nora",
+        "env": {
+          "HOME": "/home/nora",
+          "PATH": "/usr/bin",
+          "GH_TOKEN": "synthetic-fixture-token"
+        },
+        "package_root": "/opt/pdd",
+        "json": false
+      },
+      "checks": {
+        "doctor-reports-hosts-and-cert-problem": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/report/ok",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/status",
+            "=",
+            "warn"
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/hosts_override/path",
+            "=",
+            "/etc/hosts"
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/hosts_override/host",
+            "=",
+            "accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/hosts_override/entries",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/hosts_override/entries/0/line",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/hosts_override/entries/0/address",
+            "=",
+            "203.0.113.42"
+          ],
+          [
+            "result",
+            "/report/checks/cloud_access/reachability/status",
+            "=",
+            "tls_error"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "wrong TLS certificate for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "/etc/hosts"
+          ],
+          [
+            "result",
+            "/output",
+            "contains",
+            "203.0.113.42"
+          ],
+          [
+            "result",
+            "/output",
+            "not_contains",
+            "198.51.100.1"
+          ],
+          [
+            "result",
+            "/output",
+            "not_contains",
+            "203.0.113.9"
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "doctor-windows-hosts-override",
+      "op": "check_cloud_access_health",
+      "input": {
+        "home": "/home/nora",
+        "gh_authenticated": true,
+        "probe_timeout_ms": 1500,
+        "env": {
+          "HOME": "/home/nora",
+          "OS": "Windows_NT",
+          "SystemRoot": "C:\\Windows"
+        }
+      },
+      "checks": {
+        "doctor-detects-windows-hosts-override": [
+          [
+            "result",
+            "/check/status",
+            "=",
+            "warn"
+          ],
+          [
+            "result",
+            "/check/ready",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/check/hosts_override/path",
+            "=",
+            "C:\\Windows\\System32\\drivers\\etc\\hosts"
+          ],
+          [
+            "result",
+            "/check/hosts_override/host",
+            "=",
+            "accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/check/hosts_override/entries",
+            "count",
+            1
+          ],
+          [
+            "result",
+            "/check/hosts_override/entries/0/line",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/check/hosts_override/entries/0/address",
+            "=",
+            "198.51.100.55"
+          ],
+          [
+            "result",
+            "/check/reachability/status",
+            "=",
+            "tls_error"
+          ],
+          [
+            "calls",
+            "cloud_accounts.probe",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "doctor-clean-ignores-commented-hosts",
+      "op": "check_cloud_access_health",
+      "input": {
+        "home": "/home/nora",
+        "gh_authenticated": true,
+        "probe_timeout_ms": 1500,
+        "env": {
+          "HOME": "/home/nora",
+          "PDD_ACCOUNTS_URL": "https://clean-accounts.example.invalid"
+        }
+      },
+      "checks": {
+        "doctor-clean-and-dns-advisory": [
+          [
+            "result",
+            "/check/status",
+            "=",
+            "ok"
+          ],
+          [
+            "result",
+            "/check/ready",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/check/hosts_override",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/check/reachability/status",
+            "=",
+            "ok"
+          ],
+          [
+            "result",
+            "/findings",
+            "count",
+            0
+          ],
+          [
+            "calls",
+            "cloud_accounts.probe",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "doctor-dns-unreachable-advisory",
+      "op": "check_cloud_access_health",
+      "input": {
+        "home": "/home/nora",
+        "gh_authenticated": true,
+        "probe_timeout_ms": 1500,
+        "env": {
+          "HOME": "/home/nora",
+          "PDD_ACCOUNTS_URL": "https://dns-fail.example.invalid"
+        }
+      },
+      "checks": {
+        "doctor-clean-and-dns-advisory": [
+          [
+            "result",
+            "/check/status",
+            "=",
+            "advisory"
+          ],
+          [
+            "result",
+            "/check/ready",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/check/hosts_override",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/check/reachability/status",
+            "=",
+            "dns_error"
+          ],
+          [
+            "result",
+            "/check/reachability/kind",
+            "=",
+            "dns"
+          ],
+          [
+            "result",
+            "/check/reachability/message",
+            "contains",
+            "DNS lookup failed for dns-fail.example.invalid"
+          ],
+          [
+            "result",
+            "/check/reachability/next_step",
+            "=",
+            "This computer cannot find the server. Check your internet connection."
+          ],
+          [
+            "calls",
+            "cloud_accounts.probe",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "format-dns-advisory-report",
+      "op": "format_doctor_report",
+      "input": {
+        "home": "/home/nora",
+        "report": {
+          "schema_version": "pdd.doctor.v1",
+          "ok": true,
+          "exit_code": 0,
+          "summary": {
+            "issues": 0,
+            "advisories": 1
+          },
+          "checks": {
+            "runtime": {
+              "status": "ok",
+              "runtime_engine": "rust",
+              "pdd_version": "0.2.11",
+              "node_version": "22.23.2",
+              "install_kind": "npm",
+              "current_bin": "/opt/pdd/bin/pdd.mjs",
+              "package_root": "/opt/pdd"
+            },
+            "git": {
+              "status": "ok",
+              "installed": true,
+              "working": true,
+              "version": "2.45.0"
+            },
+            "runtime_client": {
+              "status": "ok",
+              "installed": true,
+              "source": "managed",
+              "version": "2.4.0"
+            },
+            "version_pin": {
+              "status": "ok",
+              "version_drift": false
+            },
+            "installs": {
+              "status": "ok",
+              "installs": [],
+              "duplicates": [],
+              "login_shells": [],
+              "shell_splits": [],
+              "remediations": []
+            },
+            "skills": {
+              "status": "ok",
+              "roots": []
+            },
+            "mcp": {
+              "status": "ok",
+              "agents": []
+            },
+            "instructions": {
+              "status": "ok",
+              "files": []
+            },
+            "gh": {
+              "status": "ok",
+              "installed": true,
+              "authenticated": true,
+              "method": "env-token"
+            },
+            "cloud_access": {
+              "$step": "doctor-dns-unreachable-advisory#/check"
+            }
+          },
+          "findings": {
+            "$step": "doctor-dns-unreachable-advisory#/findings"
+          },
+          "remediations": [],
+          "next_steps": []
+        }
+      },
+      "checks": {
+        "doctor-clean-and-dns-advisory": [
+          [
+            "result",
+            "/text",
+            "contains",
+            "PDD Cloud"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "DNS lookup failed for dns-fail.example.invalid"
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "This computer cannot find the server. Check your internet connection."
+          ],
+          [
+            "result",
+            "/text",
+            "contains",
+            "Healthy: no actionable issues found."
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

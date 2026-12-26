@@ -1,13 +1,13 @@
 # Host setup, health check, and clean uninstall
 
-Takes a person, or an AI agent acting for them, from a blank machine to a working coding agent in 6 guided steps, runs a fast read-only health check across the local `pdd` install, shell `PATH`, skills, agent MCP configs, and GitHub sign-in, and cleanly previews or removes PDD-managed files on uninstall.
+Takes a person, or an AI agent acting for them, from a blank machine to a working coding agent in 6 guided steps, runs a fast read-only health check across the local `pdd` install, shell `PATH`, skills, agent MCP configs, GitHub sign-in, OS hosts file, and Cloud Accounts TLS reachability, and cleanly previews or removes PDD-managed files on uninstall.
 
 A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prompt Interpreter access, or a coding agent, and an AI agent that only reads the steps left back to the person stops where the person needs help most. Installing what needs no person, listing exact commands that an agent can run with the person, keeping `pdd doctor` strictly read-only, and removing only PDD-managed files on uninstall keeps every machine clean and predictable.
 
 **In short**
 - Starts when a person or an agent runs `pdd setup` to configure the machine, `pdd doctor` to inspect host health, or `pdd uninstall` to preview or remove PDD-managed files.
 - Limits: `pdd setup` runs 6 steps, `--yes` answers every machine setup question with or without a terminal, and setup never touches uninstalled agents; every `pdd doctor` probe finishes within 1,500 ms and writes zero files.
-- When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` reports the steps it can determine offline, exits `1` for actionable issues and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
+- When it fails: `pdd setup` ends with a `Next` block of exact commands, which tells an AI agent to run them with the person, and the line `Setup incomplete: N steps left.`, and exits `1` only on config or I/O errors; `pdd doctor` stays strictly read-only, exits `1` for actionable issues (including an active hosts-file override or wrong TLS certificate for Cloud Accounts) and `0` for advisories only; `pdd uninstall` returns `io_error` if cleanup cannot write or delete a managed path.
 
 ![Inputs, outputs and dependencies of cli/doctor](../../.pdd/cards/cli/doctor.prompt.svg)
 
@@ -20,7 +20,8 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 |---|---|---|---|---|
 | `run_setup` | `{ cwd, env, package_root?, current_bin?, yes: bool, update: bool, interactive: bool, skills_dir?, agents: text[], prompt_space: bool, stdin?: text }` | `{ exit_code: int, stdout: text }` | `io_error` | `skills-install.setup_skills`, `agent-mcp-setup.setup_agent_mcp`, `project-setup.apply_global_prompt_space_default`, `project-setup.refresh_existing_global_pdd_blocks`, `telemetry.resolve_telemetry_setting`, `telemetry.apply_telemetry_preference`, `cloud_access.check`, `process.spawn`, `fs.read`, `fs.write` |
 | `check_setup_access` | `{ env }` | `{ status, stdout }` | — | `access.get` |
-| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `project-setup.inspect_pdd_blocks`, `fs.read`, `process.spawn` |
+| `check_cloud_access_health` | `{ env, home?, gh_authenticated: bool, probe_timeout_ms?: int }` | `{ check: { status, ready: bool, gh_authenticated: bool, runtime_url: text, accounts_url: text, accounts_host: text, enrolled_accounts: int, hosts_override, reachability, advisory?: text, remediation?: text }, findings }` | — | `fs.read`, `cloud_accounts.probe`, `login-pool.diagnose_cloud_transport_error` |
+| `collect_doctor_report` | `{ cwd, env, package_root?, home?, probe_timeout_ms? }` | [DoctorReport](../../contracts/setup.md#doctorreport) | — | `install-kind.classify_install_kind`, `path-diagnostic.diagnose_host_installs`, `skills-install.find_skills`, `agent-mcp-setup.plan_agent_mcp`, `project-setup.inspect_pdd_blocks`, `doctor.check_cloud_access_health`, `fs.read`, `process.spawn` |
 | `format_doctor_report` | `{ report, home? }` | `{ text: text }` | — | — |
 | `run_doctor` | `{ cwd, env, package_root?, home?, json: bool }` | `{ exit_code: int, report, output: text }` | — | `doctor.collect_doctor_report`, `doctor.format_doctor_report` |
 | `run_uninstall` | `{ env, dry_run: bool, yes: bool }` | [UninstallPlan](../../contracts/setup.md#uninstallplan) | `io_error` | `fs.read`, `fs.write` |
@@ -31,6 +32,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - `fs.write`
 - `process.spawn`
 - `cloud_access.check`
+- `cloud_accounts.probe` — takes `{ url, timeout_ms: int }` and returns `{ reachable: true, status: int }` or `{ reachable: false, error_chain: text[], is_timeout?: bool }` using strict TLS certificate verification, disabled redirects, and zero auth headers
 - `access.get`
 
 ## Dependencies
@@ -41,6 +43,7 @@ A passive checklist leaves new users stuck without Node 22, GitHub sign-in, Prom
 - [Register PDD MCP tools with coding agents](agent-mcp-setup.prompt.md)
 - [Project setup and per-repo initialization](project-setup.prompt.md)
 - [Coding-agent timing telemetry preferences](telemetry.prompt.md)
+- [Cloud accounts and login pool](login-pool.prompt.md)
 - [DoctorReport](../../contracts/setup.md#doctorreport)
 - [UninstallPlan](../../contracts/setup.md#uninstallplan)
 - [PrerequisiteProbe](../../contracts/setup.md#prerequisiteprobe)
@@ -181,17 +184,31 @@ For example: Alex runs `pdd setup` on a clean Linux container with only `codex` 
 
 For example, a timeout followed by an approved response returns `approved` after two attempts and prints `Prompt Interpreter access active.`. Three connection failures return `offline` and print `Couldn't check your access (no connection).` followed by guidance to run `pdd request-access --status`. A response with `rejected` prints `Prompt Interpreter access: not approved.` and keeps the guidance to update the request.
 
+### `check_cloud_access_health`
+
+Inspects local Cloud account state, the OS hosts file, and bounded strict-TLS Cloud Accounts reachability, returning `{ check, findings }`. **It writes zero files, never bypasses TLS certificate verification, always invokes `cloud_accounts.probe` for a valid Cloud Accounts URL, and delegates every failed probe to `login-pool.diagnose_cloud_transport_error` verbatim.**
+
+The returned `check` object always includes `status`, `ready`, `gh_authenticated`, `runtime_url`, `accounts_url`, `accounts_host`, `enrolled_accounts`, `hosts_override`, and `reachability` (plus optional `advisory` and `remediation`), combining these checks within `probe_timeout_ms` (default `1500` ms):
+
+- **Local enrolled accounts**: `enrolled_accounts` counts distinct supported providers recorded in `accounts-state.json`. The file holds a provider list and up to one active selection per provider. An active seat with a nonempty `account_id` counts for its provider, even when the provider list omits it. The account steps use the same local provider list. For example, local Codex and Claude records yield `2`, even if Codex appears in both the provider list and the active selection or the Cloud pool holds several Codex seats.
+- **Cloud Accounts endpoint resolution**: resolve `accounts_url` from `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai` (trimmed, trailing `/` removed), and extract lowercase `accounts_host`. Require `https://` outside loopback (`localhost`, `127.0.0.1`, `::1`, `[::1]`) and reject embedded credentials. If invalid or insecure, emit an actionable `warn` finding (`cloud-accounts-url-invalid`), set `reachability` to `{ status: "skipped" }`, and skip probing it.
+- **Hosts-file override check (`hosts_override`)**: when `accounts_host` is not loopback and not an IP literal, read the OS hosts file strictly read-only via `fs.read` — `C:\Windows\System32\drivers\etc\hosts` (using `env.SystemRoot`, else `env.WINDIR`, else `C:\Windows`, trimming any trailing `\` before joining `\System32\drivers\etc\hosts`) when `env.OS` is `Windows_NT`, or `/etc/hosts` on macOS and Linux. If the file is missing, empty, unreadable, or non-regular, set `hosts_override` to `null` without error. Otherwise inspect every 1-based line: strip `#` comments (both full-line and inline), split on ASCII whitespace, require at least `2` tokens (`address` followed by one or more hostnames), and match each hostname ASCII case-insensitively (ignoring a single trailing `.`) for exact equality with `accounts_host`. Commented-out lines and partial or subdomain names such as `my-accounts.promptdriven.ai` never match. When one or more lines match, record `hosts_override: { path, host: accounts_host, entries: [{ line, address }, ...] }` (sanitizing each address to one line) and emit an actionable `warn` finding (`check: "cloud_access"`, `severity: "warn"`, `code: "cloud-accounts-hosts-override"`, `path: <hosts_path>`): for one match, `message` is `` `<path>` line `<line>` overrides `<host>` to `<address>` `` (for multiple matches, `` `<path>` overrides `<host>` (lines `<l1>`: `<a1>`, `<l2>`: `<a2>`) ``), and `remediation` is `` `Remove the <host> line from <path> so PDD reaches the real Cloud Accounts server.` ``. When no active line matches, set `hosts_override` to `null`.
+- **Cloud Accounts reachability probe (`reachability`)**: for a valid `accounts_url`, call `cloud_accounts.probe` with `{ url: accounts_url, timeout_ms }` (default `1500` ms, redirects disabled, strict TLS certificate verification — never disabling or bypassing TLS, zero auth headers, zero retries). Any HTTP reply (`reachable: true`) proves DNS, TCP, and TLS certificate validation succeeded and sets `reachability` to `{ status: "ok" }`. When `reachable` is `false`, call `login-pool.diagnose_cloud_transport_error` with `{ url: accounts_url, error_chain, is_timeout }` and record `reachability`:
+  - `code: "tls_error"` (`kind: "certificate"`) → `reachability: { status: "tls_error", kind: "certificate", message, next_step }` and an actionable `warn` finding (`check: "cloud_access"`, `severity: "warn"`, `code: "cloud-accounts-tls-error"`, `message`, `remediation: next_step`). PDD still refuses to connect.
+  - `code: "timeout"` (`kind: "timeout"`) → `reachability: { status: "timeout", kind: "timeout", message, next_step }` and an `advisory` finding (`check: "cloud_access"`, `severity: "advisory"`, `code: "cloud-accounts-unreachable"`, `message`, `remediation: next_step`).
+  - `kind: "dns"` → `reachability: { status: "dns_error", kind: "dns", message, next_step }` and an `advisory` finding (`check: "cloud_access"`, `severity: "advisory"`, `code: "cloud-accounts-unreachable"`, `message`, `remediation: next_step`).
+  - `kind: "connection_refused"` or `kind: "network"` → `reachability: { status: "network_error", kind, message, next_step }` and an `advisory` finding (`check: "cloud_access"`, `severity: "advisory"`, `code: "cloud-accounts-unreachable"`, `message`, `remediation: next_step`).
+- **Status roll-up**: `check.status` is `"warn"` (with `ready: false`) whenever any `cloud_access` finding has severity `"warn"` (`cloud-runtime-url-invalid`, `cloud-accounts-url-invalid`, `cloud-accounts-hosts-override`, or `cloud-accounts-tls-error`); else `"advisory"` (`ready: false`) when any `cloud_access` advisory exists (`cloud-access-unauthenticated`, `cloud-access-unverified`, or `cloud-accounts-unreachable`); else `"ok"` (`ready: true`). When GitHub is signed in and `enrolled_accounts` is `0` with no reachability or hosts error, the `cloud-access-unverified` advisory points to `pdd request-access --status` (outside the numbered Next steps).
+
+For example: when `/etc/hosts` maps `accounts.promptdriven.ai` to `203.0.113.42` on line 3 and `cloud_accounts.probe` fails with a TLS hostname mismatch, `check_cloud_access_health` returns `check.status: "warn"`, `check.hosts_override: { path: "/etc/hosts", host: "accounts.promptdriven.ai", entries: [{ line: 3, address: "203.0.113.42" }] }`, `check.reachability.status: "tls_error"`, and both `cloud-accounts-hosts-override` and `cloud-accounts-tls-error` findings.
+
 ### `collect_doctor_report`
 
-Runs all seven read-only host checks and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
+Runs all read-only host checks—including `doctor.check_cloud_access_health`—and returns a structured `pdd.doctor.v1` [DoctorReport](../../contracts/setup.md#doctorreport). **The report always nests every check result under `report.checks` (specifically `report.checks.cloud_access` and `report.checks.instructions`, never top-level `report.cloud_access`), and sets `ok: true` and `exit_code: 0` whenever `summary.issues` is `0`, even if advisories exist.**
 
-When GitHub is signed in and cloud access is unverified, the cloud access advisory points to `pdd request-access --status`. The advisory sits outside the numbered Next steps. Setup can put the same command in Next after a live check fails or reports a pending request.
+Populates `schema_version: "pdd.doctor.v1"`, `ok`, `exit_code`, `summary: { issues, advisories }`, `checks: { runtime, git, runtime_client, version_pin, installs, skills, mcp, instructions, gh, cloud_access }`, `findings`, deduplicated `remediations`, and `next_steps`. Always call `doctor.check_cloud_access_health` and place its returned `check` under `checks.cloud_access` and append its `findings` into `findings` (counting every `"warn"` and `"error"` finding toward `summary.issues` and `exit_code: 1`).
 
-Populates `ok`, `exit_code`, `summary: { issues, advisories }`, `checks`, `findings`, deduplicated `remediations`, and `next_steps`.
-
-The offline cloud-access check reports `enrolled_accounts` as the number of distinct supported providers recorded in `accounts-state.json`. The file holds a provider list and up to one active selection per provider. An active seat with a nonempty `account_id` counts for its provider, even when the provider list omits it. The account steps use the same local provider list. For example, local Codex and Claude records yield `2`, even if Codex appears in both the provider list and the active selection or the Cloud pool holds several Codex seats.
-
-`next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only, offline check can see:
+`next_steps` uses the same `<what>` and `<command>` text and order as the setup `Next` block, limited to what a read-only check can see:
 
 1. missing `git`, an old or missing Node.js, and missing `gh`, each with its install command
 2. the coding agent install step, as in setup, when Codex or Claude Code is not detected
@@ -203,6 +220,8 @@ For example: on a machine with `codex`, Node 22, `git`, and a signed-out `gh`, `
 ### `format_doctor_report`
 
 Turns a [DoctorReport](../../contracts/setup.md#doctorreport) into clean plain terminal text. **Output contains zero ANSI escape sequences, shortens home directory prefixes to `~`, sanitizes untrusted file text, and deduplicates `fix:` lines.**
+
+When `checks.cloud_access.status` is `"warn"`, print `⚠ PDD Cloud` followed by each `cloud_access` finding bullet (`  • <message>`) and deduplicated `    fix: <remediation>` lines so both a bad TLS certificate and a matching `/etc/hosts` (or Windows `hosts`) override line appear clearly. When `checks.cloud_access.status` is `"advisory"`, print `– PDD Cloud` followed verbatim by `checks.cloud_access.reachability.message` and `    fix: <checks.cloud_access.reachability.next_step>` whenever `reachability.status` is not `"ok"` or `"skipped"` (never replacing the diagnosed failure reason with a generic placeholder), or else the existing access advisory.
 
 When `next_steps` is not empty, the text ends with `Next:`, the same three lines for an AI agent as setup, the numbered `<what>: <command>` lines with their notes, and `Setup incomplete: N steps left.` as the last line, so `pdd setup` and `pdd doctor` end the same way. The report never calls a machine healthy while steps are left. With no issue and no step, the last line is `Healthy: no actionable issues found.`. With issues, `Found N actionable issues.` comes before any `Next:` block. With steps left and no issue, `Setup incomplete: N steps left.` is the only status line.
 

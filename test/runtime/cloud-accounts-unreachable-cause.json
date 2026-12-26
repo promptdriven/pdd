@@ -1,0 +1,539 @@
+{
+  "entry_path": "prompts/cli/login-pool.prompt.md",
+  "initial_world": {
+    "credential_reads": [],
+    "remembered_secrets": [],
+    "fs_reads": [],
+    "fs_writes": [],
+    "spawns": []
+  },
+  "simulation": {
+    "credentials.read_token": {
+      "action": "port.write",
+      "world_pointer": "/credential_reads",
+      "result_template": {
+        "token": "fixture-cloud-token"
+      }
+    },
+    "secret-redaction.rememberSecrets": {
+      "action": "port.write",
+      "world_pointer": "/remembered_secrets",
+      "result_template": {
+        "remembered": 1
+      }
+    },
+    "fs.read": {
+      "action": "port.write",
+      "world_pointer": "/fs_reads",
+      "result_template": {
+        "value": null
+      }
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/fs_writes",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawns",
+      "result_template": {
+        "exit_code": 0
+      }
+    },
+    "http.request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "url": "https://cert-bad.example.invalid/v1/accounts?refresh=true",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "transport_error": {
+              "chain": [
+                "error sending request for url (https://cert-bad.example.invalid/v1/accounts?refresh=true)",
+                "client error (Connect)",
+                "invalid peer certificate: no alternative certificate subject name matches target host name 'cert-bad.example.invalid'"
+              ],
+              "is_timeout": false
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://dns-bad.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "transport_error": {
+              "chain": [
+                "error sending request for url (https://dns-bad.example.invalid/v1/accounts)",
+                "dns error: failed to lookup address information: nodename nor servname provided, or not known"
+              ],
+              "is_timeout": false
+            }
+          }
+        },
+        {
+          "args": {
+            "url": "https://timeout-lease.example.invalid/v1/accounts/lease",
+            "method": "POST",
+            "headers": {
+              "Authorization": "Bearer fixture-cloud-token",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip",
+              "Content-Type": "application/json"
+            },
+            "body": {
+              "provider": "agy",
+              "holder_id": "pdd-agy"
+            }
+          },
+          "result": {
+            "transport_error": {
+              "chain": [
+                "error sending request for url (https://timeout-lease.example.invalid/v1/accounts/lease)",
+                "operation timed out"
+              ],
+              "is_timeout": true
+            }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "diagnose-wrong-cert-and-redact",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts?refresh=true",
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai/v1/accounts?refresh=true)",
+          "client error (Connect)",
+          "invalid peer certificate: certificate not valid for name \"accounts.promptdriven.ai\" (token fixture-cert-secret-4388)"
+        ],
+        "is_timeout": false,
+        "secrets": [
+          "fixture-cert-secret-4388"
+        ]
+      },
+      "checks": {
+        "wrong-certificate-explains-cause": [
+          [
+            "result",
+            "/code",
+            "=",
+            "tls_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "certificate"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/next_step",
+            "=",
+            "This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page."
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "wrong TLS certificate for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "not valid for name"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page."
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "fixture-cert-secret-4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "error sending request for url"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "request-wrong-cert-fails-closed-no-retry",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts?refresh=true",
+        "max_retries": 1,
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cert-bad.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "wrong-certificate-explains-cause": [
+          [
+            "error",
+            "/code",
+            "=",
+            "tls_error"
+          ],
+          [
+            "calls",
+            "http.request",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "fs.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-dns-not-found",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts",
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai/v1/accounts)",
+          "dns error: failed to lookup address information: nodename nor servname provided, or not known"
+        ],
+        "is_timeout": false
+      },
+      "checks": {
+        "dns-and-timeout-explain-cause": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "dns"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/next_step",
+            "=",
+            "This computer cannot find the server. Check your internet connection."
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "DNS lookup failed for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "nodename nor servname provided"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "This computer cannot find the server. Check your internet connection."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "get-dns-retries-once",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "max_retries": 1,
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://dns-bad.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "dns-and-timeout-explain-cause": [
+          [
+            "error",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "calls",
+            "http.request",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-timeout",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts/lease",
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai/v1/accounts/lease)",
+          "operation timed out"
+        ],
+        "is_timeout": true
+      },
+      "checks": {
+        "dns-and-timeout-explain-cause": [
+          [
+            "result",
+            "/code",
+            "=",
+            "timeout"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "timeout"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/next_step",
+            "=",
+            "The server did not answer in time. Try again."
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "timed out for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "The server did not answer in time. Try again."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "lease-timeout-no-retry",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "POST",
+        "path": "/v1/accounts/lease",
+        "body": {
+          "provider": "agy",
+          "holder_id": "pdd-agy"
+        },
+        "max_retries": 1,
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://timeout-lease.example.invalid",
+          "PDD_TOKEN": "fixture-cloud-token",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "dns-and-timeout-explain-cause": [
+          [
+            "error",
+            "/code",
+            "=",
+            "timeout"
+          ],
+          [
+            "calls",
+            "http.request",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-conn-refused-redacts-secrets",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://alice:fixture-url-pass-4388@accounts.promptdriven.ai/v1/accounts?token=fixture-tok-4388",
+        "error_chain": [
+          "error sending request for url (https://alice:fixture-url-pass-4388@accounts.promptdriven.ai/v1/accounts?token=fixture-tok-4388)",
+          "tcp connect error: Connection refused (os error 61) for fixture-tok-4388"
+        ],
+        "is_timeout": false,
+        "secrets": [
+          "fixture-url-pass-4388",
+          "fixture-tok-4388"
+        ]
+      },
+      "checks": {
+        "network-errors-redact-secrets": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "connection_refused"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/next_step",
+            "=",
+            "The server refused the connection. Check /etc/hosts, your VPN, or proxy settings and try again."
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "connection refused for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Connection refused"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "fixture-url-pass-4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "fixture-tok-4388"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "alice:"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "diagnose-generic-network-error",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts",
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai/v1/accounts)",
+          "connection reset by peer"
+        ],
+        "is_timeout": false
+      },
+      "checks": {
+        "network-errors-redact-secrets": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "network"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/next_step",
+            "=",
+            "Check your internet connection, VPN, or firewall and try again."
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "network error for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "connection reset by peer"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Check your internet connection, VPN, or firewall and try again."
+          ]
+        ]
+      }
+    }
+  ]
+}
