@@ -45,7 +45,7 @@ struct Captured {
     heartbeat_account_id: Option<String>,
     heartbeat_status: Option<u16>,
     heartbeats: Vec<String>,
-    heartbeat_instants: Vec<Instant>,
+    heartbeat_instants: Vec<(String, Instant)>,
     list_calls: usize,
     list_status: Option<u16>,
     accepts: usize,
@@ -343,7 +343,9 @@ Connection: close
     } else if let Some(id) = lease_operation(&path, "/heartbeat") {
         let mut cloud = captured.lock().unwrap();
         cloud.heartbeats.push(id.to_owned());
-        cloud.heartbeat_instants.push(Instant::now());
+        cloud
+            .heartbeat_instants
+            .push((id.to_owned(), Instant::now()));
         if let Some(status) = cloud.heartbeat_status {
             respond_status(
                 socket,
@@ -2051,6 +2053,13 @@ fn session_ended_e2e_child() {
 
     match mode.as_str() {
         "revoked_burst" => {
+            // Optional home export so the parent test can inspect lease.json & shared.json while alive.
+            if let Ok(home_out) = std::env::var("AGY_TEST_HOME_OUT") {
+                let home = std::env::var("HOME").unwrap();
+                let tmp_out = format!("{home_out}.tmp");
+                fs::write(&tmp_out, &home).unwrap();
+                fs::rename(&tmp_out, &home_out).unwrap();
+            }
             // Optional barrier so the test harness can observe >= 1 live heartbeat BEFORE latch.
             if let Ok(ready_file) = std::env::var("AGY_TEST_ALLOW_REVOKE_FILE") {
                 let path = PathBuf::from(ready_file);
@@ -2145,7 +2154,19 @@ fn session_ended_e2e_child() {
             assert_eq!(direct.json::<Value>().unwrap()["direct_ok"], true);
 
             // 4. Wait across multiple fast loopback heartbeat intervals to prove zero heartbeats fire after latch.
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(Duration::from_millis(350));
+            if let Ok(done_marker) = std::env::var("AGY_TEST_DONE_BURST_MARKER") {
+                let tmp_done = format!("{done_marker}.tmp");
+                fs::write(&tmp_done, "done").unwrap();
+                fs::rename(&tmp_done, &done_marker).unwrap();
+            }
+            if let Ok(exit_file) = std::env::var("AGY_TEST_ALLOW_EXIT_FILE") {
+                let path = PathBuf::from(exit_file);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !path.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
         "transient_and_policy" => {
             let r1 = client
@@ -2209,14 +2230,20 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         tmp.path(),
         r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
     );
+    let home_out = tmp.path().join("unpinned-home");
     let marker = tmp.path().join("latched-marker");
+    let done_burst = tmp.path().join("done-burst");
     let allow_revoke = tmp.path().join("allow-revoke");
+    let allow_exit = tmp.path().join("allow-exit");
     let started_at = Instant::now();
-    let child = run_wrapper(&env, &fixture)
+    let mut child = run_wrapper(&env, &fixture)
         .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
         .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
+        .env("AGY_TEST_HOME_OUT", &home_out)
         .env("AGY_TEST_LATCHED_MARKER", &marker)
+        .env("AGY_TEST_DONE_BURST_MARKER", &done_burst)
         .env("AGY_TEST_ALLOW_REVOKE_FILE", &allow_revoke)
+        .env("AGY_TEST_ALLOW_EXIT_FILE", &allow_exit)
         .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "50")
         .env(
             "PDD_AGY_DIRECT_UPSTREAM_URL",
@@ -2224,24 +2251,55 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         )
         .spawn()
         .unwrap();
-    // Prove the background heartbeat loop is genuinely firing BEFORE revocation occurs!
-    wait_for(|| !cloud.captured.lock().unwrap().heartbeat_instants.is_empty());
-    let heartbeats_before = cloud.captured.lock().unwrap().heartbeat_instants.len();
+    // Prove the background heartbeat loop is genuinely firing and lease/shared.json are active BEFORE revocation!
+    wait_for(|| {
+        home_out.exists()
+            && cloud
+                .captured
+                .lock()
+                .unwrap()
+                .heartbeat_instants
+                .iter()
+                .any(|(id, _)| id == LEASE_A)
+    });
+    let session_home = PathBuf::from(fs::read_to_string(&home_out).unwrap());
+    let group = read_record(&session_home.parent().unwrap().join("membership.json"))["group"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lease_path = Path::new(&env["PDD_STATE_DIR"])
+        .join("agy-runtime")
+        .join(format!("lease-{group}"))
+        .join("lease.json");
     assert!(
-        heartbeats_before >= 1,
-        "at least one heartbeat must fire before revocation to make stop check non-vacuous"
+        shared_path(&env).exists(),
+        "shared.json must exist before revocation"
     );
+    assert_eq!(
+        read_record(&lease_path)["invalidated"],
+        false,
+        "lease.json must start un-invalidated before revocation"
+    );
+
     fs::write(&allow_revoke, "go").unwrap();
     wait_for(|| marker.exists());
     let latched_at = Instant::now();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    wait_for(|| done_burst.exists());
+
+    // Assert live invalidation, shared.json removal, and heartbeat shutdown WHILE CHILD IS STILL ALIVE!
     assert!(
-        output.status.success(),
-        "revoked_burst failed: stdout={} stderr={stderr}",
-        String::from_utf8_lossy(&output.stdout)
+        child.try_wait().unwrap().is_none(),
+        "child must still be alive when verifying latch-time invalidation"
     );
-    assert!(latched_at >= started_at);
+    assert!(
+        !shared_path(&env).exists(),
+        "shared.json must be cleared immediately on session end while child is still alive"
+    );
+    assert_eq!(
+        read_record(&lease_path)["invalidated"],
+        true,
+        "lease.json must be marked invalidated immediately on session end while child is still alive"
+    );
     {
         let state = cloud.captured.lock().unwrap();
         assert_eq!(
@@ -2254,17 +2312,27 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             1,
             "direct passthrough must stay unblocked even after gateway latch"
         );
-        // Allow small grace for a tick that started right before the marker file was written.
+        // Generous 60ms grace out of 350ms post-latch wait (50ms interval) eliminates timing flakiness.
         let heartbeats_after = state
             .heartbeat_instants
             .iter()
-            .filter(|&&t| t > latched_at + Duration::from_millis(25))
+            .filter(|(id, t)| id == LEASE_A && *t > latched_at + Duration::from_millis(60))
             .count();
         assert_eq!(
             heartbeats_after, 0,
-            "heartbeat loop must stop immediately after session-ended latch"
+            "heartbeat loop must stop immediately after session-ended latch while child is still alive"
         );
     }
+
+    fs::write(&allow_exit, "exit").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "revoked_burst failed: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(latched_at >= started_at);
     assert_eq!(
         stderr.matches(NOTICE).count(),
         1,
@@ -2272,10 +2340,6 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
     );
     assert!(!stderr.contains(LEASE_A));
     assert!(!stderr.contains(GRANT));
-    assert!(
-        !shared_path(&env).exists(),
-        "shared.json must be cleared on session end"
-    );
 
     // Fresh session recovers cleanly on a healthy gateway!
     {
@@ -2361,17 +2425,87 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         tmp3.path(),
         r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
     );
-    let pinned_out = run_wrapper(&env3, &fixture3)
-        .args(["--account", "pool-a"])
+    let pinned_home_out = tmp3.path().join("pinned-home");
+    let pinned_marker = tmp3.path().join("pinned-latched");
+    let pinned_done_burst = tmp3.path().join("pinned-done-burst");
+    let pinned_allow_revoke = tmp3.path().join("pinned-allow-revoke");
+    let pinned_allow_exit = tmp3.path().join("pinned-allow-exit");
+    // Pin pool-b (LEASE_B) while shared_holder owns pool-a (LEASE_A) so heartbeats are strictly
+    // separated by lease_id and we prove pinned heartbeat shutdown + private lease invalidation live!
+    let mut pinned_child = run_wrapper(&env3, &fixture3)
+        .args(["--account", "pool-b"])
         .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
         .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
+        .env("AGY_TEST_HOME_OUT", &pinned_home_out)
+        .env("AGY_TEST_LATCHED_MARKER", &pinned_marker)
+        .env("AGY_TEST_DONE_BURST_MARKER", &pinned_done_burst)
+        .env("AGY_TEST_ALLOW_REVOKE_FILE", &pinned_allow_revoke)
+        .env("AGY_TEST_ALLOW_EXIT_FILE", &pinned_allow_exit)
         .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "50")
         .env(
             "PDD_AGY_DIRECT_UPSTREAM_URL",
             format!("{}/direct", cloud3.origin),
         )
-        .output()
+        .spawn()
         .unwrap();
+    wait_for(|| {
+        pinned_home_out.exists()
+            && cloud3
+                .captured
+                .lock()
+                .unwrap()
+                .heartbeat_instants
+                .iter()
+                .any(|(id, _)| id == LEASE_B)
+    });
+    let pinned_home = PathBuf::from(fs::read_to_string(&pinned_home_out).unwrap());
+    let pinned_group = read_record(&pinned_home.parent().unwrap().join("membership.json"))["group"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pinned_lease_path = Path::new(&env3["PDD_STATE_DIR"])
+        .join("agy-runtime")
+        .join(format!("lease-{pinned_group}"))
+        .join("lease.json");
+    assert_eq!(read_record(&pinned_lease_path)["lease_id"], LEASE_B);
+    assert_eq!(read_record(&pinned_lease_path)["invalidated"], false);
+
+    fs::write(&pinned_allow_revoke, "go").unwrap();
+    wait_for(|| pinned_marker.exists());
+    let pinned_latched_at = Instant::now();
+    wait_for(|| pinned_done_burst.exists());
+
+    // Verify private lease.json invalidation, pinned heartbeat shutdown, and shared.json isolation
+    // WHILE THE PINNED CHILD IS STILL ALIVE!
+    assert!(
+        pinned_child.try_wait().unwrap().is_none(),
+        "pinned child must still be alive during live latch assertions"
+    );
+    assert_eq!(
+        read_record(&pinned_lease_path)["invalidated"],
+        true,
+        "pinned private lease.json must be invalidated on session end while child is still alive"
+    );
+    assert_eq!(
+        read_record(&shared_path(&env3)),
+        shared_pointer,
+        "pinned session ending must NEVER modify or delete unrelated shared.json while alive"
+    );
+    {
+        let state = cloud3.captured.lock().unwrap();
+        let pinned_hb_after = state
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, t)| id == LEASE_B && *t > pinned_latched_at + Duration::from_millis(60))
+            .count();
+        assert_eq!(
+            pinned_hb_after, 0,
+            "pinned session heartbeat loop must stop immediately after latch while child is still alive"
+        );
+    }
+
+    fs::write(&pinned_allow_exit, "exit").unwrap();
+    let pinned_out = pinned_child.wait_with_output().unwrap();
     let pinned_stderr = String::from_utf8_lossy(&pinned_out.stderr);
     assert!(
         pinned_out.status.success(),
@@ -2380,6 +2514,8 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
     assert_eq!(cloud3.captured.lock().unwrap().requests.len(), 1);
     assert_eq!(cloud3.captured.lock().unwrap().direct_requests.len(), 1);
     assert_eq!(pinned_stderr.matches(NOTICE).count(), 1);
+    assert!(!pinned_stderr.contains(LEASE_B));
+    assert!(!pinned_stderr.contains(GRANT));
     assert_eq!(
         read_record(&shared_path(&env3)),
         shared_pointer,

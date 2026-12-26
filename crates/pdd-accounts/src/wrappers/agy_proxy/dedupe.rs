@@ -947,17 +947,18 @@ impl DedupeCache {
 
     /// Evicts cached entries, clears in-flight slots, and advances the generation fence
     /// immediately so concurrent requests cannot consume cached entries from an invalidated
-    /// lease while mid-session recovery runs, without prematurely releasing existing waiters
-    /// before recovery finishes or the session latches.
-    pub(super) fn evict_cached_entries_for_recovery(&self, expected_generation: u64) {
+    /// lease while body inspection or mid-session recovery runs, without prematurely releasing
+    /// existing waiters before recovery finishes or the session latches.
+    ///
+    /// Callers must verify under `lease_route` that the invalidated lease is still active before
+    /// invoking this method; the returned generation fences any subsequent fallback purge.
+    pub(super) fn evict_cached_entries_for_recovery(&self) -> u64 {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.state.generation != expected_generation {
-            return;
-        }
         guard.state.entries.clear();
         guard.state.total_bytes = 0;
         guard.state.in_flight.clear();
         guard.state.generation += 1;
+        guard.state.generation
     }
 
     pub(in crate::wrappers) fn purge(&self, reason: PurgeReason) -> PurgeResult {

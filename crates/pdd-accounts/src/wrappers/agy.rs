@@ -849,6 +849,7 @@ fn pinned_ended_lease_invalidator(
 struct ActiveHeartbeatState {
     current: Option<(String, HeartbeatHandle)>,
     retired: Vec<HeartbeatHandle>,
+    stopped: bool,
 }
 
 type ActiveHeartbeatSlot = Arc<std::sync::Mutex<ActiveHeartbeatState>>;
@@ -863,6 +864,7 @@ impl ActiveHeartbeat {
             slot: Arc::new(std::sync::Mutex::new(ActiveHeartbeatState {
                 current: Some((lease_id, initial)),
                 retired: Vec::new(),
+                stopped: false,
             })),
         }
     }
@@ -891,6 +893,7 @@ impl ActiveHeartbeat {
     fn stop(&self) {
         let (current, retired) = {
             let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
             (
                 guard.current.take().map(|(_, hb)| hb),
                 std::mem::take(&mut guard.retired),
@@ -912,13 +915,16 @@ impl Drop for ActiveHeartbeat {
 }
 
 fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, lease_id: String, next: HeartbeatHandle) {
-    let prev = slot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .current
-        .replace((lease_id, next));
-    if let Some((_, mut old)) = prev {
-        old.stop();
+    let to_stop = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            Some(next)
+        } else {
+            guard.current.replace((lease_id, next)).map(|(_, old)| old)
+        }
+    };
+    if let Some(mut hb) = to_stop {
+        hb.stop();
     }
 }
 
