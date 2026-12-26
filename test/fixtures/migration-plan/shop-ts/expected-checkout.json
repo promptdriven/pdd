@@ -1,0 +1,250 @@
+{
+  "schema_version": "pdd.migration-plan.v1",
+  "plan_id": "plan:043dbfd1d145bac9ff73c369b2e9ac412e1221054431b2fcdc6cf89c92368098",
+  "language": "javascript",
+  "limits": {
+    "max_batch_files": 8,
+    "max_batch_bytes": 262144,
+    "max_modules_read": 2000
+  },
+  "selections": [
+    "src/checkout.ts"
+  ],
+  "modules": [
+    {
+      "id": "src/checkout.ts",
+      "role": "selected",
+      "files": [
+        {
+          "path": "src/checkout.ts",
+          "sha256": "2b707afd171ac792689e1dcc95c79c3f1b40cb10eb80d297726cbb9db8c8c8eb",
+          "bytes": 301
+        }
+      ],
+      "operations": [
+        "src/checkout.ts#checkout"
+      ],
+      "exports": [
+        {
+          "name": "checkout",
+          "kind": "function",
+          "signature": "cart: Cart",
+          "returns": "Promise<{ total: number }>"
+        }
+      ],
+      "contract_digest": "156198873e3d7f98242ab72090be3616c3b1af4335b2b07b8695d91ac6c2de36",
+      "implementation_digest": "f8fac1251a3ca9978d58db69106a5470540034f72273c04807421b10db2b1dda"
+    },
+    {
+      "id": "src/inventory.ts",
+      "role": "code",
+      "files": [
+        {
+          "path": "src/inventory.ts",
+          "sha256": "b17c5404b76aa250ba4774582b5f5ef10bb58fd3267ed96867b0594b1f592360",
+          "bytes": 326
+        }
+      ],
+      "operations": [
+        "src/inventory.ts#reserve"
+      ],
+      "exports": [
+        {
+          "name": "reserve",
+          "kind": "function",
+          "signature": "sku: string, qty: number",
+          "returns": "Promise<void>"
+        }
+      ],
+      "contract_digest": "2a9b65a7fdeec301ed1c41f05b9f8ed6a95479af8e6cebf9a84911fa664b8392",
+      "implementation_digest": "9ddd28500f26c6e6282a540aad42404bdc6601ce510d1ebe9973a46a8f068a0a",
+      "domain_errors": [
+        "OUT_OF_STOCK"
+      ]
+    },
+    {
+      "id": "src/lib/pricing.ts",
+      "role": "code",
+      "files": [
+        {
+          "path": "src/lib/pricing.ts",
+          "sha256": "6cfad3821aabb5304cf860210ce637749676277108db03d225d2803fd2a634c1",
+          "bytes": 356
+        }
+      ],
+      "operations": [
+        "src/lib/pricing.ts#quote"
+      ],
+      "exports": [
+        {
+          "name": "quote",
+          "kind": "function",
+          "signature": "lines: Line[], onLine: (line: Line, subtotal: number) => void = () => {}, currency: string = 'USD'",
+          "returns": "number"
+        }
+      ],
+      "contract_digest": "563d17066a07f2f7ad64217b7478bc367220dc86d24a2bc8f55c7e75fc0f4855",
+      "implementation_digest": "c1e2f76d5e487a0c037af10210059b6c77b5b5abae9f5cc41b65a336ddce1b30"
+    },
+    {
+      "id": "src/types.ts",
+      "role": "code",
+      "files": [
+        {
+          "path": "src/types.ts",
+          "sha256": "faff653246831f2e69f9f90942a27f3577364b4f958d328b650352206679daac",
+          "bytes": 117
+        }
+      ],
+      "operations": [],
+      "exports": [
+        {
+          "name": "Cart",
+          "kind": "type"
+        },
+        {
+          "name": "Line",
+          "kind": "type"
+        }
+      ],
+      "contract_digest": "ea1ddf41c5d15e847cba853ca64a1ea07314feaba7a02c872d64ab70e4b1fc21",
+      "implementation_digest": "a5205a059cdf0f0e8b21122549d9d441c36d1dc2606bb0a3000d62946396116a"
+    }
+  ],
+  "edges": [
+    {
+      "from": "src/checkout.ts",
+      "to": "src/inventory.ts",
+      "kind": "import",
+      "required": true,
+      "path": "src/checkout.ts",
+      "line": 2,
+      "specifier": "./inventory",
+      "names": [
+        "reserve"
+      ],
+      "target": "src/inventory.ts"
+    },
+    {
+      "from": "src/checkout.ts",
+      "to": "src/lib/pricing.ts",
+      "kind": "import",
+      "required": true,
+      "path": "src/checkout.ts",
+      "line": 1,
+      "specifier": "@/lib/pricing",
+      "names": [
+        "quote"
+      ],
+      "target": "src/lib/pricing.ts"
+    },
+    {
+      "from": "src/checkout.ts",
+      "to": "src/types.ts",
+      "kind": "type",
+      "required": false,
+      "path": "src/checkout.ts",
+      "line": 3,
+      "specifier": "./types.ts",
+      "names": [
+        "Cart"
+      ],
+      "target": "src/types.ts"
+    },
+    {
+      "from": "src/inventory.ts",
+      "to": "src/db.ts",
+      "kind": "import",
+      "required": true,
+      "path": "src/inventory.ts",
+      "line": 1,
+      "specifier": "./db",
+      "names": [
+        "query"
+      ],
+      "target": "src/db.ts"
+    },
+    {
+      "from": "src/lib/pricing.ts",
+      "to": "src/types.ts",
+      "kind": "type",
+      "required": false,
+      "path": "src/lib/pricing.ts",
+      "line": 1,
+      "specifier": "../types.ts",
+      "names": [
+        "Line"
+      ],
+      "target": "src/types.ts"
+    }
+  ],
+  "batches": [
+    {
+      "id": "batch:src/checkout.ts",
+      "modules": [
+        "src/checkout.ts"
+      ],
+      "cycle": false,
+      "prerequisites": [],
+      "contract_refs": [
+        {
+          "module": "src/inventory.ts",
+          "route": "code",
+          "names": [
+            "reserve"
+          ],
+          "contract_digest": "2a9b65a7fdeec301ed1c41f05b9f8ed6a95479af8e6cebf9a84911fa664b8392",
+          "implementation_digest": "9ddd28500f26c6e6282a540aad42404bdc6601ce510d1ebe9973a46a8f068a0a",
+          "pins": [
+            {
+              "path": "src/db.ts",
+              "sha256": "856ba70d4781c4869cc0fb2370ed35fa9faf93517e8d4c123f71a24dc4034ea3",
+              "bytes": 196
+            },
+            {
+              "path": "src/inventory.ts",
+              "sha256": "b17c5404b76aa250ba4774582b5f5ef10bb58fd3267ed96867b0594b1f592360",
+              "bytes": 326
+            }
+          ]
+        },
+        {
+          "module": "src/lib/pricing.ts",
+          "route": "code",
+          "names": [
+            "quote"
+          ],
+          "contract_digest": "563d17066a07f2f7ad64217b7478bc367220dc86d24a2bc8f55c7e75fc0f4855",
+          "implementation_digest": "c1e2f76d5e487a0c037af10210059b6c77b5b5abae9f5cc41b65a336ddce1b30",
+          "pins": [
+            {
+              "path": "src/lib/pricing.ts",
+              "sha256": "6cfad3821aabb5304cf860210ce637749676277108db03d225d2803fd2a634c1",
+              "bytes": 356
+            }
+          ]
+        }
+      ],
+      "files": 1,
+      "bytes": 301,
+      "key": "467e0bae5e29a9c578d35667b4cee81b5fa13a534db5106eb243472394659cb0",
+      "blocked": false
+    }
+  ],
+  "blocked": [],
+  "build_inputs": [
+    {
+      "path": "package.json",
+      "sha256": "7dd1794b2d5ed3a140189fd59ddb4323283a99aa56257687eb1207b4d1ba6227"
+    },
+    {
+      "path": "tsconfig.base.json",
+      "sha256": "1fe84297abb7c550f76ae3a7ff92a3a34f13c3142cab4a871ad4c3d4f51f9266"
+    },
+    {
+      "path": "tsconfig.json",
+      "sha256": "72b19c04b1e8ced9f8cd4c4456207523ee813f8e369b598742365144593aa093"
+    }
+  ],
+  "diagnostics": []
+}

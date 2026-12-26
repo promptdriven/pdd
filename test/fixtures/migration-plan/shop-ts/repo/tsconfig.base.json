@@ -1,0 +1,7 @@
+{
+  // Shared settings: `@/` names a file under src/.
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] },
+  },
+}
