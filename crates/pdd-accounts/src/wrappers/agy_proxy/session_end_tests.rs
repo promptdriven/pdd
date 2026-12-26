@@ -1040,8 +1040,16 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
                 .await
                 .unwrap()
         });
-        // Give waiter time to coalesce into singleflight before releasing upstream barriers.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait deterministically for the waiter to register in singleflight before releasing
+        // upstream barriers so the singleflight fallback path is guaranteed to execute.
+        let waiter_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while dedupe.singleflight_waiter_count() < 1 {
+            assert!(
+                std::time::Instant::now() < waiter_deadline,
+                "singleflight waiter must register before releasing upstream barriers"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         let f_stream = tokio::spawn(async move {
             c3.post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent")
                 .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
@@ -6190,5 +6198,491 @@ fn live_proxy_stale_buffered_leader_429_after_rotation_never_purges_new_lease_ca
         assert_eq!(cfg_cached.status(), StatusCode::OK);
         let _ = cfg_cached.bytes().await.unwrap();
         assert_eq!(new_fetch_hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn router_snapshot_gate_and_lookup_dedupe_retains_session_end_lock_through_lookup_or_begin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tls, _ca_cert) = super::session_tls(dir.path()).unwrap();
+    let dedupe = Arc::new(DedupeCache::new());
+    let router = Arc::new(super::Router {
+        upstream: reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .build()
+            .unwrap(),
+        lease_route: Arc::new(std::sync::RwLock::new(LeaseRoute {
+            lease_id: "ls-atomic-gate".into(),
+            route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/ls-atomic-gate").unwrap(),
+            grant: "pddg_atomic_gate".into(),
+        })),
+        proxy_auth: "Basic dGVzdDp0ZXN0".into(),
+        userinfo_path: "/__pdd_agy_userinfo/test".into(),
+        tls,
+        invalidate_lease: None,
+        invalidate_ended_lease: None,
+        reacquire_lease: None,
+        stop_heartbeat: None,
+        notice_sink: None,
+        reacquire_lock: Arc::new(tokio::sync::Mutex::new(())),
+        direct_upstream: None,
+        upstream_proxy: UpstreamProxyConfig::default(),
+        dedupe: Arc::clone(&dedupe),
+        session_end: Arc::new(Mutex::new(SessionEndState::default())),
+        detached_inspection_timeout: super::DETACHED_INSPECTION_TIMEOUT,
+    });
+
+    // Hold `dedupe.inner` so Thread 1 enters `snapshot_gate_and_lookup_dedupe`, passes
+    // `check_session_gate`, and blocks at `lookup_or_begin`.
+    let dedupe_blocker = dedupe.hold_inner_lock_for_test();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let r1 = Arc::clone(&router);
+    let t1 = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let (_lease, _url, generation, local, lookup) = r1
+            .snapshot_gate_and_lookup_dedupe(
+                "daily-cloudcode-pa.googleapis.com",
+                "/v1internal:loadCodeAssist",
+                "POST",
+                "/v1internal:loadCodeAssist",
+                None,
+                super::dedupe::EMPTY_BODY_SHA256,
+                0,
+                Some("gzip"),
+                false,
+            )
+            .unwrap();
+        assert!(local.is_none());
+        assert_eq!(generation, 0);
+        // Keep the guard alive only long enough to verify it became a FetchLeader in gen 0,
+        // then drop cleanly before returning.
+        assert!(matches!(
+            lookup,
+            Some(super::dedupe::LiveLookup::FetchLeader(_))
+        ));
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Wait until Thread 1 has acquired `session_end` and parked on `dedupe.inner`.
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if matches!(
+            router.session_end.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "snapshot_gate_and_lookup_dedupe must retain session_end lock through lookup_or_begin"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Verify it STAYS held (not transiently locked before `drop(end_guard)`).
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        matches!(
+            router.session_end.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "session_end must remain locked while blocked inside dedupe.lookup_or_begin"
+    );
+
+    // Concurrently run the terminal latch+purge sequence (same lock order as commit_403_transition:
+    // lease_route.read() -> session_end.lock() -> dedupe.purge()).
+    let r2 = Arc::clone(&router);
+    let t2 = std::thread::spawn(move || {
+        let route_guard = r2.lease_route.read().unwrap();
+        let mut end_guard = r2.session_end.lock().unwrap();
+        let out = record_gateway_response(
+            &mut end_guard,
+            &RecordGatewayResponseInput {
+                is_gateway_route: true,
+                lease_id: Some("ls-atomic-gate"),
+                active_lease_id: Some(&route_guard.lease_id),
+                status: Some(403),
+                network_error: false,
+                lease_invalid_header: true,
+                no_retry_header: false,
+                error_code: Some("lease_revoked"),
+                reacquire_succeeded: false,
+            },
+        );
+        assert!(out.session_ended);
+        assert!(out.purge_dedupe_cache);
+        r2.dedupe.purge(super::PurgeReason::LeaseInvalidHeader);
+    });
+
+    // Release `dedupe.inner` so Thread 1 registers in gen 0 and drops `end_guard`, followed
+    // immediately by Thread 2 latching and purging to gen 1.
+    drop(dedupe_blocker);
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    assert_eq!(dedupe.generation(), 1);
+    assert_eq!(
+        dedupe.in_flight_count(),
+        0,
+        "no pre-latch flight may leak into the post-latch generation"
+    );
+    let (_lease, _url, gen_after, local_after, lookup_after) = router
+        .snapshot_gate_and_lookup_dedupe(
+            "daily-cloudcode-pa.googleapis.com",
+            "/v1internal:loadCodeAssist",
+            "POST",
+            "/v1internal:loadCodeAssist",
+            None,
+            super::dedupe::EMPTY_BODY_SHA256,
+            0,
+            Some("gzip"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(gen_after, 1);
+    assert!(local_after.is_some());
+    assert!(lookup_after.is_none());
+    assert_eq!(dedupe.in_flight_count(), 0);
+}
+
+#[test]
+fn live_proxy_detached_drain_deadline_anchored_at_disconnect_during_slow_failed_reacquire() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+    use std::sync::atomic::AtomicBool;
+
+    struct DropNotifier(Arc<Notify>);
+    impl Drop for DropNotifier {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stream_dropped = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let stream_dropped = Arc::clone(&stream_dropped);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let stream_dropped = Arc::clone(&stream_dropped);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                            let stream_dropped = Arc::clone(&stream_dropped);
+                            async move {
+                                let guard = DropNotifier(stream_dropped);
+                                let body_stream = futures_util::stream::unfold(
+                                    (0u8, guard),
+                                    |(step, guard)| async move {
+                                        match step {
+                                            0 => Some((
+                                                Ok::<_, Infallible>(Frame::data(
+                                                    Bytes::from_static(br#"{"error":"#),
+                                                )),
+                                                (1, guard),
+                                            )),
+                                            _ => {
+                                                let _keep_alive = guard;
+                                                futures_util::future::pending::<()>().await;
+                                                None
+                                            }
+                                        }
+                                    },
+                                );
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let reacquire_started = Arc::new(Notify::new());
+    let reacquire_finished = Arc::new(AtomicBool::new(false));
+    let rs_cb = Arc::clone(&reacquire_started);
+    let rf_cb = Arc::clone(&reacquire_finished);
+
+    // Detached drain cap = 400ms; blocking failed reacquire = 300ms.
+    // Anchoring at disconnect means total upstream hold after disconnect is ~400ms (NOT 700ms).
+    let proxy = SessionProxy::start_with_hooks_and_detached_timeout(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-anchor-disc".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-anchor-disc")).unwrap(),
+            grant: "pddg_anchor_disc".into(),
+        },
+        SessionProxyHooks {
+            reacquire_lease: Some(Arc::new(move || {
+                rs_cb.notify_one();
+                std::thread::sleep(Duration::from_millis(300));
+                rf_cb.store(true, Ordering::SeqCst);
+                None
+            })),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+        Duration::from_millis(400),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let drop_client = reqwest::Client::builder()
+        .no_gzip()
+        .pool_max_idle_per_host(0)
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let req_task = tokio::spawn(async move {
+            let _ = drop_client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), reacquire_started.notified())
+            .await
+            .expect("blocking reacquire must start after 500ms peek");
+
+        let disconnected_at = std::time::Instant::now();
+        req_task.abort();
+        let _ = req_task.await;
+
+        tokio::time::timeout(Duration::from_secs(2), stream_dropped.notified())
+            .await
+            .expect("abandoned upstream stream must be dropped at detached deadline");
+        let elapsed = disconnected_at.elapsed();
+
+        assert!(
+            reacquire_finished.load(Ordering::SeqCst),
+            "blocking reacquire must finish despite downstream disconnect"
+        );
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "abandoned upstream drain must be anchored at disconnect (~400ms), not post-commit (~700ms); got {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(320),
+            "abandoned upstream drain should stay open for the detached window before timing out; got {elapsed:?}"
+        );
+    });
+}
+
+#[test]
+fn live_proxy_detached_drain_drops_upstream_at_deadline_even_when_reacquire_outlives_cap() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    struct DropNotifier(Arc<Notify>);
+    impl Drop for DropNotifier {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stream_dropped = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let stream_dropped = Arc::clone(&stream_dropped);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let stream_dropped = Arc::clone(&stream_dropped);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let stream_dropped = Arc::clone(&stream_dropped);
+                            let path = req.uri().path().to_string();
+                            async move {
+                                if path.contains("/ls-outlive-2/") {
+                                    let body = Full::new(Bytes::from(format!(
+                                        r#"{{"rotated_path":"{path}"}}"#
+                                    )))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync();
+                                    let mut resp = Response::new(body);
+                                    *resp.status_mut() = StatusCode::OK;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let guard = DropNotifier(stream_dropped);
+                                let body_stream = futures_util::stream::unfold(
+                                    (0u8, guard),
+                                    |(step, guard)| async move {
+                                        match step {
+                                            0 => Some((
+                                                Ok::<_, Infallible>(Frame::data(
+                                                    Bytes::from_static(br#"{"error":"#),
+                                                )),
+                                                (1, guard),
+                                            )),
+                                            _ => {
+                                                let _keep_alive = guard;
+                                                futures_util::future::pending::<()>().await;
+                                                None
+                                            }
+                                        }
+                                    },
+                                );
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let reacquire_started = Arc::new(Notify::new());
+    let reacquire_done = Arc::new(Notify::new());
+    let (release_reacquire_tx, release_reacquire_rx) = std::sync::mpsc::channel::<()>();
+    let release_reacquire_rx = Arc::new(Mutex::new(Some(release_reacquire_rx)));
+    let rs_cb = Arc::clone(&reacquire_started);
+    let rd_cb = Arc::clone(&reacquire_done);
+    let gw_route_2 = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-outlive-2")).unwrap();
+
+    // Detached drain cap = 200ms while blocking reacquire stays parked on a channel barrier.
+    let proxy = SessionProxy::start_with_hooks_and_detached_timeout(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-outlive-1".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-outlive-1")).unwrap(),
+            grant: "pddg_outlive_1".into(),
+        },
+        SessionProxyHooks {
+            reacquire_lease: Some(Arc::new(move || {
+                rs_cb.notify_one();
+                if let Some(rx) = release_reacquire_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                rd_cb.notify_one();
+                Some(LeaseRoute {
+                    lease_id: "ls-outlive-2".into(),
+                    route: gw_route_2.clone(),
+                    grant: "pddg_outlive_2".into(),
+                })
+            })),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let drop_client = reqwest::Client::builder()
+        .no_gzip()
+        .pool_max_idle_per_host(0)
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca.clone())
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let req_task = tokio::spawn(async move {
+            let _ = drop_client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), reacquire_started.notified())
+            .await
+            .expect("blocking reacquire must start after 500ms peek");
+
+        req_task.abort();
+        let _ = req_task.await;
+
+        // Upstream stream MUST be dropped at the 200ms detached deadline WHILE reacquire is still
+        // blocked on `release_reacquire_tx`!
+        tokio::time::timeout(Duration::from_millis(800), stream_dropped.notified())
+            .await
+            .expect("abandoned upstream stream must drop at detached deadline even while reacquire is still running");
+
+        // Now release the blocked reacquire -> detached commit task MUST still complete and
+        // publish `ls-outlive-2`!
+        release_reacquire_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reacquire_done.notified())
+            .await
+            .expect("detached reacquire task must complete after upstream drain timed out");
+
+        // Poll until the newly rotated route is published and verify requests use `ls-outlive-2`.
+        let publish_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut rotated_ok = false;
+        while tokio::time::Instant::now() < publish_deadline {
+            let resp = client
+                .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::OK {
+                let body = resp.text().await.unwrap();
+                if body.contains("/ls-outlive-2/") {
+                    rotated_ok = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            rotated_ok,
+            "detached rotation commit must still publish ls-outlive-2 after abandoned upstream stream timed out"
+        );
     });
 }

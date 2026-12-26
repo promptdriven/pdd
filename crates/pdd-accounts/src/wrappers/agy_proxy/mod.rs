@@ -237,6 +237,7 @@ struct Router {
     upstream_proxy: UpstreamProxyConfig,
     dedupe: Arc<DedupeCache>,
     session_end: Arc<Mutex<SessionEndState>>,
+    detached_inspection_timeout: Duration,
 }
 
 pub(super) struct SessionProxy {
@@ -333,11 +334,52 @@ impl SessionProxy {
 
     pub(super) fn start_with_hooks(
         dir: &Path,
+        initial_lease: LeaseRoute,
+        hooks: SessionProxyHooks,
+        direct_upstream: Option<Url>,
+        upstream_proxy: UpstreamProxyConfig,
+        dedupe: Arc<DedupeCache>,
+    ) -> io::Result<Self> {
+        Self::start_with_hooks_inner(
+            dir,
+            initial_lease,
+            hooks,
+            direct_upstream,
+            upstream_proxy,
+            dedupe,
+            DETACHED_INSPECTION_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_with_hooks_and_detached_timeout(
+        dir: &Path,
+        initial_lease: LeaseRoute,
+        hooks: SessionProxyHooks,
+        direct_upstream: Option<Url>,
+        upstream_proxy: UpstreamProxyConfig,
+        dedupe: Arc<DedupeCache>,
+        detached_inspection_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::start_with_hooks_inner(
+            dir,
+            initial_lease,
+            hooks,
+            direct_upstream,
+            upstream_proxy,
+            dedupe,
+            detached_inspection_timeout,
+        )
+    }
+
+    fn start_with_hooks_inner(
+        dir: &Path,
         mut initial_lease: LeaseRoute,
         hooks: SessionProxyHooks,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
         dedupe: Arc<DedupeCache>,
+        detached_inspection_timeout: Duration,
     ) -> io::Result<Self> {
         if let Some(ref direct) = direct_upstream {
             if !is_loopback_url(&initial_lease.route) || !is_loopback_url(direct) {
@@ -392,6 +434,7 @@ impl SessionProxy {
             upstream_proxy,
             dedupe: Arc::clone(&dedupe),
             session_end: Arc::new(Mutex::new(SessionEndState::default())),
+            detached_inspection_timeout,
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -745,9 +788,11 @@ impl Router {
     }
 
     /// Atomically snapshots the active lease, evaluates the session-ended gate, and registers
-    /// singleflight/cache lookup under `lease_route.read()` so a concurrent rotation cannot
-    /// publish a new lease and purge between snapshot and `lookup_or_begin`, preventing a retired
-    /// lease's flight from ever inheriting the new lease's cache generation.
+    /// singleflight/cache lookup under `(lease_route.read(), session_end.lock())` so neither a
+    /// concurrent rotation (`lease_route.write()`) nor a concurrent terminal latch+purge
+    /// (`lease_route.read()` + `session_end.lock()` + `dedupe.purge()`) can interleave between
+    /// `check_session_gate` and `lookup_or_begin`, preventing a retired or ended lease's flight
+    /// from ever registering in the post-rotation or post-latch generation.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn snapshot_gate_and_lookup_dedupe<'a>(
         &'a self,
@@ -792,7 +837,10 @@ impl Router {
         if let Some(local) = gate.local_response {
             return Ok((current, url, self.dedupe.generation(), Some(local), None));
         }
-        drop(end_guard);
+        // Keep both `route_guard` and `end_guard` held through `lookup_or_begin` so a concurrent
+        // failed re-acquisition carrying a definitive 403 code cannot latch and purge between the
+        // gate check and singleflight registration (strict lock order: lease_route -> session_end
+        // -> dedupe.inner).
         let decision = classify_dedupe_request(&ClassifyInput {
             is_gateway_route: true,
             lease_id: Some(&current.lease_id),
@@ -806,8 +854,7 @@ impl Router {
             has_unsafe_request_headers: unsafe_req_headers,
         });
         if let (Some(cache_key), Some(ttl_seconds)) = (decision.cache_key, decision.ttl_seconds) {
-            let lookup = self.dedupe.lookup_or_begin(cache_key, ttl_seconds);
-            let generation = self.dedupe.generation();
+            let (lookup, generation) = self.dedupe.lookup_or_begin(cache_key, ttl_seconds);
             Ok((current, url, generation, None, Some(lookup)))
         } else {
             let generation = self.dedupe.generation();
@@ -1526,6 +1573,7 @@ impl Router {
             content_encoding,
             declared_content_length,
             recovery_purge_guard,
+            self.detached_inspection_timeout,
         );
 
         let Ok(initial) = initial_rx.await else {
@@ -1926,38 +1974,73 @@ fn spawn_403_upstream_pump<S>(
     content_encoding: Option<String>,
     declared_content_length: Option<usize>,
     recovery_purge_guard: RecoveryPurgeGuard,
+    detached_inspection_timeout: Duration,
 ) -> oneshot::Receiver<Initial403Outcome>
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 {
-    let (initial_tx, initial_rx) = oneshot::channel();
+    let (mut initial_tx, initial_rx) = oneshot::channel();
     tokio::spawn(async move {
         let mut upstream_stream = Box::pin(upstream_stream);
         let mut buf: Vec<u8> = Vec::new();
         let mut overflow: Option<Bytes> = None;
         let mut stream_err: Option<reqwest::Error> = None;
         let mut timed_out = false;
+        let mut downstream_closed = initial_tx.is_closed();
+        let mut detached_deadline: Option<tokio::time::Instant> =
+            downstream_closed.then(|| tokio::time::Instant::now() + detached_inspection_timeout);
         let peek_deadline = tokio::time::Instant::now() + ERROR_BODY_PEEK_TIMEOUT;
 
         // Phase 1: bounded 500ms peek up to 16 KiB inside the detached task.
+        // Observe downstream disconnect immediately via `initial_tx.closed()` so the detached
+        // drain deadline is anchored at the actual disconnect instant (not after commit).
         loop {
-            match tokio::time::timeout_at(peek_deadline, upstream_stream.next()).await {
-                Ok(Some(Ok(chunk))) => {
+            let phase1_deadline = match detached_deadline {
+                Some(deadline) => deadline.min(peek_deadline),
+                None => peek_deadline,
+            };
+            let next_item = if downstream_closed {
+                match tokio::time::timeout_at(phase1_deadline, upstream_stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = initial_tx.closed() => {
+                        downstream_closed = true;
+                        detached_deadline = Some(
+                            tokio::time::Instant::now() + detached_inspection_timeout,
+                        );
+                        continue;
+                    }
+                    res = tokio::time::timeout_at(phase1_deadline, upstream_stream.next()) => {
+                        match res {
+                            Ok(item) => item,
+                            Err(_) => {
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            match next_item {
+                Some(Ok(chunk)) => {
                     if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
                         overflow = Some(chunk);
                         break;
                     }
                     buf.extend_from_slice(&chunk);
                 }
-                Ok(Some(Err(err))) => {
+                Some(Err(err)) => {
                     stream_err = Some(err);
                     break;
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    timed_out = true;
-                    break;
-                }
+                None => break,
             }
         }
 
@@ -1977,87 +2060,151 @@ where
             )
         };
 
-        let (end_outcome, ran_invalidation_cb, scanner_invalidated, reacquire_succeeded) =
-            commit_ctx
-                .commit_403_initial(
-                    current.clone(),
-                    response_decision,
-                    lease_invalid_header,
-                    no_retry_header,
-                    error_code,
-                    recovery_purge_guard,
-                )
-                .await;
+        let can_defer_error_inspection = continue_error_inspection
+            && !matches!(
+                classify_content_encoding(content_encoding.as_deref()),
+                StreamScanMode::PassthroughOnly
+            );
+
+        // Spawn the initial transition commit onto its own runtime task so timing out or
+        // dropping an abandoned upstream drain can never cancel rotation, latch, invalidation,
+        // or dedupe purge.
+        let mut commit_handle = tokio::spawn(commit_ctx.commit_403_initial(
+            current.clone(),
+            response_decision,
+            lease_invalid_header,
+            no_retry_header,
+            error_code,
+            recovery_purge_guard,
+        ));
+
+        let commit_result = loop {
+            if downstream_closed {
+                if !can_defer_error_inspection {
+                    // Downstream disconnected and no deferred error-body inspection is possible:
+                    // drop `upstream_stream` immediately while `commit_handle` finishes detached.
+                    return;
+                }
+                let deadline = detached_deadline
+                    .expect("detached_deadline must be set whenever downstream_closed is true");
+                tokio::select! {
+                    biased;
+                    res = &mut commit_handle => break res,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // Enforce the detached drain cap independently of slow lock contention or
+                        // blocking re-acquisition: drop `upstream_stream` now while `commit_handle`
+                        // completes its cancellation-safe transition commit on the runtime.
+                        return;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = initial_tx.closed() => {
+                        downstream_closed = true;
+                        detached_deadline = Some(
+                            tokio::time::Instant::now() + detached_inspection_timeout,
+                        );
+                        continue;
+                    }
+                    res = &mut commit_handle => break res,
+                }
+            }
+        };
+
+        let Ok((end_outcome, ran_invalidation_cb, scanner_invalidated, reacquire_succeeded)) =
+            commit_result
+        else {
+            return;
+        };
 
         if let Some(err) = stream_err {
-            let _ = initial_tx.send(Initial403Outcome {
-                body: Initial403Body::Error {
-                    prefix: Bytes::from(buf),
-                    err,
-                },
-                end_outcome,
-                scanner_invalidated,
-            });
+            if !downstream_closed {
+                let _ = initial_tx.send(Initial403Outcome {
+                    body: Initial403Body::Error {
+                        prefix: Bytes::from(buf),
+                        err,
+                    },
+                    end_outcome,
+                    scanner_invalidated,
+                });
+            }
             return;
         }
 
         if overflow.is_none() && !timed_out {
-            let _ = initial_tx.send(Initial403Outcome {
-                body: Initial403Body::Complete(Bytes::from(buf)),
-                end_outcome,
-                scanner_invalidated,
-            });
+            if !downstream_closed {
+                let _ = initial_tx.send(Initial403Outcome {
+                    body: Initial403Body::Complete(Bytes::from(buf)),
+                    end_outcome,
+                    scanner_invalidated,
+                });
+            }
             return;
         }
 
         // Phase 2: Spilled stream (either >16 KiB overflow or >500ms peek timeout).
         let prefix = Bytes::from(buf);
         let overflow_chunk = overflow.unwrap_or_default();
-        let mut inspector = if continue_error_inspection
-            && !reacquire_succeeded
-            && !end_outcome.session_ended
-            && !matches!(
-                classify_content_encoding(content_encoding.as_deref()),
-                StreamScanMode::PassthroughOnly
-            ) {
-            Some(Deferred403Inspector::new(
-                deferred_ctx,
-                current,
-                content_encoding,
-                declared_content_length,
-                lease_invalid_header,
-                no_retry_header,
-                ran_invalidation_cb,
-                &prefix,
-            ))
-        } else {
-            None
-        };
+        let mut inspector =
+            if can_defer_error_inspection && !reacquire_succeeded && !end_outcome.session_ended {
+                Some(Deferred403Inspector::new(
+                    deferred_ctx,
+                    current,
+                    content_encoding,
+                    declared_content_length,
+                    lease_invalid_header,
+                    no_retry_header,
+                    ran_invalidation_cb,
+                    &prefix,
+                ))
+            } else {
+                None
+            };
 
         if inspector
             .as_ref()
             .is_some_and(Deferred403Inspector::reached_declared_length)
         {
             if let Some(insp) = inspector.take() {
-                insp.finalize_eof().await;
+                let mut fin_handle = tokio::spawn(insp.finalize_eof());
+                if downstream_closed {
+                    // Declared length already received and downstream is gone: drop
+                    // `upstream_stream` immediately while `fin_handle` finishes detached.
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = initial_tx.closed() => {
+                        return;
+                    }
+                    _ = &mut fin_handle => {}
+                }
             }
         }
 
-        let (tail_tx, tail_rx) = mpsc::channel(8);
-        let mut downstream_closed = initial_tx
-            .send(Initial403Outcome {
-                body: Initial403Body::Spilled {
-                    prefix,
-                    overflow_chunk,
-                    tail_rx,
-                },
-                end_outcome,
-                scanner_invalidated,
-            })
-            .is_err();
+        if downstream_closed && inspector.is_none() {
+            return;
+        }
 
-        let mut detached_deadline: Option<tokio::time::Instant> =
-            downstream_closed.then(|| tokio::time::Instant::now() + DETACHED_INSPECTION_TIMEOUT);
+        let (tail_tx, tail_rx) = mpsc::channel(8);
+        if !downstream_closed
+            && initial_tx
+                .send(Initial403Outcome {
+                    body: Initial403Body::Spilled {
+                        prefix,
+                        overflow_chunk,
+                        tail_rx,
+                    },
+                    end_outcome,
+                    scanner_invalidated,
+                })
+                .is_err()
+        {
+            downstream_closed = true;
+            detached_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + detached_inspection_timeout);
+        }
 
         loop {
             let inspector_active = inspector
@@ -2079,8 +2226,9 @@ where
                         if !inspector_active {
                             break;
                         }
-                        detached_deadline =
-                            Some(tokio::time::Instant::now() + DETACHED_INSPECTION_TIMEOUT);
+                        detached_deadline = Some(
+                            tokio::time::Instant::now() + detached_inspection_timeout,
+                        );
                         continue;
                     }
                     item = upstream_stream.next() => item,
@@ -2094,19 +2242,31 @@ where
                     }
                     // For fixed-length HTTP/1.1 or HTTP/2 responses with Content-Length, hyper may
                     // stop polling as soon as the declared byte count is written without requesting
-                    // a final None poll. Finalize BEFORE delivering that completing chunk!
+                    // a final None poll. Finalize BEFORE delivering that completing chunk, while
+                    // keeping finalization detached if downstream disconnects.
                     if inspector
                         .as_ref()
                         .is_some_and(Deferred403Inspector::reached_declared_length)
                     {
                         if let Some(insp) = inspector.take() {
-                            insp.finalize_eof().await;
+                            let mut fin_handle = tokio::spawn(insp.finalize_eof());
+                            if downstream_closed {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = tail_tx.closed() => {
+                                    break;
+                                }
+                                _ = &mut fin_handle => {}
+                            }
                         }
                     }
                     if !downstream_closed && tail_tx.send(Ok(bytes)).await.is_err() {
                         downstream_closed = true;
-                        detached_deadline =
-                            Some(tokio::time::Instant::now() + DETACHED_INSPECTION_TIMEOUT);
+                        detached_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + detached_inspection_timeout
+                        });
                     }
                 }
                 Some(Err(err)) => {
@@ -2121,8 +2281,16 @@ where
                 None => {
                     // Finalize BEFORE dropping `tail_tx` so downstream observes EOF only after the
                     // latch, dedupe purge, heartbeat stop, notice, and invalidation have committed.
+                    drop(upstream_stream);
                     if let Some(insp) = inspector.take() {
-                        insp.finalize_eof().await;
+                        let mut fin_handle = tokio::spawn(insp.finalize_eof());
+                        if !downstream_closed {
+                            tokio::select! {
+                                biased;
+                                _ = tail_tx.closed() => {}
+                                _ = &mut fin_handle => {}
+                            }
+                        }
                     }
                     break;
                 }

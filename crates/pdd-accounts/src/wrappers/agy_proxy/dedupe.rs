@@ -870,22 +870,49 @@ impl DedupeCache {
             .entry_count()
     }
 
+    #[cfg(test)]
+    pub(super) fn singleflight_waiter_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .waiters
+            .values()
+            .map(watch::Sender::receiver_count)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .state
+            .in_flight
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_inner_lock_for_test(&self) -> impl Drop + '_ {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     pub(super) fn lookup_or_begin<'a>(
         &'a self,
         cache_key: DedupeCacheKey,
         ttl_seconds: u64,
-    ) -> LiveLookup<'a> {
+    ) -> (LiveLookup<'a>, u64) {
         let now_ms = self.now_ms();
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let lookup = guard
             .state
             .lookup_or_begin_flight(cache_key.clone(), ttl_seconds, now_ms);
-        match lookup.decision {
+        let generation = lookup.generation;
+        let decision = match lookup.decision {
             LookupDecision::CacheHit => {
                 LiveLookup::CacheHit(lookup.cached_response.expect("cache hit carries response"))
             }
             LookupDecision::JoinSingleflight => {
-                if let Some(tx) = guard.waiters.get(&(lookup.generation, cache_key)) {
+                if let Some(tx) = guard.waiters.get(&(generation, cache_key)) {
                     LiveLookup::JoinSingleflight(SingleflightWaiter { rx: tx.subscribe() })
                 } else {
                     LiveLookup::BypassInFlightFull
@@ -893,19 +920,18 @@ impl DedupeCache {
             }
             LookupDecision::FetchLeader => {
                 let (tx, _rx) = watch::channel(FlightOutcome::Pending);
-                guard
-                    .waiters
-                    .insert((lookup.generation, cache_key.clone()), tx);
+                guard.waiters.insert((generation, cache_key.clone()), tx);
                 LiveLookup::FetchLeader(LeaderGuard {
                     cache: self,
                     cache_key,
-                    generation: lookup.generation,
+                    generation,
                     ttl_seconds,
                     completed: false,
                 })
             }
             LookupDecision::BypassInFlightFull => LiveLookup::BypassInFlightFull,
-        }
+        };
+        (decision, generation)
     }
 
     fn complete_live_flight(&self, input: CompleteFlightInput) -> CompleteFlightResult {
