@@ -91,6 +91,11 @@ fn route(
     let forced = has("--no-jit") || has("--interpreter-only");
     if [
         "--read",
+        "--retry",
+        "--affected",
+        "--step",
+        "--lf",
+        "--journeys",
         "--files",
         "--explain-bindings",
         "--scenario-only",
@@ -219,21 +224,6 @@ fn route(
     }
     if groups.is_empty() {
         return hosted();
-    }
-    if test
-        && !forced
-        && [
-            "--affected",
-            "--step",
-            "--lf",
-            "--journeys",
-            "--retry",
-            "--live-local",
-        ]
-        .iter()
-        .any(|s| has(s))
-    {
-        return Err(io::Error::other("unsupported local selection"));
     }
     if !forced
         && [

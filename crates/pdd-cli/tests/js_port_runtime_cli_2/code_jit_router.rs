@@ -839,29 +839,48 @@ for line in sys.stdin:
         String::from_utf8_lossy(&empty_affected.stdout)
     );
 
-    // --no-jit stays accepted on --reconcile / --reconcile-stale / --request / --screen without exit 2 option-mix refusal.
-    let reconcile_no_jit = run(&["--no-jit", "--reconcile-stale"]);
-    assert!(
-        !stderr(&reconcile_no_jit).contains("without other options"),
-        "{}",
-        stderr(&reconcile_no_jit)
-    );
-    let request_no_jit = run(&["--no-jit", "--request", "not-a-uuid"]);
-    assert!(
-        stderr(&request_no_jit).contains("UUID"),
-        "{}",
-        stderr(&request_no_jit)
-    );
-    let screen_no_jit = run(&[
-        "--no-jit",
-        "--screen",
-        "http://127.0.0.1:1",
-        "--drawing",
-        "missing.ui.svg",
-    ]);
-    assert!(
-        !stderr(&screen_no_jit).contains("This mix of options does not work together"),
-        "{}",
-        stderr(&screen_no_jit)
-    );
+    // --no-jit and --interpreter-only stay accepted on --reconcile / --reconcile-stale / --request / --screen.
+    for flag in ["--no-jit", "--interpreter-only"] {
+        let reconcile_flag = run(&[flag, "--reconcile-stale"]);
+        assert!(
+            !stderr(&reconcile_flag).contains("without other options"),
+            "{}",
+            stderr(&reconcile_flag)
+        );
+        let request_flag = run(&[flag, "--request", "not-a-uuid"]);
+        assert!(
+            stderr(&request_flag).contains("UUID"),
+            "{}",
+            stderr(&request_flag)
+        );
+        let screen_flag = run(&[
+            flag,
+            "--screen",
+            "http://127.0.0.1:1",
+            "--drawing",
+            "missing.ui.svg",
+        ]);
+        assert!(
+            !stderr(&screen_flag).contains("This mix of options does not work together"),
+            "{}",
+            stderr(&screen_flag)
+        );
+    }
+
+    // Hosted selection and batch-retry flags delegate to the hosted path even when start bindings exist.
+    for hosted_args in [
+        &["--retry", "batch-123"][..],
+        &["--affected", "--base", "HEAD"][..],
+        &["--lf"][..],
+        &["--journeys"][..],
+        &["inc", "--step", "s1"][..],
+    ] {
+        let out = run(hosted_args);
+        assert!(
+            !stderr(&out).contains("blocked:")
+                && !stderr(&out).contains("unsupported local selection"),
+            "{hosted_args:?}: {}",
+            stderr(&out)
+        );
+    }
 }

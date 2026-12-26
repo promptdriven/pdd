@@ -231,6 +231,12 @@ impl DoorPool {
         self.revision
     }
 
+    fn rollback_turn(&mut self) {
+        if self.dbs.savepoint_rollback("pdd_turn").is_err() {
+            self.uncertain = true;
+        }
+    }
+
     pub fn run_at(
         &mut self,
         call: Call,
@@ -309,20 +315,20 @@ impl DoorPool {
         let value = match result {
             Ok(Ok(val)) => val,
             Ok(Err(door_err)) => {
-                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                self.rollback_turn();
                 return Err(error(&door_err.code));
             }
             Err(err) => {
-                let _ = self.dbs.savepoint_rollback("pdd_turn");
+                self.rollback_turn();
                 return Err(err);
             }
         };
         if let Some(code) = failed {
-            let _ = self.dbs.savepoint_rollback("pdd_turn");
+            self.rollback_turn();
             return Err(error(&code));
         }
         if let Some(code) = advance.error_code {
-            let _ = self.dbs.savepoint_rollback("pdd_turn");
+            self.rollback_turn();
             return Err(error(code));
         }
 
@@ -330,7 +336,7 @@ impl DoorPool {
             rec.after_tables = match self.dbs.snapshot_tables() {
                 Ok(tables) => tables,
                 Err(err) => {
-                    let _ = self.dbs.savepoint_rollback("pdd_turn");
+                    self.rollback_turn();
                     return Err(err);
                 }
             };

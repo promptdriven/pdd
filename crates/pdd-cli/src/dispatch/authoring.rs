@@ -563,10 +563,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 
     if let Some(reconcile_val) = plan.options.get("--reconcile") {
         let extra = !plan.operands.is_empty()
-            || plan
-                .options
-                .keys()
-                .any(|k| !matches!(k.as_str(), "--reconcile" | "--json" | "--no-jit"));
+            || plan.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--reconcile" | "--json" | "--no-jit" | "--interpreter-only"
+                )
+            });
         if extra {
             write_stderr_safe(
                 "Use pdd test --reconcile REQUEST_ID|BATCH [--json] without other options or Stories.\n",
@@ -583,10 +585,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 
     if has_flag(&plan.options, "--reconcile-stale") {
         let extra = !plan.operands.is_empty()
-            || plan
-                .options
-                .keys()
-                .any(|k| !matches!(k.as_str(), "--reconcile-stale" | "--json" | "--no-jit"));
+            || plan.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--reconcile-stale" | "--json" | "--no-jit" | "--interpreter-only"
+                )
+            });
         if extra {
             write_stderr_safe(
                 "Use pdd test --reconcile-stale [--json] without other options or Stories.\n",
@@ -603,10 +607,12 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
 
     if let Some(request_val) = plan.options.get("--request") {
         let extra = !plan.operands.is_empty()
-            || plan
-                .options
-                .keys()
-                .any(|k| !matches!(k.as_str(), "--request" | "--json" | "--no-jit"));
+            || plan.options.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "--request" | "--json" | "--no-jit" | "--interpreter-only"
+                )
+            });
         if extra {
             write_stderr_safe(&format!(
                 "This mix of options does not work together. Run pdd {NAME_TEST} --help.\n"
@@ -633,7 +639,13 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan.options.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "--screen" | "--drawing" | "--look" | "--full-page" | "--json" | "--no-jit"
+                    "--screen"
+                        | "--drawing"
+                        | "--look"
+                        | "--full-page"
+                        | "--json"
+                        | "--no-jit"
+                        | "--interpreter-only"
                 )
             });
         let (Some(url), Some(drawing)) = (
@@ -681,6 +693,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--json"
                     | "--target"
                     | "--no-jit"
+                    | "--interpreter-only"
             )
         }) || opt_str(&plan.options, "--target").is_some_and(|t| t != "code");
         if disallowed {
