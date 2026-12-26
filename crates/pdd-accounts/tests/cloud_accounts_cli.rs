@@ -1743,7 +1743,7 @@ fn codex_import_defaults_interpreter_on_and_respects_no_interpreter() {
         None,
     );
     assert_eq!(code_re, 0);
-    assert!(msg_re.contains("Already enrolled as demo"));
+    assert!(msg_re.contains("Already enrolled as demo (demo@example.com) — refreshed credentials"));
     assert!(msg_re
         .contains("Prompt Interpreter: OFF. Turn on anytime: pdd accounts interpreter on demo"));
 }
