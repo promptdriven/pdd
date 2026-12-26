@@ -54,6 +54,7 @@ fn run_pdd_stdin(
         .current_dir(cwd)
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .env("NO_COLOR", "1")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()

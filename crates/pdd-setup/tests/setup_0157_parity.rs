@@ -71,6 +71,8 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
 
     let agy = report
@@ -158,6 +160,8 @@ fn pr_3745_empty_and_bom_mcp_configs_warn_and_heal_cleanly() {
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     let agy_after = after
         .checks
@@ -658,6 +662,8 @@ fn npm_global_setup_and_doctor_agree_on_pdd_mjs_mcp_entrypoint() {
             login_shells: Some(&[]),
             uid_override: Some(None),
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         });
         assert_eq!(
             report.checks.mcp.status, "ok",
@@ -750,6 +756,8 @@ fn npm_global_setup_and_doctor_agree_on_pdd_mjs_mcp_entrypoint() {
         login_shells: Some(&[]),
         uid_override: Some(None),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report.checks.mcp.status, "ok", "{:?}", report.checks.mcp);
     assert!(

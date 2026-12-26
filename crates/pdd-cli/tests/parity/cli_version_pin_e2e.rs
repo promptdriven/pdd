@@ -28,6 +28,7 @@ fn run_pdd(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
         .env("HOME", home)
         .env("PDD_NO_UPDATE_CHECK", "1")
         .env("PDD_STATE_DIR", home.join(".pdd-state"))
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .output()
         .unwrap();
     (

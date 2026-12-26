@@ -137,6 +137,8 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert!(doc.findings.iter().any(|f| f.code == "legacy-shell-block"));
     let doc_text = format_doctor_report(&doc, Some(&home.to_string_lossy()));
@@ -811,29 +813,11 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
     write_exec(&bin.join("node"), "#!/bin/sh\necho v22.16.0\n");
     write_exec(&bin.join("claude"), "#!/bin/sh\nexit 0\n");
 
-    // Local loopback Cloud Accounts stub so doctor reachability stays deterministic offline.
-    let cloud_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let cloud_addr = cloud_listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        use std::io::{Read as _, Write as _};
-        for mut s in cloud_listener.incoming().flatten() {
-            let mut buf = [0u8; 1024];
-            let _ = s.read(&mut buf);
-            let _ =
-                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let _ = s.flush();
-        }
-    });
-
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert("PATH".to_string(), bin.to_string_lossy().into_owned());
     env.insert("PDD_NO_UPDATE_CHECK".to_string(), "1".to_string());
     env.insert("GH_TOKEN".to_string(), "gho_test_token".to_string());
-    env.insert(
-        "PDD_ACCOUNTS_URL".to_string(),
-        format!("http://{cloud_addr}"),
-    );
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -883,6 +867,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(doc_broken.exit_code, 1);
     assert_eq!(doc_broken.checks.git.status, "warn");
@@ -930,6 +916,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(doc_ok.checks.git.status, "ok");
     assert_eq!(doc_ok.checks.git.version.as_deref(), Some("2.45.0"));

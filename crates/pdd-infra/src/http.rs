@@ -2,6 +2,7 @@
 
 use crate::redact::{redact_secrets, strip_ansi};
 use regex::Regex;
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::io;
 use std::net::SocketAddr;
@@ -10,8 +11,35 @@ use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_CLOUD_ACCOUNTS_HOST: &str = "accounts.promptdriven.ai";
+pub const MAX_CLOUD_PROBE_TIMEOUT_MS: u64 = 1_500;
+pub const MAX_TRANSPORT_DETAIL_CHARS: usize = 300;
 
-const MAX_ERROR_CHAIN_DEPTH: usize = 64;
+/// Returns `true` when `host` is an exact loopback host permitted for `http://` endpoints.
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
+/// Canonicalizes a hostname by trimming whitespace, stripping at most one trailing dot, and
+/// lowercasing ASCII characters.
+pub fn canonicalize_hostname(host: &str) -> String {
+    let trimmed = host.trim();
+    trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Structured transport failure signals extracted directly from typed Rust errors in a
+/// `std::error::Error::source()` chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportErrorSignals {
+    pub is_certificate: bool,
+    pub is_timeout: bool,
+    pub is_connection_refused: bool,
+}
 
 /// Transport failure category for pre-response Cloud Accounts requests, ordered by
 /// classification priority.
@@ -81,7 +109,21 @@ pub enum CloudProbeOutcome {
     Failed {
         error_chain: Vec<String>,
         is_timeout: bool,
+        signals: TransportErrorSignals,
     },
+}
+
+impl CloudProbeOutcome {
+    pub fn failed(error_chain: Vec<String>, is_timeout: bool) -> Self {
+        Self::Failed {
+            error_chain,
+            is_timeout,
+            signals: TransportErrorSignals {
+                is_timeout,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 const CERTIFICATE_MARKERS: &[&str] = &[
@@ -108,12 +150,15 @@ const CERTIFICATE_MARKERS: &[&str] = &[
     "badcertificate",
     "certificate unknown",
     "certificateunknown",
+    "certificate revoked",
+    "certificaterevoked",
+    "unsupported certificate",
+    "unknown ca",
+    "unknownca",
     "unrecognized name",
     "unrecognizedname",
-    "tls handshake",
-    "ssl:",
-    "rustls",
-    "webpki",
+    "x509:",
+    "ssl certificate problem",
 ];
 
 const TIMEOUT_MARKERS: &[&str] = &["timed out", "timeout", "deadline has elapsed"];
@@ -135,42 +180,98 @@ const DNS_MARKERS: &[&str] = &[
 const CONNECTION_REFUSED_MARKERS: &[&str] =
     &["connection refused", "econnrefused", "actively refused"];
 
-/// Walks `std::error::Error::source()` from outermost to innermost error.
-pub fn collect_error_chain(err: &(dyn StdError + 'static)) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+fn is_rustls_certificate_error(err: &rustls::Error) -> bool {
+    matches!(
+        err,
+        rustls::Error::InvalidCertificate(_)
+            | rustls::Error::AlertReceived(
+                rustls::AlertDescription::BadCertificate
+                    | rustls::AlertDescription::UnsupportedCertificate
+                    | rustls::AlertDescription::CertificateRevoked
+                    | rustls::AlertDescription::CertificateExpired
+                    | rustls::AlertDescription::CertificateUnknown
+                    | rustls::AlertDescription::UnknownCA
+                    | rustls::AlertDescription::BadCertificateStatusResponse
+                    | rustls::AlertDescription::UnrecognisedName
+                    | rustls::AlertDescription::CertificateRequired
+            )
+    )
+}
+
+/// Walks the entire finite `std::error::Error::source()` chain without arbitrary depth truncation,
+/// guarding against both multi-node cycles (`A -> B -> A`) and direct self-cycles (`A -> A`) while
+/// still traversing zero-offset single-field wrapper structs (`Outer(Inner)` sharing a data pointer).
+pub fn walk_error_chain<'a>(
+    err: &'a (dyn StdError + 'static),
+    mut visit: impl FnMut(&'a (dyn StdError + 'static)),
+) {
+    const MAX_CONSECUTIVE_SAME_ADDR: usize = 64;
+    let mut visited_earlier: HashSet<*const ()> = HashSet::new();
+    let mut prev_ptr: Option<*const ()> = None;
+    let mut same_ptr_run: usize = 0;
+    let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
     while let Some(node) = current {
-        if chain.len() >= MAX_ERROR_CHAIN_DEPTH {
-            break;
+        let ptr = (node as *const (dyn StdError + 'static)) as *const ();
+        if prev_ptr == Some(ptr) {
+            same_ptr_run += 1;
+            if same_ptr_run > MAX_CONSECUTIVE_SAME_ADDR {
+                break;
+            }
+        } else {
+            if let Some(prev) = prev_ptr {
+                visited_earlier.insert(prev);
+            }
+            if visited_earlier.contains(&ptr) {
+                break;
+            }
+            prev_ptr = Some(ptr);
+            same_ptr_run = 1;
         }
-        chain.push(node.to_string());
+        visit(node);
         current = node.source();
     }
+}
+
+/// Walks the full `std::error::Error::source()` chain from outermost to innermost error.
+pub fn collect_error_chain(err: &(dyn StdError + 'static)) -> Vec<String> {
+    let mut chain = Vec::new();
+    walk_error_chain(err, |node| {
+        chain.push(node.to_string());
+    });
     chain
 }
 
-/// Returns `true` when any error in the `source()` chain reports a timeout.
-pub fn error_chain_has_timeout(err: &(dyn StdError + 'static)) -> bool {
-    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
-    let mut depth = 0usize;
-    while let Some(node) = current {
-        if depth >= MAX_ERROR_CHAIN_DEPTH {
-            break;
+/// Extracts structured certificate, timeout, and connection-refused signals from the full
+/// `std::error::Error::source()` chain.
+pub fn collect_structured_transport_signals(
+    err: &(dyn StdError + 'static),
+) -> TransportErrorSignals {
+    let mut signals = TransportErrorSignals::default();
+    walk_error_chain(err, |node| {
+        if let Some(tls_err) = node.downcast_ref::<rustls::Error>() {
+            if is_rustls_certificate_error(tls_err) {
+                signals.is_certificate = true;
+            }
         }
-        depth += 1;
         if let Some(req_err) = node.downcast_ref::<reqwest::Error>() {
             if req_err.is_timeout() {
-                return true;
+                signals.is_timeout = true;
             }
         }
         if let Some(io_err) = node.downcast_ref::<io::Error>() {
-            if io_err.kind() == io::ErrorKind::TimedOut {
-                return true;
+            match io_err.kind() {
+                io::ErrorKind::TimedOut => signals.is_timeout = true,
+                io::ErrorKind::ConnectionRefused => signals.is_connection_refused = true,
+                _ => {}
             }
         }
-        current = node.source();
-    }
-    false
+    });
+    signals
+}
+
+/// Returns `true` when any error in the full `source()` chain reports a timeout.
+pub fn error_chain_has_timeout(err: &(dyn StdError + 'static)) -> bool {
+    collect_structured_transport_signals(err).is_timeout
 }
 
 fn sanitize_single_line(raw: &str) -> String {
@@ -185,6 +286,17 @@ fn sanitize_single_line(raw: &str) -> String {
         }
     }
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let prefix: String = text.chars().take(max_chars - 3).collect();
+    format!("{}...", prefix.trim_end())
 }
 
 fn is_reqwest_url_wrapper(entry: &str) -> bool {
@@ -208,7 +320,7 @@ fn extract_target_host(raw_url: &str) -> String {
     }
     if let Ok(parsed) = Url::parse(trimmed) {
         if let Some(host) = parsed.host_str() {
-            let clean = sanitize_single_line(host).to_ascii_lowercase();
+            let clean = canonicalize_hostname(&sanitize_single_line(host));
             if !clean.is_empty() {
                 return clean;
             }
@@ -230,7 +342,7 @@ fn extract_target_host(raw_url: &str) -> String {
             .map_or(host_port, |(h, _)| h)
             .to_string()
     };
-    let clean = sanitize_single_line(&host).to_ascii_lowercase();
+    let clean = canonicalize_hostname(&sanitize_single_line(&host));
     if clean.is_empty() {
         DEFAULT_CLOUD_ACCOUNTS_HOST.to_string()
     } else {
@@ -258,6 +370,17 @@ fn collect_url_embedded_secrets(raw_url: &str) -> Vec<String> {
                 out.push(v.into_owned());
             }
         }
+        // Also collect raw (percent-encoded) query secret values so encoded forms in error
+        // chains are redacted alongside decoded values.
+        if let Some(raw_query) = parsed.query() {
+            for pair in raw_query.split('&') {
+                if let Some((raw_k, raw_v)) = pair.split_once('=') {
+                    if !raw_v.is_empty() && key_re.is_match(raw_k) {
+                        out.push(raw_v.to_string());
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -269,13 +392,14 @@ fn any_matches(entries: &[String], markers: &[&str]) -> bool {
     })
 }
 
-/// Inspects the full outer-and-inner `error_chain` of a pre-response Cloud Accounts transport
-/// failure, classifies it in strict priority order, and returns a redacted plain-English
-/// diagnosis (`prompts/cli/login-pool.prompt.md#diagnose_cloud_transport_error`).
-pub fn diagnose_cloud_transport_error(
+/// Inspects the full outer-and-inner `error_chain` plus structured transport signals of a
+/// pre-response Cloud Accounts transport failure, classifies it in strict priority order, and
+/// returns a redacted plain-English diagnosis
+/// (`prompts/cli/login-pool.prompt.md#diagnose_cloud_transport_error`).
+pub fn diagnose_cloud_transport_error_with_signals(
     url: &str,
     error_chain: &[String],
-    is_timeout: bool,
+    signals: TransportErrorSignals,
     secrets: &[String],
 ) -> CloudTransportDiagnosis {
     let host = extract_target_host(url);
@@ -294,36 +418,38 @@ pub fn diagnose_cloud_transport_error(
         .cloned()
         .collect();
 
-    // Scan non-wrapper entries when present so hostnames inside reqwest's outer
-    // `error sending request for url (...)` wrapper never misclassify the inner error.
-    let scan_entries: Vec<String> = if !non_wrapper.is_empty() {
-        non_wrapper.clone()
-    } else {
-        non_blank
-            .iter()
-            .map(|s| strip_parenthesized_urls(s))
-            .collect()
-    };
+    // Strip parenthesized URLs from every entry before classification so hostnames inside
+    // `(https://...)` never trigger false markers, while diagnostic text appended to a wrapper
+    // still participates in full-chain classification priority.
+    let scan_entries: Vec<String> = non_blank
+        .iter()
+        .map(|s| strip_parenthesized_urls(s))
+        .collect();
 
-    let kind = if any_matches(&scan_entries, CERTIFICATE_MARKERS) {
+    let kind = if signals.is_certificate || any_matches(&scan_entries, CERTIFICATE_MARKERS) {
         CloudTransportErrorKind::Certificate
-    } else if is_timeout || any_matches(&scan_entries, TIMEOUT_MARKERS) {
+    } else if signals.is_timeout || any_matches(&scan_entries, TIMEOUT_MARKERS) {
         CloudTransportErrorKind::Timeout
     } else if any_matches(&scan_entries, DNS_MARKERS) {
         CloudTransportErrorKind::Dns
-    } else if any_matches(&scan_entries, CONNECTION_REFUSED_MARKERS) {
+    } else if signals.is_connection_refused
+        || any_matches(&scan_entries, CONNECTION_REFUSED_MARKERS)
+    {
         CloudTransportErrorKind::ConnectionRefused
     } else {
         CloudTransportErrorKind::Network
     };
 
-    let raw_detail = non_wrapper
-        .last()
-        .or_else(|| non_blank.last())
-        .map(String::as_str)
-        .unwrap_or("");
-    let redacted_detail = sanitize_single_line(&redact_secrets(raw_detail, &effective_secrets));
-    let detail = redacted_detail.trim_end_matches('.').trim();
+    let raw_detail: String = if let Some(inner) = non_wrapper.last() {
+        inner.clone()
+    } else if let Some(only_wrapper) = non_blank.last() {
+        strip_parenthesized_urls(only_wrapper)
+    } else {
+        String::new()
+    };
+    let redacted_detail = sanitize_single_line(&redact_secrets(&raw_detail, &effective_secrets));
+    let trimmed_detail = redacted_detail.trim_end_matches('.').trim();
+    let detail = truncate_chars(trimmed_detail, MAX_TRANSPORT_DETAIL_CHARS);
 
     let next_step = kind.next_step();
     let raw_message = match kind {
@@ -380,6 +506,26 @@ pub fn diagnose_cloud_transport_error(
     }
 }
 
+/// Inspects the full outer-and-inner `error_chain` of a pre-response Cloud Accounts transport
+/// failure, classifies it in strict priority order, and returns a redacted plain-English
+/// diagnosis (`prompts/cli/login-pool.prompt.md#diagnose_cloud_transport_error`).
+pub fn diagnose_cloud_transport_error(
+    url: &str,
+    error_chain: &[String],
+    is_timeout: bool,
+    secrets: &[String],
+) -> CloudTransportDiagnosis {
+    diagnose_cloud_transport_error_with_signals(
+        url,
+        error_chain,
+        TransportErrorSignals {
+            is_timeout,
+            ..Default::default()
+        },
+        secrets,
+    )
+}
+
 /// Diagnoses a `reqwest::Error` by walking its full `std::error::Error::source()` chain.
 pub fn diagnose_reqwest_error(
     url: &str,
@@ -387,19 +533,28 @@ pub fn diagnose_reqwest_error(
     secrets: &[String],
 ) -> CloudTransportDiagnosis {
     let chain = collect_error_chain(err);
-    let is_timeout = err.is_timeout() || error_chain_has_timeout(err);
-    diagnose_cloud_transport_error(url, &chain, is_timeout, secrets)
+    let mut signals = collect_structured_transport_signals(err);
+    if err.is_timeout() {
+        signals.is_timeout = true;
+    }
+    diagnose_cloud_transport_error_with_signals(url, &chain, signals, secrets)
 }
 
-/// Diagnoses an `io::Error` from response-body reading by walking its `source()` chain.
+/// Diagnoses an `io::Error` from response-body reading by walking its full `source()` chain.
 pub fn diagnose_io_error(
     url: &str,
     err: &io::Error,
     secrets: &[String],
 ) -> CloudTransportDiagnosis {
     let chain = collect_error_chain(err);
-    let is_timeout = err.kind() == io::ErrorKind::TimedOut || error_chain_has_timeout(err);
-    diagnose_cloud_transport_error(url, &chain, is_timeout, secrets)
+    let mut signals = collect_structured_transport_signals(err);
+    if err.kind() == io::ErrorKind::TimedOut {
+        signals.is_timeout = true;
+    }
+    if err.kind() == io::ErrorKind::ConnectionRefused {
+        signals.is_connection_refused = true;
+    }
+    diagnose_cloud_transport_error_with_signals(url, &chain, signals, secrets)
 }
 
 /// Starts a blocking client that leaves redirect responses with the original caller
@@ -431,9 +586,10 @@ pub fn shared_cloud_client() -> Result<&'static reqwest::blocking::Client, reqwe
 
 /// Performs one bounded, read-only, strict-TLS reachability probe against `url` with
 /// redirects disabled, no connection pooling reuse, zero auth headers, and zero retries.
+/// `timeout_ms` is strictly capped at `MAX_CLOUD_PROBE_TIMEOUT_MS` (1,500 ms).
 /// Any HTTP reply proves DNS, TCP, and TLS certificate validation succeeded.
 pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome {
-    let bounded = Duration::from_millis(timeout_ms.clamp(100, 5_000));
+    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
     let client = match no_redirect_client_builder()
         .no_proxy()
         .pool_max_idle_per_host(0)
@@ -443,9 +599,14 @@ pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome
     {
         Ok(c) => c,
         Err(err) => {
+            let mut signals = collect_structured_transport_signals(&err);
+            if err.is_timeout() {
+                signals.is_timeout = true;
+            }
             return CloudProbeOutcome::Failed {
                 error_chain: collect_error_chain(&err),
-                is_timeout: err.is_timeout() || error_chain_has_timeout(&err),
+                is_timeout: signals.is_timeout,
+                signals,
             };
         }
     };
@@ -454,10 +615,17 @@ pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome
         Ok(resp) => CloudProbeOutcome::Reachable {
             status: resp.status().as_u16(),
         },
-        Err(err) => CloudProbeOutcome::Failed {
-            error_chain: collect_error_chain(&err),
-            is_timeout: err.is_timeout() || error_chain_has_timeout(&err),
-        },
+        Err(err) => {
+            let mut signals = collect_structured_transport_signals(&err);
+            if err.is_timeout() {
+                signals.is_timeout = true;
+            }
+            CloudProbeOutcome::Failed {
+                error_chain: collect_error_chain(&err),
+                is_timeout: signals.is_timeout,
+                signals,
+            }
+        }
     }
 }
 
@@ -547,6 +715,42 @@ pub fn forward_pinned_http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct DeepWrapper {
+        label: String,
+        source: Option<Box<dyn StdError + Send + Sync>>,
+    }
+
+    impl fmt::Display for DeepWrapper {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.label)
+        }
+    }
+
+    impl StdError for DeepWrapper {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.source
+                .as_deref()
+                .map(|e| e as &(dyn StdError + 'static))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ZeroOffsetWrap(io::Error);
+
+    impl fmt::Display for ZeroOffsetWrap {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("outer zero-offset wrapper")
+        }
+    }
+
+    impl StdError for ZeroOffsetWrap {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
 
     #[test]
     fn diagnoses_certificate_mismatch_priority_and_redacts_secrets() {
@@ -577,11 +781,112 @@ mod tests {
     }
 
     #[test]
+    fn tls_close_notify_eof_and_handshake_eof_classify_as_retryable_network_error() {
+        for raw in [
+            "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof",
+            "tls handshake eof",
+            "SSL: unexpected eof while reading",
+            "webpki generic io wrapper",
+        ] {
+            let diag = diagnose_cloud_transport_error(
+                "https://accounts.promptdriven.ai/v1/accounts",
+                &[
+                    "error sending request for url (https://accounts.promptdriven.ai/v1/accounts)"
+                        .into(),
+                    raw.into(),
+                ],
+                false,
+                &[],
+            );
+            assert_eq!(
+                diag.kind,
+                CloudTransportErrorKind::Network,
+                "must NOT misclassify `{raw}` as certificate"
+            );
+            assert_eq!(diag.code, "network_error", "raw={raw}");
+            assert!(diag.retryable, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn wrapper_with_appended_certificate_error_beats_separate_timeout_entry() {
+        let diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &[
+                "error sending request for url (https://accounts.promptdriven.ai/v1/accounts): invalid peer certificate: UnknownIssuer".into(),
+                "operation timed out".into(),
+            ],
+            true,
+            &[],
+        );
+        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+        assert_eq!(diag.code, "tls_error");
+        assert!(!diag.retryable);
+    }
+
+    #[test]
+    fn walks_deep_error_chains_beyond_64_entries_and_zero_offset_wrappers() {
+        let leaf = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let mut node: Box<dyn StdError + Send + Sync> = Box::new(leaf);
+        for i in 0..80 {
+            node = Box::new(DeepWrapper {
+                label: format!("neutral wrapper {i}"),
+                source: Some(node),
+            });
+        }
+        let chain = collect_error_chain(node.as_ref());
+        assert_eq!(chain.len(), 81);
+        let signals = collect_structured_transport_signals(node.as_ref());
+        assert!(signals.is_certificate);
+        let diag = diagnose_cloud_transport_error_with_signals(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &chain,
+            signals,
+            &[],
+        );
+        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+        assert_eq!(diag.code, "tls_error");
+        assert!(!diag.retryable);
+
+        // Zero-offset single-field wrapper must not stop traversal prematurely.
+        let wrapped = ZeroOffsetWrap(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "localized refusal message",
+        ));
+        let wrapped_chain = collect_error_chain(&wrapped);
+        assert_eq!(wrapped_chain.len(), 2);
+        let wrapped_signals = collect_structured_transport_signals(&wrapped);
+        assert!(wrapped_signals.is_connection_refused);
+        let localized_diag = diagnose_cloud_transport_error_with_signals(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &wrapped_chain,
+            wrapped_signals,
+            &[],
+        );
+        assert_eq!(
+            localized_diag.kind,
+            CloudTransportErrorKind::ConnectionRefused
+        );
+        assert_eq!(localized_diag.code, "network_error");
+    }
+
+    #[test]
+    fn diagnoses_structured_rustls_io_error_without_retry() {
+        let io_err = io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Expired,
+        ));
+        let diag = diagnose_io_error("https://accounts.promptdriven.ai/v1/accounts", &io_err, &[]);
+        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+        assert_eq!(diag.code, "tls_error");
+        assert!(!diag.retryable);
+    }
+
+    #[test]
     fn certificate_priority_beats_timeout_and_dns_and_conn_refused() {
         let diag = diagnose_cloud_transport_error(
             "https://accounts.promptdriven.ai/v1/accounts",
             &[
-                "tls handshake timed out: invalid peer certificate: UnknownIssuer".into(),
+                "timed out: invalid peer certificate: UnknownIssuer".into(),
                 "dns error: connection refused".into(),
             ],
             true,
@@ -693,9 +998,9 @@ mod tests {
     #[test]
     fn wrapper_hostname_does_not_cause_false_classification() {
         let diag = diagnose_cloud_transport_error(
-            "https://timeout-rustls-dns.example.invalid/v1/accounts",
+            "https://timeout-cert-dns.example.invalid/v1/accounts",
             &[
-                "error sending request for url (https://timeout-rustls-dns.example.invalid/v1/accounts)".into(),
+                "error sending request for url (https://timeout-cert-dns.example.invalid/v1/accounts)".into(),
                 "tcp connect error: Connection refused (os error 111)".into(),
             ],
             false,
@@ -717,18 +1022,41 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_only_chain_still_redacts_url_credentials_and_query_secrets() {
+    fn wrapper_only_chain_strips_parenthesized_url_and_redacts_percent_encoded_secrets() {
         let diag = diagnose_cloud_transport_error(
-            "https://alice:pw-super-secret@accounts.promptdriven.ai/v1/accounts?token=tok-super-secret",
+            "https://alice:pw-super-secret@accounts.promptdriven.ai/v1/accounts?token=tok%20encoded%2Fsecret",
             &[
-                "error sending request for url (https://alice:pw-super-secret@accounts.promptdriven.ai/v1/accounts?token=tok-super-secret)".into(),
+                "error sending request for url (https://alice:pw-super-secret@accounts.promptdriven.ai/v1/accounts?token=tok%20encoded%2Fsecret)".into(),
             ],
             false,
             &[],
         );
         assert_eq!(diag.kind, CloudTransportErrorKind::Network);
         assert!(!diag.message.contains("pw-super-secret"));
-        assert!(!diag.message.contains("tok-super-secret"));
+        assert!(!diag.message.contains("tok%20encoded"));
+        assert!(!diag.message.contains("tok encoded"));
         assert!(!diag.message.contains("alice:"));
+        assert!(!diag.message.contains("/v1/accounts"));
+    }
+
+    #[test]
+    fn caps_oversized_certificate_detail_length() {
+        let giant_san_list = format!(
+            "invalid peer certificate: not valid for name; valid names: {}",
+            "a.example.invalid, ".repeat(100)
+        );
+        let diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &[giant_san_list],
+            false,
+            &[],
+        );
+        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+        assert!(
+            diag.message.chars().count() <= MAX_TRANSPORT_DETAIL_CHARS + 200,
+            "message unexpectedly long: {}",
+            diag.message.len()
+        );
+        assert!(diag.message.contains("..."));
     }
 }

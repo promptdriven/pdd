@@ -66,7 +66,7 @@ pdd doctor
 
 ## 2. Sign in for PDD Cloud
 
-Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
+Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account; `pdd doctor` runs read-only local checks plus one bounded unauthenticated TLS reachability check to Cloud Accounts.
 
 The **Prompt Interpreter** requires GitHub sign-in and approved PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp`.
 

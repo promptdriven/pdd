@@ -10,9 +10,21 @@ pub use checks::{
 };
 pub use cloud::{
     check_cloud_access_health, check_cloud_access_health_with_hooks, inspect_hosts_file_readonly,
-    parse_hosts_overrides, resolve_hosts_file_path, CloudProbeFn, DoctorCloudAccessCheck,
-    DoctorCloudReachability, DoctorHostsOverride, DoctorHostsOverrideEntry,
+    parse_hosts_overrides, resolve_hosts_file_path, resolve_hosts_file_path_for_platform,
+    CloudProbeFn, DoctorCloudAccessCheck, DoctorCloudReachability, DoctorHostsOverride,
+    DoctorHostsOverrideEntry,
 };
+pub use pdd_infra::http::CloudProbeOutcome;
+
+/// Deterministic reachable probe callback for offline unit and integration tests.
+pub fn offline_reachable_cloud_probe(_url: &str, _timeout_ms: u64) -> CloudProbeOutcome {
+    CloudProbeOutcome::Reachable { status: 200 }
+}
+
+/// Empty-path hosts override for offline tests so they never read the host machine's `/etc/hosts`.
+pub fn offline_no_hosts_override() -> Option<(&'static Path, Option<&'static str>)> {
+    Some((Path::new(""), Some("/etc/hosts")))
+}
 pub use instructions::{DoctorInstructionFile, DoctorInstructionsCheck};
 
 use crate::guided::{
@@ -401,6 +413,8 @@ pub struct DoctorOptions<'a> {
     pub login_shells: Option<&'a [String]>,
     pub uid_override: Option<Option<u32>>,
     pub spawn_override: Option<ProbeSpawnFn<'a>>,
+    pub hosts_override_path: Option<(&'a Path, Option<&'a str>)>,
+    pub cloud_probe_override: Option<CloudProbeFn<'a>>,
 }
 
 fn probe_node_version(
@@ -1005,8 +1019,14 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
     let (gh_check, gh_findings) = check_gh_health(opts.cwd, opts.env, &home, spawn_fn, timeout);
     findings.extend(gh_findings);
 
-    let (cloud_access_check, cloud_access_findings) =
-        check_cloud_access_health(opts.env, &home, gh_check.authenticated, timeout);
+    let (cloud_access_check, cloud_access_findings) = check_cloud_access_health_with_hooks(
+        opts.env,
+        &home,
+        gh_check.authenticated,
+        timeout,
+        opts.hosts_override_path,
+        opts.cloud_probe_override,
+    );
     findings.extend(cloud_access_findings);
 
     let next_steps = doctor_next_steps(
@@ -1583,6 +1603,10 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
                 .iter()
                 .filter(|f| f.severity != "advisory")
                 .count();
+            let advisory_count = cloud_findings
+                .iter()
+                .filter(|f| f.severity == "advisory")
+                .count();
             if cloud_findings.is_empty() {
                 let fallback = clean_diag_text(
                     cloud_access
@@ -1595,13 +1619,37 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
                     lines.push(format!("    fix: {}", clean_diag_text(rem)));
                 }
             } else {
-                lines.push(format!(
-                    "⚠ PDD Cloud       {issue_count} issue{} found",
-                    if issue_count == 1 { "" } else { "s" }
-                ));
+                if advisory_count == 0 {
+                    lines.push(format!(
+                        "⚠ PDD Cloud       {issue_count} issue{} found",
+                        if issue_count == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    lines.push(format!(
+                        "⚠ PDD Cloud       {issue_count} issue{}, {advisory_count} {}",
+                        if issue_count == 1 { "" } else { "s" },
+                        if advisory_count == 1 {
+                            "advisory"
+                        } else {
+                            "advisories"
+                        }
+                    ));
+                }
                 let mut fix_counts: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
-                let items: Vec<(String, Option<String>)> = cloud_findings
+                // List actionable warnings before advisories, labeling advisories clearly when mixed.
+                let ordered: Vec<&DoctorFinding> = cloud_findings
+                    .iter()
+                    .copied()
+                    .filter(|f| f.severity != "advisory")
+                    .chain(
+                        cloud_findings
+                            .iter()
+                            .copied()
+                            .filter(|f| f.severity == "advisory"),
+                    )
+                    .collect();
+                let items: Vec<(String, Option<String>)> = ordered
                     .iter()
                     .map(|f| {
                         let fix = f
@@ -1612,7 +1660,13 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
                         if let Some(ref fx) = fix {
                             *fix_counts.entry(fx.clone()).or_insert(0) += 1;
                         }
-                        (clean_diag_text(&f.message), fix)
+                        let text = clean_diag_text(&f.message);
+                        let bullet = if f.severity == "advisory" && issue_count > 0 {
+                            format!("(advisory) {text}")
+                        } else {
+                            text
+                        };
+                        (bullet, fix)
                     })
                     .collect();
                 let mut shared_fixes = Vec::new();
@@ -1633,12 +1687,18 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             }
         }
         _ => {
+            let cloud_advisories: Vec<&DoctorFinding> = report
+                .findings
+                .iter()
+                .filter(|f| f.check == "cloud_access" && f.severity == "advisory")
+                .collect();
             if !matches!(cloud_access.reachability.status.as_str(), "ok" | "skipped") {
+                let mut printed_fixes = std::collections::HashSet::new();
                 if let Some(ref msg) = cloud_access.reachability.message {
                     lines.push(format!("– PDD Cloud       {}", clean_diag_text(msg)));
                     if let Some(ref next_step) = cloud_access.reachability.next_step {
                         let clean_next = clean_diag_text(next_step);
-                        if !clean_next.is_empty() {
+                        if !clean_next.is_empty() && printed_fixes.insert(clean_next.clone()) {
                             lines.push(format!("    fix: {clean_next}"));
                         }
                     }
@@ -1648,6 +1708,21 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
                             "run `pdd request-access --status` to check PDD Cloud access",
                         ));
                     lines.push(format!("– PDD Cloud       {adv}"));
+                }
+                for extra in cloud_advisories
+                    .iter()
+                    .filter(|f| f.code != "cloud-accounts-unreachable")
+                {
+                    let msg = clean_diag_text(&extra.message);
+                    if !msg.is_empty() {
+                        lines.push(format!("  • {msg}"));
+                    }
+                    if let Some(ref rem) = extra.remediation {
+                        let clean_rem = clean_diag_text(rem);
+                        if !clean_rem.is_empty() && printed_fixes.insert(clean_rem.clone()) {
+                            lines.push(format!("    fix: {clean_rem}"));
+                        }
+                    }
                 }
             } else {
                 let adv = clean_diag_text(

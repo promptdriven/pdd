@@ -90,6 +90,7 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         .env_remove("XDG_CONFIG_HOME")
         .env("PDD_STATE_DIR", &state)
         .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .output()
         .unwrap();
     assert!(fs::read_to_string(home.join(".bashrc"))

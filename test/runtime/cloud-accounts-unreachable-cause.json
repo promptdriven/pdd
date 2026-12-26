@@ -534,6 +534,52 @@
           ]
         ]
       }
+    },
+    {
+      "id": "diagnose-tls-close-notify-eof-stays-retryable-network",
+      "op": "diagnose_cloud_transport_error",
+      "input": {
+        "url": "https://accounts.promptdriven.ai/v1/accounts",
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai/v1/accounts)",
+          "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
+        ],
+        "is_timeout": false
+      },
+      "checks": {
+        "network-errors-redact-secrets": [
+          [
+            "result",
+            "/code",
+            "=",
+            "network_error"
+          ],
+          [
+            "result",
+            "/kind",
+            "=",
+            "network"
+          ],
+          [
+            "result",
+            "/retryable",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "network error for accounts.promptdriven.ai"
+          ],
+          [
+            "result",
+            "/message",
+            "not_contains",
+            "wrong TLS certificate"
+          ]
+        ]
+      }
     }
   ]
 }

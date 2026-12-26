@@ -82,6 +82,7 @@ impl Sandbox {
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
             ("PDD_PATH_DIAG_DONE", "1".to_string()),
             ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1".to_string()),
+            ("PDD_ACCOUNTS_URL", "http://127.0.0.1:1".to_string()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -1186,6 +1187,7 @@ fn doctor_counts_providers_from_local_accounts_state() {
         ("PDD_STATE_DIR".into(), s(&state)),
         ("PATH".into(), s(home.path())),
         ("PDD_NO_UPDATE_CHECK".into(), "1".into()),
+        ("PDD_ACCOUNTS_URL".into(), "http://127.0.0.1:1".into()),
     ]
     .into();
     let output = pdd(home.path(), &env, &["doctor", "--json"]);

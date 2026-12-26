@@ -52,6 +52,7 @@ fn run_pdd_with_stdin(
         .current_dir(repo)
         .env("HOME", home)
         .env("PDD_STATE_DIR", state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .env_remove("SSH_AUTH_SOCK")

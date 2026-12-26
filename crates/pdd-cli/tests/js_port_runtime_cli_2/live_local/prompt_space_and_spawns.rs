@@ -405,6 +405,7 @@ fn linux_ubuntu_apparmor_bwrap_doctor_honesty_and_locked_docker_git_parity() {
         .current_dir(&repo)
         .env("HOME", &home)
         .env("PDD_STATE_DIR", &state)
+        .env("PDD_ACCOUNTS_URL", "http://127.0.0.1:1")
         .output()
         .unwrap();
     let code = out.status.code().unwrap_or(-1);

@@ -1,23 +1,31 @@
-//! Tests for `pdd doctor` hosts-file override detection, strict-TLS Cloud Accounts
-//! reachability probe, JSON schema, and plain-English formatting (PR #4399 / issue #4388).
+//! End-to-end tests for `pdd doctor` hosts-file override detection, strict-TLS Cloud Accounts
+//! reachability probe, timeout cap, secret redaction, JSON schema, and plain-English formatting
+//! (PR #4399 / issue #4388).
 
-use pdd_infra::http::{probe_cloud_accounts_url, CloudProbeOutcome};
+use pdd_infra::http::{
+    diagnose_cloud_transport_error_with_signals, probe_cloud_accounts_url, CloudProbeOutcome,
+    CloudTransportErrorKind,
+};
 use pdd_setup::doctor::{
     check_cloud_access_health_with_hooks, collect_doctor_report, format_doctor_report,
-    resolve_hosts_file_path, DoctorHostsOverrideEntry, DoctorOptions,
+    resolve_hosts_file_path_for_platform, DoctorHostsOverrideEntry, DoctorOptions,
 };
+use rcgen::{CertificateParams, KeyPair};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
-fn make_enrolled_home(home: &std::path::Path) {
+fn make_enrolled_home(home: &Path) {
     fs::create_dir_all(home.join(".local/state/pdd")).unwrap();
     fs::write(
         home.join(".local/state/pdd/accounts-state.json"),
@@ -26,23 +34,183 @@ fn make_enrolled_home(home: &std::path::Path) {
     .unwrap();
 }
 
-fn dir_snapshot(dir: &std::path::Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let meta = entry.metadata().unwrap();
-        out.push(format!(
-            "{}:len={}",
-            entry.file_name().to_string_lossy(),
-            meta.len()
-        ));
+/// Captures recursive `(rel_path, kind, len, sha256_hex)` across an entire fixture directory so
+/// same-size content overwrites or extra files in `$HOME` / hosts dir are caught reliably.
+fn recursive_dir_snapshot(root: &Path) -> Vec<String> {
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<_> = fs::read_dir(cur).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                out.push(format!("dir:{rel}"));
+                walk(base, &path, out);
+            } else if meta.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                let hash = hex::encode(Sha256::digest(&bytes));
+                out.push(format!("file:{rel}:len={}:sha256={hash}", bytes.len()));
+            } else {
+                out.push(format!("other:{rel}"));
+            }
+        }
     }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
     out.sort();
     out
 }
 
+struct ManagedTcpServer {
+    addr: SocketAddr,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ManagedTcpServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(TcpStream, &AtomicBool) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_c = Arc::clone(&hits);
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        handler(stream, &stop_c);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ManagedTcpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ManagedTlsServer {
+    origin: String,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ManagedTlsServer {
+    fn start(san: &str) -> Self {
+        let key_pair = KeyPair::generate().expect("generate key");
+        let params = CertificateParams::new(vec![san.to_string()]).expect("cert params");
+        let cert = params.self_signed(&key_pair).expect("self-sign cert");
+        let cert_der: CertificateDer<'static> = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .expect("tls cfg"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_c = Arc::clone(&hits);
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        if let Ok(mut conn) = rustls::ServerConnection::new(Arc::clone(&tls_cfg)) {
+                            let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+                            let mut buf = [0u8; 256];
+                            let _ = tls.read(&mut buf);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            origin: format!("https://{addr}"),
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ManagedTlsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn read_full_http_headers(stream: &mut TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut data = Vec::new();
+    let mut buf = [0u8; 512];
+    while !data.windows(4).any(|w| w == b"\r\n\r\n") && data.len() < 16_384 {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
 #[test]
-fn doctor_reports_unix_hosts_override_and_tls_cert_problem_readonly() {
+fn doctor_collect_report_end_to_end_reports_unix_hosts_override_and_tls_cert_problem_readonly() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     make_enrolled_home(&home);
@@ -56,10 +224,10 @@ fn doctor_reports_unix_hosts_override_and_tls_cert_problem_readonly() {
          # 198.51.100.1 accounts.promptdriven.ai\n\
          203.0.113.42 accounts.promptdriven.ai # old test server\n\
          203.0.113.9 my-accounts.promptdriven.ai\n\
-         # 203.0.113.88 clean-accounts.example.invalid\n",
+         not-an-ip accounts.promptdriven.ai\n",
     )
     .unwrap();
-    let snap_before = dir_snapshot(&hosts_dir);
+    let snap_before = recursive_dir_snapshot(tmp.path());
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
@@ -72,26 +240,44 @@ fn doctor_reports_unix_hosts_override_and_tls_cert_problem_readonly() {
     let probe = |url: &str, timeout_ms: u64| {
         probe_calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(url, "https://accounts.promptdriven.ai");
-        assert_eq!(timeout_ms, 1500);
-        CloudProbeOutcome::Failed {
-            error_chain: vec![
+        assert!(
+            timeout_ms > 0 && timeout_ms <= 1500,
+            "timeout_ms={timeout_ms}"
+        );
+        CloudProbeOutcome::failed(
+            vec![
                 "error sending request for url (https://accounts.promptdriven.ai)".to_string(),
                 "invalid peer certificate: no alternative certificate subject name matches target host name 'accounts.promptdriven.ai'".to_string(),
             ],
-            is_timeout: false,
-        }
+            false,
+        )
     };
 
-    let (check, findings) = check_cloud_access_health_with_hooks(
-        &env,
-        &home.to_string_lossy(),
-        true,
-        1500,
-        Some((hosts_file.as_path(), Some("/etc/hosts"))),
-        Some(&probe),
-    );
+    // Exercise the REAL `collect_doctor_report` aggregation without overwriting any fields!
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: None,
+        cwd: tmp.path(),
+        env: &env,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1500),
+        node_version: Some("22.23.2"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: Some(Some(1000)),
+        spawn_override: None,
+        hosts_override_path: Some((hosts_file.as_path(), Some("/etc/hosts"))),
+        cloud_probe_override: Some(&probe),
+    });
 
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(report.exit_code, 1);
+    assert!(!report.ok);
+    assert!(report.summary.issues >= 2);
+
+    let check = &report.checks.cloud_access;
     assert_eq!(check.status, "warn");
     assert!(!check.ready);
     assert_eq!(check.accounts_url, "https://accounts.promptdriven.ai");
@@ -114,363 +300,447 @@ fn doctor_reports_unix_hosts_override_and_tls_cert_problem_readonly() {
 
     assert_eq!(check.reachability.status, "tls_error");
     assert_eq!(check.reachability.kind.as_deref(), Some("certificate"));
-
-    assert!(findings
+    assert!(report
+        .findings
         .iter()
         .any(|f| f.code == "cloud-accounts-hosts-override" && f.severity == "warn"));
-    assert!(findings
+    assert!(report
+        .findings
         .iter()
         .any(|f| f.code == "cloud-accounts-tls-error" && f.severity == "warn"));
 
-    // Verify full report formatting contains exact hosts + TLS details and excludes comments/partials.
-    let mut report = collect_doctor_report(&DoctorOptions {
+    // Verify JSON nests `cloud_access` strictly under `checks`, never top-level.
+    let val: Value = serde_json::to_value(&report).unwrap();
+    assert!(val.get("cloud_access").is_none());
+    assert_eq!(val["checks"]["cloud_access"]["status"], "warn");
+    assert_eq!(
+        val["checks"]["cloud_access"]["hosts_override"]["entries"][0]["line"],
+        3
+    );
+    assert_eq!(
+        val["checks"]["cloud_access"]["hosts_override"]["entries"][0]["address"],
+        "203.0.113.42"
+    );
+    assert_eq!(
+        val["checks"]["cloud_access"]["reachability"]["status"],
+        "tls_error"
+    );
+
+    let rendered = format_doctor_report(&report, Some(&home.to_string_lossy()));
+    assert!(rendered.contains("⚠ PDD Cloud"), "{rendered}");
+    assert!(
+        rendered.contains("/etc/hosts line 3 overrides accounts.promptdriven.ai to 203.0.113.42"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("wrong TLS certificate for accounts.promptdriven.ai"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Remove the accounts.promptdriven.ai line from /etc/hosts"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("This computer reached the wrong server. Check /etc/hosts, your VPN, or your Wi-Fi sign-in page."),
+        "{rendered}"
+    );
+    assert!(!rendered.contains('\x1b'));
+
+    // Strictly read-only across the entire fixture tree (contents + sha256 + file list).
+    assert_eq!(recursive_dir_snapshot(tmp.path()), snap_before);
+}
+
+#[test]
+fn doctor_detects_windows_hosts_override_with_bom_crlf_and_blank_systemroot_windir_fallback() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    make_enrolled_home(&home);
+
+    let hosts_file = tmp.path().join("win-hosts");
+    fs::write(
+        &hosts_file,
+        "\u{feff}127.0.0.1 localhost\r\n\
+         # 198.51.100.1 accounts.promptdriven.ai\r\n\
+         198.51.100.77 ACCOUNTS.PROMPTDRIVEN.AI.\r\n\
+         2001:db8::99 accounts.promptdriven.ai\r\n",
+    )
+    .unwrap();
+    let snap_before = recursive_dir_snapshot(tmp.path());
+
+    // Blank SystemRoot must fall back to WINDIR end-to-end.
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("SystemRoot".to_string(), "   ".to_string());
+    env.insert("WINDIR".to_string(), r"D:\Win\".to_string());
+    env.insert("GH_TOKEN".to_string(), "synthetic-win-tok".to_string());
+
+    let (_, display_path) = resolve_hosts_file_path_for_platform(&env, true);
+    assert_eq!(display_path, r"D:\Win\System32\drivers\etc\hosts");
+
+    let probe = |_url: &str, _timeout_ms: u64| {
+        CloudProbeOutcome::failed(
+            vec!["invalid peer certificate: UnknownIssuer".to_string()],
+            false,
+        )
+    };
+
+    let report = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: None,
         cwd: tmp.path(),
-        env: &{
-            let mut e = env.clone();
-            e.insert(
-                "PDD_ACCOUNTS_URL".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            );
-            e
-        },
+        env: &env,
         home: Some(&home),
         json: false,
         check_login_shells: false,
-        probe_timeout_ms: Some(200),
+        probe_timeout_ms: Some(1500),
         node_version: Some("22.23.2"),
         system_roots: Some(&[]),
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: Some((hosts_file.as_path(), Some(display_path.as_str()))),
+        cloud_probe_override: Some(&probe),
     });
-    report.findings.retain(|f| f.check != "cloud_access");
-    report.findings.extend(findings.clone());
-    report.checks.cloud_access = check;
-    report.summary.issues = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == "warn" || f.severity == "error")
-        .count();
-    report.ok = report.summary.issues == 0;
-    report.exit_code = if report.ok { 0 } else { 1 };
 
-    assert_eq!(report.exit_code, 1);
-    let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
-    assert!(text.contains("⚠ PDD Cloud"), "{text}");
+    let ov = report
+        .checks
+        .cloud_access
+        .hosts_override
+        .as_ref()
+        .expect("windows hosts override");
+    assert_eq!(ov.path, r"D:\Win\System32\drivers\etc\hosts");
+    assert_eq!(ov.entries.len(), 2);
+    assert_eq!(ov.entries[0].line, 3);
+    assert_eq!(ov.entries[0].address, "198.51.100.77");
+    assert_eq!(ov.entries[1].line, 4);
+    assert_eq!(ov.entries[1].address, "2001:db8::99");
+
+    // Verify human formatting with multiple hosts-file matches.
+    let rendered = format_doctor_report(&report, Some(&home.to_string_lossy()));
     assert!(
-        text.contains("wrong TLS certificate for accounts.promptdriven.ai"),
-        "{text}"
+        rendered.contains(
+            r"D:\Win\System32\drivers\etc\hosts overrides accounts.promptdriven.ai (lines 3: 198.51.100.77, 4: 2001:db8::99)"
+        ),
+        "{rendered}"
     );
-    assert!(text.contains("/etc/hosts"), "{text}");
-    assert!(text.contains("203.0.113.42"), "{text}");
-    assert!(!text.contains("198.51.100.1"), "{text}");
-    assert!(!text.contains("203.0.113.9"), "{text}");
-    assert!(!text.contains('\x1b'), "no ANSI escapes: {text}");
-
-    // Verify JSON nests checks.cloud_access and does NOT flatten cloud_access to top level.
-    let json_val: Value = serde_json::to_value(&report).unwrap();
-    assert!(json_val.get("cloud_access").is_none());
-    assert_eq!(json_val["checks"]["cloud_access"]["status"], "warn");
-    assert_eq!(
-        json_val["checks"]["cloud_access"]["hosts_override"]["entries"][0]["line"],
-        3
-    );
-    assert_eq!(
-        json_val["checks"]["cloud_access"]["reachability"]["status"],
-        "tls_error"
-    );
-
-    // Strictly read-only check.
-    assert_eq!(snap_before, dir_snapshot(&hosts_dir));
+    assert_eq!(recursive_dir_snapshot(tmp.path()), snap_before);
 }
 
 #[test]
-fn doctor_detects_windows_hosts_override_and_trailing_dot_case_insensitively() {
+fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exits_zero() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     make_enrolled_home(&home);
 
-    let win_hosts = tmp.path().join("win_hosts");
+    let hosts_file = tmp.path().join("clean-hosts");
     fs::write(
-        &win_hosts,
-        "# Windows hosts file\r\n198.51.100.55 ACCOUNTS.PROMPTDRIVEN.AI.\r\n",
+        &hosts_file,
+        "127.0.0.1 localhost\n# 203.0.113.42 accounts.promptdriven.ai\n",
     )
     .unwrap();
+    let snap_before = recursive_dir_snapshot(tmp.path());
 
+    // Signed-out gh + DNS failure -> BOTH reachability advisory AND gh-unauthenticated advisory
+    // must appear in human output (Claude P2-5 regression).
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("OS".to_string(), "Windows_NT".to_string());
-    env.insert("SystemRoot".to_string(), r"C:\Windows".to_string());
+    env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        "https://dns-fail.example.invalid.".to_string(),
+    );
 
-    let (_, resolved_display) = resolve_hosts_file_path(&env);
-    assert_eq!(resolved_display, r"C:\Windows\System32\drivers\etc\hosts");
-
-    let probe = |_url: &str, _timeout_ms: u64| CloudProbeOutcome::Failed {
-        error_chain: vec!["invalid peer certificate: UnknownIssuer".to_string()],
-        is_timeout: false,
+    let dns_probe = |_url: &str, _timeout_ms: u64| {
+        CloudProbeOutcome::failed(
+            vec![
+                "error sending request for url (https://dns-fail.example.invalid.)".to_string(),
+                "dns error: failed to lookup address information: Name or service not known"
+                    .to_string(),
+            ],
+            false,
+        )
     };
 
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: None,
+        cwd: tmp.path(),
+        env: &env,
+        home: Some(&home),
+        json: false,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1500),
+        node_version: Some("22.23.2"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: Some(Some(1000)),
+        spawn_override: None,
+        hosts_override_path: Some((hosts_file.as_path(), Some("/etc/hosts"))),
+        cloud_probe_override: Some(&dns_probe),
+    });
+
+    // Trailing dot in PDD_ACCOUNTS_URL canonicalizes cleanly.
+    assert_eq!(
+        report.checks.cloud_access.accounts_host,
+        "dns-fail.example.invalid"
+    );
+    assert!(report.checks.cloud_access.hosts_override.is_none());
+    assert_eq!(report.checks.cloud_access.status, "advisory");
+    assert_eq!(report.checks.cloud_access.reachability.status, "dns_error");
+
+    let rendered = format_doctor_report(&report, Some(&home.to_string_lossy()));
+    assert!(rendered.contains("– PDD Cloud"), "{rendered}");
+    assert!(
+        rendered.contains("DNS lookup failed for dns-fail.example.invalid"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("This computer cannot find the server. Check your internet connection."),
+        "{rendered}"
+    );
+    // Signed-out GitHub CLI advisory + fix must NOT be dropped!
+    assert!(
+        rendered.contains("GitHub CLI not signed in"),
+        "gh unauthenticated advisory disappeared from human output:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("fix: gh auth login && pdd request-access"),
+        "gh unauthenticated fix disappeared from human output:\n{rendered}"
+    );
+    assert_eq!(recursive_dir_snapshot(tmp.path()), snap_before);
+}
+
+#[test]
+fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_independent_advisory() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Opaque PDD_TOKEN and GH_TOKEN in isolated env (never in std::env or remembered store)
+    //    must be redacted from both invalid URLs and transport error chains.
+    let opaque_pdd_tok = "opaque-pdd-tok-isolated-4388-xyz";
+    let opaque_gh_tok = "opaque-gh-tok-isolated-4388-abc";
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PDD_TOKEN".to_string(), opaque_pdd_tok.to_string());
+    env.insert("GH_TOKEN".to_string(), opaque_gh_tok.to_string());
+
+    let seen_timeout = AtomicUsize::new(0);
+    let leaky_probe = |_url: &str, timeout_ms: u64| {
+        seen_timeout.store(timeout_ms as usize, Ordering::SeqCst);
+        CloudProbeOutcome::failed(
+            vec![format!(
+                "invalid peer certificate: echoed {opaque_pdd_tok} and {opaque_gh_tok}"
+            )],
+            false,
+        )
+    };
+
+    // Request 5,000ms -> must be strictly capped at <= 1,500ms at check_cloud_access_health boundary.
     let (check, findings) = check_cloud_access_health_with_hooks(
         &env,
         &home.to_string_lossy(),
         true,
-        1500,
-        Some((win_hosts.as_path(), Some(&resolved_display))),
-        Some(&probe),
+        5_000,
+        Some((Path::new(""), Some("/etc/hosts"))),
+        Some(&leaky_probe),
     );
+    let passed_timeout = seen_timeout.load(Ordering::SeqCst);
+    assert!(
+        passed_timeout > 0 && passed_timeout <= 1_500,
+        "probe timeout exceeded 1500ms cap: {passed_timeout}"
+    );
+    let json_text = serde_json::to_string(&check).unwrap();
+    assert!(!json_text.contains(opaque_pdd_tok), "{json_text}");
+    assert!(!json_text.contains(opaque_gh_tok), "{json_text}");
+    for f in &findings {
+        assert!(!f.message.contains(opaque_pdd_tok), "{}", f.message);
+        assert!(!f.message.contains(opaque_gh_tok), "{}", f.message);
+    }
 
-    assert_eq!(check.status, "warn");
-    assert!(!check.ready);
-    let ov = check.hosts_override.as_ref().unwrap();
-    assert_eq!(ov.path, r"C:\Windows\System32\drivers\etc\hosts");
-    assert_eq!(ov.host, "accounts.promptdriven.ai");
-    assert_eq!(ov.entries.len(), 1);
-    assert_eq!(ov.entries[0].line, 2);
-    assert_eq!(ov.entries[0].address, "198.51.100.55");
-    assert_eq!(check.reachability.status, "tls_error");
-    assert!(findings
-        .iter()
-        .any(|f| f.code == "cloud-accounts-hosts-override"));
-    assert!(findings
-        .iter()
-        .any(|f| f.code == "cloud-accounts-tls-error"));
-}
-
-#[test]
-fn doctor_clean_hosts_reachable_is_ok_and_dns_or_timeout_is_advisory() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    make_enrolled_home(&home);
-
-    let hosts_file = tmp.path().join("hosts");
-    fs::write(
-        &hosts_file,
-        "127.0.0.1 localhost\n# 203.0.113.88 clean-accounts.example.invalid\n",
-    )
-    .unwrap();
-
-    // 1. Clean hosts + reachable -> ok, ready=true, 0 findings.
-    let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert(
+    // 2. Query-string PDD_ACCOUNTS_URL must be rejected and redacted, never serialized raw.
+    let mut env_q = env.clone();
+    env_q.insert(
         "PDD_ACCOUNTS_URL".to_string(),
-        "https://clean-accounts.example.invalid".to_string(),
+        format!("https://accounts.promptdriven.ai/?token=query-secret-4388&extra={opaque_pdd_tok}"),
     );
-    let ok_probe = |_url: &str, _timeout_ms: u64| CloudProbeOutcome::Reachable { status: 200 };
-    let (ok_check, ok_findings) = check_cloud_access_health_with_hooks(
-        &env,
-        &home.to_string_lossy(),
-        true,
-        1500,
-        Some((hosts_file.as_path(), Some("/etc/hosts"))),
-        Some(&ok_probe),
-    );
-    assert_eq!(ok_check.status, "ok");
-    assert!(ok_check.ready);
-    assert!(ok_check.hosts_override.is_none());
-    assert_eq!(ok_check.reachability.status, "ok");
-    assert!(ok_findings.is_empty());
-
-    // 2. Clean hosts + DNS failure -> advisory (exit 0), exact DNS message + next step.
-    env.insert(
-        "PDD_ACCOUNTS_URL".to_string(),
-        "https://dns-fail.example.invalid".to_string(),
-    );
-    let dns_probe = |_url: &str, _timeout_ms: u64| CloudProbeOutcome::Failed {
-        error_chain: vec![
-            "error sending request for url (https://dns-fail.example.invalid)".to_string(),
-            "dns error: failed to lookup address information: Name or service not known"
-                .to_string(),
-        ],
-        is_timeout: false,
+    let probe_calls = AtomicUsize::new(0);
+    let never_probe = |_u: &str, _t: u64| {
+        probe_calls.fetch_add(1, Ordering::SeqCst);
+        CloudProbeOutcome::Reachable { status: 200 }
     };
-    let (dns_check, dns_findings) = check_cloud_access_health_with_hooks(
-        &env,
+    let (check_q, findings_q) = check_cloud_access_health_with_hooks(
+        &env_q,
         &home.to_string_lossy(),
         true,
-        1500,
-        Some((hosts_file.as_path(), Some("/etc/hosts"))),
-        Some(&dns_probe),
+        1_500,
+        Some((Path::new(""), Some("/etc/hosts"))),
+        Some(&never_probe),
     );
-    assert_eq!(dns_check.status, "advisory");
-    assert!(!dns_check.ready);
-    assert!(dns_check.hosts_override.is_none());
-    assert_eq!(dns_check.reachability.status, "dns_error");
-    assert_eq!(dns_check.reachability.kind.as_deref(), Some("dns"));
-    assert!(dns_check
-        .reachability
-        .message
-        .as_deref()
-        .unwrap()
-        .contains("DNS lookup failed for dns-fail.example.invalid"));
-    assert_eq!(
-        dns_check.reachability.next_step.as_deref(),
-        Some("This computer cannot find the server. Check your internet connection.")
-    );
-    assert_eq!(dns_findings.len(), 1);
-    assert_eq!(dns_findings[0].severity, "advisory");
-    assert_eq!(dns_findings[0].code, "cloud-accounts-unreachable");
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(check_q.status, "warn");
+    assert_eq!(check_q.reachability.status, "skipped");
+    assert!(findings_q
+        .iter()
+        .any(|f| f.code == "cloud-accounts-url-invalid"));
+    let q_json = serde_json::to_string(&check_q).unwrap();
+    assert!(!q_json.contains("query-secret-4388"), "{q_json}");
+    assert!(!q_json.contains(opaque_pdd_tok), "{q_json}");
 
-    // Verify human formatter prints exact DNS advisory + fix and stays Healthy (exit 0).
-    let mut report = collect_doctor_report(&DoctorOptions {
+    // 3. Invalid PDD_RUNTIME_URL must NOT suppress `cloud-access-unverified` when gh is signed in,
+    //    enrolled_accounts == 0, hosts are clean, and accounts reachability is ok (Codex P1-12).
+    let mut env_rt = BTreeMap::new();
+    env_rt.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env_rt.insert(
+        "PDD_RUNTIME_URL".to_string(),
+        "http://insecure.example.invalid".to_string(),
+    );
+    // Blank PDD_ACCOUNTS_URL falls back to PDD_CLOUD_URL cleanly (Codex P1-10).
+    env_rt.insert("PDD_ACCOUNTS_URL".to_string(), "   ".to_string());
+    env_rt.insert(
+        "PDD_CLOUD_URL".to_string(),
+        "https://accounts.promptdriven.ai.".to_string(),
+    );
+    let ok_probe = |_u: &str, _t: u64| CloudProbeOutcome::Reachable { status: 200 };
+    let report_rt = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: None,
         cwd: tmp.path(),
-        env: &{
-            let mut e = env.clone();
-            e.insert(
-                "PDD_ACCOUNTS_URL".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            );
-            e
-        },
+        env: &env_rt,
         home: Some(&home),
         json: false,
         check_login_shells: false,
-        probe_timeout_ms: Some(200),
+        probe_timeout_ms: Some(1500),
         node_version: Some("22.23.2"),
         system_roots: Some(&[]),
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
         spawn_override: None,
+        hosts_override_path: Some((Path::new(""), Some("/etc/hosts"))),
+        cloud_probe_override: Some(&ok_probe),
     });
-    report.checks.cloud_access = dns_check;
-    report.findings = dns_findings;
-    report.summary.issues = 0;
-    report.summary.advisories = 1;
-    report.ok = true;
-    report.exit_code = 0;
-    report.next_steps.clear();
-
-    let text = format_doctor_report(&report, Some(&home.to_string_lossy()));
-    assert!(text.contains("– PDD Cloud"), "{text}");
-    assert!(
-        text.contains("DNS lookup failed for dns-fail.example.invalid"),
-        "{text}"
+    // Also test with gh_authenticated=true directly via check_cloud_access_health_with_hooks:
+    let (check_rt, findings_rt) = check_cloud_access_health_with_hooks(
+        &env_rt,
+        &home.to_string_lossy(),
+        true,
+        1_500,
+        Some((Path::new(""), Some("/etc/hosts"))),
+        Some(&ok_probe),
     );
+    assert_eq!(check_rt.status, "warn");
+    assert_eq!(check_rt.accounts_host, "accounts.promptdriven.ai");
+    assert!(findings_rt
+        .iter()
+        .any(|f| f.code == "cloud-runtime-url-invalid" && f.severity == "warn"));
     assert!(
-        text.contains(
-            "    fix: This computer cannot find the server. Check your internet connection."
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains("Healthy: no actionable issues found."),
-        "{text}"
-    );
-}
-
-#[test]
-fn doctor_rejects_insecure_or_credentialed_accounts_url_without_probing_or_leaking() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    make_enrolled_home(&home);
-
-    let probe_calls = AtomicUsize::new(0);
-    let probe = |_url: &str, _timeout_ms: u64| {
-        probe_calls.fetch_add(1, Ordering::SeqCst);
-        CloudProbeOutcome::Reachable { status: 200 }
-    };
-
-    for bad_url in [
-        "http://accounts.promptdriven.ai",
-        "https://alice:top-secret-pw-4388@accounts.promptdriven.ai",
-    ] {
-        let mut env = BTreeMap::new();
-        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-        env.insert("PDD_ACCOUNTS_URL".to_string(), bad_url.to_string());
-
-        let (check, findings) = check_cloud_access_health_with_hooks(
-            &env,
-            &home.to_string_lossy(),
-            true,
-            1500,
-            None,
-            Some(&probe),
-        );
-        assert_eq!(check.status, "warn");
-        assert_eq!(check.reachability.status, "skipped");
-        assert!(findings
+        findings_rt
             .iter()
-            .any(|f| f.code == "cloud-accounts-url-invalid" && f.severity == "warn"));
-        for f in &findings {
-            assert!(!f.message.contains("top-secret-pw-4388"), "{}", f.message);
-            assert!(!f.message.contains("alice:"), "{}", f.message);
-        }
-        assert!(!check.accounts_url.contains("top-secret-pw-4388"));
-    }
-    assert_eq!(
-        probe_calls.load(Ordering::SeqCst),
-        0,
-        "invalid accounts URL must never be probed"
+            .any(|f| f.code == "cloud-access-unverified" && f.severity == "advisory"),
+        "invalid PDD_RUNTIME_URL must not suppress cloud-access-unverified: {findings_rt:?}"
     );
+    // In mixed warn + advisory report, human header reports accurate issue + advisory counts.
+    let rendered_rt = format_doctor_report(&report_rt, Some(&home.to_string_lossy()));
+    assert!(
+        rendered_rt.contains("⚠ PDD Cloud       1 issue, 1 advisory"),
+        "expected accurate mixed warn+advisory header:\n{rendered_rt}"
+    );
+    assert!(rendered_rt.contains("(advisory)"), "{rendered_rt}");
 }
 
 #[test]
-fn real_probe_sends_zero_auth_headers_disables_redirects_and_bounds_timeout() {
-    // 1. Verify zero auth headers and disabled redirects on 302.
-    let redirect_target = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target_addr = redirect_target.local_addr().unwrap();
-    let target_hits = Arc::new(AtomicUsize::new(0));
-    let target_hits_c = Arc::clone(&target_hits);
-    thread::spawn(move || {
-        for _ in redirect_target.incoming().flatten() {
-            target_hits_c.fetch_add(1, Ordering::SeqCst);
-        }
+fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_and_caps_timeout() {
+    // 1. Verify HEAD method, zero auth headers, exact 1 hit, and disabled redirects on 302.
+    let redirect_target = ManagedTcpServer::start(|mut s, _stop| {
+        let _ = read_full_http_headers(&mut s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     });
+    let target_addr = redirect_target.addr;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
     let seen_req = Arc::new(Mutex::new(String::new()));
     let seen_req_c = Arc::clone(&seen_req);
-    thread::spawn(move || {
-        if let Ok((mut s, _)) = listener.accept() {
-            let mut buf = [0u8; 2048];
-            let n = s.read(&mut buf).unwrap_or(0);
-            *seen_req_c.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.flush();
-        }
+    let redirect_origin = ManagedTcpServer::start(move |mut s, _stop| {
+        let headers = read_full_http_headers(&mut s);
+        *seen_req_c.lock().unwrap() = headers;
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = s.write_all(resp.as_bytes());
+        let _ = s.flush();
     });
 
-    let outcome = probe_cloud_accounts_url(&format!("http://{addr}"), 1500);
+    let outcome = probe_cloud_accounts_url(&format!("http://{}", redirect_origin.addr), 1500);
     assert_eq!(outcome, CloudProbeOutcome::Reachable { status: 302 });
+    assert_eq!(redirect_origin.hits(), 1);
     assert_eq!(
-        target_hits.load(Ordering::SeqCst),
+        redirect_target.hits(),
         0,
         "probe must never follow redirects"
     );
-    let raw_req = seen_req.lock().unwrap().to_ascii_lowercase();
+    let raw_req = seen_req.lock().unwrap().clone();
     assert!(
-        !raw_req.contains("authorization:"),
+        raw_req.starts_with("HEAD / HTTP/"),
+        "probe must send HEAD request: {raw_req}"
+    );
+    assert!(
+        !raw_req.to_ascii_lowercase().contains("authorization:"),
         "probe must send zero auth headers: {raw_req}"
     );
 
-    // 2. Verify slow server is bounded by timeout_ms and reports timeout.
-    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
-    let slow_addr = slow.local_addr().unwrap();
-    thread::spawn(move || {
-        if let Ok((stream, _)) = slow.accept() {
-            let _keep = stream;
-            thread::sleep(Duration::from_millis(1200));
+    // 2. Real invalid-certificate HTTPS server must fail closed and diagnose as Certificate.
+    let tls_server = ManagedTlsServer::start("wrong-server.example.invalid");
+    let tls_outcome = probe_cloud_accounts_url(&tls_server.origin, 1500);
+    assert_eq!(tls_server.hits(), 1, "TLS probe must not retry");
+    match tls_outcome {
+        CloudProbeOutcome::Failed {
+            error_chain,
+            signals,
+            ..
+        } => {
+            let diag = diagnose_cloud_transport_error_with_signals(
+                &tls_server.origin,
+                &error_chain,
+                signals,
+                &[],
+            );
+            assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+            assert_eq!(diag.code, "tls_error");
+            assert!(!diag.retryable);
         }
+        other => panic!("expected TLS failure, got {other:?}"),
+    }
+
+    // 3. Slow server bounded tightly by requested 250ms timeout with exact 1 hit.
+    let slow_held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let slow_held_c = Arc::clone(&slow_held);
+    let slow = ManagedTcpServer::start(move |stream, _stop| {
+        slow_held_c.lock().unwrap().push(stream);
     });
     let start = Instant::now();
-    let timeout_outcome = probe_cloud_accounts_url(&format!("http://{slow_addr}"), 250);
+    let timeout_outcome = probe_cloud_accounts_url(&format!("http://{}", slow.addr), 250);
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_millis(1200),
-        "probe exceeded timeout bound: {elapsed:?}"
+        elapsed < Duration::from_millis(800),
+        "250ms probe exceeded tight timeout bound: {elapsed:?}"
     );
+    assert_eq!(slow.hits(), 1, "slow probe must never retry");
     match timeout_outcome {
         CloudProbeOutcome::Failed { is_timeout, .. } => {
             assert!(is_timeout, "expected timeout flag");
         }
         other => panic!("expected timeout failure, got {other:?}"),
+    }
+
+    // 4. Requesting 5,000ms is strictly capped to <= 1,500ms inside probe_cloud_accounts_url.
+    let start_cap = Instant::now();
+    let capped_outcome = probe_cloud_accounts_url(&format!("http://{}", slow.addr), 5_000);
+    let elapsed_cap = start_cap.elapsed();
+    assert!(
+        elapsed_cap < Duration::from_millis(2_200),
+        "5000ms probe was not capped to 1500ms: {elapsed_cap:?}"
+    );
+    assert_eq!(slow.hits(), 2);
+    match capped_outcome {
+        CloudProbeOutcome::Failed { is_timeout, .. } => assert!(is_timeout),
+        other => panic!("expected capped timeout failure, got {other:?}"),
     }
 }

@@ -394,6 +394,8 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report_no_node.exit_code, 1, "{report_no_node:?}");
     assert!(!report_no_node.ok);
@@ -436,6 +438,8 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report_with_node.exit_code, 0);
     assert_eq!(report_with_node.summary.issues, 0);
@@ -462,6 +466,8 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report_old_node.exit_code, 1);
     assert_eq!(report_old_node.summary.issues, 1);
@@ -490,6 +496,8 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(report_explicit_old.exit_code, 1);
     assert_eq!(report_explicit_old.checks.runtime.status, "warn");
@@ -552,6 +560,8 @@ fn doctor_on_npm_install_enforces_node_22_16_floor() {
             login_shells: Some(&[]),
             uid_override: None,
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         });
         let runtime = &report.checks.runtime;
         assert_ne!(runtime.install_kind, "native-binary", "{node:?}");
@@ -1166,6 +1176,8 @@ fn doctor_on_pypi_native_install_reports_missing_or_old_node() {
             login_shells: Some(&[]),
             uid_override: None,
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         });
         assert_eq!(report.checks.runtime.install_kind, "pypi", "{report:?}");
         assert_ne!(report.checks.runtime.status, "ok", "{report:?}");

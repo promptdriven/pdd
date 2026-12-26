@@ -242,13 +242,10 @@ pub fn lease_cloud_account(
     loop {
         let remaining_ms = deadline_ms - now_epoch_ms();
         if remaining_ms <= 0 {
-            let url = env
-                .get("PDD_ACCOUNTS_URL")
-                .or_else(|| env.get("PDD_CLOUD_URL"))
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(crate::cloud::client::DEFAULT_CLOUD_URL);
-            let diag = crate::cloud::client::diagnose_cloud_transport_error(url, &[], true, &[]);
+            let url = crate::cloud::client::resolve_cloud_accounts_raw_url(env);
+            let secrets = pdd_infra::redact::known_secret_values(env, &[]);
+            let diag =
+                crate::cloud::client::diagnose_cloud_transport_error(&url, &[], true, &secrets);
             return Err(CloudAccountsError::new(diag.message, diag.code));
         }
         let req_current_id = active_sticky_id
