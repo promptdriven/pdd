@@ -299,6 +299,11 @@ impl DoorPool {
         if advance.error_code == Some("uncertain-effect") {
             let _ = self.dbs.savepoint_rollback("pdd_turn");
             self.uncertain = true;
+            if let Err(err) = result {
+                if err.to_string() == "door-timeout" {
+                    return Err(err);
+                }
+            }
             return Err(error("uncertain-effect"));
         }
         let value = match result {
