@@ -32,11 +32,13 @@ pub(crate) const NATIVE_ONLY_STALE_PATH: &str = "native-only-stale-path";
 const CATEGORY: &str = "prompt artifact";
 const SEVERITY: &str = "warn";
 
-/// Characters that never occur in a concrete repository-relative path token
-/// inside an `Own` line inline-code span.
+/// All ASCII shell, glob, and RFC 3986 reserved URL punctuation (every ASCII
+/// punctuation character except `-`, `.`, `_`, `/`, and stripped `#`) that
+/// rejects non-indexed `Own`-line path candidates (indexed visible artifacts
+/// are checked before this filter).
 const NON_PATH_CHARS: &[char] = &[
-    '*', '?', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=', '&',
-    '^', '(', ')', ':',
+    '*', '?', '!', '[', ']', '{', '}', '<', '>', '|', '\'', '"', '`', '$', '%', '~', '\\', '=',
+    '&', ';', '^', '(', ')', ':', '@', ',', '+',
 ];
 
 /// Inline code spans of one Markdown line as content byte ranges, using
@@ -92,6 +94,25 @@ fn inline_code_spans(line: &str) -> Vec<(usize, usize)> {
 fn is_own_declaration_line(trimmed: &str) -> bool {
     let subject = trimmed.trim_start_matches(['-', '*', '+']).trim_start();
     subject.starts_with("Own ") || subject.starts_with("Own:")
+}
+
+fn is_clean_path_segment(seg: &str) -> bool {
+    !seg.chars()
+        .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+}
+
+fn is_indexed_child_path_segment(seg: &str) -> bool {
+    !seg.chars()
+        .any(|c| c.is_whitespace() || (NON_PATH_CHARS.contains(&c) && !matches!(c, '+' | '@')))
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let Some((scheme, _rest)) = raw.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 fn resolve_repo_path(raw: &str) -> Option<String> {
@@ -170,6 +191,28 @@ fn stale_path_finding(
     )
 }
 
+/// Unicode case-equivalence key matching Unicode CaseFolding.txt C+F equivalence
+/// classes across all 1,114,112 code points (including `ß`/`ẞ`/`ss`, `É`/`é`,
+/// `Σ`/`σ`/`ς`, Cherokee, and keeping dotless `ı` U+0131 distinct from `i`)
+/// without external crates.
+fn case_fold_key(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch == '\u{0131}' {
+            out.push('\u{0131}');
+        } else {
+            for lower in ch.to_lowercase() {
+                for upper in lower.to_uppercase() {
+                    for folded in upper.to_lowercase() {
+                        out.push(folded);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 struct RepoIndex<'a> {
     file_set: HashSet<&'a str>,
     lower_file_map: HashMap<String, String>,
@@ -185,14 +228,14 @@ impl<'a> RepoIndex<'a> {
         let mut lower_dir_map: HashMap<String, String> = HashMap::new();
         for file in all_visible_files {
             lower_file_map
-                .entry(file.to_ascii_lowercase())
+                .entry(case_fold_key(file))
                 .or_insert_with(|| file.clone());
             let mut index = file.find('/');
             while let Some(pos) = index {
                 let dir = &file[..pos];
                 if dir_set.insert(dir.to_string()) {
                     lower_dir_map
-                        .entry(dir.to_ascii_lowercase())
+                        .entry(case_fold_key(dir))
                         .or_insert_with(|| dir.to_string());
                 }
                 index = file[pos + 1..].find('/').map(|next| pos + 1 + next);
@@ -211,23 +254,220 @@ impl<'a> RepoIndex<'a> {
     }
 
     fn ci_match(&self, path: &str) -> Option<&str> {
-        let lower = path.to_ascii_lowercase();
+        let lower = case_fold_key(path);
         self.lower_file_map
             .get(&lower)
             .or_else(|| self.lower_dir_map.get(&lower))
             .map(String::as_str)
     }
 
-    fn is_own_span_path_candidate(&self, span: &str) -> bool {
-        if span.is_empty()
-            || span.len() > 1000
-            || span
-                .chars()
-                .any(|c| c.is_whitespace() || NON_PATH_CHARS.contains(&c))
+    fn ci_has_dir(&self, path: &str) -> bool {
+        self.lower_dir_map.contains_key(&case_fold_key(path))
+    }
+
+    /// Resolve an `Own`-line inline-code span to a canonical repo-relative path,
+    /// skipping RFC 3986 URI schemes (`https://...`, `file:/...`, `mailto:...`)
+    /// and `..` traversals that would cancel a non-indexed segment containing
+    /// whitespace or shell/URL/glob punctuation (`date;tools/../src/Provider.py`,
+    /// `127.0.0.1:8080/../src/Provider.py`), while preserving legitimate `..`
+    /// traversals through indexed punctuated directories (`src/R&D/../Provider.py`).
+    fn resolve_own_span_path(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.len() > 1000
+            || trimmed.starts_with('/')
+            || has_uri_scheme(trimmed)
         {
+            return None;
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in trimmed.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let needs_dir_check = !is_clean_path_segment(stack.last()?);
+                    if needs_dir_check && !self.ci_has_dir(&stack.join("/")) {
+                        return None;
+                    }
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        resolve_repo_path(trimmed)
+    }
+
+    /// True when every segment of `resolved` is clean, except directory
+    /// segments whose prefix matches an indexed visible directory (so deleted
+    /// ordinary files inside `app/@modal/` or `src/R&D/` still warn) or
+    /// segments whose only extra punctuation is `+`/`@` beneath any existing
+    /// indexed ancestor directory (preserving deleted files and removed
+    /// subfolders such as `src/routes/about/+page.svelte`,
+    /// `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, and
+    /// `src/@types/global.d.ts` while keeping unindexed `@scope/provider`,
+    /// `image/svg+xml`, and `app/@modal/foo?bar=1` skipped).
+    fn has_valid_own_path_segments(&self, resolved: &str) -> bool {
+        let mut prefix = String::with_capacity(resolved.len());
+        let mut has_indexed_ancestor = false;
+        let mut parts = resolved.split('/').peekable();
+        while let Some(seg) = parts.next() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let is_dir = parts.peek().is_some();
+            let indexed_dir = is_dir && self.ci_has_dir(&prefix);
+            if !is_clean_path_segment(seg) {
+                let indexed_descendant = has_indexed_ancestor && is_indexed_child_path_segment(seg);
+                if !indexed_dir && !indexed_descendant {
+                    return false;
+                }
+            }
+            if indexed_dir {
+                has_indexed_ancestor = true;
+            }
+        }
+        true
+    }
+
+    fn is_own_span_path_candidate(&self, raw_path: &str, resolved: &str) -> bool {
+        // Check normalized visible workspace artifacts first regardless of case or
+        // punctuation (such as `R&D.custom` cited as `r&d.custom` or `./r&d.custom`).
+        if self.ci_match(resolved).is_some() {
+            return true;
+        }
+        if !self.has_valid_own_path_segments(resolved) {
             return false;
         }
-        span.contains('/') || span.contains('.') || self.ci_match(span).is_some()
+        // A bare dot also occurs in versions, hostnames and qualified names.
+        // Keep arbitrary suffixes for explicit relative paths (check `raw_path`
+        // so `./gone.custom` keeps its leading slash marker after normalization).
+        if raw_path.contains('/') {
+            return true;
+        }
+        // Bare leading-dot tokens not in the workspace index (such as `.app`,
+        // `.prompt.md`, `.ui.svg`, `.d.ts`) are extension literals, not repo files.
+        if raw_path.starts_with('.') {
+            return false;
+        }
+        const MANIFEST_PREFIXES: &[&str] =
+            &["Dockerfile.", "Caddyfile.", "Containerfile.", "Makefile."];
+        if MANIFEST_PREFIXES.iter().any(|prefix| {
+            raw_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        }) {
+            return true;
+        }
+        let Some(ext) = Path::new(raw_path).extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        // Match recognized lowercase file extensions exactly so uppercase or
+        // mixed-case dotted symbols (`threading.Lock`, `pkg.JSON`) are skipped
+        // while existing mixed-case repo files are still caught via `ci_match`.
+        const FILE_EXTENSIONS: &[&str] = &[
+            "astro",
+            "bash",
+            "bat",
+            "c",
+            "cabal",
+            "cc",
+            "cfg",
+            "cjs",
+            "cmake",
+            "cmd",
+            "conf",
+            "cpp",
+            "cs",
+            "csproj",
+            "css",
+            "csv",
+            "cts",
+            "cxx",
+            "dart",
+            "erl",
+            "ex",
+            "exs",
+            "fish",
+            "fsproj",
+            "gemspec",
+            "gif",
+            "go",
+            "gql",
+            "gradle",
+            "graphql",
+            "h",
+            "hcl",
+            "hh",
+            "hpp",
+            "htm",
+            "html",
+            "hxx",
+            "ico",
+            "ini",
+            "java",
+            "jpeg",
+            "jpg",
+            "js",
+            "json",
+            "jsonc",
+            "jsx",
+            "kt",
+            "kts",
+            "less",
+            "lock",
+            "lua",
+            "markdown",
+            "md",
+            "mdx",
+            "mjs",
+            "mk",
+            "mod",
+            "mts",
+            "nix",
+            "pdf",
+            "php",
+            "plist",
+            "png",
+            "podspec",
+            "prisma",
+            "properties",
+            "proto",
+            "ps1",
+            "py",
+            "pyi",
+            "pyw",
+            "rb",
+            "rs",
+            "sass",
+            "sbt",
+            "scala",
+            "scss",
+            "service",
+            "sh",
+            "sln",
+            "sql",
+            "sum",
+            "svelte",
+            "svg",
+            "swift",
+            "tex",
+            "tf",
+            "timer",
+            "toml",
+            "ts",
+            "tsx",
+            "txt",
+            "vue",
+            "wasm",
+            "webp",
+            "xml",
+            "yaml",
+            "yml",
+            "zig",
+            "zsh",
+        ];
+        FILE_EXTENSIONS.contains(&ext)
     }
 }
 
@@ -353,39 +593,31 @@ where
             }
             for (start, end) in inline_code_spans(raw) {
                 let span = raw[start..end].trim();
-                if !index.is_own_span_path_candidate(span) {
+                let (path, has_fragment) = match span.split_once('#') {
+                    Some((prefix, _)) => (prefix.trim(), true),
+                    None => (span, false),
+                };
+                if has_fragment && !path.contains('/') && !path.contains('.') {
                     continue;
                 }
-                let trimmed = span.split(['#', '?']).next().unwrap_or(span).trim();
-                if trimmed.is_empty() {
+                let Some(resolved) = index.resolve_own_span_path(path) else {
+                    continue;
+                };
+                if !index.is_own_span_path_candidate(path, &resolved) {
                     continue;
                 }
-                match resolve_repo_path(trimmed) {
-                    Some(resolved) => check_declared_path(
-                        prompt_path,
-                        item.line_no(),
-                        resolved,
-                        true,
-                        &index,
-                        real_root,
-                        &is_excluded,
-                        &mut dir_cache,
-                        &mut seen,
-                        &mut findings,
-                    ),
-                    None => check_declared_path(
-                        prompt_path,
-                        item.line_no(),
-                        trimmed.to_string(),
-                        false,
-                        &index,
-                        real_root,
-                        &is_excluded,
-                        &mut dir_cache,
-                        &mut seen,
-                        &mut findings,
-                    ),
-                }
+                check_declared_path(
+                    prompt_path,
+                    item.line_no(),
+                    resolved,
+                    true,
+                    &index,
+                    real_root,
+                    &is_excluded,
+                    &mut dir_cache,
+                    &mut seen,
+                    &mut findings,
+                );
             }
         }
 
@@ -460,6 +692,122 @@ mod tests {
     }
 
     #[test]
+    fn own_prose_checks_repository_references_and_keeps_frontmatter_strict() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/R&D")).unwrap();
+        std::fs::create_dir_all(root.path().join("app/@modal")).unwrap();
+        std::fs::create_dir_all(root.path().join("server")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/routes")).unwrap();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
+        std::fs::write(root.path().join("src/provider.py"), "").unwrap();
+        std::fs::write(root.path().join("src/R&D/README.md"), "").unwrap();
+        std::fs::write(root.path().join("app/@modal/page.tsx"), "").unwrap();
+        std::fs::write(root.path().join("app/@modal/other.tsx"), "").unwrap();
+        std::fs::write(root.path().join("server/app.rs"), "").unwrap();
+        std::fs::write(root.path().join("src/routes/+layout.svelte"), "").unwrap();
+        std::fs::write(root.path().join("assets/logo.png"), "").unwrap();
+        std::fs::write(root.path().join("Manifest.custom"), "").unwrap();
+        std::fs::write(root.path().join(".eslintrc.json"), "{}").unwrap();
+        std::fs::write(root.path().join("Équipe.custom"), "").unwrap();
+        std::fs::write(root.path().join("Straße.custom"), "").unwrap();
+        std::fs::write(root.path().join("R&D.custom"), "").unwrap();
+        let prompt = "prompts/provider.prompt.md".to_string();
+        let files = [
+            prompt.clone(),
+            "src/provider.py".into(),
+            "src/R&D/README.md".into(),
+            "app/@modal/page.tsx".into(),
+            "app/@modal/other.tsx".into(),
+            "server/app.rs".into(),
+            "src/routes/+layout.svelte".into(),
+            "assets/logo.png".into(),
+            "Manifest.custom".into(),
+            ".eslintrc.json".into(),
+            "Équipe.custom".into(),
+            "Straße.custom".into(),
+            "R&D.custom".into(),
+        ];
+        let text = r#"---
+kind: native-only
+reason: Calls a configured HTTPS provider.
+owns: ../outside.rs
+---
+# Provider
+Own the adapter (`src/provider.py`, `.eslintrc.json`) calling `api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, and `https://docs.rs`, `https://docs.rs/../../src/Provider.py`, `file:/tmp/../../src/Provider.py`, `mailto:ops@example.com`, `date;tools/../run.sh`, `date;tools/../src/Provider.py`, `127.0.0.1:8080/../src/Provider.py`, `echo x/../src/Provider.py`, `!src/provider.py`, `!src/../src/Provider.py`, `@scope/provider`, `@scope/../src/Provider.py`, `image/svg+xml`, `src/a.rs,src/b.rs`, `app/@modal/foo?bar=1`, `src/R&D/*.rs`, `Server#start()` with CLI `0.164.0`, `/etc/service/Caddyfile.mcp`, `../outside.rs`, `.app`, `.prompt.md`, `.ui.svg`, `.d.ts`, `pkg.AdapterRequest`, `pkg.provider_bridge`, `threading.Lock`, `pkg.JSON`, and `socket.socket`.
+- Own `src/gone.rs` with `transport.AdapterRequest`.
+Own: `gone.rs`, `manifest.custom`, `équipe.custom`, `STRASSE.custom`, `STRAẞE.custom`, `r&d.custom`, `.ESLINTRC.JSON`, `./gone.custom`, `go.mod`, `queue.service`, `logo.png`, `main.tf`, `schema.proto`, `favicon.ico`, and `Dockerfile.prod`.
+Own `./r&d.custom` and `docs/../src/Provider.py`.
+Own `src/R&D/../Provider.py`, `app/@modal/Page.tsx`, `app/@modal/deleted.tsx`, `src/R&D/gone.rs`, `src/routes/about/+page.svelte`, `app/dashboard/@team/page.tsx`, `assets/icons/logo@2x.png`, and `src/@types/global.d.ts`.
+"#;
+        let findings = collect_native_only_stale_path_findings(
+            &[prompt],
+            &files,
+            root.path(),
+            &[],
+            |_| false,
+            |_| Some(text.into()),
+        );
+        let lines: Vec<_> = findings.iter().map(|f| f.line).collect();
+        assert_eq!(
+            lines,
+            [
+                4, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11,
+                11, 11
+            ]
+        );
+        for (finding, expected) in findings.iter().zip([
+            "../outside.rs",
+            "src/gone.rs",
+            "gone.rs",
+            "Manifest.custom",
+            "Équipe.custom",
+            "Straße.custom",
+            "Straße.custom",
+            "R&D.custom",
+            ".eslintrc.json",
+            "gone.custom",
+            "go.mod",
+            "queue.service",
+            "logo.png",
+            "main.tf",
+            "schema.proto",
+            "favicon.ico",
+            "Dockerfile.prod",
+            "R&D.custom",
+            "src/provider.py",
+            "src/provider.py",
+            "app/@modal/page.tsx",
+            "app/@modal/deleted.tsx",
+            "src/R&D/gone.rs",
+            "src/routes/about/+page.svelte",
+            "app/dashboard/@team/page.tsx",
+            "assets/icons/logo@2x.png",
+            "src/@types/global.d.ts",
+        ]) {
+            assert!(finding.detail.contains(expected), "{}", finding.detail);
+        }
+    }
+
+    #[test]
+    fn case_fold_key_handles_full_unicode_equivalents() {
+        assert_eq!(
+            case_fold_key("Straße.custom"),
+            case_fold_key("STRASSE.custom")
+        );
+        assert_eq!(
+            case_fold_key("Straße.custom"),
+            case_fold_key("STRAẞE.custom")
+        );
+        assert_eq!(
+            case_fold_key("Équipe.custom"),
+            case_fold_key("équipe.custom")
+        );
+        assert_eq!(case_fold_key("ΟΔΌΣ.custom"), case_fold_key("οδός.custom"));
+        assert_eq!(case_fold_key("ΟΔΌΣ.custom"), case_fold_key("οδόσ.custom"));
+        assert_ne!(case_fold_key("ı.custom"), case_fold_key("i.custom"));
+    }
+
+    #[test]
     fn resolution_rejects_escaping_and_noncanonical_paths() {
         assert_eq!(
             resolve_repo_path("test/a.mjs"),
@@ -478,5 +826,54 @@ mod tests {
         assert_eq!(resolve_repo_path("test/../../etc/passwd"), None);
         assert_eq!(resolve_repo_path("/etc/passwd"), None);
         assert_eq!(resolve_repo_path(".git/config"), None);
+        let indexed = [
+            "src/provider.py".to_string(),
+            "src/R&D/README.md".to_string(),
+        ];
+        let index = RepoIndex::build(&indexed);
+        assert_eq!(
+            index.resolve_own_span_path("https://docs.rs/../../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("file:/tmp/../../src/Provider.py"),
+            None
+        );
+        assert_eq!(index.resolve_own_span_path("mailto:ops@example.com"), None);
+        assert_eq!(
+            index.resolve_own_span_path("date;tools/../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("127.0.0.1:8080/../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("echo x/../src/Provider.py"),
+            None
+        );
+        assert_eq!(index.resolve_own_span_path("!src/../src/Provider.py"), None);
+        assert_eq!(
+            index.resolve_own_span_path("@scope/../src/Provider.py"),
+            None
+        );
+        assert_eq!(
+            index.resolve_own_span_path("docs/../r&d.custom"),
+            Some("r&d.custom".to_string())
+        );
+        assert_eq!(
+            index.resolve_own_span_path("docs/../src/Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
+        assert_eq!(
+            index.resolve_own_span_path("src/R&D/../Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
+        assert_eq!(
+            index.resolve_own_span_path("src/r&d/../Provider.py"),
+            Some("src/Provider.py".to_string())
+        );
+        let oversized = format!("{}/Provider.py", "a/..".repeat(300));
+        assert_eq!(index.resolve_own_span_path(&oversized), None);
     }
 }

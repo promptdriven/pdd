@@ -511,6 +511,77 @@ pub fn extract_codex_email(auth_json: &Value) -> String {
     String::new()
 }
 
+pub(crate) fn sanitize_enrolled_email(raw: &str) -> Option<String> {
+    let normalized = normalize_provider_email(raw)?;
+    let sanitized = sanitize_status_text(Some(&normalized));
+    if sanitized.is_empty() || pdd_infra::redact::redact_secrets(&sanitized, &[]) != sanitized {
+        return None;
+    }
+    Some(sanitized)
+}
+
+pub(crate) fn extract_agy_email(bundle: &Value) -> Option<String> {
+    for candidate in [
+        bundle.get("id_token_email").and_then(Value::as_str),
+        bundle.get("provider_email").and_then(Value::as_str),
+        bundle.get("email").and_then(Value::as_str),
+        bundle.get("account_email").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(email) = sanitize_enrolled_email(candidate) {
+            return Some(email);
+        }
+    }
+    if let Some(claims) = decode_jwt_payload(
+        bundle
+            .pointer("/token/id_token")
+            .or_else(|| bundle.get("id_token"))
+            .and_then(Value::as_str),
+    ) {
+        if let Some(email) = claims
+            .get("email")
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_account_response_email(account: &Value) -> Option<String> {
+    for key in ["provider_email", "email", "account_email", "id_token_email"] {
+        if let Some(email) = account
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_enrolled_email(local_email: Option<&str>, account: &Value) -> Option<String> {
+    local_email
+        .and_then(sanitize_enrolled_email)
+        .or_else(|| extract_account_response_email(account))
+}
+
+pub(crate) fn format_enrolled_email_suffix(
+    final_label: &str,
+    display_email: Option<&str>,
+) -> String {
+    match display_email {
+        Some(email) if !email.is_empty() && !final_label.eq_ignore_ascii_case(email) => {
+            format!(" ({email})")
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn derive_email_base_label(auth_json: &Value) -> String {
     let email = extract_codex_email(auth_json);
     let prefix = email.split('@').next().unwrap_or("");
@@ -1057,6 +1128,71 @@ mod tests {
             );
             let other = json!({ "account_id": "agy-2", "state": "cooling" });
             assert_eq!(account_display_state(&other, None, Some(&marks)), "cooling");
+        }
+
+        #[test]
+        fn resolve_and_format_enrolled_email_sanitizes_and_dedupes() {
+            use super::super::{
+                extract_agy_email, format_enrolled_email_suffix, resolve_enrolled_email,
+            };
+            use base64::Engine;
+
+            // Local email takes precedence over server email and is normalized/sanitized.
+            let acc = json!({ "provider_email": "old@example.com" });
+            assert_eq!(
+                resolve_enrolled_email(Some("\x1b[31mMaya@Example.com\x1b[0m"), &acc),
+                Some("maya@example.com".to_string())
+            );
+
+            // Falls back to server acc fields when local email is missing or invalid.
+            for (field, val) in [
+                ("provider_email", "Maya@Example.com"),
+                ("email", "maya2@example.com"),
+                ("account_email", "maya3@example.com"),
+                ("id_token_email", "maya4@example.com"),
+            ] {
+                let server_acc = json!({ field: val });
+                assert_eq!(
+                    resolve_enrolled_email(None, &server_acc),
+                    Some(val.to_ascii_lowercase()),
+                    "fallback field {field}"
+                );
+            }
+
+            // Rejects non-email / secret-shaped values cleanly.
+            let secret_acc = json!({
+                "provider_email": "sk-ant-oat01-SYNTHETIC_SECRET_TOKEN_123456"
+            });
+            assert_eq!(resolve_enrolled_email(None, &secret_acc), None);
+            assert_eq!(
+                resolve_enrolled_email(Some("not-an-email"), &json!({})),
+                None
+            );
+
+            // Antigravity email extracts id_token_email and falls back to JWT /token/id_token.
+            assert_eq!(
+                extract_agy_email(&json!({ "id_token_email": "Maya@Example.com" })),
+                Some("maya@example.com".to_string())
+            );
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"email":"jwt-maya@example.com"}"#);
+            let fake_jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+            assert_eq!(
+                extract_agy_email(&json!({ "token": { "id_token": fake_jwt } })),
+                Some("jwt-maya@example.com".to_string())
+            );
+
+            // Suffix formatting: includes email when distinct, omits when missing or equal to label.
+            assert_eq!(
+                format_enrolled_email_suffix("maya-work", Some("maya@example.com")),
+                " (maya@example.com)"
+            );
+            assert_eq!(format_enrolled_email_suffix("maya-work", None), "");
+            assert_eq!(format_enrolled_email_suffix("maya-work", Some("")), "");
+            assert_eq!(
+                format_enrolled_email_suffix("Maya@Example.com", Some("maya@example.com")),
+                ""
+            );
         }
     }
 }
