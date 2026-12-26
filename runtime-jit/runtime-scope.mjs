@@ -1406,17 +1406,42 @@ export function installIgnoredBindingsOverlay(root, options = {}) {
         const ddIdx = parsed.subArgs.indexOf('--');
         const flagArgs = ddIdx === -1 ? parsed.subArgs : parsed.subArgs.slice(0, ddIdx);
         const nul = flagArgs.includes('-z');
-        const sepChar = nul ? '\0' : '\n';
-        const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
-        const parts = rawText.split(sepChar);
-        const filtered = parts.filter(entry => {
-          const normalized = !nul && isWin32 ? entry.replace(/\r$/, '') : entry;
-          return !isBindingsBase(normalized);
-        });
-        if (filtered.length !== parts.length) {
-          const next = filtered.join(sepChar);
-          res.stdout = Buffer.isBuffer(res.stdout) ? Buffer.from(next, 'utf8') : next;
-          if (Array.isArray(res.output)) res.output[1] = res.stdout;
+        if (Buffer.isBuffer(res.stdout)) {
+          const sepByte = nul ? 0 : 0x0a;
+          const chunks = [];
+          let removed = false;
+          let start = 0;
+          const buf = res.stdout;
+          while (start < buf.length) {
+            const idx = buf.indexOf(sepByte, start);
+            const end = idx === -1 ? buf.length : idx;
+            let entryEnd = end;
+            if (!nul && isWin32 && entryEnd > start && buf[entryEnd - 1] === 0x0d) entryEnd -= 1;
+            const entryBuf = buf.subarray(start, entryEnd);
+            const matches = entryBuf.length === 17 && isBindingsBase(entryBuf.toString('latin1'));
+            if (matches) {
+              removed = true;
+            } else {
+              chunks.push(buf.subarray(start, idx === -1 ? buf.length : idx + 1));
+            }
+            if (idx === -1) break;
+            start = idx + 1;
+          }
+          if (removed) {
+            res.stdout = Buffer.concat(chunks);
+            if (Array.isArray(res.output)) res.output[1] = res.stdout;
+          }
+        } else {
+          const sepChar = nul ? '\0' : '\n';
+          const parts = String(res.stdout).split(sepChar);
+          const filtered = parts.filter(entry => {
+            const normalized = !nul && isWin32 ? entry.replace(/\r$/, '') : entry;
+            return !isBindingsBase(normalized);
+          });
+          if (filtered.length !== parts.length) {
+            res.stdout = filtered.join(sepChar);
+            if (Array.isArray(res.output)) res.output[1] = res.stdout;
+          }
         }
       }
     }

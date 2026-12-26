@@ -3328,6 +3328,31 @@ test('MCP snapshot reload keeps upload scoping and bindings guards active when p
     assert.throws(() => nonObjectReload(), /Invalid MCP snapshot payload/);
     assertGuardsActive(compiledV1);
 
+    // 2b. Nonzero snapshot exit and spawn/timeout errors fail closed without clearing compiled scenarios or guards
+    const nonZeroReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 1, stdout: '', stderr: 'boom' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => nonZeroReload(), /MCP snapshot reload failed/);
+    assertGuardsActive(compiledV1);
+
+    const spawnErrReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: null, error: new Error('ETIMEDOUT'), stdout: '' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => spawnErrReload(), /ETIMEDOUT/);
+    assertGuardsActive(compiledV1);
+
     // 3. Even when namedCaseInput catches a failing reload on a live MCP stream, all guards remain active
     const req = JSON.stringify({
       method: 'tools/call',

@@ -1557,14 +1557,15 @@ export function createMcpSnapshotReloader({
     // Parse/validate the new snapshot and refresh upload scope in place while active guards remain intact.
     // A failed parse or scope refresh must never tear down upload scoping or bindings guards.
     const snapshot = runSnapshot();
-    let documents = {};
-    if (snapshot?.status === 0) {
-      const parsed = JSON.parse(snapshot.stdout);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Invalid MCP snapshot payload: expected JSON object.');
-      }
-      documents = parsed;
+    if (!snapshot || snapshot.error || snapshot.status !== 0) {
+      const detail = snapshot?.error?.message ?? `exit status ${String(snapshot?.status)}`;
+      throw new Error(`MCP snapshot reload failed: ${detail}`);
     }
+    const parsed = JSON.parse(snapshot.stdout);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Invalid MCP snapshot payload: expected JSON object.');
+    }
+    const documents = parsed;
     const nextPreOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
     if (typeof scopeOverlay?.refresh === 'function') {
       scopeOverlay.refresh();

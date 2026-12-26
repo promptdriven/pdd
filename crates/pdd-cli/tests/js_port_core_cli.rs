@@ -9,13 +9,12 @@ use pdd_core::ownership::changed_map::reminder_for_module;
 use pdd_core::ownership::git_diff::extract_diff_summary;
 use pdd_core::ownership::{
     find_owners, find_test_prompt_violations, header_entries, header_hash_state, header_prompts,
-    is_test_owned_path, is_test_prompt_path, module_content_hash, prompt_claims,
-    prompt_header_hash, update_header_hash,
+    is_test_prompt_path, module_content_hash, prompt_header_hash, update_header_hash,
 };
 use pdd_infra::glob_regex::sha256_hex;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;

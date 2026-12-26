@@ -693,7 +693,7 @@ test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json across
 
 test('runtime-runner capture-source succeeds on a tracked malformed pdd-bindings.json and omits it', t => {
   const located = resolveRuntimeClientLocation(process.env);
-  if (!located) return;
+  if (!located) { t.skip('runtime-client not available'); return; }
   const root = makeTmp(t);
   initGit(root);
   writeRel(
@@ -756,7 +756,8 @@ test('installIgnoredBindingsOverlay tracks git -C effective cwd across single, c
 
   const subdir = join(root, 'subdir');
   const nested = join(subdir, 'nested');
-  symlinkSync(subdir, join(subdir, 'self-link'));
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(subdir, join(subdir, 'self-link'), dirLinkType);
 
   const overlay = installIgnoredBindingsOverlay(root);
   try {
@@ -785,6 +786,13 @@ test('installIgnoredBindingsOverlay tracks git -C effective cwd across single, c
     assert.ok(!parentNulEntries.includes('pdd-bindings.json'), JSON.stringify(parentNulEntries));
     assert.ok(parentNulEntries.includes('subdir/pdd-bindings.json'), JSON.stringify(parentNulEntries));
 
+    // Binary Buffer stdout preserves raw bytes (e.g. non-UTF-8 POSIX filenames) when stripping pdd-bindings.json
+    const rawBufRes = spawnSync('git', ['-C', '..', 'ls-files', '-z'], { cwd: subdir });
+    assert.equal(rawBufRes.status, 0);
+    assert.ok(Buffer.isBuffer(rawBufRes.stdout));
+    assert.ok(!rawBufRes.stdout.toString('utf8').split('\0').includes('pdd-bindings.json'));
+    assert.ok(rawBufRes.stdout.toString('utf8').split('\0').includes('prompts/app.prompt.md'));
+
     // Chained -C flags
     const chainedNested = spawnSync('git', ['-C', 'subdir', '-C', 'nested', 'ls-files'], { cwd: root, encoding: 'utf8' });
     assert.equal(chainedNested.status, 0);
@@ -803,13 +811,14 @@ test('installIgnoredBindingsOverlay tracks git -C effective cwd across single, c
     assert.ok(upTwoEntries.includes('subdir/nested/pdd-bindings.json'), JSON.stringify(upTwoEntries));
 
     // Symlinked -C traversal to repo root (subdir/self-link -> subdir, then .. -> root)
-    const symSingle = spawnSync('git', ['-C', 'subdir/self-link/..', 'ls-files'], { cwd: root, encoding: 'utf8' });
-    assert.equal(symSingle.status, 0);
-    assert.ok(!symSingle.stdout.split('\n').includes('pdd-bindings.json'));
-
     const symChained = spawnSync('git', ['-C', 'subdir/self-link', '-C', '..', 'ls-files'], { cwd: root, encoding: 'utf8' });
     assert.equal(symChained.status, 0);
     assert.ok(!symChained.stdout.split('\n').includes('pdd-bindings.json'));
+    if (process.platform !== 'win32') {
+      const symSingle = spawnSync('git', ['-C', 'subdir/self-link/..', 'ls-files'], { cwd: root, encoding: 'utf8' });
+      assert.equal(symSingle.status, 0);
+      assert.ok(!symSingle.stdout.split('\n').includes('pdd-bindings.json'));
+    }
   } finally {
     overlay.cleanup();
   }
@@ -824,63 +833,73 @@ test('installIgnoredBindingsOverlay blocks symlink dot-dot traversal and normali
   writeRel(root, 'pdd-bindings.json', '{root-bad');
   writeRel(root, 'sub/pdd-bindings.json', '{"sub":true}');
   const subDir = join(root, 'sub');
-  symlinkSync(subDir, join(subDir, 'link'));
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  symlinkSync(subDir, join(subDir, 'link'), dirLinkType);
 
   const outside = makeTmp(t);
   writeRel(outside, 'pdd-bindings.json', '{"outside":true}');
   writeRel(outside, 'deep/keep.txt', 'ok');
-  symlinkSync(join(outside, 'deep'), join(root, 'outside-link'));
+  symlinkSync(join(outside, 'deep'), join(root, 'outside-link'), dirLinkType);
 
-  const traversalAbs = `${root}/sub/link/../pdd-bindings.json`;
   const subBindings = join(root, 'sub/pdd-bindings.json');
-  const subViaLink = `${root}/sub/link/pdd-bindings.json`;
-  const outsideViaLink = `${root}/outside-link/../pdd-bindings.json`;
+  const subViaLink = join(root, 'sub', 'link', 'pdd-bindings.json');
 
   const overlay = installIgnoredBindingsOverlay(root);
   const prevCwd = process.cwd();
   try {
-    // sub/link/../pdd-bindings.json resolves through sub/link -> sub -> .. -> root/pdd-bindings.json and must be hidden
-    for (const candidate of [traversalAbs, Buffer.from(traversalAbs, 'utf8')]) {
-      assert.equal(existsSync(candidate), false);
-      assert.throws(() => accessSync(candidate), err => err?.code === 'ENOENT');
-      assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined);
-      assert.equal(statSync(candidate, { throwIfNoEntry: false }), undefined);
-      assert.throws(() => openSync(candidate, 'r'), err => err?.code === 'ENOENT');
-      assert.throws(() => readFileSync(candidate, 'utf8'), err => err?.code === 'ENOENT');
+    if (process.platform !== 'win32') {
+      // On POSIX, sub/link/../pdd-bindings.json resolves through sub/link -> sub -> .. -> root/pdd-bindings.json
+      const traversalAbs = `${root}/sub/link/../pdd-bindings.json`;
+      for (const candidate of [traversalAbs, Buffer.from(traversalAbs, 'utf8')]) {
+        assert.equal(existsSync(candidate), false);
+        assert.throws(() => accessSync(candidate), err => err?.code === 'ENOENT');
+        assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined);
+        assert.equal(statSync(candidate, { throwIfNoEntry: false }), undefined);
+        assert.throws(() => openSync(candidate, 'r'), err => err?.code === 'ENOENT');
+        assert.throws(() => readFileSync(candidate, 'utf8'), err => err?.code === 'ENOENT');
+      }
+
+      // Relative symlink traversal from repo root is also hidden
+      process.chdir(root);
+      assert.equal(existsSync('sub/link/../pdd-bindings.json'), false);
+      assert.throws(() => readFileSync('sub/link/../pdd-bindings.json', 'utf8'), err => err?.code === 'ENOENT');
+
+      // Outside-repo symlink traversal (realizes to outside/pdd-bindings.json, not root) remains visible
+      const outsideViaLink = `${root}/outside-link/../pdd-bindings.json`;
+      assert.equal(existsSync(outsideViaLink), true);
+      assert.equal(readFileSync(outsideViaLink, 'utf8'), '{"outside":true}');
     }
 
-    // Relative symlink traversal from repo root is also hidden
-    process.chdir(root);
-    assert.equal(existsSync('sub/link/../pdd-bindings.json'), false);
-    assert.throws(() => readFileSync('sub/link/../pdd-bindings.json', 'utf8'), err => err?.code === 'ENOENT');
-
-    // Subdirectory pdd-bindings.json and outside-repo symlink traversal remain visible (no false positives)
+    // Subdirectory pdd-bindings.json remains visible on all platforms
     assert.equal(existsSync(subBindings), true);
     assert.equal(readFileSync(subBindings, 'utf8'), '{"sub":true}');
     assert.equal(existsSync(subViaLink), true);
     assert.equal(readFileSync(subViaLink, 'utf8'), '{"sub":true}');
-    assert.equal(existsSync(outsideViaLink), true);
-    assert.equal(readFileSync(outsideViaLink, 'utf8'), '{"outside":true}');
   } finally {
     process.chdir(prevCwd);
     overlay.cleanup();
   }
 
-  // Cleanup restores disk access through the symlink traversal
-  assert.equal(readFileSync(traversalAbs, 'utf8'), '{root-bad');
+  if (process.platform !== 'win32') {
+    assert.equal(readFileSync(`${root}/sub/link/../pdd-bindings.json`, 'utf8'), '{root-bad');
+  }
 
-  // Windows case-insensitive path matching (tested explicitly via platform override)
+  // Windows case-insensitive path matching with real positive pre-install and post-cleanup controls
   const mixedParent = makeTmp(t);
   const mixedRoot = join(mixedParent, 'MyRepo');
-  writeRel(mixedRoot, 'pdd-bindings.json', '{root-bad');
+  const upperBindings = join(mixedRoot, 'PDD-BINDINGS.JSON');
+  writeRel(mixedRoot, 'PDD-BINDINGS.JSON', '{upper-bad');
   writeRel(mixedRoot, 'prompts/app.prompt.md', '# App\n');
+  assert.equal(existsSync(upperBindings), true);
+  assert.equal(readFileSync(upperBindings, 'utf8'), '{upper-bad');
   const winOverlay = installIgnoredBindingsOverlay(mixedRoot, { platform: 'win32' });
   try {
-    assert.equal(existsSync(join(mixedRoot, 'PDD-BINDINGS.JSON')), false);
-    assert.throws(() => readFileSync(join(mixedRoot, 'Pdd-Bindings.Json'), 'utf8'), err => err?.code === 'ENOENT');
-    assert.throws(() => readFileSync(join(mixedRoot.toUpperCase(), 'PDD-BINDINGS.JSON'), 'utf8'), err => err?.code === 'ENOENT');
+    assert.equal(existsSync(upperBindings), false);
+    assert.throws(() => readFileSync(upperBindings, 'utf8'), err => err?.code === 'ENOENT');
     assert.equal(existsSync(join(mixedRoot, 'prompts/app.prompt.md')), true);
   } finally {
     winOverlay.cleanup();
   }
+  assert.equal(existsSync(upperBindings), true);
+  assert.equal(readFileSync(upperBindings, 'utf8'), '{upper-bad');
 });
