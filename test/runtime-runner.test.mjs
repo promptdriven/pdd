@@ -14,6 +14,7 @@ import {
   buildTarArchive,
   compareSemver,
   createArchGraphHostFiles,
+  createMcpSnapshotReloader,
   createHintAwareFetch,
   extractServerHintFromHeaders,
   extractServerHintFromJson,
@@ -3208,4 +3209,185 @@ test('resolveSandboxStateDir and cache defaultStateDir handle read-only HOME saf
   // 5. cache.mjs defaultStateDir falls back to writable TMPDIR when HOME is read-only
   const cacheDir = defaultStateDir({ HOME: roHome, TMPDIR: rwTmp });
   assert.ok(cacheDir.startsWith(resolve(rwTmp)), `expected cacheDir under ${rwTmp}, got ${cacheDir}`);
+});
+
+test('MCP snapshot reload keeps upload scoping and bindings guards active when parsing or scope refresh fails', async t => {
+  const {
+    RuntimeScopeError,
+    installIgnoredBindingsOverlay,
+    installRuntimeScopeOverlay,
+  } = await import('../runtime-jit/runtime-scope.mjs');
+  const { createAuthoredLineCountPort } = await import('../runtime-jit/runtime-runner.mjs');
+
+  const root = mkdtempSync(join(tmpdir(), 'pdd-mcp-reload-guards-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 't@example.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 't@example.com',
+  };
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv }).status, 0);
+  mkdirSync(join(root, 'prompts'), { recursive: true });
+  mkdirSync(join(root, 'user_stories'), { recursive: true });
+  mkdirSync(join(root, 'tests'), { recursive: true });
+  mkdirSync(join(root, 'src'), { recursive: true });
+
+  const scenarioA = join(root, 'tests/a.json');
+  const scenarioB = join(root, 'tests/b.json');
+  const pddJsonPath = join(root, 'pdd.json');
+  const bindingsPath = join(root, 'pdd-bindings.json');
+  const workspaceVirtualPath = join(root, 'pdd-workspace.json');
+
+  writeFileSync(pddJsonPath, JSON.stringify({
+    runtime: { upload_allowlist: ['prompts/**', 'user_stories/**', 'tests/**'] },
+  }));
+  writeFileSync(bindingsPath, '{not-json');
+  writeFileSync(join(root, 'prompts/app.prompt.md'), '# App\n');
+  writeFileSync(join(root, 'user_stories/app.md'), '# App\n');
+  writeFileSync(scenarioA, '{"authored":1}\n');
+  writeFileSync(join(root, 'src/secret.js'), 'export const secret = 1;\n');
+  assert.equal(spawnSync('git', ['add', '-A'], { cwd: root, env: gitEnv }).status, 0);
+  assert.equal(spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, env: gitEnv }).status, 0);
+
+  const compiledV1 = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-v1', text: '**ok** Ok.' }],
+    steps: [],
+  });
+  const compiledV2 = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-v2', text: '**ok** Ok.' }],
+    steps: [],
+  });
+  const compiledB = JSON.stringify({
+    story_path: 'user_stories/app.md',
+    criteria: [{ id: 'c-b', text: '**b** B.' }],
+    steps: [],
+  });
+
+  const origReadFileSync = readFileSync;
+  let preOverlayCounts = new Map();
+  const authoredLinePort = createAuthoredLineCountPort({
+    forwardedCounts: { 'tests/a.json': 99 },
+    preOverlayCounts: () => preOverlayCounts,
+  });
+  const ports = { authoredLineCounts: authoredLinePort.authoredLineCounts };
+
+  const restoreOverlay = installCompiledScenarioOverlay({ [scenarioA]: compiledV1 }, { keepInstalled: true });
+  const scopeOverlay = installRuntimeScopeOverlay(root);
+  const bindingsOverlay = installIgnoredBindingsOverlay(root);
+
+  const assertGuardsActive = (expectedScenarioText, { expectB = false } = {}) => {
+    // Scope overlay virtual pdd-workspace.json stays enforced and blocks src/secret.js
+    const ws = JSON.parse(readFileSync(workspaceVirtualPath, 'utf8'));
+    assert.ok(ws.allowed_paths.includes('prompts/app.prompt.md'), JSON.stringify(ws.allowed_paths));
+    assert.ok(ws.allowed_paths.includes('tests/a.json'), JSON.stringify(ws.allowed_paths));
+    assert.equal(ws.allowed_paths.includes('tests/b.json'), expectB, JSON.stringify(ws.allowed_paths));
+    assert.ok(!ws.allowed_paths.includes('src/secret.js'), JSON.stringify(ws.allowed_paths));
+
+    // Ignored bindings overlay still hides root pdd-bindings.json across fs and git ls-files
+    assert.equal(existsSync(bindingsPath), false);
+    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
+    const ls = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    assert.equal(ls.status, 0);
+    assert.ok(!ls.stdout.split('\0').includes('pdd-bindings.json'));
+
+    // Compiled scenario overlay serves expected document
+    assert.equal(readFileSync(scenarioA, 'utf8'), expectedScenarioText);
+  };
+
+  try {
+    assertGuardsActive(compiledV1);
+
+    // 1. Malformed snapshot JSON throws before touching active guards or prior compiled overlay
+    const badJsonReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: '{broken-json' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => badJsonReload(), SyntaxError);
+    assertGuardsActive(compiledV1);
+    assert.equal(authoredLinePort.authoredLineCount('tests/a.json', root), 99);
+
+    // 2. Non-object JSON snapshot payload also fails closed with all guards intact
+    const nonObjectReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: 'null' }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(() => nonObjectReload(), /Invalid MCP snapshot payload/);
+    assertGuardsActive(compiledV1);
+
+    // 3. Even when namedCaseInput catches a failing reload on a live MCP stream, all guards remain active
+    const req = JSON.stringify({
+      method: 'tools/call',
+      params: { name: 'try_open', arguments: {} },
+    });
+    let streamed = '';
+    for await (const chunk of namedCaseInput(
+      { parseScenarioJson: JSON.parse },
+      { [scenarioA]: compiledV1 },
+      Readable.from([Buffer.from(req + '\n')]),
+      badJsonReload,
+    )) {
+      streamed += chunk;
+    }
+    assert.equal(streamed.trim(), req);
+    assertGuardsActive(compiledV1);
+
+    // 4. Valid reload updates compiled scenarios and refreshes allowlist for newly added file while keeping guards active
+    writeFileSync(scenarioB, '{"authored":2}\n');
+    const validReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: JSON.stringify({ [scenarioA]: compiledV2, [scenarioB]: compiledB }) }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    const docs = validReload();
+    assert.equal(docs[scenarioA], compiledV2);
+    assertGuardsActive(compiledV2, { expectB: true });
+    assert.equal(readFileSync(scenarioB, 'utf8'), compiledB);
+    assert.equal(authoredLinePort.authoredLineCount('tests/a.json', root), 1);
+    assert.equal(Object.hasOwn(ports, 'authoredLineCounts'), false);
+
+    // 5. Corrupted pdd.json fails scope refresh closed WITHOUT tearing down existing scope, bindings, or compiled overlays
+    writeFileSync(pddJsonPath, '{corrupt-pdd-json');
+    const failingScopeReload = createMcpSnapshotReloader({
+      runSnapshot: () => ({ status: 0, stdout: JSON.stringify({ [scenarioA]: compiledV1 }) }),
+      restoreOverlay,
+      scopeOverlay,
+      origReadFileSync,
+      authoredLinePort,
+      ports,
+      onPreOverlayCounts: counts => { preOverlayCounts = counts; },
+    });
+    assert.throws(
+      () => failingScopeReload(),
+      err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid',
+    );
+    assertGuardsActive(compiledV2, { expectB: true });
+  } finally {
+    bindingsOverlay.cleanup();
+    scopeOverlay.cleanup();
+    restoreOverlay();
+  }
+
+  // LIFO teardown restores disk views cleanly
+  assert.equal(existsSync(bindingsPath), true);
+  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
+  assert.equal(existsSync(workspaceVirtualPath), false);
+  assert.equal(readFileSync(scenarioA, 'utf8'), '{"authored":1}\n');
 });

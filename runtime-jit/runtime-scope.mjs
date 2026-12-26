@@ -4,7 +4,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, posix, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tarPaths } from './hosted-context.mjs';
 
@@ -948,6 +948,7 @@ export function installRuntimeScopeOverlay(root, options = {}) {
       include: null,
       includeSource: 'none',
       deprecationWarning: null,
+      refresh: () => {},
       cleanup: () => {},
     };
   }
@@ -955,16 +956,17 @@ export function installRuntimeScopeOverlay(root, options = {}) {
   let rootReal = rootAbs;
   try { rootReal = fs.realpathSync(rootAbs); } catch { /* keep */ }
 
-  const existing = activeOverlays.get(rootReal);
-  if (existing) {
-    // Re-validate pdd.json and legacy pdd-source.json against disk using raw original I/O so live tampering fails closed.
-    const livePolicy = loadRuntimeUploadPolicy(rootReal, existing.origIo);
-    const liveInclude = loadRuntimeInclude(rootReal, livePolicy, existing.origIo);
+  const revalidatePolicyAndWorkspace = (io, basePolicy, baseWorkspace, baseInclude) => {
+    // Re-validate pdd.json, pdd-workspace.json, and legacy pdd-source.json against disk using raw original I/O so live tampering fails closed.
+    const livePolicy = loadRuntimeUploadPolicy(rootReal, io);
+    const liveWorkspace = loadPhysicalWorkspaceAllowedPaths(rootReal, io);
+    const liveInclude = loadRuntimeInclude(rootReal, livePolicy, io);
     if (
-      livePolicy.configured !== existing.policy.configured
-      || livePolicy.root !== existing.policy.root
-      || JSON.stringify(livePolicy.upload_allowlist) !== JSON.stringify(existing.policy.upload_allowlist)
-      || JSON.stringify(liveInclude.include) !== JSON.stringify(existing.include)
+      livePolicy.configured !== basePolicy.configured
+      || livePolicy.root !== basePolicy.root
+      || JSON.stringify(livePolicy.upload_allowlist) !== JSON.stringify(basePolicy.upload_allowlist)
+      || JSON.stringify(liveWorkspace) !== JSON.stringify(baseWorkspace)
+      || JSON.stringify(liveInclude.include) !== JSON.stringify(baseInclude)
     ) {
       throw new RuntimeScopeError(
         'runtime-config-unsafe',
@@ -974,7 +976,7 @@ export function installRuntimeScopeOverlay(root, options = {}) {
     if (Array.isArray(liveInclude.include)) {
       for (const incPath of liveInclude.include) {
         if (livePolicy.configured) {
-          const decision = allowsUploadPath(livePolicy, incPath, existing.workspaceAllowedPaths);
+          const decision = allowsUploadPath(livePolicy, incPath, liveWorkspace);
           if (!decision.allowed) {
             throw new RuntimeScopeError(
               'runtime-upload-outside-allowlist',
@@ -982,9 +984,19 @@ export function installRuntimeScopeOverlay(root, options = {}) {
             );
           }
         }
-        checkRegularNoSymlink(rootReal, incPath, existing.origIo);
+        checkRegularNoSymlink(rootReal, incPath, io);
       }
     }
+  };
+
+  const existing = activeOverlays.get(rootReal);
+  if (existing) {
+    revalidatePolicyAndWorkspace(
+      existing.origIo,
+      existing.policy,
+      existing.workspaceAllowedPaths,
+      existing.include,
+    );
     return {
       configured: existing.configured,
       policy: existing.policy,
@@ -993,6 +1005,7 @@ export function installRuntimeScopeOverlay(root, options = {}) {
       includeSource: existing.includeSource,
       deprecationWarning: existing.deprecationWarning,
       origIo: existing.origIo,
+      refresh: existing.refresh,
       cleanup: () => {},
     };
   }
@@ -1042,12 +1055,14 @@ export function installRuntimeScopeOverlay(root, options = {}) {
       includeSource: includeInfo.source,
       deprecationWarning: includeInfo.warning,
       origIo,
+      refresh: () => {
+        revalidatePolicyAndWorkspace(origIo, policy, workspaceAllowedPaths, includeInfo.include);
+      },
       cleanup: () => {},
     };
   }
 
-  let materialized = null;
-  if (needsWorkspaceOverlay) {
+  const materializeAllowedPaths = () => {
     const listed = origIo.spawnSync('git', ['ls-files', '-z', '-co', '--exclude-standard'], {
       cwd: rootReal,
       maxBuffer: 512 * 1024 * 1024,
@@ -1072,8 +1087,10 @@ export function installRuntimeScopeOverlay(root, options = {}) {
     // runtime-client's pre-strip capture does not fail on generated cards; withExcludedPromptSvgOverlay
     // serves 0 bytes and stripExcludedPromptSvgsFromCapture strips them before Layer 2/3 verification.
     const virtualCardPaths = collectAllowlistedExcludedSvgPaths(rootReal, allowlistedRegular, origIo);
-    materialized = [...new Set([...allowlistedRegular, ...virtualCardPaths])].sort();
-  }
+    return [...new Set([...allowlistedRegular, ...virtualCardPaths])].sort();
+  };
+
+  const materialized = needsWorkspaceOverlay ? materializeAllowedPaths() : null;
 
   const tmpDir = fs.mkdtempSync(join(tmpdir(), 'pdd-runtime-scope-'));
   const virtualPolicyFile = needsWorkspaceOverlay ? join(tmpDir, WORKSPACE_CONTROL_FILE) : null;
@@ -1172,6 +1189,22 @@ export function installRuntimeScopeOverlay(root, options = {}) {
   };
   process.once('exit', cleanup);
 
+  const refresh = () => {
+    if (restored) return;
+    revalidatePolicyAndWorkspace(origIo, policy, workspaceAllowedPaths, includeInfo.include);
+    if (virtualPolicyFile) {
+      const nextMaterialized = materializeAllowedPaths();
+      const tmpPolicyFile = join(tmpDir, `${WORKSPACE_CONTROL_FILE}.refresh.tmp`);
+      try {
+        fs.writeFileSync(tmpPolicyFile, JSON.stringify({ allowed_paths: nextMaterialized }), { mode: 0o600 });
+        fs.renameSync(tmpPolicyFile, virtualPolicyFile);
+      } catch (err) {
+        try { fs.rmSync(tmpPolicyFile, { force: true }); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+  };
+
   const handle = {
     configured: policy.configured,
     policy,
@@ -1180,10 +1213,50 @@ export function installRuntimeScopeOverlay(root, options = {}) {
     includeSource: includeInfo.source,
     deprecationWarning: includeInfo.warning,
     origIo,
+    refresh,
     cleanup,
   };
   activeOverlays.set(rootReal, handle);
   return handle;
+}
+
+function stripVerbatimPrefix(p) {
+  if (p.startsWith('\\\\?\\UNC\\')) return '\\\\' + p.slice(8);
+  if (p.startsWith('\\\\?\\')) return p.slice(4);
+  return p;
+}
+
+function normalizeOverlayPathKey(p, isWin32) {
+  let s = stripVerbatimPrefix(p);
+  if (isWin32) {
+    s = s.replaceAll('/', '\\').toLowerCase();
+  }
+  return s;
+}
+
+function splitRawParentAndBase(rawPath, isWin32) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  const lastSlash = rawPath.lastIndexOf('/');
+  const lastSep = isWin32 ? Math.max(lastSlash, rawPath.lastIndexOf('\\')) : lastSlash;
+  if (lastSep === -1) {
+    if (isWin32 && /^[a-zA-Z]:/.test(rawPath)) {
+      const base = rawPath.slice(2);
+      return base ? { rawParent: rawPath.slice(0, 2), base } : null;
+    }
+    return { rawParent: '.', base: rawPath };
+  }
+  const base = rawPath.slice(lastSep + 1);
+  if (!base) return null;
+  if (lastSep === 0) {
+    return { rawParent: rawPath.slice(0, 1), base };
+  }
+  if (isWin32 && lastSep === 2 && /^[a-zA-Z]:/.test(rawPath)) {
+    return { rawParent: rawPath.slice(0, 3), base };
+  }
+  if (isWin32 && lastSep === 6 && /^\\\\\?\\[a-zA-Z]:\\/.test(rawPath)) {
+    return { rawParent: rawPath.slice(0, 7), base };
+  }
+  return { rawParent: rawPath.slice(0, lastSep), base };
 }
 
 /**
@@ -1195,16 +1268,20 @@ export function installRuntimeScopeOverlay(root, options = {}) {
  * Always install AFTER `installRuntimeScopeOverlay` so `scopeOverlay.origIo` stays raw,
  * and unwind in strict LIFO order.
  */
-export function installIgnoredBindingsOverlay(root) {
+export function installIgnoredBindingsOverlay(root, options = {}) {
   if (typeof root !== 'string' || !root) return { cleanup: () => {} };
+  const isWin32 = (options?.platform ?? process.platform) === 'win32';
+  const origRealpathSync = fs.realpathSync.native ?? fs.realpathSync;
   const rootAbs = resolve(root);
   let rootReal = rootAbs;
-  try { rootReal = fs.realpathSync(rootAbs); } catch { /* keep rootAbs */ }
-  const rootSet = new Set([rootAbs, rootReal]);
-  const targets = new Set([
-    resolve(rootAbs, 'pdd-bindings.json'),
-    resolve(rootReal, 'pdd-bindings.json'),
+  try { rootReal = origRealpathSync(root); } catch { /* keep rootAbs */ }
+  const rootKeys = new Set([
+    normalizeOverlayPathKey(rootAbs, isWin32),
+    normalizeOverlayPathKey(rootReal, isWin32),
   ]);
+  const isBindingsBase = name => (
+    isWin32 ? name.toLowerCase() === 'pdd-bindings.json' : name === 'pdd-bindings.json'
+  );
   const isIgnored = p => {
     let candidate = null;
     if (typeof p === 'string') candidate = p;
@@ -1212,14 +1289,15 @@ export function installIgnoredBindingsOverlay(root) {
       try { candidate = fileURLToPath(p); } catch { return false; }
     } else if (Buffer.isBuffer(p)) candidate = p.toString('utf8');
     else return false;
-    const abs = resolve(candidate);
-    if (targets.has(abs)) return true;
-    if (posix.basename(abs.replaceAll('\\', '/')) !== 'pdd-bindings.json') return false;
+    const split = splitRawParentAndBase(candidate, isWin32);
+    if (!split || !isBindingsBase(split.base)) return false;
+    // Resolve the raw parent directory before path.resolve() can collapse `..` past symlinks.
     try {
-      const parentReal = fs.realpathSync(dirname(abs));
-      return targets.has(resolve(parentReal, 'pdd-bindings.json'));
+      const parentReal = origRealpathSync(split.rawParent);
+      return rootKeys.has(normalizeOverlayPathKey(parentReal, isWin32));
     } catch {
-      return false;
+      const fallbackParent = resolve(stripVerbatimPrefix(split.rawParent));
+      return rootKeys.has(normalizeOverlayPathKey(fallbackParent, isWin32));
     }
   };
   const enoent = (op, p) => Object.assign(
@@ -1268,39 +1346,73 @@ export function installIgnoredBindingsOverlay(root) {
     if (isIgnored(p)) throw enoent('open', p);
     return arguments.length > 1 ? orig.readFileSync.call(this, p, opts) : orig.readFileSync.call(this, p);
   };
-  const isGitLsFiles = args => {
-    if (!Array.isArray(args)) return false;
+  const isAbsoluteDir = dir => (
+    isWin32 ? /^[a-zA-Z]:[\\/]|^\\\\/.test(dir) || isAbsolute(dir) : isAbsolute(dir)
+  );
+  const parseGitLsFiles = (args, baseCwd) => {
+    if (!Array.isArray(args)) return null;
+    let effectiveCwd;
+    try {
+      effectiveCwd = origRealpathSync(baseCwd);
+    } catch {
+      effectiveCwd = resolve(baseCwd);
+    }
     let i = 0;
     while (i < args.length) {
-      if (args[i] === '-c' && i + 1 < args.length) {
+      const arg = args[i];
+      if (arg === '-c' && i + 1 < args.length) {
         i += 2;
         continue;
       }
-      if (args[i] === '-C' && i + 1 < args.length) {
+      if (arg === '-C' && i + 1 < args.length) {
+        const dir = args[i + 1];
+        if (typeof dir === 'string' && dir.length > 0) {
+          const nextRaw = isAbsoluteDir(dir) ? dir : `${effectiveCwd}${sep}${dir}`;
+          try {
+            effectiveCwd = origRealpathSync(nextRaw);
+          } catch {
+            effectiveCwd = resolve(effectiveCwd, dir);
+          }
+        }
         i += 2;
         continue;
       }
-      return args[i] === 'ls-files';
+      if (
+        arg === '-p' || arg === '--paginate' || arg === '-P' || arg === '--no-pager'
+        || arg === '--no-replace-objects' || arg === '--bare'
+        || arg === '--no-optional-locks' || arg === '--literal-pathspecs'
+        || arg === '--glob-pathspecs' || arg === '--noglob-pathspecs'
+        || arg === '--icase-pathspecs'
+      ) {
+        i += 1;
+        continue;
+      }
+      if (arg === 'ls-files') {
+        return { effectiveCwd, subArgs: args.slice(i + 1) };
+      }
+      return null;
     }
-    return false;
+    return null;
   };
   childProcess.spawnSync = function (cmd, args, opts) {
     const res = orig.spawnSync.apply(this, arguments);
-    if (
-      cmd === 'git'
-      && isGitLsFiles(args)
-      && res?.status === 0
-      && res.stdout != null
-    ) {
-      const cwdAbs = resolve(opts?.cwd ?? process.cwd());
-      let cwdReal = cwdAbs;
-      try { cwdReal = fs.realpathSync(cwdAbs); } catch { /* keep */ }
-      if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
-        const nul = args.includes('-z');
+    const isGitCmd = cmd === 'git' || (isWin32 && typeof cmd === 'string' && cmd.toLowerCase() === 'git.exe');
+    if (isGitCmd && res?.status === 0 && res.stdout != null) {
+      const rawCwd = opts?.cwd instanceof URL && opts.cwd.protocol === 'file:'
+        ? fileURLToPath(opts.cwd)
+        : (opts?.cwd ?? process.cwd());
+      const parsed = parseGitLsFiles(args, rawCwd);
+      if (parsed && rootKeys.has(normalizeOverlayPathKey(parsed.effectiveCwd, isWin32))) {
+        const ddIdx = parsed.subArgs.indexOf('--');
+        const flagArgs = ddIdx === -1 ? parsed.subArgs : parsed.subArgs.slice(0, ddIdx);
+        const nul = flagArgs.includes('-z');
         const sepChar = nul ? '\0' : '\n';
         const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
         const parts = rawText.split(sepChar);
-        const filtered = parts.filter(entry => entry !== 'pdd-bindings.json');
+        const filtered = parts.filter(entry => {
+          const normalized = !nul && isWin32 ? entry.replace(/\r$/, '') : entry;
+          return !isBindingsBase(normalized);
+        });
         if (filtered.length !== parts.length) {
           const next = filtered.join(sepChar);
           res.stdout = Buffer.isBuffer(res.stdout) ? Buffer.from(next, 'utf8') : next;
