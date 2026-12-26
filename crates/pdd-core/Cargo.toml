@@ -13,3 +13,16 @@ sha2.workspace = true
 hex.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
+
+# The migration planner's tests share one folder. Each keeps its own name for `cargo test --test`.
+[[test]]
+name = "migration_plan"
+path = "tests/migration/migration_plan.rs"
+
+[[test]]
+name = "migration_plan_forms"
+path = "tests/migration/migration_plan_forms.rs"
+
+[[test]]
+name = "review_4250"
+path = "tests/migration/review_4250.rs"

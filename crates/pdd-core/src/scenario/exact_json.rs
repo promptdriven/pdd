@@ -342,6 +342,17 @@ impl ExactValue {
         }
     }
 
+    /// Characters in a string, items in a list or keys in an object.
+    pub fn length(&self) -> Option<ExactValue> {
+        let n = match self {
+            ExactValue::String(text) => text.chars().count(),
+            ExactValue::Array(items) => items.len(),
+            ExactValue::Object(fields) => fields.len(),
+            _ => return None,
+        };
+        Some(ExactValue::Int(BigInt::from_u64(n as u64)))
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             ExactValue::String(s) => Some(s),
