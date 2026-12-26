@@ -7,10 +7,11 @@ use super::auto_switch::{has_auto_switch_block, shell_profile_entries};
 use super::enroll::{apply_materialized_lease, has_local_materialized_file};
 use super::format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
-    extract_extra_credits_display, extract_reset_credits_mode, format_expiry_remaining,
-    format_seat_access, format_status_quota, format_utc_timestamp, sanitize_label,
-    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields,
-    ExtraCreditsIndicator,
+    account_provider_email, extract_effective_reauth_reason, extract_extra_credits_display,
+    extract_reauth_at, extract_reauth_reason, extract_reset_credits_mode, format_expiry_remaining,
+    format_seat_access, format_status_quota, format_utc_timestamp, humanize_reauth_reason,
+    insert_reauth_json_fields, reauth_reason_action_hint, sanitize_label, sanitize_status_text,
+    with_left_percent_active_map, with_left_percent_fields, ExtraCreditsIndicator,
 };
 use super::listing::sessions::{
     collect_live_local_sessions_with_checker, format_live_local_sessions_section, LiveLocalSession,
@@ -19,7 +20,7 @@ use super::reset_advisory::{
     extract_account_billing_status, extract_account_reset_credits, summarize_accounts_reset_status,
     AccountBillingStatus, ResetStatusSummary,
 };
-use super::share::fetch_accounts_list;
+use super::share::{fetch_accounts_list, is_owned_account};
 use crate::cloud::classify::{
     cloud_renewal_at, extract_error_account_id, is_account_reauth_unresolved,
     is_reauth_required_account, is_reauth_required_error, plausible_renewal_ms,
@@ -618,6 +619,8 @@ fn discard_superseded_rejection(account: &mut Value, selected_state: Option<&str
     };
     for key in [
         "needs_reauth",
+        "reauth_reason",
+        "reauth_at",
         "last_refresh_error",
         "auth_error",
         "error_code",
@@ -1242,6 +1245,36 @@ fn render_status_sections(ctx: &StatusRenderContext<'_>) -> String {
             if let Some(email) = item["provider_email"].as_str() {
                 action_lines.push(format!("    Sign-in email: {email}"));
             }
+            let item_id = item.get("account_id").and_then(Value::as_str);
+            let raw_reason = extract_reauth_reason(item).or_else(|| {
+                let acc = item_id.and_then(|id| {
+                    ctx.accessible
+                        .iter()
+                        .find(|a| a.get("account_id").and_then(Value::as_str) == Some(id))
+                })?;
+                let owned = account_provider_email(acc).is_some() || is_owned_account(acc);
+                extract_effective_reauth_reason(acc, owned)
+            });
+            let since = extract_reauth_at(item)
+                .as_deref()
+                .map(|iso| format_utc_timestamp(Some(iso)))
+                .filter(|s| !s.is_empty());
+            if let Some(raw) = raw_reason {
+                let human = humanize_reauth_reason(&raw);
+                if !human.is_empty() {
+                    match since {
+                        Some(ts) => action_lines.push(format!("    Reason: {human} (since {ts})")),
+                        None => action_lines.push(format!("    Reason: {human}")),
+                    }
+                    if let Some(hint) = reauth_reason_action_hint(&raw, Some(&prov)) {
+                        action_lines.push(format!("    Hint: {hint}"));
+                    }
+                } else if let Some(ts) = since {
+                    action_lines.push(format!("    Re-auth since: {ts}"));
+                }
+            } else if let Some(ts) = since {
+                action_lines.push(format!("    Re-auth since: {ts}"));
+            }
         }
         for item in billing_issues {
             let label = item.get("label").and_then(Value::as_str).unwrap_or("-");
@@ -1359,6 +1392,8 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                 "label": lbl,
                 "provider": prov,
                 "provider_email": account_email_metadata(acc),
+                "reauth_reason": extract_reauth_reason(acc),
+                "reauth_at": extract_reauth_at(acc),
             }));
         }
     }
@@ -1379,6 +1414,8 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
                         "label": lbl,
                         "provider": prov,
                         "provider_email": entry.get("provider_email"),
+                        "reauth_reason": extract_reauth_reason(entry_val),
+                        "reauth_at": extract_reauth_at(entry_val),
                     }));
                 }
             }
@@ -1397,7 +1434,9 @@ pub fn run_status_command_with_options(opts: &StatusCommandOptions<'_>) -> (i32,
             let credits = extract_account_reset_credits(acc, now);
             let billing = extract_account_billing_status(acc);
             let mut obj = acc.as_object().cloned().unwrap_or_default();
-            obj.insert("state".to_string(), Value::String(disp_state));
+            obj.insert("state".to_string(), Value::String(disp_state.clone()));
+            let owned = account_provider_email(acc).is_some() || is_owned_account(acc);
+            insert_reauth_json_fields(&mut obj, acc, &disp_state, owned);
             if let Some(email) = account_email_metadata(acc) {
                 obj.insert("provider_email".to_string(), email);
             }
