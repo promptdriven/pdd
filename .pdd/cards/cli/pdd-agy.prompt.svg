@@ -86,21 +86,23 @@
 <rect x="766" y="558" width="33" height="16" rx="4" class="f8 s9"/>
 <rect x="621" y="531" width="188" height="49" rx="7" fill="none" class="s1b"/>
 <rect x="20" y="642" width="503" height="196" rx="10" class="f1g s1b"/>
-<rect x="142.3" y="654" width="364.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="667" r="8" class="fd"/>
-<rect x="142.3" y="686" width="364.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="699" r="8" class="fd"/>
-<rect x="142.3" y="718" width="364.7" height="26" rx="13" class="fe sf"/>
-<circle cx="156.3" cy="731" r="8" class="fd"/>
-<line x1="20" y1="756" x2="523" y2="756" class="s1a"/>
-<rect x="142.3" y="768" width="178.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="781" r="8" class="f1"/>
-<rect x="328.65" y="768" width="178.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="342.65" cy="781" r="8" class="f1"/>
-<rect x="142.3" y="800" width="178.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="156.3" cy="813" r="8" class="f1"/>
-<rect x="328.65" y="800" width="178.35" height="26" rx="13" class="f2 s3"/>
-<circle cx="342.65" cy="813" r="8" class="f1"/>
+<rect x="36" y="670" width="231.5" height="26" rx="13" class="fe sf"/>
+<circle cx="50" cy="683" r="8" class="fd"/>
+<rect x="275.5" y="670" width="231.5" height="26" rx="13" class="fe sf"/>
+<circle cx="289.5" cy="683" r="8" class="fd"/>
+<rect x="36" y="702" width="231.5" height="26" rx="13" class="fe sf"/>
+<circle cx="50" cy="715" r="8" class="fd"/>
+<rect x="275.5" y="702" width="231.5" height="26" rx="13" class="fe sf"/>
+<circle cx="289.5" cy="715" r="8" class="fd"/>
+<line x1="20" y1="740" x2="523" y2="740" class="s1a"/>
+<rect x="36" y="768" width="231.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="781" r="8" class="f1"/>
+<rect x="275.5" y="768" width="231.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="289.5" cy="781" r="8" class="f1"/>
+<rect x="36" y="800" width="231.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="813" r="8" class="f1"/>
+<rect x="275.5" y="800" width="231.5" height="26" rx="13" class="f2 s3"/>
+<circle cx="289.5" cy="813" r="8" class="f1"/>
 <rect x="539" y="642" width="361" height="196" rx="10" class="f1g s1b"/>
 <rect x="555" y="687" width="329" height="26" rx="13" class="f8 s9"/>
 <circle cx="569" cy="700" r="8" class="f7"/>
@@ -134,10 +136,10 @@
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="621" y="43">OUTPUTS</text></g>
 <g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="269" y="81.5">1 req · 4 opt</text><text x="269" y="257.5">2 req · 1 opt</text><text x="269" y="391">2 req · 1 opt</text><text x="269" y="524.5">3 req</text><text x="799" y="92.5">2 req · 2 opt</text><text x="799" y="267">3 req</text><text x="799" y="389.5">4 req</text><text x="799" y="546.5">1 req</text></g>
 <g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="122" y="124.8">OPTIONAL (4)</text><text x="122" y="322.8">OPTIONAL (1)</text><text x="122" y="456.3">OPTIONAL (1)</text><text x="632" y="157.8">OPTIONAL (2)</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="671">PROMPTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="156.3" y="670.5">P</text><text x="156.3" y="702.5">P</text><text x="156.3" y="734.5">P</text></g>
-<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="785">CONTRACTS</text></g>
-<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="156.3" y="784.5">C</text><text x="342.65" y="784.5">C</text><text x="156.3" y="816.5">C</text><text x="342.65" y="816.5">C</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fh"><text x="36" y="661">PROMPTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fg"><text x="50" y="686.5">P</text><text x="289.5" y="686.5">P</text><text x="50" y="718.5">P</text><text x="289.5" y="718.5">P</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="759">CONTRACTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="50" y="784.5">C</text><text x="289.5" y="784.5">C</text><text x="50" y="816.5">C</text><text x="289.5" y="816.5">C</text></g>
 <g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="555" y="678">EXTERNAL PORTS</text></g>
 <g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="569" y="703.5">E</text><text x="569" y="735.5">E</text><text x="569" y="767.5">E</text><text x="569" y="799.5">E</text></g>
 </g>
@@ -149,8 +151,8 @@
 <g font-size="10.3" class="f1c"><text x="122" y="146">active_default</text><text x="122" y="168">requested_model</text><text x="122" y="190">settings_default_model</text><text x="122" y="212">pinned_label</text><text x="122" y="344">launcher_pid</text><text x="122" y="477.5">upstream_proxy</text><text x="632" y="179">preferred_label</text><text x="632" y="201">fallback_notice</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fh"><text x="246.5" y="547.7">str[]</text><text x="776.5" y="137.7">str[]</text></g>
 <g font-size="9.6" font-weight="700" text-anchor="middle" class="fb"><text x="782.5" y="569.7">int</text></g>
-<g font-size="11.5" class="fh"><text x="170.3" y="671">cli/agy-launch-policy</text><text x="170.3" y="703">cli/agy-proxy-stream</text><text x="170.3" y="735">cli/agy-proxy-dedupe</text></g>
-<g font-size="11.5" class="f5"><text x="170.3" y="785">AgentWrapperConfig</text><text x="356.65" y="785">SeatLease</text><text x="170.3" y="817">LeaseRequest</text><text x="356.65" y="817">LeaseResponse</text></g>
+<g font-size="11.5" class="fh"><text x="64" y="687">cli/agy-launch-policy</text><text x="303.5" y="687">cli/agy-proxy-stream</text><text x="64" y="719">cli/agy-proxy-dedupe</text><text x="303.5" y="719">cli/agy-proxy-session-end</text></g>
+<g font-size="11.5" class="f5"><text x="64" y="785">AgentWrapperConfig</text><text x="303.5" y="785">SeatLease</text><text x="64" y="817">LeaseRequest</text><text x="303.5" y="817">LeaseResponse</text></g>
 <g font-size="11.5" class="fb"><text x="583" y="704">fs.write</text><text x="583" y="736">net.listen</text><text x="583" y="768">http.stream</text><text x="583" y="800">process.spawn</text></g>
 </g>
 </svg>

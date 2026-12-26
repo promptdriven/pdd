@@ -1,0 +1,677 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-session-end.prompt.md",
+  "steps": [
+    {
+      "id": "fresh-session-forwards-upstream",
+      "op": "check_session_gate",
+      "input": {
+        "state": null,
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:loadCodeAssist"
+      },
+      "checks": {
+        "recover-cleanly-on-new-session-lease": [
+          [
+            "result",
+            "/action",
+            "=",
+            "forward_upstream"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/local_response",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "latch-on-403-gateway-grant-revoked",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "fresh-session-forwards-upstream#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": false,
+        "no_retry_header": false,
+        "error_code": "gateway_grant_revoked",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "latch-once-on-definitive-revocation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/purge_dedupe_cache",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/stop_heartbeat",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            "pdd agy: this session has ended on the server. Start a new pdd agy session."
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "not_contains",
+            "ls-1"
+          ],
+          [
+            "result",
+            "/reason_code",
+            "=",
+            "gateway_grant_revoked"
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state/ended_lease_id",
+            "=",
+            "ls-1"
+          ],
+          [
+            "result",
+            "/state/notice_emitted",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "concurrent-403-no-duplicate-notice",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "latch-on-403-gateway-grant-revoked#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "active_lease_id": "ls-1",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": "lease_expired",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "latch-once-on-definitive-revocation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/invalidate_lease",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/purge_dedupe_cache",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stop_heartbeat",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/reason_code",
+            "=",
+            "gateway_grant_revoked"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "block-list-experiments-locally",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "concurrent-403-no-duplicate-notice#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:listExperiments?key=secret_q_777"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/status",
+            "=",
+            403
+          ],
+          [
+            "result",
+            "/local_response/headers/content-type",
+            "=",
+            "application/json"
+          ],
+          [
+            "result",
+            "/local_response/headers/cache-control",
+            "=",
+            "no-store"
+          ],
+          [
+            "result",
+            "/local_response/headers/x-pdd-lease-invalid",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/local_response/headers/x-pdd-no-retry",
+            "=",
+            "1"
+          ],
+          [
+            "result",
+            "/local_response/body/code",
+            "=",
+            "gateway_grant_revoked"
+          ],
+          [
+            "result",
+            "/local_response/body/detail/error",
+            "=",
+            "gateway_grant_revoked"
+          ],
+          [
+            "result",
+            "/local_response/body/error/code",
+            "=",
+            "gateway_grant_revoked"
+          ],
+          [
+            "result",
+            "/local_response/body/message",
+            "=",
+            "Your PDD Antigravity session has ended. Start a new pdd agy session."
+          ],
+          [
+            "result",
+            "/local_response/body/message",
+            "not_contains",
+            "ls-1"
+          ],
+          [
+            "result",
+            "/local_response/body/message",
+            "not_contains",
+            "secret_q_777"
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "block-load-code-assist-locally",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "block-list-experiments-locally#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:loadCodeAssist"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/status",
+            "=",
+            403
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "block-fetch-models-locally",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "block-load-code-assist-locally#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchAvailableModels"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/status",
+            "=",
+            403
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "block-fetch-user-info-locally",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "block-fetch-models-locally#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchUserInfo"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/status",
+            "=",
+            403
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            4
+          ]
+        ]
+      }
+    },
+    {
+      "id": "block-null-lease-id-after-invalidation",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "block-fetch-user-info-locally#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": null,
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:listExperiments"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/status",
+            "=",
+            403
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            5
+          ]
+        ]
+      }
+    },
+    {
+      "id": "recover-on-new-lease-ls-2",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "block-null-lease-id-after-invalidation#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-2",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:loadCodeAssist"
+      },
+      "checks": {
+        "recover-cleanly-on-new-session-lease": [
+          [
+            "result",
+            "/action",
+            "=",
+            "forward_upstream"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/local_response",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/ended",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/state/ended_lease_id",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/reason_code",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/state/notice_emitted",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "new-lease-ls-2-latches-with-lease-revoked",
+      "op": "record_gateway_response",
+      "input": {
+        "state": {
+          "$step": "recover-on-new-lease-ls-2#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-2",
+        "active_lease_id": "ls-2",
+        "status": 403,
+        "network_error": false,
+        "lease_invalid_header": true,
+        "no_retry_header": true,
+        "error_code": " LEASE_REVOKED ",
+        "reacquire_succeeded": false
+      },
+      "checks": {
+        "latch-once-on-definitive-revocation": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/session_ended",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/emit_stderr_notice",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/reason_code",
+            "=",
+            "lease_revoked"
+          ],
+          [
+            "result",
+            "/state/ended_lease_id",
+            "=",
+            "ls-2"
+          ]
+        ],
+        "recover-cleanly-on-new-session-lease": [
+          [
+            "result",
+            "/latched_now",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/stderr_notice",
+            "=",
+            "pdd agy: this session has ended on the server. Start a new pdd agy session."
+          ]
+        ]
+      }
+    },
+    {
+      "id": "local-response-uses-non-default-lease-revoked",
+      "op": "check_session_gate",
+      "input": {
+        "state": {
+          "$step": "new-lease-ls-2-latches-with-lease-revoked#/state"
+        },
+        "is_gateway_route": true,
+        "lease_id": "ls-2",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchUserInfo"
+      },
+      "checks": {
+        "answer-background-polls-locally-after-end": [
+          [
+            "result",
+            "/action",
+            "=",
+            "respond_local_ended"
+          ],
+          [
+            "result",
+            "/forward_upstream",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/local_response/body/code",
+            "=",
+            "lease_revoked"
+          ],
+          [
+            "result",
+            "/local_response/body/detail/error",
+            "=",
+            "lease_revoked"
+          ],
+          [
+            "result",
+            "/state/blocked_request_count",
+            "=",
+            1
+          ]
+        ]
+      }
+    }
+  ]
+}
