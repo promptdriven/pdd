@@ -256,6 +256,7 @@ pub fn resolve_builder_read_limit(
     }
 }
 
+#[cfg(target_os = "linux")]
 const LINUX_SYSTEM_RO_DIRS: &[&str] = &[
     "/usr",
     "/bin",
@@ -291,6 +292,7 @@ const LINUX_SYSTEM_ETC_RO: &[&str] = &[
     "/etc/gitconfig",
 ];
 
+#[cfg(target_os = "linux")]
 const LINUX_SYSTEM_RW_DEVS: &[&str] = &[
     "/dev/null",
     "/dev/zero",
@@ -653,12 +655,13 @@ mod linux_landlock {
 }
 
 /// Prepare a builder `Command` with workspace-scoped file-read isolation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_builder_command(
     program: &str,
     program_args: &[String],
     limit: &BuilderReadLimit,
 ) -> io::Result<Command> {
-    let mut cmd = {
+    let mut cmd: Command = {
         #[cfg(target_os = "linux")]
         {
             if let Some(abi) = linux_landlock::probe_abi() {
@@ -685,10 +688,6 @@ pub fn prepare_builder_command(
                 .args(program_args);
             c
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            return Err(io::Error::other("builder read isolation unavailable"));
-        }
     };
 
     for key in [
@@ -710,6 +709,15 @@ pub fn prepare_builder_command(
         .env("TEMP", &limit.scratch_tmp)
         .env("TMP", &limit.scratch_tmp);
     Ok(cmd)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn prepare_builder_command(
+    _program: &str,
+    _program_args: &[String],
+    _limit: &BuilderReadLimit,
+) -> io::Result<Command> {
+    Err(io::Error::other("builder read isolation unavailable"))
 }
 
 #[cfg(test)]
