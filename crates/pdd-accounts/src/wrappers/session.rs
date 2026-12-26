@@ -139,6 +139,7 @@ pub(crate) use crate::core::lock::default_is_pid_alive;
 pub const MIN_REUSABLE_LEASE_REMAINING_MS: i64 = 5 * 60 * 1000;
 
 const AUTO_FAIL_CLOSED_CODES: &[&str] = &[
+    "tls_error",
     "unsafe_runtime_dir",
     "symlink_refused",
     "invalid_settings",

@@ -4,6 +4,10 @@
 
 use super::classify::normalize_usage_percent_int;
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+pub use pdd_infra::http::{
+    diagnose_cloud_transport_error, CloudTransportDiagnosis, CloudTransportErrorKind,
+};
+use pdd_infra::http::{diagnose_io_error, diagnose_reqwest_error};
 use pdd_infra::redact::{redact_secrets, remember_secret, remember_secrets_from_json};
 use pdd_infra::subprocess::run_direct_command;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -498,8 +502,7 @@ enum BoundedReadError {
 enum CloudBodyReadError {
     TooLarge,
     Decode(String),
-    Timeout,
-    Network(String),
+    Transport(io::Error),
 }
 
 fn read_bounded_bytes<R: Read>(
@@ -613,12 +616,12 @@ fn read_bounded_cloud_response_text(
         Err(BoundedReadError::TooLarge) => return Err(CloudBodyReadError::TooLarge),
         Err(BoundedReadError::Io(err)) => {
             if is_timeout_io_error(&err) {
-                return Err(CloudBodyReadError::Timeout);
+                return Err(CloudBodyReadError::Transport(err));
             }
             if manual_gzip || is_decode_io_error(&err) {
                 return Err(CloudBodyReadError::Decode(err.to_string()));
             }
-            return Err(CloudBodyReadError::Network(err.to_string()));
+            return Err(CloudBodyReadError::Transport(err));
         }
     };
 
@@ -658,10 +661,8 @@ pub(crate) fn cloud_accounts_request_with_status(
     let base_url = resolve_cloud_accounts_endpoint(opts.env)?;
     let token_budget = effective_deadline - now_epoch_ms();
     if token_budget <= 0 {
-        return Err(CloudAccountsError::new(
-            "Cloud Accounts request timed out.",
-            "timeout",
-        ));
+        let diag = diagnose_cloud_transport_error(&base_url, &[], true, &[]);
+        return Err(CloudAccountsError::new(diag.message, diag.code));
     }
     let mut resolved_token =
         resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
@@ -699,10 +700,13 @@ pub(crate) fn cloud_accounts_request_with_status(
     while attempt <= retries {
         let remaining_ms = effective_deadline - now_epoch_ms();
         if remaining_ms <= 0 {
-            return Err(CloudAccountsError::new(
-                "Cloud Accounts request timed out.",
-                "timeout",
-            ));
+            let diag = diagnose_cloud_transport_error(
+                &full_url,
+                &[],
+                true,
+                std::slice::from_ref(&resolved_token.token),
+            );
+            return Err(CloudAccountsError::new(diag.message, diag.code));
         }
         // Keep time for a second attempt only when a timeout would be retried (GET).
         let attempt_limit = if attempt < retries && timeout_retryable {
@@ -747,22 +751,31 @@ pub(crate) fn cloud_accounts_request_with_status(
                         ));
                     }
                     Err(CloudBodyReadError::Decode(detail)) => {
+                        let safe_detail =
+                            redact_secrets(&detail, std::slice::from_ref(&resolved_token.token));
                         return Err(CloudAccountsError::new(
-                            format!("Cloud Accounts gzip response could not be decoded: {detail}"),
+                            format!(
+                                "Cloud Accounts gzip response could not be decoded: {safe_detail}"
+                            ),
                             "decode_error",
                         ));
                     }
-                    Err(CloudBodyReadError::Timeout) => {
-                        let error =
-                            CloudAccountsError::new("Cloud Accounts request timed out.", "timeout");
-                        (None, None, None, Some("timeout"), error)
-                    }
-                    Err(CloudBodyReadError::Network(detail)) => {
-                        let error = CloudAccountsError::new(
-                            format!("Cloud Accounts unreachable: {detail}"),
-                            "network_error",
+                    Err(CloudBodyReadError::Transport(io_err)) => {
+                        let diag = diagnose_io_error(
+                            &full_url,
+                            &io_err,
+                            std::slice::from_ref(&resolved_token.token),
                         );
-                        (None, None, None, Some("network"), error)
+                        let error = CloudAccountsError::new(diag.message, diag.code);
+                        if !diag.retryable {
+                            return Err(error);
+                        }
+                        let failure = if diag.code == "timeout" {
+                            "timeout"
+                        } else {
+                            "network"
+                        };
+                        (None, None, None, Some(failure), error)
                     }
                     Ok(raw_text) => {
                         let detail = raw_text.trim();
@@ -838,20 +851,20 @@ pub(crate) fn cloud_accounts_request_with_status(
                 }
             }
             Err(err) => {
-                let timed_out = err.is_timeout();
-                let error = CloudAccountsError::new(
-                    if timed_out {
-                        "Cloud Accounts request timed out.".to_string()
-                    } else {
-                        format!("Cloud Accounts unreachable: {err}")
-                    },
-                    if timed_out {
-                        "timeout"
-                    } else {
-                        "network_error"
-                    },
+                let diag = diagnose_reqwest_error(
+                    &full_url,
+                    &err,
+                    std::slice::from_ref(&resolved_token.token),
                 );
-                let failure = if timed_out { "timeout" } else { "network" };
+                let error = CloudAccountsError::new(diag.message, diag.code);
+                if !diag.retryable {
+                    return Err(error);
+                }
+                let failure = if diag.code == "timeout" {
+                    "timeout"
+                } else {
+                    "network"
+                };
                 (None, None, None, Some(failure), error)
             }
         };
@@ -877,10 +890,13 @@ pub(crate) fn cloud_accounts_request_with_status(
         }
         attempt += 1;
     }
-    Err(CloudAccountsError::new(
-        "Cloud Accounts request timed out.",
-        "timeout",
-    ))
+    let diag = diagnose_cloud_transport_error(
+        &full_url,
+        &[],
+        true,
+        std::slice::from_ref(&resolved_token.token),
+    );
+    Err(CloudAccountsError::new(diag.message, diag.code))
 }
 
 pub fn encode_path_segment(value: &str) -> String {
