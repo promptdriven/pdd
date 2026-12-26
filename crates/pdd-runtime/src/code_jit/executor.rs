@@ -17,6 +17,8 @@ use std::{
 use tempfile::TempDir;
 
 const MAX_WIRE_FRAME_BYTES: usize = 262_144;
+const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const TEARDOWN_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 pub(super) fn error(reason: &str) -> io::Error {
@@ -277,6 +279,27 @@ impl Executor {
             _ => None,
         }
     }
+    /// For `door` bindings invoking `door-v2-js.mjs <relative-target>`, resolve the target
+    /// module path against the workspace root before switching the child cwd to scratch.
+    fn door_target_index(&self) -> Option<usize> {
+        let binding = self.binding();
+        if binding.kind != "door" {
+            return None;
+        }
+        let script_idx = self.artifact_index()?;
+        let script_name = Path::new(&binding.start[script_idx])
+            .file_name()
+            .and_then(|s| s.to_str())?;
+        if script_name != "door-v2-js.mjs" {
+            return None;
+        }
+        let target_idx = script_idx + 1;
+        let target = binding.start.get(target_idx)?;
+        if target.starts_with('-') || Path::new(target).is_absolute() {
+            return None;
+        }
+        Some(target_idx)
+    }
     fn artifact_path(&self) -> Option<PathBuf> {
         self.artifact_index()
             .map(|i| self.workspace.root().join(&self.binding().start[i]))
@@ -296,8 +319,10 @@ impl Executor {
         } else {
             path.to_owned()
         });
+        let artifact_idx = self.artifact_index();
+        let door_target_idx = self.door_target_index();
         for (i, arg) in args.iter().enumerate().skip(1) {
-            if !build && self.artifact_index() == Some(i) {
+            if !build && (artifact_idx == Some(i) || door_target_idx == Some(i)) {
                 cmd.arg(self.workspace.root().join(arg));
             } else {
                 cmd.arg(arg);
@@ -366,24 +391,128 @@ impl Executor {
         Ok(self.command(&self.binding().start, false))
     }
     pub fn cli(&self, argv: &[String], stdin: &[u8]) -> io::Result<Output> {
-        let mut child = self
-            .start("cli")?
-            .args(argv)
+        self.cli_with_timeout(argv, stdin, DEFAULT_CLI_TIMEOUT)
+    }
+    pub fn cli_with_timeout(
+        &self,
+        argv: &[String],
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Output> {
+        if timeout.is_zero() {
+            return Err(error("cli-timeout"));
+        }
+        let mut cmd = self.start("cli")?;
+        cmd.args(argv)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut pipe = child.stdin.take().unwrap();
-        thread::scope(|s| {
-            let writer = s.spawn(move || pipe.write_all(stdin));
-            let output = child.wait_with_output()?;
-            if let Err(e) = writer.join().unwrap() {
-                if e.kind() != io::ErrorKind::BrokenPipe {
-                    return Err(e);
+            .stderr(Stdio::piped());
+        let mut process = Process::spawn(&mut cmd)?;
+        let mut stdin_pipe = process.child.as_mut().unwrap().stdin.take().unwrap();
+        let stdout_pipe = process.child.as_mut().unwrap().stdout.take().unwrap();
+        let stderr_pipe = process.child.as_mut().unwrap().stderr.take().unwrap();
+
+        let stdin_bytes = stdin.to_vec();
+        let (write_tx, write_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        let writer = thread::spawn(move || {
+            let res = stdin_pipe
+                .write_all(&stdin_bytes)
+                .and_then(|()| stdin_pipe.flush());
+            drop(stdin_pipe);
+            let _ = write_tx.send(res);
+        });
+
+        let (out_tx, out_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+        let out_reader = thread::spawn(move || {
+            let res = read_bounded(stdout_pipe, MAX_CLI_OUTPUT_BYTES);
+            let _ = out_tx.send(res);
+        });
+
+        let (err_tx, err_rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+        let err_reader = thread::spawn(move || {
+            let res = read_bounded(stderr_pipe, MAX_CLI_OUTPUT_BYTES);
+            let _ = err_tx.send(res);
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut out_res: Option<io::Result<Vec<u8>>> = None;
+        let mut err_res: Option<io::Result<Vec<u8>>> = None;
+        let mut write_res: Option<io::Result<()>> = None;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+
+        loop {
+            if out_res.is_none() {
+                if let Ok(r) = out_rx.try_recv() {
+                    if let Err(e) = r {
+                        process.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
+                        return Err(e);
+                    }
+                    out_res = Some(r);
                 }
             }
-            Ok(output)
-        })
+            if err_res.is_none() {
+                if let Ok(r) = err_rx.try_recv() {
+                    if let Err(e) = r {
+                        process.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
+                        return Err(e);
+                    }
+                    err_res = Some(r);
+                }
+            }
+            if write_res.is_none() {
+                if let Ok(r) = write_rx.try_recv() {
+                    write_res = Some(r);
+                }
+            }
+            if exit_status.is_none()
+                && process.has_exited()?
+                && out_res.is_some()
+                && err_res.is_some()
+            {
+                if let Some(child) = process.child.as_mut() {
+                    if let Some(status) = child.try_wait()? {
+                        process.reaped = true;
+                        exit_status = Some(status);
+                    }
+                }
+            }
+            if let (Some(status), Some(Ok(stdout)), Some(Ok(stderr))) =
+                (exit_status, out_res.as_ref(), err_res.as_ref())
+            {
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                let write_outcome = match write_res {
+                    Some(r) => r,
+                    None => write_rx
+                        .recv_timeout(Duration::from_millis(50))
+                        .unwrap_or(Ok(())),
+                };
+                if let Err(e) = write_outcome {
+                    if e.kind() != io::ErrorKind::BrokenPipe {
+                        return Err(e);
+                    }
+                }
+                let _ = writer.join();
+                return Ok(Output {
+                    status,
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                });
+            }
+            if Instant::now() >= deadline {
+                process.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
+                // Give killed pipes a brief bounded chance to deliver EOF to reader/writer threads.
+                let join_deadline = Instant::now() + TEARDOWN_WAIT_BUDGET;
+                let _ =
+                    out_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
+                let _ =
+                    err_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
+                let _ =
+                    write_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
+                return Err(error("cli-timeout"));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     pub fn shell(&self, argv: &[String]) -> io::Result<std::process::ExitStatus> {
         use std::io::IsTerminal;
@@ -436,8 +565,23 @@ impl Executor {
     }
 }
 
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(error("cli-output-limit"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
 struct Process {
-    child: Child,
+    child: Option<Child>,
     reaped: bool,
 }
 impl Process {
@@ -458,22 +602,25 @@ impl Process {
         }
         let child = cmd.spawn()?;
         Ok(Self {
-            child,
+            child: Some(child),
             reaped: false,
         })
     }
     fn id(&self) -> u32 {
-        self.child.id()
+        self.child.as_ref().map_or(0, Child::id)
     }
     /// Non-reaping liveness check on Unix (`WNOWAIT`) so the child PID/PGID remains pinned
-    /// until `terminate()` kills the entire process group and reaps the child.
+    /// until `terminate_until()` kills the entire process group and reaps the child.
     fn has_exited(&self) -> io::Result<bool> {
         if self.reaped {
             return Ok(true);
         }
+        let Some(child) = self.child.as_ref() else {
+            return Ok(true);
+        };
         #[cfg(unix)]
         {
-            if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            if let Ok(pid) = libc::pid_t::try_from(child.id()) {
                 let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
                 let rc = unsafe {
                     libc::waitid(
@@ -494,7 +641,11 @@ impl Process {
         if self.reaped {
             return;
         }
-        let pid = self.child.id();
+        let Some(child) = self.child.as_mut() else {
+            self.reaped = true;
+            return;
+        };
+        let pid = child.id();
         #[cfg(unix)]
         if let Ok(pgid) = libc::pid_t::try_from(pid) {
             if pgid > 0 {
@@ -523,14 +674,15 @@ impl Process {
                 let _ = killer.try_wait();
             }
         }
-        let _ = self.child.kill();
+        let _ = child.kill();
         loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => {
+            match child.try_wait() {
+                Ok(Some(_)) => {
                     self.reaped = true;
+                    self.child = None;
                     break;
                 }
-                Ok(None) => {
+                Ok(None) | Err(_) => {
                     if Instant::now() >= deadline {
                         break;
                     }
@@ -543,6 +695,18 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
+        // If the child is still unreaped after the teardown budget expires, transfer it
+        // to a background reaper thread so no zombie is leaked while keeping Drop bounded.
+        if !self.reaped {
+            if let Some(mut child) = self.child.take() {
+                let _ = thread::Builder::new()
+                    .name("pdd-child-reaper".into())
+                    .spawn(move || {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    });
+            }
+        }
     }
 }
 
@@ -672,8 +836,8 @@ impl Wire {
             .stderr(Stdio::null());
         let mut process = Process::spawn(&mut cmd)?;
         let door = kind == "door";
-        let mut stdin = process.child.stdin.take().unwrap();
-        let mut reader = BufReader::new(process.child.stdout.take().unwrap());
+        let mut stdin = process.child.as_mut().unwrap().stdin.take().unwrap();
+        let mut reader = BufReader::new(process.child.as_mut().unwrap().stdout.take().unwrap());
 
         let (write_tx, write_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let (write_ack_tx, write_ack) = mpsc::sync_channel::<io::Result<()>>(1);

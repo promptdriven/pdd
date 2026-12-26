@@ -155,6 +155,7 @@ pub struct DoorPool {
     seed: String,
     config: DoorConfig,
     fixed_time: Option<String>,
+    has_executed: bool,
     setups: BTreeMap<String, DoorSetup>,
     doors: BTreeMap<String, Wire>,
     sequence: u64,
@@ -233,20 +234,22 @@ impl State {
     }
 
     fn delete_collection(&mut self, collection: &str, key: &str) -> bool {
-        if let Some(old) = self
-            .collections
-            .get_mut(collection)
-            .and_then(|c| c.remove(key))
-        {
-            let old_bytes = collection
-                .len()
-                .saturating_add(key.len())
-                .saturating_add(Self::value_bytes(&old));
-            self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
-            true
-        } else {
-            false
+        let Some(map) = self.collections.get_mut(collection) else {
+            return false;
+        };
+        let Some(old) = map.remove(key) else {
+            return false;
+        };
+        let empty = map.is_empty();
+        if empty {
+            self.collections.remove(collection);
         }
+        let old_bytes = collection
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(Self::value_bytes(&old));
+        self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
+        true
     }
 }
 
@@ -281,6 +284,7 @@ impl DoorPool {
             seed: seed.to_owned(),
             config,
             fixed_time: effective_fixed_time,
+            has_executed: false,
             setups: BTreeMap::new(),
             doors: BTreeMap::new(),
             sequence: 0,
@@ -316,10 +320,11 @@ impl DoorPool {
     ) -> io::Result<()> {
         validate_setup(&setup, self.fixed_time.as_deref())?;
         // Stage DB clock re-seeding and child process startup BEFORE mutating pool state so
-        // a failed bind never leaves stale setup or clock configuration behind.
+        // a failed bind never leaves stale setup or clock configuration behind. Never allow
+        // introducing a fixed clock after any turn has executed (would wipe retained DB state).
         let staged_clock = if let Some(ts) = setup.fixed_time.as_deref() {
             if self.fixed_time.is_none() {
-                if self.doors.values().any(Wire::is_setup_done) {
+                if self.has_executed || self.doors.values().any(Wire::is_setup_done) {
                     return Err(error("door-invalid-setup"));
                 }
                 let dt = parse_fixed_time(ts)?;
@@ -360,6 +365,8 @@ impl DoorPool {
     }
 
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+        self.dbs.ensure_healthy()?;
+        self.has_executed = true;
         let record_enabled = self.record_enabled();
         let before_tables = if record_enabled {
             Some(self.dbs.snapshot_tables()?)
@@ -448,6 +455,8 @@ impl DoorPool {
         steps: Vec<Call>,
         comparison_only: bool,
     ) -> io::Result<CaseReport> {
+        self.dbs.ensure_healthy()?;
+        self.has_executed = true;
         let initial_state = self.state.clone();
         self.dbs.savepoint_begin("pdd_case")?;
         let mut reports = Vec::with_capacity(steps.len());
@@ -642,7 +651,9 @@ impl Turn<'_> {
                         }
                     }
                     Err(err) => {
-                        self.dbs.savepoint_rollback(&sp)?;
+                        // Preserve the original nested error (e.g. `door-timeout`) even if SQLite
+                        // auto-rolled back the savepoint during interruption.
+                        let _ = self.dbs.savepoint_rollback(&sp);
                         *self.state = saved_state;
                         return Err(err);
                     }
@@ -662,6 +673,7 @@ impl Turn<'_> {
         route: &DoorRoute,
         resource: &str,
     ) -> io::Result<(&rusqlite::Connection, DbGrants)> {
+        self.dbs.ensure_healthy()?;
         let mounted = self
             .dbs
             .dbs
@@ -793,31 +805,36 @@ impl Turn<'_> {
                 if !params.is_array() && !params.is_object() {
                     return Err(invalid_action());
                 }
-                let (conn, grants) = self.resolve_db(route, resource)?;
                 let sql = self
                     .config
                     .statements
                     .get(name)
-                    .ok_or_else(|| error("door-statement-denied"))?;
+                    .ok_or_else(|| error("door-statement-denied"))?
+                    .clone();
                 let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
-                let exec = execute_sql(
-                    conn,
-                    sql,
-                    params,
-                    SqlExecOptions {
-                        fixed_time: self.dbs.fixed_time.as_ref(),
-                        grants,
-                        enforce_single_stmt: true,
-                        local_query: false,
-                        timeout,
-                    },
-                )?;
+                let exec = {
+                    let (conn, grants) = self.resolve_db(route, resource)?;
+                    execute_sql(
+                        conn,
+                        &sql,
+                        params,
+                        SqlExecOptions {
+                            grants,
+                            enforce_single_stmt: true,
+                            local_query: false,
+                            timeout,
+                        },
+                    )?
+                };
+                if exec.did_write {
+                    self.dbs.mark_dirty(resource);
+                }
                 if let Some(rec) = self.recording.as_mut() {
                     rec.db_calls.push(RecordedDbCall {
                         resource: resource.to_owned(),
                         action: "sql.execute".into(),
                         statement: Some(name.to_owned()),
-                        sql: sql.clone(),
+                        sql,
                         params: params.clone(),
                         row_count: exec.rows.len(),
                         rows: exec.rows,
@@ -836,20 +853,24 @@ impl Turn<'_> {
                 if !params.is_array() && !params.is_object() {
                     return Err(invalid_action());
                 }
-                let (conn, grants) = self.resolve_db(route, resource)?;
                 let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
-                let exec = execute_sql(
-                    conn,
-                    sql,
-                    params,
-                    SqlExecOptions {
-                        fixed_time: self.dbs.fixed_time.as_ref(),
-                        grants,
-                        enforce_single_stmt: true,
-                        local_query: true,
-                        timeout,
-                    },
-                )?;
+                let exec = {
+                    let (conn, grants) = self.resolve_db(route, resource)?;
+                    execute_sql(
+                        conn,
+                        sql,
+                        params,
+                        SqlExecOptions {
+                            grants,
+                            enforce_single_stmt: true,
+                            local_query: true,
+                            timeout,
+                        },
+                    )?
+                };
+                if exec.did_write {
+                    self.dbs.mark_dirty(resource);
+                }
                 if let Some(rec) = self.recording.as_mut() {
                     rec.db_calls.push(RecordedDbCall {
                         resource: resource.to_owned(),

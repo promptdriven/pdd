@@ -5,7 +5,7 @@ use chrono::{DateTime, Timelike, Utc};
 use rusqlite::{
     backup::{Backup, StepResult},
     functions::FunctionFlags,
-    hooks::{AuthAction, AuthContext, Authorization},
+    hooks::{Action, AuthAction, AuthContext, Authorization},
     limits::Limit,
     types::{Value as Sql, ValueRef},
     Connection, OpenFlags,
@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    io,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    os::raw::c_int,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -33,7 +34,7 @@ const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 const MAX_SNAPSHOT_TABLES: usize = 256;
 const MAX_CLOCK_FN_ARGS: usize = 64;
 const MAX_EXTRA_DB_PAGES: i64 = 4_096; // ~16 MiB growth budget at 4 KiB page size
-const MAX_TEMP_DB_PAGES: i64 = 1_024; // ~4 MiB cap on temp B-tree / RETURNING materialization
+const MAX_TEMP_DB_PAGES: i64 = 1_024; // ~4 MiB cap on temp B-tree materialization
 const CLOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,22 +67,24 @@ pub type TableSnapshots = BTreeMap<String, BTreeMap<String, Vec<Value>>>;
 
 pub(super) struct MountedDb {
     pub conn: Connection,
+    pub path: PathBuf,
     pub grants: DbGrants,
 }
 
 pub(super) struct DbPool {
-    _scratch: TempDir,
+    scratch: TempDir,
     pub dbs: BTreeMap<String, MountedDb>,
-    pub fixed_time: Option<(DateTime<Utc>, String)>,
     timeout: Duration,
     savepoint_depth: usize,
-    pre_tx_backups: BTreeMap<String, Connection>,
+    dirty_dbs: BTreeSet<String>,
+    poisoned: bool,
 }
 
 pub(super) struct SqlExecution {
     pub rows: Vec<Value>,
     pub affected_rows: Option<usize>,
     pub wire_value: Value,
+    pub did_write: bool,
 }
 
 /// Collision-free, case-insensitive-filesystem-safe scratch filename for a mounted DB copy.
@@ -100,7 +103,12 @@ fn backup_connection(src: &Connection, dst: &mut Connection, deadline: Instant) 
             return Err(error("door-timeout"));
         }
         match backup.step(100) {
-            Ok(StepResult::Done) => return Ok(()),
+            Ok(StepResult::Done) => {
+                if Instant::now() >= deadline {
+                    return Err(error("door-timeout"));
+                }
+                return Ok(());
+            }
             Ok(StepResult::More) => {}
             Ok(StepResult::Busy | StepResult::Locked) => {
                 thread::sleep(Duration::from_millis(5));
@@ -111,10 +119,39 @@ fn backup_connection(src: &Connection, dst: &mut Connection, deadline: Instant) 
     }
 }
 
+fn deferred_fk_count(conn: &Connection) -> io::Result<i32> {
+    let mut current: c_int = 0;
+    let mut highwater: c_int = 0;
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+            &mut current,
+            &mut highwater,
+            0,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(error("door-db-operation-failed"));
+    }
+    Ok(current)
+}
+
+fn remove_sqlite_files(base: &Path) {
+    let _ = fs::remove_file(base);
+    let mut wal = base.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = fs::remove_file(&wal);
+    let mut shm = base.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = fs::remove_file(&shm);
+}
+
 struct SqlDeadlineGuard<'a> {
     conn: &'a Connection,
     done: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
+    deadline: Instant,
     watchdog: Option<thread::JoinHandle<()>>,
 }
 
@@ -160,12 +197,13 @@ impl<'a> SqlDeadlineGuard<'a> {
             conn,
             done,
             timed_out,
+            deadline,
             watchdog: Some(watchdog),
         })
     }
 
     fn is_timed_out(&self) -> bool {
-        self.timed_out.load(Ordering::Acquire)
+        self.timed_out.load(Ordering::Acquire) || Instant::now() >= self.deadline
     }
 
     fn timed_out_flag(&self) -> Arc<AtomicBool> {
@@ -183,8 +221,9 @@ impl Drop for SqlDeadlineGuard<'_> {
     }
 }
 
-fn map_deadline_err(err: rusqlite::Error, timed_out: &AtomicBool) -> io::Error {
+fn map_deadline_err(err: rusqlite::Error, timed_out: &AtomicBool, deadline: Instant) -> io::Error {
     if timed_out.load(Ordering::Acquire)
+        || Instant::now() >= deadline
         || matches!(
             err,
             rusqlite::Error::SqliteFailure(
@@ -226,7 +265,7 @@ impl DbPool {
         let mut slot_idx = 0usize;
         for (name, res) in resources {
             identifier(name)?;
-            let conn = open_isolated_db(
+            let mounted = open_isolated_db(
                 scratch.path(),
                 slot_idx,
                 name,
@@ -236,13 +275,7 @@ impl DbPool {
                 timeout,
             )?;
             slot_idx += 1;
-            dbs.insert(
-                name.clone(),
-                MountedDb {
-                    conn,
-                    grants: res.grants,
-                },
-            );
+            dbs.insert(name.clone(), mounted);
         }
         if !dbs.contains_key("default") {
             let default_res = DatabaseResource {
@@ -253,7 +286,7 @@ impl DbPool {
                     write: true,
                 },
             };
-            let conn = open_isolated_db(
+            let mounted = open_isolated_db(
                 scratch.path(),
                 slot_idx,
                 "default",
@@ -262,40 +295,36 @@ impl DbPool {
                 fixed_time_raw,
                 timeout,
             )?;
-            dbs.insert(
-                "default".into(),
-                MountedDb {
-                    conn,
-                    grants: default_res.grants,
-                },
-            );
+            dbs.insert("default".into(), mounted);
         }
         Ok(Self {
-            _scratch: scratch,
+            scratch,
             dbs,
-            fixed_time: fixed_time
-                .zip(fixed_time_raw)
-                .map(|(dt, raw)| (dt, raw.to_owned())),
             timeout,
             savepoint_depth: 0,
-            pre_tx_backups: BTreeMap::new(),
+            dirty_dbs: BTreeSet::new(),
+            poisoned: false,
         })
     }
 
+    pub fn ensure_healthy(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(error("door-db-operation-failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn mark_dirty(&mut self, resource: &str) {
+        if self.savepoint_depth > 0 {
+            self.dirty_dbs.insert(resource.to_owned());
+        }
+    }
+
     pub fn savepoint_begin(&mut self, name: &str) -> io::Result<()> {
-        // When entering the outermost transaction across multiple DBs, snapshot each DB's
-        // committed state so an unexpected mid-commit failure on DB #2+ can restore DB #1
-        // cleanly with zero partial writes.
-        if self.savepoint_depth == 0 && self.dbs.len() > 1 {
-            let deadline = Instant::now() + self.timeout;
-            let mut backups = BTreeMap::new();
-            for (res_name, mounted) in &self.dbs {
-                let mut mem =
-                    Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?;
-                backup_connection(&mounted.conn, &mut mem, deadline)?;
-                backups.insert(res_name.clone(), mem);
-            }
-            self.pre_tx_backups = backups;
+        self.ensure_healthy()?;
+        if self.savepoint_depth == 0 {
+            self.dirty_dbs.clear();
         }
         let begin_sql = format!("SAVEPOINT {name}");
         let rollback_sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
@@ -304,11 +333,10 @@ impl DbPool {
             if mounted.conn.execute_batch(&begin_sql).is_err() {
                 for prev in started {
                     if let Some(m) = self.dbs.get(prev) {
-                        let _ = m.conn.execute_batch(&rollback_sql);
+                        if m.conn.execute_batch(&rollback_sql).is_err() {
+                            self.poisoned = true;
+                        }
                     }
-                }
-                if self.savepoint_depth == 0 {
-                    self.pre_tx_backups.clear();
                 }
                 return Err(error("door-db-operation-failed"));
             }
@@ -319,28 +347,81 @@ impl DbPool {
     }
 
     pub fn savepoint_release(&mut self, name: &str) -> io::Result<()> {
-        self.savepoint_release_with_hook(name, |_, _| Ok(()))
+        self.savepoint_release_with_hooks(name, |_, _| Ok(()), |_, _| Ok(()))
     }
 
-    fn savepoint_release_with_hook<F>(
+    fn savepoint_release_with_hooks<F, R>(
         &mut self,
         name: &str,
         mut before_release: F,
+        mut before_restore: R,
     ) -> io::Result<()>
     where
         F: FnMut(&str, &Connection) -> io::Result<()>,
+        R: FnMut(&str, &Connection) -> io::Result<()>,
     {
+        self.ensure_healthy()?;
         let depth = self.savepoint_depth;
         let deadline = Instant::now() + self.timeout;
-        // Before committing the outermost savepoint across multiple databases, validate
-        // deferred foreign-key constraints on EVERY mounted DB under the shared deadline.
-        // Any validation error or violation rolls back ALL mounted DBs cleanly.
+
+        // O(1) per-connection check for unresolved deferred foreign-key violations added by THIS
+        // transaction (never triggers false positives on pre-existing orphan rows in seeded DBs).
         if depth == 1 {
-            if let Err(err) = self.validate_deferred_foreign_keys(deadline) {
-                let _ = self.savepoint_rollback(name);
-                return Err(err);
+            for mounted in self.dbs.values() {
+                let count = match deferred_fk_count(&mounted.conn) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if self.savepoint_rollback(name).is_err() {
+                            self.poisoned = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                if count > 0 {
+                    if self.savepoint_rollback(name).is_err() {
+                        self.poisoned = true;
+                    }
+                    return Err(error("door-db-operation-failed"));
+                }
             }
         }
+
+        // Only capture disk-backed pre-transaction WAL recovery snapshots when committing the
+        // outermost savepoint across >= 2 actually-written databases (zero copies for read-only,
+        // comparison-only, or single-DB turns).
+        let mut recovery_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+        if depth == 1 && self.dirty_dbs.len() >= 2 {
+            for (idx, dirty_key) in self.dirty_dbs.iter().enumerate() {
+                let Some(mounted) = self.dbs.get(dirty_key) else {
+                    continue;
+                };
+                let rec_path = self.scratch.path().join(format!("tx-rec-{idx:04}.sqlite"));
+                let snapshot_res = (|| -> io::Result<()> {
+                    // Under WAL mode, a separate read-only connection sees the exact committed
+                    // state prior to our uncommitted SAVEPOINT.
+                    let ro = Connection::open_with_flags(
+                        &mounted.path,
+                        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(|_| error("door-db-operation-failed"))?;
+                    let mut dst = Connection::open(&rec_path)
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    backup_connection(&ro, &mut dst, deadline)
+                })();
+                if let Err(err) = snapshot_res {
+                    remove_sqlite_files(&rec_path);
+                    for p in recovery_files.values() {
+                        remove_sqlite_files(p);
+                    }
+                    if self.savepoint_rollback(name).is_err() {
+                        self.poisoned = true;
+                    }
+                    return Err(err);
+                }
+                recovery_files.insert(dirty_key.clone(), rec_path);
+            }
+        }
+
         let release_sql = format!("RELEASE SAVEPOINT {name}");
         let rollback_sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
         let keys: Vec<String> = self.dbs.keys().cloned().collect();
@@ -357,69 +438,61 @@ impl DbPool {
                 })
             };
             if let Err(err) = res {
+                let mut recovery_ok = true;
                 // Roll back the failing DB and every not-yet-released DB.
                 for rest_key in &keys[idx..] {
                     if let Some(m) = self.dbs.get(rest_key) {
-                        let _ = m.conn.execute_batch(&rollback_sql);
+                        if m.conn.execute_batch(&rollback_sql).is_err() {
+                            recovery_ok = false;
+                        }
                     }
                 }
-                // If an earlier DB already committed its outermost savepoint, restore its
-                // exact pre-transaction snapshot so multi-DB commit remains atomic.
+                // Restore any already-released dirty DBs from their disk-backed pre-tx snapshot.
                 if depth == 1 {
                     let restore_deadline = Instant::now() + self.timeout;
                     for rel_key in &released {
-                        if let (Some(backup_conn), Some(mounted)) =
-                            (self.pre_tx_backups.get(rel_key), self.dbs.get_mut(rel_key))
-                        {
-                            let _ =
-                                backup_connection(backup_conn, &mut mounted.conn, restore_deadline);
+                        if let Some(rec_path) = recovery_files.get(rel_key) {
+                            let restore_res = (|| -> io::Result<()> {
+                                let mounted = self
+                                    .dbs
+                                    .get_mut(rel_key)
+                                    .ok_or_else(|| error("door-db-operation-failed"))?;
+                                before_restore(rel_key, &mounted.conn)?;
+                                let ro = Connection::open_with_flags(
+                                    rec_path,
+                                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                                )
+                                .map_err(|_| error("door-db-operation-failed"))?;
+                                backup_connection(&ro, &mut mounted.conn, restore_deadline)
+                            })();
+                            if restore_res.is_err() {
+                                recovery_ok = false;
+                            }
                         }
                     }
-                    self.pre_tx_backups.clear();
+                    self.dirty_dbs.clear();
+                }
+                for p in recovery_files.values() {
+                    remove_sqlite_files(p);
+                }
+                if !recovery_ok {
+                    // Never allow reuse of a pool whose multi-DB recovery could not be confirmed.
+                    self.poisoned = true;
                 }
                 self.savepoint_depth = depth.saturating_sub(1);
                 return Err(err);
             }
             released.push(key.clone());
         }
+
+        for p in recovery_files.values() {
+            remove_sqlite_files(p);
+        }
         if depth == 1 {
-            self.pre_tx_backups.clear();
+            self.dirty_dbs.clear();
         }
         self.savepoint_depth = depth.saturating_sub(1);
-        Ok(())
-    }
-
-    fn validate_deferred_foreign_keys(&self, deadline: Instant) -> io::Result<()> {
-        for mounted in self.dbs.values() {
-            let guard = SqlDeadlineGuard::start(&mounted.conn, deadline)?;
-            let timed_out = guard.timed_out_flag();
-            let fk_enabled: i64 = mounted
-                .conn
-                .pragma_query_value(None, "foreign_keys", |row| row.get(0))
-                .map_err(|e| map_deadline_err(e, &timed_out))?;
-            if guard.is_timed_out() {
-                return Err(error("door-timeout"));
-            }
-            if fk_enabled != 0 {
-                let mut fk_stmt = mounted
-                    .conn
-                    .prepare("PRAGMA foreign_key_check")
-                    .map_err(|e| map_deadline_err(e, &timed_out))?;
-                let mut rows = fk_stmt
-                    .query([])
-                    .map_err(|e| map_deadline_err(e, &timed_out))?;
-                let has_violation = rows
-                    .next()
-                    .map_err(|e| map_deadline_err(e, &timed_out))?
-                    .is_some();
-                if guard.is_timed_out() {
-                    return Err(error("door-timeout"));
-                }
-                if has_violation {
-                    return Err(error("door-db-operation-failed"));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -433,15 +506,17 @@ impl DbPool {
         }
         self.savepoint_depth = self.savepoint_depth.saturating_sub(1);
         if self.savepoint_depth == 0 {
-            self.pre_tx_backups.clear();
+            self.dirty_dbs.clear();
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        if let Some(err) = first_err {
+            self.poisoned = true;
+            return Err(err);
         }
+        Ok(())
     }
 
     pub fn snapshot_tables(&self) -> io::Result<TableSnapshots> {
+        self.ensure_healthy()?;
         let deadline = Instant::now() + self.timeout;
         let mut out = BTreeMap::new();
         let mut remaining_rows = MAX_SNAPSHOT_ROWS;
@@ -461,6 +536,9 @@ impl DbPool {
                 &mut used_bytes,
             )?;
             out.insert(resource.clone(), tables);
+        }
+        if Instant::now() >= deadline {
+            return Err(error("door-timeout"));
         }
         Ok(out)
     }
@@ -482,7 +560,7 @@ fn is_now_literal(val: ValueRef<'_>) -> bool {
     matches!(
         val,
         ValueRef::Text(bytes)
-            if std::str::from_utf8(bytes).is_ok_and(|s| s.trim().eq_ignore_ascii_case("now"))
+            if std::str::from_utf8(bytes).is_ok_and(|s| s.eq_ignore_ascii_case("now"))
     )
 }
 
@@ -491,8 +569,7 @@ fn is_subsec_literal(val: ValueRef<'_>) -> bool {
         val,
         ValueRef::Text(bytes)
             if std::str::from_utf8(bytes).is_ok_and(|s| {
-                let t = s.trim();
-                t.eq_ignore_ascii_case("subsec") || t.eq_ignore_ascii_case("subsecond")
+                s.eq_ignore_ascii_case("subsec") || s.eq_ignore_ascii_case("subsecond")
             })
     )
 }
@@ -525,9 +602,12 @@ fn install_clock_functions(
     fixed_time: Option<(DateTime<Utc>, &str)>,
 ) -> io::Result<()> {
     let Some((dt, raw)) = fixed_time else {
-        conn.create_scalar_function("clock_now", 0, FunctionFlags::SQLITE_UTF8, |_| {
-            Ok(Utc::now().to_rfc3339())
-        })
+        conn.create_scalar_function(
+            "clock_now",
+            0,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+            |_| Ok(Utc::now().to_rfc3339()),
+        )
         .map_err(|_| error("door-db-operation-failed"))?;
         return Ok(());
     };
@@ -544,13 +624,16 @@ fn install_clock_functions(
     let helper = Arc::new(Mutex::new(
         Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?,
     ));
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
 
     conn.create_scalar_function("clock_now", 0, flags, move |_| Ok(raw_owned.clone()))
         .map_err(|_| error("door-db-operation-failed"))?;
 
-    // Override SQLite's built-in 0-arg current_timestamp/current_date/current_time so
-    // column DEFAULT CURRENT_TIMESTAMP and schema triggers in copied DBs also use fixed_time.
+    // Override SQLite's built-in 0-arg current_timestamp/current_date/current_time so bare
+    // SELECT CURRENT_*, column DEFAULT CURRENT_*, and schema triggers all use fixed_time
+    // natively without SQL text rewriting.
     {
         let ts = fixed_datetime;
         conn.create_scalar_function("current_timestamp", 0, flags, move |_| Ok(ts.clone()))
@@ -667,10 +750,11 @@ fn open_isolated_db(
     fixed_time: Option<DateTime<Utc>>,
     fixed_time_raw: Option<&str>,
     timeout: Duration,
-) -> io::Result<Connection> {
+) -> io::Result<MountedDb> {
     let deadline = Instant::now() + timeout;
-    let mut conn = if let Some(source) = &res.source_path {
-        let dest = scratch.join(scratch_db_filename(slot_idx, name));
+    let dest = scratch.join(scratch_db_filename(slot_idx, name));
+    let mut conn = Connection::open(&dest).map_err(|_| error("door-db-operation-failed"))?;
+    if let Some(source) = &res.source_path {
         // Use SQLite's online Backup API through a read-only source connection so committed
         // uncheckpointed WAL pages are snapshotted consistently without mutating the source.
         let src_conn = Connection::open_with_flags(
@@ -678,41 +762,43 @@ fn open_isolated_db(
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|_| error("door-db-operation-failed"))?;
-        let mut dst_conn =
-            Connection::open(&dest).map_err(|_| error("door-db-operation-failed"))?;
-        backup_connection(&src_conn, &mut dst_conn, deadline)?;
-        dst_conn
-    } else {
-        Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?
-    };
+        backup_connection(&src_conn, &mut conn, deadline)?;
+    }
+    // Enable WAL mode on every scratch DB so disk-backed multi-DB recovery can snapshot
+    // pre-transaction committed state lazily at commit time without blocking or RAM copies.
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        .map_err(|_| error("door-db-operation-failed"))?;
     install_clock_functions(&conn, fixed_time.zip(fixed_time_raw))?;
     if !res.seed.trim().is_empty() {
-        let seed_sql = match (fixed_time, fixed_time_raw) {
-            (Some(dt), Some(raw)) => rewrite_sql_clock(&res.seed, dt, raw),
-            _ => res.seed.clone(),
-        };
         let guard = SqlDeadlineGuard::start(&conn, deadline)?;
         let timed_out = guard.timed_out_flag();
-        conn.execute_batch(&seed_sql)
-            .map_err(|e| map_deadline_err(e, &timed_out))?;
+        conn.execute_batch(&res.seed)
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
         if guard.is_timed_out() {
             return Err(error("door-timeout"));
         }
     }
-    // Bound string/BLOB length AND both main and temp DB page counts so runaway queries or
-    // RETURNING/CTE temp materializations fail closed instead of exhausting host memory.
+    // Enforce defense-in-depth schema, memory, and page-count bounds (verify pragmas succeed).
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_RESULT_BYTES as i32);
     let current_pages: i64 = conn
         .pragma_query_value(None, "page_count", |row| row.get(0))
-        .unwrap_or(0);
+        .map_err(|_| error("door-db-operation-failed"))?;
     let max_pages = current_pages
         .saturating_add(MAX_EXTRA_DB_PAGES)
         .max(MAX_EXTRA_DB_PAGES);
-    let _ = conn.execute_batch(&format!(
-        "PRAGMA max_page_count = {max_pages}; PRAGMA temp.max_page_count = {MAX_TEMP_DB_PAGES};"
-    ));
-    let _ = &mut conn;
-    Ok(conn)
+    conn.execute_batch(&format!(
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA cache_size = -4096;
+         PRAGMA max_page_count = {max_pages};
+         PRAGMA temp.max_page_count = {MAX_TEMP_DB_PAGES};"
+    ))
+    .map_err(|_| error("door-db-operation-failed"))?;
+
+    Ok(MountedDb {
+        conn,
+        path: dest,
+        grants: res.grants,
+    })
 }
 
 pub(super) fn invalid_action() -> io::Error {
@@ -739,6 +825,14 @@ enum SqlToken {
     SingleQuoted(String),
     Punct(char),
     Other(String),
+}
+
+fn is_sql_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii()
+}
+
+fn is_sql_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii()
 }
 
 fn tokenize_sql(sql: &str) -> io::Result<Vec<SqlToken>> {
@@ -823,10 +917,10 @@ fn tokenize_sql(sql: &str) -> io::Result<Vec<SqlToken>> {
             tokens.push(SqlToken::Other(sql[start..i].to_owned()));
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if is_sql_ident_start(b) {
             let start = i;
             i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len() && is_sql_ident_continue(bytes[i]) {
                 i += 1;
             }
             tokens.push(SqlToken::Word(sql[start..i].to_owned()));
@@ -865,7 +959,7 @@ fn skip_balanced_parens(tokens: &[SqlToken], mut idx: usize) -> io::Result<usize
     Err(invalid_action())
 }
 
-pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
+fn classify_single_sql_verb(sql: &str) -> io::Result<(SqlKind, bool)> {
     if sql.is_empty() || sql.len() > 32 * 1024 || sql.contains('\0') {
         return Err(invalid_action());
     }
@@ -884,10 +978,9 @@ pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
         _ => return Err(invalid_action()),
     };
     match first.as_str() {
-        "SELECT" | "VALUES" => Ok(SqlKind::Read),
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE" | "ALTER" | "DROP" => {
-            Ok(SqlKind::Write)
-        }
+        "SELECT" | "VALUES" => Ok((SqlKind::Read, false)),
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE" => Ok((SqlKind::Write, false)),
+        "CREATE" | "ALTER" | "DROP" => Ok((SqlKind::Write, true)),
         "WITH" => {
             let mut idx = 1;
             if matches!(
@@ -929,8 +1022,8 @@ pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
             }
             match tokens.get(idx) {
                 Some(SqlToken::Word(w)) => match w.to_ascii_uppercase().as_str() {
-                    "SELECT" | "VALUES" => Ok(SqlKind::Read),
-                    "INSERT" | "UPDATE" | "DELETE" | "REPLACE" => Ok(SqlKind::Write),
+                    "SELECT" | "VALUES" => Ok((SqlKind::Read, false)),
+                    "INSERT" | "UPDATE" | "DELETE" | "REPLACE" => Ok((SqlKind::Write, false)),
                     _ => Err(invalid_action()),
                 },
                 _ => Err(invalid_action()),
@@ -941,97 +1034,8 @@ pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
     }
 }
 
-pub(super) fn rewrite_sql_clock(sql: &str, dt: DateTime<Utc>, _raw_iso: &str) -> String {
-    let datetime_lit = format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S"));
-    let date_lit = format!("'{}'", dt.format("%Y-%m-%d"));
-    let time_lit = format!("'{}'", dt.format("%H:%M:%S"));
-
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Preserve comments verbatim
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Preserve single-quoted string literals verbatim
-        if b == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Preserve quoted identifiers verbatim
-        if b == b'"' || b == b'`' || b == b'[' {
-            let close = if b == b'[' { b']' } else { b };
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == close {
-                    if close != b']' && i + 1 < bytes.len() && bytes[i + 1] == close {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &sql[start..i];
-            match word.to_ascii_uppercase().as_str() {
-                "CURRENT_TIMESTAMP" => out.push_str(&datetime_lit),
-                "CURRENT_DATE" => out.push_str(&date_lit),
-                "CURRENT_TIME" => out.push_str(&time_lit),
-                _ => out.push_str(word),
-            }
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
+    classify_single_sql_verb(sql).map(|(kind, _)| kind)
 }
 
 fn exact_blob_json_len(b: &[u8]) -> usize {
@@ -1127,8 +1131,14 @@ impl Drop for AuthorizerGuard<'_> {
     }
 }
 
-pub(super) struct SqlExecOptions<'a> {
-    pub fixed_time: Option<&'a (DateTime<Utc>, String)>,
+struct UpdateHookGuard<'a>(&'a Connection);
+impl Drop for UpdateHookGuard<'_> {
+    fn drop(&mut self) {
+        self.0.update_hook(None::<fn(Action, &str, &str, i64)>);
+    }
+}
+
+pub(super) struct SqlExecOptions {
     pub grants: DbGrants,
     pub enforce_single_stmt: bool,
     pub local_query: bool,
@@ -1139,10 +1149,9 @@ pub(super) fn execute_sql(
     db: &Connection,
     sql: &str,
     params: &Value,
-    opts: SqlExecOptions<'_>,
+    opts: SqlExecOptions,
 ) -> io::Result<SqlExecution> {
     let SqlExecOptions {
-        fixed_time,
         grants,
         enforce_single_stmt,
         local_query,
@@ -1157,20 +1166,16 @@ pub(super) fn execute_sql(
     if timeout.is_zero() {
         return Err(error("door-timeout"));
     }
-    let provisional_kind = if enforce_single_stmt {
-        let kind = classify_single_sql(sql)?;
+    let (provisional_kind, is_ddl) = if enforce_single_stmt {
+        let (kind, ddl) = classify_single_sql_verb(sql)?;
         match kind {
             SqlKind::Read if !grants.read => return Err(error("door-sql-grant-denied")),
             SqlKind::Write if !grants.write => return Err(error("door-sql-grant-denied")),
             _ => {}
         }
-        Some(kind)
+        (Some(kind), ddl)
     } else {
-        None
-    };
-    let effective_sql = match fixed_time {
-        Some((dt, raw)) => rewrite_sql_clock(sql, *dt, raw),
-        None => sql.to_owned(),
+        (None, false)
     };
 
     let denied_admin = Arc::new(AtomicBool::new(false));
@@ -1180,6 +1185,8 @@ pub(super) fn execute_sql(
         let grant_flag = Arc::clone(&denied_grant);
         let allow_write = grants.write;
         db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            // Restrict transactional SQL to the `main` schema (blocking TEMP DDL, ATTACH,
+            // PRAGMA, SAVEPOINT, and transactions) so multi-DB recovery & snapshots cover 100%.
             AuthAction::Attach { .. }
             | AuthAction::Detach { .. }
             | AuthAction::Pragma { .. }
@@ -1187,6 +1194,14 @@ pub(super) fn execute_sql(
             | AuthAction::Savepoint { .. }
             | AuthAction::CreateVtable { .. }
             | AuthAction::DropVtable { .. }
+            | AuthAction::CreateTempTable { .. }
+            | AuthAction::CreateTempIndex { .. }
+            | AuthAction::CreateTempView { .. }
+            | AuthAction::CreateTempTrigger { .. }
+            | AuthAction::DropTempTable { .. }
+            | AuthAction::DropTempIndex { .. }
+            | AuthAction::DropTempView { .. }
+            | AuthAction::DropTempTrigger { .. }
             | AuthAction::Analyze { .. }
             | AuthAction::Reindex { .. }
             | AuthAction::Unknown { .. } => {
@@ -1203,21 +1218,13 @@ pub(super) fn execute_sql(
             | AuthAction::Update { .. }
             | AuthAction::Delete { .. }
             | AuthAction::CreateTable { .. }
-            | AuthAction::CreateTempTable { .. }
             | AuthAction::CreateIndex { .. }
-            | AuthAction::CreateTempIndex { .. }
             | AuthAction::CreateView { .. }
-            | AuthAction::CreateTempView { .. }
             | AuthAction::CreateTrigger { .. }
-            | AuthAction::CreateTempTrigger { .. }
             | AuthAction::DropTable { .. }
-            | AuthAction::DropTempTable { .. }
             | AuthAction::DropIndex { .. }
-            | AuthAction::DropTempIndex { .. }
             | AuthAction::DropView { .. }
-            | AuthAction::DropTempView { .. }
             | AuthAction::DropTrigger { .. }
-            | AuthAction::DropTempTrigger { .. }
             | AuthAction::AlterTable { .. } => {
                 if allow_write {
                     Authorization::Allow
@@ -1241,9 +1248,13 @@ pub(super) fn execute_sql(
     let deadline = Instant::now() + timeout;
     let deadline_guard = SqlDeadlineGuard::start(db, deadline)?;
     let timed_out = deadline_guard.timed_out_flag();
+    let returning_limit_hit = Arc::new(AtomicBool::new(false));
 
     let map_sql_err = |err: rusqlite::Error| {
-        if timed_out.load(Ordering::Acquire)
+        if returning_limit_hit.load(Ordering::Acquire) {
+            error("door-result-limit")
+        } else if timed_out.load(Ordering::Acquire)
+            || Instant::now() >= deadline
             || matches!(
                 err,
                 rusqlite::Error::SqliteFailure(
@@ -1280,7 +1291,7 @@ pub(super) fn execute_sql(
         return Err(error("door-timeout"));
     }
 
-    let mut stmt = db.prepare(&effective_sql).map_err(&map_sql_err)?;
+    let mut stmt = db.prepare(sql).map_err(&map_sql_err)?;
     let is_write = !stmt.readonly();
     let returns_rows = stmt.column_count() > 0;
     let kind = if is_write {
@@ -1331,10 +1342,12 @@ pub(super) fn execute_sql(
     }
 
     if !returns_rows {
-        let affected = stmt.raw_execute().map_err(&map_sql_err)?;
+        let raw_affected = stmt.raw_execute().map_err(&map_sql_err)?;
         if deadline_guard.is_timed_out() {
             return Err(error("door-timeout"));
         }
+        // SQLite leaves sqlite3_changes() stale on DDL; report 0 for non-DML statements.
+        let affected = if is_ddl { 0 } else { raw_affected };
         let wire_value = if local_query {
             json!({"rows": [], "rowCount": 0, "affectedRows": affected})
         } else {
@@ -1344,8 +1357,27 @@ pub(super) fn execute_sql(
             rows: vec![],
             affected_rows: Some(affected),
             wire_value,
+            did_write: is_write,
         });
     }
+
+    // For write statements returning rows (INSERT/UPDATE/DELETE ... RETURNING), SQLite
+    // materializes all RETURNING rows before emitting row 1. Bound that materialization
+    // directly via update_hook so runaway RETURNING statements abort at MAX_SQL_ROWS.
+    let _update_guard = if is_write {
+        let modified = Arc::new(AtomicUsize::new(0));
+        let limit_flag = Arc::clone(&returning_limit_hit);
+        let interrupt = db.get_interrupt_handle();
+        db.update_hook(Some(move |_: Action, _: &str, _: &str, _: i64| {
+            if modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
+                limit_flag.store(true, Ordering::Release);
+                interrupt.interrupt();
+            }
+        }));
+        Some(UpdateHookGuard(db))
+    } else {
+        None
+    };
 
     let names: Vec<_> = stmt.column_names().into_iter().map(String::from).collect();
     let mut result = vec![];
@@ -1353,6 +1385,9 @@ pub(super) fn execute_sql(
     {
         let mut rows = stmt.raw_query();
         while let Some(row) = rows.next().map_err(&map_sql_err)? {
+            if returning_limit_hit.load(Ordering::Acquire) {
+                return Err(error("door-result-limit"));
+            }
             if deadline_guard.is_timed_out() {
                 return Err(error("door-timeout"));
             }
@@ -1373,11 +1408,14 @@ pub(super) fn execute_sql(
             result.push(Value::Object(item));
         }
     }
+    if returning_limit_hit.load(Ordering::Acquire) {
+        return Err(error("door-result-limit"));
+    }
     if deadline_guard.is_timed_out() {
         return Err(error("door-timeout"));
     }
     let row_count = result.len();
-    let affected_rows = is_write.then(|| db.changes() as usize);
+    let affected_rows = (is_write && !is_ddl).then(|| db.changes() as usize);
     let wire_value = if local_query {
         json!({"rows": result.clone(), "rowCount": row_count, "affectedRows": affected_rows.unwrap_or(0)})
     } else {
@@ -1387,6 +1425,7 @@ pub(super) fn execute_sql(
         rows: result,
         affected_rows,
         wire_value,
+        did_write: is_write,
     })
 }
 
@@ -1408,14 +1447,14 @@ fn snapshot_connection(
     );
     let mut list_stmt = conn
         .prepare(&list_sql)
-        .map_err(|e| map_deadline_err(e, &timed_out))?;
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
     let mut name_rows = list_stmt
         .query([])
-        .map_err(|e| map_deadline_err(e, &timed_out))?;
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
     let mut table_names = Vec::new();
     while let Some(row) = name_rows
         .next()
-        .map_err(|e| map_deadline_err(e, &timed_out))?
+        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
     {
         if guard.is_timed_out() {
             return Err(error("door-timeout"));
@@ -1424,7 +1463,9 @@ fn snapshot_connection(
             return Err(error("door-result-limit"));
         }
         *remaining_tables -= 1;
-        let name: String = row.get(0).map_err(|e| map_deadline_err(e, &timed_out))?;
+        let name: String = row
+            .get(0)
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
         let table_meta = exact_text_json_len(&name).saturating_add(4); // "\"tbl\":[],"
         *used_bytes = used_bytes.saturating_add(table_meta);
         if *used_bytes > MAX_SNAPSHOT_BYTES {
@@ -1448,14 +1489,17 @@ fn snapshot_connection(
             Ok(s) => s,
             Err(_) => conn
                 .prepare(&fallback_sql)
-                .map_err(|e| map_deadline_err(e, &timed_out))?,
+                .map_err(|e| map_deadline_err(e, &timed_out, deadline))?,
         };
         let col_names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
         let mut rows = stmt
             .query([])
-            .map_err(|e| map_deadline_err(e, &timed_out))?;
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
         let mut items = Vec::new();
-        while let Some(row) = rows.next().map_err(|e| map_deadline_err(e, &timed_out))? {
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
+        {
             if guard.is_timed_out() {
                 return Err(error("door-timeout"));
             }
@@ -1471,7 +1515,7 @@ fn snapshot_connection(
             for (i, col) in col_names.iter().enumerate() {
                 let cell = row
                     .get_ref(i)
-                    .map_err(|e| map_deadline_err(e, &timed_out))?;
+                    .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
                 let val = bounded_cell_to_json(cell, col, used_bytes, MAX_SNAPSHOT_BYTES)?;
                 obj.insert(col.clone(), val);
             }
@@ -1490,7 +1534,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fault_injected_second_db_commit_failure_restores_first_db_atomically() {
+    fn fault_injected_second_db_commit_failure_restores_first_db_and_recovery_failure_poisons_pool()
+    {
         let rw = DbGrants {
             read: true,
             write: true,
@@ -1521,23 +1566,30 @@ mod tests {
             .conn
             .execute("INSERT INTO items (id, v) VALUES (2, 'partial')", [])
             .unwrap();
+        pool.mark_dirty("db1");
         pool.dbs["db2"]
             .conn
             .execute("INSERT INTO items (id, v) VALUES (2, 'boom')", [])
             .unwrap();
+        pool.mark_dirty("db2");
 
-        // Simulate an I/O/commit failure on db2 AFTER db1 has already released its outermost savepoint.
+        // 1. Simulate commit failure on db2 AFTER db1 already released its outermost savepoint.
         let err = pool
-            .savepoint_release_with_hook("pdd_turn", |name, _| {
-                if name == "db2" {
-                    Err(error("door-db-operation-failed"))
-                } else {
-                    Ok(())
-                }
-            })
+            .savepoint_release_with_hooks(
+                "pdd_turn",
+                |name, _| {
+                    if name == "db2" {
+                        Err(error("door-db-operation-failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| Ok(()),
+            )
             .unwrap_err();
         assert_eq!(err.to_string(), "door-db-operation-failed");
         assert_eq!(pool.savepoint_depth, 0);
+        assert!(!pool.poisoned);
 
         let snap = pool.snapshot_tables().unwrap();
         assert_eq!(
@@ -1546,10 +1598,129 @@ mod tests {
             "db1 must be atomically restored to its pre-transaction state"
         );
         assert_eq!(snap["db2"]["items"], Vec::<Value>::new());
+
+        // 2. Simulate restoration failure itself -> pool MUST become poisoned and refuse reuse!
+        pool.savepoint_begin("pdd_turn").unwrap();
+        pool.dbs["db1"]
+            .conn
+            .execute("INSERT INTO items (id, v) VALUES (3, 'x')", [])
+            .unwrap();
+        pool.mark_dirty("db1");
+        pool.dbs["db2"]
+            .conn
+            .execute("INSERT INTO items (id, v) VALUES (3, 'y')", [])
+            .unwrap();
+        pool.mark_dirty("db2");
+        let err2 = pool
+            .savepoint_release_with_hooks(
+                "pdd_turn",
+                |name, _| {
+                    if name == "db2" {
+                        Err(error("door-db-operation-failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |name, _| {
+                    if name == "db1" {
+                        Err(error("door-db-operation-failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err2.to_string(), "door-db-operation-failed");
+        assert!(pool.poisoned, "unconfirmed recovery must poison the pool");
+        assert_eq!(
+            pool.savepoint_begin("pdd_turn").unwrap_err().to_string(),
+            "door-db-operation-failed"
+        );
     }
 
     #[test]
-    fn direct_sql_watchdog_interrupts_slow_query_and_zero_timeout() {
+    fn pre_existing_orphan_row_does_not_block_unrelated_commits_while_new_deferred_fk_does() {
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let resources = BTreeMap::from([(
+            "app".into(),
+            DatabaseResource {
+                seed: "PRAGMA foreign_keys = OFF;
+                       CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                       CREATE TABLE children (
+                         id INTEGER PRIMARY KEY,
+                         parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                       );
+                       CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                       INSERT INTO children (id, parent_id) VALUES (1, 999);
+                       PRAGMA foreign_keys = ON;"
+                    .into(),
+                source_path: None,
+                grants: rw,
+            },
+        )]);
+        let mut pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+
+        // Pre-existing orphan row MUST NOT block a kept commit to `notes`!
+        pool.savepoint_begin("pdd_turn").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("INSERT INTO notes (id, body) VALUES (1, 'ok')", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        pool.savepoint_release("pdd_turn").unwrap();
+        let snap = pool.snapshot_tables().unwrap();
+        assert_eq!(snap["app"]["notes"], vec![json!({"id": 1, "body": "ok"})]);
+
+        // Adding a NEW deferred FK violation in this transaction MUST still fail and roll back!
+        pool.savepoint_begin("pdd_turn").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("INSERT INTO children (id, parent_id) VALUES (2, 888)", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        assert_eq!(
+            pool.savepoint_release("pdd_turn").unwrap_err().to_string(),
+            "door-db-operation-failed"
+        );
+        let snap2 = pool.snapshot_tables().unwrap();
+        assert_eq!(snap2["app"]["children"].len(), 1);
+    }
+
+    #[test]
+    fn returning_materialization_aborts_at_row_limit_without_db_growth() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, val INTEGER NOT NULL);
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10500)
+             INSERT INTO big (id, val) SELECT x, 0 FROM c;",
+        )
+        .unwrap();
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        // UPDATE in-place has zero DB growth; RETURNING would materialize 10,500 rows before row 1.
+        let err = execute_sql(
+            &conn,
+            "UPDATE big SET val = val + 1 RETURNING id, val",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.to_string(), "door-result-limit");
+    }
+
+    #[test]
+    fn direct_sql_watchdog_interrupts_slow_query_zero_timeout_and_unicode_cte() {
         let conn = Connection::open_in_memory().unwrap();
         let rw = DbGrants {
             read: true,
@@ -1562,7 +1733,6 @@ mod tests {
             "SELECT 1",
             &json!([]),
             SqlExecOptions {
-                fixed_time: None,
                 grants: rw,
                 enforce_single_stmt: true,
                 local_query: true,
@@ -1580,7 +1750,6 @@ mod tests {
             "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 50000000) SELECT COUNT(*) FROM t",
             &json!([]),
             SqlExecOptions {
-                fixed_time: None,
                 grants: rw,
                 enforce_single_stmt: true,
                 local_query: true,
@@ -1591,6 +1760,75 @@ mod tests {
         .unwrap();
         assert_eq!(slow_err.to_string(), "door-timeout");
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Unicode CTE identifier is accepted and executes cleanly.
+        let unicode = execute_sql(
+            &conn,
+            "WITH données AS (SELECT 42 AS n) SELECT n FROM données",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(unicode.rows, vec![json!({"n": 42})]);
+
+        // DDL reports affected_rows = 0 (not stale DML changes) and TEMP DDL is denied by authorizer.
+        execute_sql(
+            &conn,
+            "CREATE TABLE t1 (id INTEGER PRIMARY KEY)",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        execute_sql(
+            &conn,
+            "INSERT INTO t1 VALUES (1)",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let ddl = execute_sql(
+            &conn,
+            "CREATE TABLE t2 (id INTEGER PRIMARY KEY)",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(ddl.affected_rows, Some(0));
+
+        let temp_err = execute_sql(
+            &conn,
+            "CREATE TEMP TABLE shadow (id INTEGER)",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(temp_err.to_string(), "door-invalid-action");
     }
 
     #[test]

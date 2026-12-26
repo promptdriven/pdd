@@ -11,6 +11,7 @@ const version = 'pdd.door.v2';
 const limit = 256 * 1024;
 const MAX_ERROR_MESSAGE_BYTES = 1024;
 const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
+const MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024;
 
 const POSIX_ERRNO_CODES = new Set([
   'E2BIG', 'EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EAGAIN',
@@ -184,7 +185,7 @@ function isFilesystemOrTempRoot(dirPath) {
   if (parse(dirPath).root === dirPath) return true;
   try {
     const realTmp = realpathSync(tmpdir());
-    if (dirPath === realTmp) return true;
+    if (dirPath === realTmp || isContainedIn(dirPath, realTmp)) return true;
   } catch {
     // ignore if tmpdir cannot be resolved
   }
@@ -229,7 +230,7 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
     return false;
   }
 
-  // Never allow setup.file to widen the containment root to filesystem root, system tmpdir,
+  // Never allow setup.file to widen the containment root to filesystem root, system tmpdir (or its ancestors),
   // or above process.cwd() when the target module resides inside process.cwd().
   if (!explicitBaseDir) {
     if (isFilesystemOrTempRoot(realRoot)) return false;
@@ -250,7 +251,8 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
       return false;
     }
     try {
-      if (!statSync(canonicalModulePath).isFile()) return false;
+      const st = statSync(canonicalModulePath);
+      if (!st.isFile() || st.size > MAX_HASHED_FILE_BYTES) return false;
     } catch {
       return false;
     }
@@ -278,7 +280,8 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
       let realTarget;
       try {
         realTarget = realpathSync(lexical);
-        if (!statSync(realTarget).isFile()) return false;
+        const st = statSync(realTarget);
+        if (!st.isFile() || st.size > MAX_HASHED_FILE_BYTES) return false;
       } catch {
         return false;
       }
@@ -301,6 +304,34 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
   return true;
 }
 
+function parseEnvelopeFrame(line) {
+  let envelopeIdRaw;
+  let rootObj;
+  const parsed = JSON.parse(line, function (key, value, context) {
+    requireFrame(!['__proto__', 'prototype', 'constructor'].includes(key));
+    if (key === '') {
+      rootObj = value;
+    }
+    if (key === 'id' && typeof value === 'number') {
+      // Defer checking canonical source until we know whether this is the top-level envelope `id`.
+      if (this && typeof this === 'object' && !Array.isArray(this)) {
+        if (envelopeIdRaw === undefined) {
+          envelopeIdRaw = new WeakMap();
+        }
+        envelopeIdRaw.set(this, context?.source);
+      }
+    }
+    return value;
+  });
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.hasOwn(parsed, 'id')) {
+    if (typeof parsed.id === 'number') {
+      const src = envelopeIdRaw?.get(rootObj);
+      requireFrame(src === String(parsed.id));
+    }
+  }
+  return parsed;
+}
+
 async function* frames(input) {
   let pending = Buffer.alloc(0);
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -311,11 +342,7 @@ async function* frames(input) {
       requireFrame(end < limit);
       const line = decoder.decode(pending.subarray(0, end));
       pending = pending.subarray(end + 1);
-      yield JSON.parse(line, (key, value, context) => {
-        requireFrame(!['__proto__', 'prototype', 'constructor'].includes(key));
-        if (key === 'id' && typeof value === 'number') requireFrame(context.source === String(value));
-        return value;
-      });
+      yield parseEnvelopeFrame(line);
     }
     requireFrame(pending.length < limit);
   }

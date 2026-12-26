@@ -388,3 +388,22 @@ test('setup.file cannot widen containment root to / or /tmp, and UTF-8 error mes
   assert.ok(Buffer.byteLength(frame.error.message, 'utf8') <= 1024);
   assert.equal(Buffer.byteLength(frame.error.message, 'utf8'), 1024); // 256 * 4-byte '🔥'
 });
+
+test('envelope id validation does not reject nested application data fields named id', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-nested-id-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'echo.mjs');
+  writeFileSync(appPath, `export function echo(input) { return input; }\n`);
+  // Raw JSON line contains nested `"id": 1e2` (non-canonical number text) inside `input`,
+  // while envelope `id` is canonical safe integer `1`.
+  const line = '{"v":"pdd.door.v2","id":1,"call":{"prompt":"echo.prompt.md","op":"echo","input":{"nested":{"id":1e2}}}}\n';
+  const res = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: line,
+  });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(JSON.parse(res.stdout.trim()), { id: 1, result: { nested: { id: 100 } } });
+});
