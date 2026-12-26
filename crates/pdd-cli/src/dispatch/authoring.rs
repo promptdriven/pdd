@@ -566,7 +566,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan
                 .options
                 .keys()
-                .any(|k| !matches!(k.as_str(), "--reconcile" | "--json"));
+                .any(|k| !matches!(k.as_str(), "--reconcile" | "--json" | "--no-jit"));
         if extra {
             write_stderr_safe(
                 "Use pdd test --reconcile REQUEST_ID|BATCH [--json] without other options or Stories.\n",
@@ -586,7 +586,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan
                 .options
                 .keys()
-                .any(|k| !matches!(k.as_str(), "--reconcile-stale" | "--json"));
+                .any(|k| !matches!(k.as_str(), "--reconcile-stale" | "--json" | "--no-jit"));
         if extra {
             write_stderr_safe(
                 "Use pdd test --reconcile-stale [--json] without other options or Stories.\n",
@@ -606,7 +606,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan
                 .options
                 .keys()
-                .any(|k| !matches!(k.as_str(), "--request" | "--json"));
+                .any(|k| !matches!(k.as_str(), "--request" | "--json" | "--no-jit"));
         if extra {
             write_stderr_safe(&format!(
                 "This mix of options does not work together. Run pdd {NAME_TEST} --help.\n"
@@ -633,7 +633,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             || plan.options.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "--screen" | "--drawing" | "--look" | "--full-page" | "--json"
+                    "--screen" | "--drawing" | "--look" | "--full-page" | "--json" | "--no-jit"
                 )
             });
         let (Some(url), Some(drawing)) = (
@@ -774,7 +774,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 AffectedCiMode::CodeAffected => ci_plan.selected_code_scenarios,
                 AffectedCiMode::CodeFull => plan.operands.clone(),
             };
-            if ci_plan.mode != AffectedCiMode::PromptOnly {
+            if ci_plan.mode != AffectedCiMode::PromptOnly
+                && !(ci_plan.mode == AffectedCiMode::CodeAffected && words.is_empty())
+            {
                 let mut scoped = plan.clone();
                 scoped.options.remove("--affected");
                 scoped.options.remove("--base");

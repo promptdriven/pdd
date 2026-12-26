@@ -263,12 +263,10 @@ fn route(
         workspace.approve()?;
     }
     let ci = has("--ci")
-        || opts.env.get("CI").is_some_and(|v| {
-            v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("yes")
-                || v.eq_ignore_ascii_case("on")
-        });
+        || opts
+            .env
+            .get("CI")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let dev = has("--dev") && !ci && !test;
     let mut local = BTreeMap::new();
     let mut cases = BTreeMap::new();

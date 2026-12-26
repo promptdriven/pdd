@@ -806,4 +806,62 @@ for line in sys.stdin:
         "{}",
         stderr(&code_affected)
     );
+
+    // Code owned by a prompt with NO Stories -> CodeAffected with empty scenarios must skip (0 run),
+    // never widen to all Stories.
+    git(&["checkout", "--", "inc.py"]);
+    fs::write(repo.join("prompts/helper.prompt.md"), "# Helper\n").unwrap();
+    fs::write(
+        repo.join("helper.py"),
+        "# Prompt: prompts/helper.prompt.md\nx = 1\n",
+    )
+    .unwrap();
+    git(&["add", "prompts/helper.prompt.md", "helper.py"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "add helper",
+    ]);
+    fs::write(
+        repo.join("helper.py"),
+        "# Prompt: prompts/helper.prompt.md\nx = 2\n",
+    )
+    .unwrap();
+    let empty_affected = run(&["--target", "code", "--affected", "--base", "HEAD"]);
+    passed(&empty_affected);
+    assert!(
+        String::from_utf8_lossy(&empty_affected.stdout).contains("0 code scenarios run"),
+        "{}",
+        String::from_utf8_lossy(&empty_affected.stdout)
+    );
+
+    // --no-jit stays accepted on --reconcile / --reconcile-stale / --request / --screen without exit 2 option-mix refusal.
+    let reconcile_no_jit = run(&["--no-jit", "--reconcile-stale"]);
+    assert!(
+        !stderr(&reconcile_no_jit).contains("without other options"),
+        "{}",
+        stderr(&reconcile_no_jit)
+    );
+    let request_no_jit = run(&["--no-jit", "--request", "not-a-uuid"]);
+    assert!(
+        stderr(&request_no_jit).contains("UUID"),
+        "{}",
+        stderr(&request_no_jit)
+    );
+    let screen_no_jit = run(&[
+        "--no-jit",
+        "--screen",
+        "http://127.0.0.1:1",
+        "--drawing",
+        "missing.ui.svg",
+    ]);
+    assert!(
+        !stderr(&screen_no_jit).contains("This mix of options does not work together"),
+        "{}",
+        stderr(&screen_no_jit)
+    );
 }

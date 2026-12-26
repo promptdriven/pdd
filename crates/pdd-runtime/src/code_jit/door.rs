@@ -378,12 +378,22 @@ impl DoorPool {
             }
         }
         let transaction = if comparison_only {
-            self.dbs.savepoint_rollback("pdd_case")?;
+            if let Err(err) = self.dbs.savepoint_rollback("pdd_case") {
+                self.uncertain = true;
+                self.state = initial_state;
+                self.revision = initial_revision;
+                self.shutdown();
+                return Err(err);
+            }
             self.state = initial_state;
             self.revision = initial_revision;
             "rollback"
         } else {
-            self.dbs.savepoint_release("pdd_case")?;
+            if let Err(err) = self.dbs.savepoint_release("pdd_case") {
+                self.uncertain = true;
+                self.shutdown();
+                return Err(err);
+            }
             "retain"
         };
         self.shutdown();
