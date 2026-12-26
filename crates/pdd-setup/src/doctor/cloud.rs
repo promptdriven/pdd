@@ -6,24 +6,26 @@ use pdd_accounts::cloud::client::resolve_cloud_accounts_raw_url;
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
 use pdd_infra::http::{
     canonicalize_hostname, diagnose_cloud_transport_error_with_signals, is_loopback_host,
-    probe_cloud_accounts_url, CloudProbeOutcome, CloudTransportErrorKind,
-    MAX_CLOUD_PROBE_TIMEOUT_MS,
+    probe_cloud_accounts_url_with_deadline, validate_cloud_accounts_endpoint, CloudProbeOutcome,
+    CloudTransportErrorKind, MAX_CLOUD_PROBE_TIMEOUT_MS,
 };
 use pdd_infra::redact::{known_secret_values, redact_secrets};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use url::{Host, Url};
+use url::Url;
 
 const DEFAULT_RUNTIME_URL: &str = "https://runtime.promptdriven.ai";
+const REDACTED_INVALID_URL: &str = "[redacted]";
 // DNS hostnames are <= 255 bytes and IP literals are <= 64 bytes; any single token longer than
 // 512 bytes cannot match either, keeping working memory strictly O(1) for arbitrarily long lines.
 const MAX_HOSTS_TOKEN_BYTES: usize = 512;
-const DEADLINE_CHECK_STRIDE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorHostsOverrideEntry {
@@ -97,16 +99,35 @@ fn non_blank_env_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<
     })
 }
 
+fn is_safe_windows_system_root(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("\\")
+        || trimmed.starts_with("//")
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('\u{FFFD}')
+        || trimmed.split(['\\', '/']).any(|seg| seg == "..")
+    {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
+}
+
 /// Resolves the OS hosts-file path for the given target platform (`is_windows`), honoring
-/// blank-safe `SystemRoot` -> `WINDIR` -> `C:\Windows` fallback on Windows and `/etc/hosts` on
-/// Unix/macOS.
+/// blank-safe local drive-root `SystemRoot` -> `WINDIR` -> `C:\Windows` fallback on Windows
+/// (rejecting UNC/device paths and `..` segments) and `/etc/hosts` on Unix/macOS.
 pub fn resolve_hosts_file_path_for_platform(
     env: &BTreeMap<String, String>,
     is_windows: bool,
 ) -> (PathBuf, String) {
     if is_windows {
         let base = non_blank_env_ci(env, "SystemRoot")
-            .or_else(|| non_blank_env_ci(env, "WINDIR"))
+            .filter(|v| is_safe_windows_system_root(v))
+            .or_else(|| non_blank_env_ci(env, "WINDIR").filter(|v| is_safe_windows_system_root(v)))
             .unwrap_or(r"C:\Windows")
             .trim_end_matches(['\\', '/']);
         let display = format!(r"{base}\System32\drivers\etc\hosts");
@@ -131,19 +152,11 @@ pub fn resolve_hosts_file_path(env: &BTreeMap<String, String>) -> (PathBuf, Stri
     resolve_hosts_file_path_for_platform(env, cfg!(windows))
 }
 
-fn is_loopback_or_ip_literal(parsed: &Url, host: &str) -> bool {
-    if is_loopback_host(host) {
-        return true;
-    }
-    if matches!(parsed.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) {
-        return true;
-    }
-    let bare = host.trim().trim_matches(|c| c == '[' || c == ']');
-    bare.parse::<IpAddr>().is_ok()
-}
-
 fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if trimmed.contains('\u{FFFD}') || trimmed.chars().any(char::is_control) {
+        return Err("invalid non-UTF-8 or control characters in URL".to_string());
+    }
     let parsed = Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("embedded credentials are not allowed".to_string());
@@ -156,7 +169,11 @@ fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
     }
     let host = parsed
         .host_str()
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| "missing host".to_string())?;
+    if host.ends_with("..") {
+        return Err("invalid trailing dots in host".to_string());
+    }
     let loopback = is_loopback_host(host);
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
         return Err("only https:// or loopback http:// is allowed".to_string());
@@ -166,46 +183,6 @@ fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
         origin.push_str(&format!(":{port}"));
     }
     Ok(origin)
-}
-
-struct ValidatedAccountsEndpoint {
-    request_url: String,
-    host: String,
-    skip_hosts_check: bool,
-}
-
-fn validate_accounts_url(raw: &str) -> Result<ValidatedAccountsEndpoint, String> {
-    let normalized = raw.trim().trim_end_matches('/').to_string();
-    let parsed = Url::parse(&normalized).map_err(|_| "invalid URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("embedded credentials are not allowed".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("query strings and fragments are not allowed".to_string());
-    }
-    let raw_host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "missing host".to_string())?;
-    if raw_host.ends_with("..") {
-        return Err("invalid trailing dots in host".to_string());
-    }
-    // Match `pdd-accounts` client loopback predicate strictly before canonicalizing dots so
-    // `http://localhost.:8080` is rejected identically by both doctor and the client.
-    let loopback = is_loopback_host(raw_host);
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
-        return Err("only https:// or loopback http:// is allowed".to_string());
-    }
-    let host = canonicalize_hostname(raw_host);
-    if host.is_empty() {
-        return Err("missing host".to_string());
-    }
-    let skip_hosts_check = is_loopback_or_ip_literal(&parsed, &host);
-    Ok(ValidatedAccountsEndpoint {
-        request_url: normalized,
-        host,
-        skip_hosts_check,
-    })
 }
 
 fn is_valid_hosts_ip(token: &str) -> bool {
@@ -230,18 +207,36 @@ fn candidate_matches_canonical_target(token: &str, canonical_target: &str) -> bo
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HostsScanOutcome {
     Done(Option<DoctorHostsOverride>),
-    TimedOut,
+    TimedOut(Option<DoctorHostsOverride>),
+}
+
+fn build_hosts_override(
+    display_path: &str,
+    display_host: &str,
+    entries: Vec<DoctorHostsOverrideEntry>,
+) -> Option<DoctorHostsOverride> {
+    if entries.is_empty() {
+        None
+    } else {
+        Some(DoctorHostsOverride {
+            path: clean_diag_text(display_path),
+            host: clean_diag_text(display_host),
+            entries,
+        })
+    }
 }
 
 /// Streams a hosts file token by token in O(1) working memory without arbitrary line-length or
-/// file-size truncation limits, honoring an optional wall-clock deadline so slow filesystems
-/// never exceed the doctor budget.
+/// file-size truncation limits, honoring an optional wall-clock deadline and cancellation flag so
+/// slow filesystems never exceed the doctor budget while preserving already-confirmed matches.
 fn inspect_hosts_reader_streaming<R: BufRead>(
     reader: &mut R,
     display_path: &str,
     canonical_target: &str,
     display_host: &str,
     deadline: Option<Instant>,
+    shared_entries: Option<&Mutex<Vec<DoctorHostsOverrideEntry>>>,
+    cancel: Option<&AtomicBool>,
 ) -> HostsScanOutcome {
     if canonical_target.is_empty() {
         return HostsScanOutcome::Done(None);
@@ -266,7 +261,6 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
     let mut tok_overflow = false;
     let mut valid_addr = false;
     let mut line_matched = false;
-    let mut bytes_since_check = 0usize;
 
     let finish_addr = |addr_buf: &mut Vec<u8>, tok_overflow: &mut bool, valid_addr: &mut bool| {
         if !*tok_overflow {
@@ -293,10 +287,16 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
                 if candidate_matches_canonical_target(tok, canonical_target) {
                     *line_matched = true;
                     let addr_str = String::from_utf8_lossy(addr_buf);
-                    entries.push(DoctorHostsOverrideEntry {
+                    let entry = DoctorHostsOverrideEntry {
                         line: line_no,
                         address: clean_diag_text(&addr_str),
-                    });
+                    };
+                    if let Some(shared) = shared_entries {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.push(entry.clone());
+                        }
+                    }
+                    entries.push(entry);
                 }
             }
         }
@@ -305,17 +305,25 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
     };
 
     loop {
-        if let Some(dl) = deadline {
-            if bytes_since_check >= DEADLINE_CHECK_STRIDE_BYTES {
-                bytes_since_check = 0;
-                if Instant::now() >= dl {
-                    return HostsScanOutcome::TimedOut;
-                }
-            }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return HostsScanOutcome::TimedOut(build_hosts_override(
+                display_path,
+                display_host,
+                entries,
+            ));
         }
         let buf = match reader.fill_buf() {
             Ok(b) => b,
-            Err(_) => return HostsScanOutcome::Done(None),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
         };
         if buf.is_empty() {
             // Flush any trailing host token at EOF without trailing newline.
@@ -334,7 +342,6 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
         }
 
         let consumed = buf.len();
-        bytes_since_check += consumed;
 
         for &b in buf {
             // Handle optional UTF-8 BOM (0xEF 0xBB 0xBF) at byte 0 of line 1.
@@ -450,15 +457,7 @@ fn inspect_hosts_reader_streaming<R: BufRead>(
         reader.consume(consumed);
     }
 
-    if entries.is_empty() {
-        HostsScanOutcome::Done(None)
-    } else {
-        HostsScanOutcome::Done(Some(DoctorHostsOverride {
-            path: clean_diag_text(display_path),
-            host: clean_diag_text(display_host),
-            entries,
-        }))
-    }
+    HostsScanOutcome::Done(build_hosts_override(display_path, display_host, entries))
 }
 
 /// Parses hosts-file text strictly read-only for active exact-hostname overrides of
@@ -474,9 +473,16 @@ pub fn parse_hosts_overrides(
         return None;
     }
     let mut cursor = std::io::Cursor::new(content.as_bytes());
-    match inspect_hosts_reader_streaming(&mut cursor, path_display, &target, &target, None) {
-        HostsScanOutcome::Done(ov) => ov,
-        HostsScanOutcome::TimedOut => None,
+    match inspect_hosts_reader_streaming(
+        &mut cursor,
+        path_display,
+        &target,
+        &target,
+        None,
+        None,
+        None,
+    ) {
+        HostsScanOutcome::Done(ov) | HostsScanOutcome::TimedOut(ov) => ov,
     }
 }
 
@@ -539,17 +545,95 @@ fn inspect_hosts_file_with_deadline(
     display_host: &str,
     deadline: Option<Instant>,
 ) -> HostsScanOutcome {
-    let Some(file) = open_hosts_file_readonly(path) else {
-        return HostsScanOutcome::Done(None);
+    let Some(dl) = deadline else {
+        let Some(file) = open_hosts_file_readonly(path) else {
+            return HostsScanOutcome::Done(None);
+        };
+        let mut reader = BufReader::new(file);
+        return inspect_hosts_reader_streaming(
+            &mut reader,
+            display_path,
+            canonical_target,
+            display_host,
+            None,
+            None,
+            None,
+        );
     };
-    let mut reader = BufReader::new(file);
-    inspect_hosts_reader_streaming(
-        &mut reader,
-        display_path,
-        canonical_target,
-        display_host,
-        deadline,
-    )
+
+    let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
+        return HostsScanOutcome::TimedOut(None);
+    };
+    if remaining.is_zero() {
+        return HostsScanOutcome::TimedOut(None);
+    }
+
+    // Bound potentially blocking open/metadata/read syscalls (e.g. stalled network mounts or
+    // huge hosts files) to the single absolute deadline while preserving any confirmed matches.
+    let (tx, rx) = mpsc::sync_channel::<HostsScanOutcome>(1);
+    let shared_entries = Arc::new(Mutex::new(Vec::<DoctorHostsOverrideEntry>::new()));
+    let shared_entries_c = Arc::clone(&shared_entries);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_c = Arc::clone(&cancel);
+    let path_owned = path.to_path_buf();
+    let display_owned = display_path.to_string();
+    let target_owned = canonical_target.to_string();
+    let display_host_owned = display_host.to_string();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("pdd-doctor-hosts".to_string())
+        .spawn(move || {
+            let outcome = match open_hosts_file_readonly(&path_owned) {
+                None => HostsScanOutcome::Done(None),
+                Some(file) => {
+                    let mut reader = BufReader::new(file);
+                    inspect_hosts_reader_streaming(
+                        &mut reader,
+                        &display_owned,
+                        &target_owned,
+                        &display_host_owned,
+                        Some(dl),
+                        Some(&shared_entries_c),
+                        Some(&cancel_c),
+                    )
+                }
+            };
+            let _ = tx.send(outcome);
+        });
+    if spawn_res.is_err() {
+        let Some(file) = open_hosts_file_readonly(path) else {
+            return HostsScanOutcome::Done(None);
+        };
+        let mut reader = BufReader::new(file);
+        return inspect_hosts_reader_streaming(
+            &mut reader,
+            display_path,
+            canonical_target,
+            display_host,
+            Some(dl),
+            None,
+            None,
+        );
+    }
+
+    match rx.recv_timeout(remaining) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Relaxed);
+            let partial = shared_entries
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            HostsScanOutcome::TimedOut(build_hosts_override(display_path, display_host, partial))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let partial = shared_entries
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            HostsScanOutcome::Done(build_hosts_override(display_path, display_host, partial))
+        }
+    }
 }
 
 /// Reads the OS hosts file strictly read-only, atomically refusing symlinks/reparse points and
@@ -561,8 +645,7 @@ pub fn inspect_hosts_file_readonly(
 ) -> Option<DoctorHostsOverride> {
     let target = canonicalize_hostname(accounts_host);
     match inspect_hosts_file_with_deadline(path, display_path, &target, &target, None) {
-        HostsScanOutcome::Done(ov) => ov,
-        HostsScanOutcome::TimedOut => None,
+        HostsScanOutcome::Done(ov) | HostsScanOutcome::TimedOut(ov) => ov,
     }
 }
 
@@ -629,15 +712,45 @@ pub fn check_cloud_access_health_with_hooks(
     let raw_runtime_url = non_blank_env(env, "PDD_RUNTIME_URL").unwrap_or(DEFAULT_RUNTIME_URL);
     let raw_accounts_url = resolve_cloud_accounts_raw_url(env);
 
-    let enrolled_accounts = providers_with_local_account(env, Path::new(home)).len();
+    // Bound local state loading to the same single overall deadline so a stalled filesystem
+    // holding `accounts-state.json` cannot push `pdd doctor` past its 1,500 ms budget.
+    let (enrolled_accounts, local_timed_out) = {
+        let env_cloned = env.clone();
+        let home_owned = PathBuf::from(home);
+        match deadline.checked_duration_since(Instant::now()) {
+            None => (0, true),
+            Some(rem) if rem.is_zero() => (0, true),
+            Some(rem) => {
+                let (tx, rx) = mpsc::sync_channel::<usize>(1);
+                let spawn_res = std::thread::Builder::new()
+                    .name("pdd-doctor-state".to_string())
+                    .spawn(move || {
+                        let count = providers_with_local_account(&env_cloned, &home_owned).len();
+                        let _ = tx.send(count);
+                    });
+                match spawn_res {
+                    Ok(_) => match rx.recv_timeout(rem) {
+                        Ok(count) => (count, false),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (0, true),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => (0, false),
+                    },
+                    Err(_) => (
+                        providers_with_local_account(env, Path::new(home)).len(),
+                        false,
+                    ),
+                }
+            }
+        }
+    };
     let mut findings = Vec::new();
     let mut has_accounts_url_error = false;
 
     let runtime_url = match validate_runtime_url_origin(raw_runtime_url) {
         Ok(origin) => clean_diag_text(&redact_secrets(&origin, &env_secrets)),
         Err(reason) => {
-            let safe_raw = clean_diag_text(&redact_secrets(raw_runtime_url, &env_secrets));
-            let msg = format!("Invalid PDD_RUNTIME_URL \"{safe_raw}\" ({reason})");
+            // Never serialize rejected URLs verbatim (even after generic text redaction) so
+            // uppercase schemes, exotic schemes, or malformed credentials can never leak.
+            let msg = format!("Invalid PDD_RUNTIME_URL ({reason})");
             let rem = "Unset PDD_RUNTIME_URL or set it to a valid https:// origin";
             findings.push(DoctorFinding {
                 check: "cloud_access".to_string(),
@@ -647,16 +760,15 @@ pub fn check_cloud_access_health_with_hooks(
                 path: None,
                 remediation: Some(rem.to_string()),
             });
-            safe_raw
+            REDACTED_INVALID_URL.to_string()
         }
     };
 
-    let validated_accounts = validate_accounts_url(&raw_accounts_url);
+    let validated_accounts = validate_cloud_accounts_endpoint(&raw_accounts_url);
     let (accounts_url, accounts_host, hosts_override, reachability) = match validated_accounts {
         Err(reason) => {
             has_accounts_url_error = true;
-            let safe_raw = clean_diag_text(&redact_secrets(&raw_accounts_url, &env_secrets));
-            let msg = format!("Invalid Cloud Accounts URL \"{safe_raw}\" ({reason})");
+            let msg = format!("Invalid Cloud Accounts URL ({reason})");
             let rem =
                 "Unset PDD_ACCOUNTS_URL (and PDD_CLOUD_URL) or set it to a valid https:// origin";
             findings.push(DoctorFinding {
@@ -668,7 +780,7 @@ pub fn check_cloud_access_health_with_hooks(
                 remediation: Some(rem.to_string()),
             });
             (
-                safe_raw,
+                REDACTED_INVALID_URL.to_string(),
                 String::new(),
                 None,
                 DoctorCloudReachability::skipped(),
@@ -679,7 +791,7 @@ pub fn check_cloud_access_health_with_hooks(
                 clean_diag_text(&redact_secrets(&endpoint.request_url, &env_secrets));
             let safe_accounts_host = clean_diag_text(&redact_secrets(&endpoint.host, &env_secrets));
 
-            let (hosts_override, hosts_timed_out) = if endpoint.skip_hosts_check {
+            let (hosts_override, hosts_timed_out) = if endpoint.is_loopback_or_ip {
                 (None, false)
             } else {
                 let (fs_path, display_path) = match hosts_override_path {
@@ -700,7 +812,7 @@ pub fn check_cloud_access_health_with_hooks(
                         Some(deadline),
                     ) {
                         HostsScanOutcome::Done(ov) => (ov, false),
-                        HostsScanOutcome::TimedOut => (None, true),
+                        HostsScanOutcome::TimedOut(partial_ov) => (partial_ov, true),
                     }
                 }
             };
@@ -728,13 +840,18 @@ pub fn check_cloud_access_health_with_hooks(
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
-            let outcome = if hosts_timed_out || remaining_ms == 0 {
+            let outcome = if local_timed_out || hosts_timed_out || remaining.is_zero() {
                 CloudProbeOutcome::failed(Vec::new(), true)
             } else {
                 match probe_override {
-                    Some(hook) => hook(&endpoint.request_url, remaining_ms),
-                    None => probe_cloud_accounts_url(&endpoint.request_url, remaining_ms),
+                    Some(hook) => {
+                        let remaining_ms = remaining
+                            .as_millis()
+                            .clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS as u128)
+                            as u64;
+                        hook(&endpoint.request_url, remaining_ms)
+                    }
+                    None => probe_cloud_accounts_url_with_deadline(&endpoint.request_url, deadline),
                 }
             };
 
@@ -961,17 +1078,22 @@ mod tests {
             "https://203.0.113.42",
             "https://[2001:db8::1]",
         ] {
-            let ep = validate_accounts_url(raw).expect("valid endpoint");
-            assert!(ep.skip_hosts_check, "expected skip_hosts_check for {raw}");
+            let ep = validate_cloud_accounts_endpoint(raw).expect("valid endpoint");
+            assert!(ep.is_loopback_or_ip, "expected skip_hosts_check for {raw}");
         }
-        assert!(validate_accounts_url("http://localhost.:8080").is_err());
-        assert!(validate_accounts_url("http://localhost...:8080").is_err());
-        assert!(validate_accounts_url("https://accounts.promptdriven.ai..").is_err());
-        assert!(validate_accounts_url("https://accounts.promptdriven.ai/?token=secret").is_err());
-        assert!(validate_accounts_url("https://accounts.promptdriven.ai/#frag").is_err());
+        assert!(validate_cloud_accounts_endpoint("http://localhost.:8080").is_err());
+        assert!(validate_cloud_accounts_endpoint("http://localhost...:8080").is_err());
+        assert!(validate_cloud_accounts_endpoint("https://accounts.promptdriven.ai..").is_err());
+        assert!(
+            validate_cloud_accounts_endpoint("https://accounts.promptdriven.ai/?token=secret")
+                .is_err()
+        );
+        assert!(
+            validate_cloud_accounts_endpoint("https://accounts.promptdriven.ai/#frag").is_err()
+        );
 
-        let ep = validate_accounts_url("https://accounts.promptdriven.ai.").unwrap();
-        assert!(!ep.skip_hosts_check);
+        let ep = validate_cloud_accounts_endpoint("https://accounts.promptdriven.ai.").unwrap();
+        assert!(!ep.is_loopback_or_ip);
         assert_eq!(ep.host, "accounts.promptdriven.ai");
     }
 
@@ -987,6 +1109,8 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            None,
+            None,
             None,
         );
         let HostsScanOutcome::Done(Some(ov)) = outcome else {
@@ -1010,6 +1134,8 @@ mod tests {
             "/etc/hosts",
             "accounts.promptdriven.ai",
             "accounts.promptdriven.ai",
+            None,
+            None,
             None,
         );
         let HostsScanOutcome::Done(Some(ov2)) = outcome2 else {
@@ -1064,5 +1190,97 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "FIFO inspection blocked"
         );
+    }
+
+    struct ScriptedReader {
+        chunks: Vec<Result<Vec<u8>, io::ErrorKind>>,
+        idx: usize,
+        delay_on_idx: Option<(usize, Duration)>,
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some((target_idx, delay)) = self.delay_on_idx {
+                if self.idx == target_idx {
+                    std::thread::sleep(delay);
+                }
+            }
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            let item = self.chunks[self.idx].clone();
+            self.idx += 1;
+            match item {
+                Ok(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Err(kind) => Err(io::Error::new(kind, "scripted read error")),
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_hosts_scan_preserves_confirmed_line_1_match_on_timeout() {
+        let reader = ScriptedReader {
+            chunks: vec![
+                Ok(b"203.0.113.42 accounts.promptdriven.ai\n".to_vec()),
+                Ok(b"127.0.0.1 localhost\n".to_vec()),
+                Ok(b"127.0.0.1 still-reading.example.invalid\n".to_vec()),
+            ],
+            idx: 0,
+            delay_on_idx: Some((1, Duration::from_millis(40))),
+        };
+        let mut buf_reader = BufReader::with_capacity(64, reader);
+        let dl = Instant::now() + Duration::from_millis(20);
+        let outcome = inspect_hosts_reader_streaming(
+            &mut buf_reader,
+            "/etc/hosts",
+            "accounts.promptdriven.ai",
+            "accounts.promptdriven.ai",
+            Some(dl),
+            None,
+            None,
+        );
+        match outcome {
+            HostsScanOutcome::TimedOut(Some(ov)) => {
+                assert_eq!(ov.entries.len(), 1);
+                assert_eq!(ov.entries[0].line, 1);
+                assert_eq!(ov.entries[0].address, "203.0.113.42");
+            }
+            other => panic!("expected TimedOut with preserved match, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_hosts_scan_retries_interrupted_and_preserves_matches_on_hard_error() {
+        let reader = ScriptedReader {
+            chunks: vec![
+                Err(io::ErrorKind::Interrupted),
+                Ok(b"203.0.113.42 accounts.promptdriven.ai\n".to_vec()),
+                Err(io::ErrorKind::PermissionDenied),
+            ],
+            idx: 0,
+            delay_on_idx: None,
+        };
+        let mut buf_reader = BufReader::with_capacity(64, reader);
+        let outcome = inspect_hosts_reader_streaming(
+            &mut buf_reader,
+            "/etc/hosts",
+            "accounts.promptdriven.ai",
+            "accounts.promptdriven.ai",
+            None,
+            None,
+            None,
+        );
+        match outcome {
+            HostsScanOutcome::Done(Some(ov)) => {
+                assert_eq!(ov.entries.len(), 1);
+                assert_eq!(ov.entries[0].line, 1);
+                assert_eq!(ov.entries[0].address, "203.0.113.42");
+            }
+            other => panic!("expected Done with preserved match, got {other:?}"),
+        }
     }
 }

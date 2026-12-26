@@ -6,9 +6,10 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub const DEFAULT_CLOUD_ACCOUNTS_HOST: &str = "accounts.promptdriven.ai";
@@ -32,6 +33,70 @@ pub fn canonicalize_hostname(host: &str) -> String {
     } else {
         trimmed.to_ascii_lowercase()
     }
+}
+
+/// Validated Cloud Accounts endpoint shared across `pdd-accounts`, `pdd doctor`, and
+/// `probe_cloud_accounts_url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedCloudAccountsEndpoint {
+    /// Trimmed URL with trailing slashes removed.
+    pub request_url: String,
+    /// Canonicalized lowercase host with at most one trailing dot removed.
+    pub host: String,
+    /// `true` when the raw host was an exact loopback host (`localhost`, `127.0.0.1`, `::1`, `[::1]`).
+    pub is_loopback: bool,
+    /// `true` when the host is loopback or an IPv4/IPv6 literal (skip OS hosts-file lookup).
+    pub is_loopback_or_ip: bool,
+}
+
+/// Validates a Cloud Accounts endpoint URL identically across the Accounts client,
+/// standalone reachability probe, and `pdd doctor`.
+pub fn validate_cloud_accounts_endpoint(
+    raw: &str,
+) -> Result<ValidatedCloudAccountsEndpoint, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid URL");
+    }
+    if trimmed.contains('\u{FFFD}') || trimmed.chars().any(char::is_control) {
+        return Err("invalid non-UTF-8 or control characters in URL");
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    let parsed = Url::parse(normalized).map_err(|_| "invalid URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials are not allowed");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("query strings and fragments are not allowed");
+    }
+    let raw_host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or("missing host")?;
+    if raw_host.ends_with("..") {
+        return Err("invalid trailing dots in host");
+    }
+    // Check exact loopback BEFORE canonicalizing dots so `http://localhost.:8080` is rejected
+    // identically across doctor, client, and probe.
+    let is_loopback = is_loopback_host(raw_host);
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+        return Err("only https:// or loopback http:// is allowed");
+    }
+    let host = canonicalize_hostname(raw_host);
+    if host.is_empty() {
+        return Err("missing host");
+    }
+    let is_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+        || host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
+            .is_ok();
+    Ok(ValidatedCloudAccountsEndpoint {
+        request_url: normalized.to_string(),
+        host,
+        is_loopback,
+        is_loopback_or_ip: is_loopback || is_ip,
+    })
 }
 
 /// Structured transport failure signals extracted directly from typed Rust errors in a
@@ -165,7 +230,6 @@ const CERTIFICATE_MARKERS: &[&str] = &[
     "nocertificate",
     "certificate unobtainable",
     "certificateunobtainable",
-    "unknown ca",
     "unknownca",
     "unrecognized name",
     "unrecognizedname",
@@ -205,6 +269,7 @@ fn is_rustls_certificate_error(err: &rustls::Error) -> bool {
                     | rustls::AlertDescription::CertificateRevoked
                     | rustls::AlertDescription::CertificateExpired
                     | rustls::AlertDescription::CertificateUnknown
+                    | rustls::AlertDescription::UnknownCA
                     | rustls::AlertDescription::CertificateUnobtainable
                     | rustls::AlertDescription::UnrecognisedName
                     | rustls::AlertDescription::BadCertificateStatusResponse
@@ -220,16 +285,16 @@ fn is_rustls_certificate_error(err: &rustls::Error) -> bool {
 ///   the contained custom error itself (such as `rustls::Error` wrapped by `tokio-rustls`).
 /// - Tracks full fat-pointer identity (`*const (dyn StdError + 'static)`) so arbitrarily deep
 ///   nested zero-offset wrapper structs traverse completely while true pointer cycles terminate.
-pub fn walk_error_chain<'a>(
+fn walk_error_chain_inner<'a>(
     err: &'a (dyn StdError + 'static),
     mut visit: impl FnMut(&'a (dyn StdError + 'static)),
-) {
+) -> bool {
     let mut seen: HashSet<*const (dyn StdError + 'static)> = HashSet::new();
     let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
     while let Some(node) = current {
         let ptr: *const (dyn StdError + 'static) = node;
         if !seen.insert(ptr) {
-            break;
+            return true;
         }
         visit(node);
         current = node
@@ -237,6 +302,27 @@ pub fn walk_error_chain<'a>(
             .and_then(|io_err| io_err.get_ref().map(|e| e as &(dyn StdError + 'static)))
             .or_else(|| node.source());
     }
+    false
+}
+
+fn source_chain_is_acyclic(err: &(dyn StdError + 'static)) -> bool {
+    let mut seen: HashSet<*const (dyn StdError + 'static)> = HashSet::new();
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(node) = current {
+        let ptr: *const (dyn StdError + 'static) = node;
+        if !seen.insert(ptr) {
+            return false;
+        }
+        current = node.source();
+    }
+    true
+}
+
+pub fn walk_error_chain<'a>(
+    err: &'a (dyn StdError + 'static),
+    visit: impl FnMut(&'a (dyn StdError + 'static)),
+) {
+    let _ = walk_error_chain_inner(err, visit);
 }
 
 /// Walks the full `std::error::Error::source()` / `io::Error::get_ref()` chain from outermost to
@@ -251,20 +337,22 @@ pub fn collect_error_chain(err: &(dyn StdError + 'static)) -> Vec<String> {
 
 /// Extracts structured certificate, timeout, and connection-refused signals from the full
 /// error chain (including inner errors stored inside `io::Error::get_ref()`).
+///
+/// Only invokes `reqwest::Error::is_timeout()` after verifying the underlying `source()` chain is
+/// acyclic, since reqwest traverses `source()` without cycle tracking.
 pub fn collect_structured_transport_signals(
     err: &(dyn StdError + 'static),
 ) -> TransportErrorSignals {
     let mut signals = TransportErrorSignals::default();
-    walk_error_chain(err, |node| {
+    let mut reqwest_errors: Vec<&reqwest::Error> = Vec::new();
+    let saw_cycle = walk_error_chain_inner(err, |node| {
         if let Some(tls_err) = node.downcast_ref::<rustls::Error>() {
             if is_rustls_certificate_error(tls_err) {
                 signals.is_certificate = true;
             }
         }
         if let Some(req_err) = node.downcast_ref::<reqwest::Error>() {
-            if req_err.is_timeout() {
-                signals.is_timeout = true;
-            }
+            reqwest_errors.push(req_err);
         }
         if let Some(io_err) = node.downcast_ref::<io::Error>() {
             match io_err.kind() {
@@ -274,6 +362,13 @@ pub fn collect_structured_transport_signals(
             }
         }
     });
+    if !saw_cycle {
+        for req_err in reqwest_errors {
+            if source_chain_is_acyclic(req_err) && req_err.is_timeout() {
+                signals.is_timeout = true;
+            }
+        }
+    }
     signals
 }
 
@@ -318,13 +413,29 @@ fn is_reqwest_url_wrapper(entry: &str) -> bool {
 /// removal of `known_url` when wrapped in parens), so paths containing parentheses such as
 /// `(https://h/seat(alpha)timeout)` are stripped completely while trailing diagnostic text after
 /// the closing parenthesis is preserved.
-fn strip_wrapper_urls(entry: &str, known_url: &str) -> String {
+pub fn strip_wrapper_urls(entry: &str, known_url: &str) -> String {
     let mut working = entry.to_string();
     let trimmed_url = known_url.trim();
     if !trimmed_url.is_empty() {
         let wrapped = format!("({trimmed_url})");
         if working.contains(&wrapped) {
             working = working.replace(&wrapped, "");
+        }
+        if let Ok(parsed) = Url::parse(trimmed_url) {
+            let normalized = parsed.as_str();
+            if normalized != trimmed_url {
+                let wrapped_norm = format!("({normalized})");
+                if working.contains(&wrapped_norm) {
+                    working = working.replace(&wrapped_norm, "");
+                }
+            }
+            let normalized_no_slash = normalized.trim_end_matches('/');
+            if normalized_no_slash != normalized && normalized_no_slash != trimmed_url {
+                let wrapped_no_slash = format!("({normalized_no_slash})");
+                if working.contains(&wrapped_no_slash) {
+                    working = working.replace(&wrapped_no_slash, "");
+                }
+            }
         }
     }
 
@@ -468,6 +579,14 @@ fn any_matches(entries: &[String], markers: &[&str]) -> bool {
     })
 }
 
+fn matches_certificate_markers(entries: &[String]) -> bool {
+    static UNKNOWN_CA_RE: OnceLock<Regex> = OnceLock::new();
+    let unknown_ca_re =
+        UNKNOWN_CA_RE.get_or_init(|| Regex::new(r"(?i)\bunknown\s+ca\b").expect("valid regex"));
+    any_matches(entries, CERTIFICATE_MARKERS)
+        || entries.iter().any(|entry| unknown_ca_re.is_match(entry))
+}
+
 /// Inspects the full outer-and-inner `error_chain` plus structured transport signals of a
 /// pre-response Cloud Accounts transport failure, classifies it in strict priority order, and
 /// returns a redacted plain-English diagnosis
@@ -478,20 +597,21 @@ pub fn diagnose_cloud_transport_error_with_signals(
     signals: TransportErrorSignals,
     secrets: &[String],
 ) -> CloudTransportDiagnosis {
-    let host = extract_target_host(url);
+    let raw_host = extract_target_host(url);
     let mut effective_secrets: Vec<String> =
         secrets.iter().filter(|s| !s.is_empty()).cloned().collect();
     effective_secrets.extend(collect_url_embedded_secrets(url));
 
-    let non_blank: Vec<String> = error_chain
+    let non_blank: Vec<(&str, String)> = error_chain
         .iter()
-        .map(|s| sanitize_single_line(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let non_wrapper: Vec<String> = non_blank
-        .iter()
-        .filter(|s| !is_reqwest_url_wrapper(s))
-        .cloned()
+        .filter_map(|raw| {
+            let cleaned = sanitize_single_line(raw);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some((raw.as_str(), cleaned))
+            }
+        })
         .collect();
 
     // Strip parenthesized URLs from every entry before classification so hostnames or paths
@@ -499,10 +619,10 @@ pub fn diagnose_cloud_transport_error_with_signals(
     // wrapper still participates in full-chain classification priority.
     let scan_entries: Vec<String> = non_blank
         .iter()
-        .map(|s| strip_wrapper_urls(s, url))
+        .map(|(_, cleaned)| strip_wrapper_urls(cleaned, url))
         .collect();
 
-    let kind = if signals.is_certificate || any_matches(&scan_entries, CERTIFICATE_MARKERS) {
+    let kind = if signals.is_certificate || matches_certificate_markers(&scan_entries) {
         CloudTransportErrorKind::Certificate
     } else if signals.is_timeout || any_matches(&scan_entries, TIMEOUT_MARKERS) {
         CloudTransportErrorKind::Timeout
@@ -516,19 +636,51 @@ pub fn diagnose_cloud_transport_error_with_signals(
         CloudTransportErrorKind::Network
     };
 
-    let raw_detail: String = if let Some(inner) = non_wrapper.last() {
-        inner.clone()
-    } else if let Some(only_wrapper) = non_blank.last() {
-        strip_wrapper_urls(only_wrapper, url)
+    // Select raw un-collapsed display detail so secrets containing multi-space or tab runs match
+    // during redaction before whitespace normalization and final 300-character truncation.
+    let raw_detail: String = if let Some((raw, _)) = non_blank
+        .iter()
+        .rev()
+        .find(|(_, cleaned)| !is_reqwest_url_wrapper(cleaned))
+    {
+        (*raw).to_string()
+    } else if let Some((raw, _)) = non_blank.last() {
+        strip_wrapper_urls(raw, url)
     } else {
         String::new()
     };
-    let redacted_detail = sanitize_single_line(&redact_secrets(&raw_detail, &effective_secrets));
+    // Strip ANSI escape sequences and turn non-whitespace control bytes (e.g. NUL) into spaces
+    // BEFORE `redact_secrets` (whose control-char stripper would otherwise remove ESC before
+    // `strip_ansi` sees CSI sequences), while preserving spaces/tabs/newlines so multi-whitespace
+    // secrets still match during redaction.
+    let pre_redacted_detail: String = strip_ansi(&raw_detail)
+        .chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if (code <= 0x1f && !matches!(ch, '\t' | '\n' | '\r')) || (0x7f..=0x9f).contains(&code)
+            {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let redacted_detail =
+        sanitize_single_line(&redact_secrets(&pre_redacted_detail, &effective_secrets));
     let trimmed_detail = redacted_detail.trim_end_matches('.').trim();
     let detail = truncate_chars(trimmed_detail, MAX_TRANSPORT_DETAIL_CHARS);
 
+    // Redact dynamic fields (`host` and `detail`) independently so fixed English prose and
+    // `next_step` are never corrupted by short URL credentials and the 300-char detail cap holds.
+    let safe_host = sanitize_single_line(&redact_secrets(&raw_host, &effective_secrets));
+    let host = if safe_host.is_empty() {
+        DEFAULT_CLOUD_ACCOUNTS_HOST.to_string()
+    } else {
+        safe_host
+    };
+
     let next_step = kind.next_step();
-    let raw_message = match kind {
+    let message = match kind {
         CloudTransportErrorKind::Certificate => {
             if detail.is_empty() {
                 format!(
@@ -572,7 +724,6 @@ pub fn diagnose_cloud_transport_error_with_signals(
         }
     };
 
-    let message = sanitize_single_line(&redact_secrets(&raw_message, &effective_secrets));
     CloudTransportDiagnosis {
         code: kind.code(),
         kind,
@@ -609,10 +760,7 @@ pub fn diagnose_reqwest_error(
     secrets: &[String],
 ) -> CloudTransportDiagnosis {
     let chain = collect_error_chain(err);
-    let mut signals = collect_structured_transport_signals(err);
-    if err.is_timeout() {
-        signals.is_timeout = true;
-    }
+    let signals = collect_structured_transport_signals(err);
     diagnose_cloud_transport_error_with_signals(url, &chain, signals, secrets)
 }
 
@@ -673,59 +821,124 @@ pub fn shared_cloud_client() -> Result<&'static reqwest::blocking::Client, reqwe
     })
 }
 
+enum ProbeClientInitError {
+    TimedOut,
+    Build(Vec<String>),
+}
+
+struct ProbeClientInitState {
+    in_flight: bool,
+    last_error: Option<Vec<String>>,
+}
+
 /// Process-wide non-pooling blocking HTTP client dedicated to `pdd doctor` reachability probes.
 /// Keeping this client alive for the process lifetime ensures `probe_cloud_accounts_url` never
 /// blocks in `Client::drop` waiting on a stuck `getaddrinfo` `spawn_blocking` task after the
-/// request timeout fires.
-fn shared_probe_client() -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
+/// request timeout fires, and bounding first initialization via `Condvar::wait_timeout` keeps
+/// cold-start client construction within the caller's single absolute `deadline`.
+fn shared_probe_client_with_deadline(
+    deadline: Instant,
+) -> Result<&'static reqwest::blocking::Client, ProbeClientInitError> {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    static INIT_LOCK: Mutex<()> = Mutex::new(());
-    get_or_build_shared_client(&CLIENT, &INIT_LOCK, || {
-        no_redirect_client_builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .build()
-    })
+    static INIT_STATE: Mutex<ProbeClientInitState> = Mutex::new(ProbeClientInitState {
+        in_flight: false,
+        last_error: None,
+    });
+    static INIT_CONDVAR: Condvar = Condvar::new();
+
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let mut state = INIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    if !state.in_flight {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ProbeClientInitError::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Err(ProbeClientInitError::TimedOut);
+        }
+        state.in_flight = true;
+        state.last_error = None;
+        let spawn_res = std::thread::Builder::new()
+            .name("pdd-probe-client-init".to_string())
+            .spawn(|| {
+                let res = no_redirect_client_builder()
+                    .no_proxy()
+                    .pool_max_idle_per_host(0)
+                    .build();
+                let mut guard = INIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(built) => {
+                        let _ = CLIENT.set(built);
+                        guard.last_error = None;
+                    }
+                    Err(err) => {
+                        guard.last_error = Some(collect_error_chain(&err));
+                    }
+                }
+                guard.in_flight = false;
+                INIT_CONDVAR.notify_all();
+            });
+        if let Err(err) = spawn_res {
+            state.in_flight = false;
+            return Err(ProbeClientInitError::Build(vec![err.to_string()]));
+        }
+    }
+    while state.in_flight {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ProbeClientInitError::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Err(ProbeClientInitError::TimedOut);
+        }
+        let (next_state, wait_res) = INIT_CONDVAR
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next_state;
+        if let Some(client) = CLIENT.get() {
+            return Ok(client);
+        }
+        if wait_res.timed_out() {
+            return Err(ProbeClientInitError::TimedOut);
+        }
+    }
+    if let Some(client) = CLIENT.get() {
+        Ok(client)
+    } else {
+        Err(ProbeClientInitError::Build(
+            state
+                .last_error
+                .clone()
+                .unwrap_or_else(|| vec!["failed to initialize probe HTTP client".to_string()]),
+        ))
+    }
 }
 
-fn validate_probe_target_url(raw_url: &str) -> Result<String, String> {
-    let trimmed = raw_url.trim();
-    let parsed = Url::parse(trimmed).map_err(|_| "invalid probe URL".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("probe URL must not include embedded credentials".to_string());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("probe URL must not include query strings or fragments".to_string());
-    }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| "probe URL missing host".to_string())?;
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback_host(host)) {
-        return Err("probe URL requires https:// or exact loopback http://".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-fn execute_probe_with_client(
+fn execute_probe_with_client_deadline(
     client: &reqwest::blocking::Client,
     url: &str,
-    timeout_ms: u64,
+    deadline: Instant,
 ) -> CloudProbeOutcome {
-    let safe_url = match validate_probe_target_url(url) {
-        Ok(u) => u,
-        Err(reason) => return CloudProbeOutcome::failed(vec![reason], false),
+    let endpoint = match validate_cloud_accounts_endpoint(url) {
+        Ok(ep) => ep,
+        Err(reason) => return CloudProbeOutcome::failed(vec![reason.to_string()], false),
     };
-    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
-    match client.head(&safe_url).timeout(bounded).send() {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return CloudProbeOutcome::failed(Vec::new(), true);
+    };
+    if remaining.is_zero() {
+        return CloudProbeOutcome::failed(Vec::new(), true);
+    }
+    let bounded = remaining.min(Duration::from_millis(MAX_CLOUD_PROBE_TIMEOUT_MS));
+    match client.head(&endpoint.request_url).timeout(bounded).send() {
         Ok(resp) => CloudProbeOutcome::Reachable {
             status: resp.status().as_u16(),
         },
         Err(err) => {
-            let mut signals = collect_structured_transport_signals(&err);
-            if err.is_timeout() {
-                signals.is_timeout = true;
-            }
+            let signals = collect_structured_transport_signals(&err);
             CloudProbeOutcome::Failed {
                 error_chain: collect_error_chain(&err),
                 is_timeout: signals.is_timeout,
@@ -735,30 +948,45 @@ fn execute_probe_with_client(
     }
 }
 
+#[cfg(test)]
+fn execute_probe_with_client(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout_ms: u64,
+) -> CloudProbeOutcome {
+    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
+    execute_probe_with_client_deadline(client, url, Instant::now() + bounded)
+}
+
+/// Performs one bounded, read-only, strict-TLS reachability probe against `url` within a single
+/// absolute `deadline` (capped at `MAX_CLOUD_PROBE_TIMEOUT_MS`, 1,500 ms) covering endpoint
+/// validation, shared client initialization, and request execution.
+pub fn probe_cloud_accounts_url_with_deadline(url: &str, deadline: Instant) -> CloudProbeOutcome {
+    if let Err(reason) = validate_cloud_accounts_endpoint(url) {
+        return CloudProbeOutcome::failed(vec![reason.to_string()], false);
+    }
+    let max_deadline = Instant::now() + Duration::from_millis(MAX_CLOUD_PROBE_TIMEOUT_MS);
+    let capped_deadline = deadline.min(max_deadline);
+    let client = match shared_probe_client_with_deadline(capped_deadline) {
+        Ok(c) => c,
+        Err(ProbeClientInitError::TimedOut) => {
+            return CloudProbeOutcome::failed(Vec::new(), true);
+        }
+        Err(ProbeClientInitError::Build(chain)) => {
+            return CloudProbeOutcome::failed(chain, false);
+        }
+    };
+    execute_probe_with_client_deadline(client, url, capped_deadline)
+}
+
 /// Performs one bounded, read-only, strict-TLS reachability probe against `url` with
 /// redirects disabled, internal retries disabled, no connection pooling reuse, zero auth headers
 /// (rejecting any URL userinfo before building a request), and zero retries.
 /// `timeout_ms` is strictly capped at `MAX_CLOUD_PROBE_TIMEOUT_MS` (1,500 ms), and uses a
 /// non-dropping shared client so a hanging DNS lookup never blocks teardown past the deadline.
 pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome {
-    if let Err(reason) = validate_probe_target_url(url) {
-        return CloudProbeOutcome::failed(vec![reason], false);
-    }
-    let client = match shared_probe_client() {
-        Ok(c) => c,
-        Err(err) => {
-            let mut signals = collect_structured_transport_signals(&err);
-            if err.is_timeout() {
-                signals.is_timeout = true;
-            }
-            return CloudProbeOutcome::Failed {
-                error_chain: collect_error_chain(&err),
-                is_timeout: signals.is_timeout,
-                signals,
-            };
-        }
-    };
-    execute_probe_with_client(client, url, timeout_ms)
+    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
+    probe_cloud_accounts_url_with_deadline(url, Instant::now() + bounded)
 }
 
 /// Response returned by `forward_pinned_http_request`.
@@ -1343,5 +1571,204 @@ mod tests {
             diag.message.len()
         );
         assert!(diag.message.contains("..."));
+    }
+
+    #[test]
+    fn structured_signals_cover_all_12_certificate_alerts_including_unknown_ca() {
+        let cert_alerts = [
+            rustls::AlertDescription::NoCertificate,
+            rustls::AlertDescription::BadCertificate,
+            rustls::AlertDescription::UnsupportedCertificate,
+            rustls::AlertDescription::CertificateRevoked,
+            rustls::AlertDescription::CertificateExpired,
+            rustls::AlertDescription::CertificateUnknown,
+            rustls::AlertDescription::UnknownCA,
+            rustls::AlertDescription::CertificateUnobtainable,
+            rustls::AlertDescription::UnrecognisedName,
+            rustls::AlertDescription::BadCertificateStatusResponse,
+            rustls::AlertDescription::BadCertificateHashValue,
+            rustls::AlertDescription::CertificateRequired,
+        ];
+        for alert in cert_alerts {
+            let io_wrapped = io::Error::other(rustls::Error::AlertReceived(alert));
+            let signals = collect_structured_transport_signals(&io_wrapped);
+            assert!(
+                signals.is_certificate,
+                "expected is_certificate=true for AlertDescription::{alert:?}"
+            );
+        }
+
+        let non_cert_alerts = [
+            rustls::AlertDescription::CloseNotify,
+            rustls::AlertDescription::HandshakeFailure,
+            rustls::AlertDescription::ProtocolVersion,
+            rustls::AlertDescription::InternalError,
+        ];
+        for alert in non_cert_alerts {
+            let io_wrapped = io::Error::other(rustls::Error::AlertReceived(alert));
+            let signals = collect_structured_transport_signals(&io_wrapped);
+            assert!(
+                !signals.is_certificate,
+                "expected is_certificate=false for AlertDescription::{alert:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_ca_requires_word_boundary_so_unknown_cause_stays_retryable_network() {
+        let cause = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &["TLS handshake EOF (unknown cause)".into()],
+            false,
+            &[],
+        );
+        assert_eq!(cause.kind, CloudTransportErrorKind::Network);
+        assert_eq!(cause.code, "network_error");
+        assert!(cause.retryable);
+
+        let capability = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &["peer rejected unknown capability extension".into()],
+            false,
+            &[],
+        );
+        assert_eq!(capability.kind, CloudTransportErrorKind::Network);
+        assert!(capability.retryable);
+
+        let alert = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &["received fatal alert: unknown ca".into()],
+            false,
+            &[],
+        );
+        assert_eq!(alert.kind, CloudTransportErrorKind::Certificate);
+        assert_eq!(alert.code, "tls_error");
+        assert!(!alert.retryable);
+
+        let compact = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/v1/accounts",
+            &["received fatal alert: UnknownCA".into()],
+            false,
+            &[],
+        );
+        assert_eq!(compact.kind, CloudTransportErrorKind::Certificate);
+        assert!(!compact.retryable);
+    }
+
+    #[test]
+    fn strip_wrapper_urls_handles_normalized_url_with_unmatched_closing_paren() {
+        let diag = diagnose_cloud_transport_error(
+            "https://ACCOUNTS.PROMPTDRIVEN.AI:443/seat)timeout",
+            &[
+                "error sending request for url (https://accounts.promptdriven.ai/seat)timeout)"
+                    .into(),
+                "connection refused".into(),
+            ],
+            false,
+            &[],
+        );
+        assert_eq!(
+            diag.kind,
+            CloudTransportErrorKind::ConnectionRefused,
+            "normalized URL with unmatched ')' before timeout must not misclassify as timeout: {}",
+            diag.message
+        );
+        assert_eq!(diag.code, "network_error");
+    }
+
+    #[test]
+    fn short_url_password_and_whitespace_secret_preserve_template_and_300_char_detail_cap() {
+        let long_detail = format!(
+            "connect failed with secret sec  ret and pw ed: {}",
+            "x".repeat(420)
+        );
+        let diag = diagnose_cloud_transport_error(
+            "https://alice:ed@accounts.promptdriven.ai/v1/accounts",
+            &[long_detail],
+            false,
+            &["sec  ret".to_string()],
+        );
+        assert_eq!(diag.kind, CloudTransportErrorKind::Network);
+        assert!(
+            diag.message.starts_with(
+                "Cloud Accounts unreachable (network error for accounts.promptdriven.ai): "
+            ),
+            "static template must not be corrupted by short credential: {}",
+            diag.message
+        );
+        assert!(
+            diag.message.ends_with(diag.next_step),
+            "next_step must stay intact: {}",
+            diag.message
+        );
+        assert!(!diag.message.contains("sec  ret"));
+        assert!(!diag.message.contains("[r[redacted]"));
+        let prefix = "Cloud Accounts unreachable (network error for accounts.promptdriven.ai): ";
+        let suffix = format!(". {}", diag.next_step);
+        let detail_slice = diag
+            .message
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(&suffix))
+            .expect("expected structured message format");
+        assert!(
+            detail_slice.chars().count() <= MAX_TRANSPORT_DETAIL_CHARS,
+            "detail exceeded 300-char cap ({} chars): {detail_slice}",
+            detail_slice.chars().count()
+        );
+    }
+
+    #[test]
+    fn shared_endpoint_validator_enforces_consistent_rules() {
+        let ok_default = validate_cloud_accounts_endpoint("https://accounts.promptdriven.ai/")
+            .expect("valid default");
+        assert_eq!(ok_default.request_url, "https://accounts.promptdriven.ai");
+        assert_eq!(ok_default.host, "accounts.promptdriven.ai");
+        assert!(!ok_default.is_loopback_or_ip);
+
+        let ok_dot = validate_cloud_accounts_endpoint("https://ACCOUNTS.PROMPTDRIVEN.AI.")
+            .expect("single trailing dot valid");
+        assert_eq!(ok_dot.host, "accounts.promptdriven.ai");
+
+        let ok_loop = validate_cloud_accounts_endpoint("http://127.0.0.1:8080")
+            .expect("exact loopback http valid");
+        assert!(ok_loop.is_loopback && ok_loop.is_loopback_or_ip);
+
+        for invalid in [
+            "https://accounts.example.invalid..",
+            "http://localhost.:8080",
+            "http://accounts.example.invalid",
+            "https://alice:pw@accounts.promptdriven.ai",
+            "https://accounts.promptdriven.ai?token=abc",
+            "https://accounts.promptdriven.ai#frag",
+            "https://accounts.example.invalid/\u{FFFD}",
+            "   ",
+        ] {
+            assert!(
+                validate_cloud_accounts_endpoint(invalid).is_err(),
+                "expected invalid endpoint to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_handles_uppercase_schemes_encoded_malformed_queries_and_is_idempotent() {
+        let upper = "HTTPS://alice:super-secret-4388@accounts.example.invalid/v1";
+        let r1 = redact_secrets(upper, &[]);
+        assert!(!r1.contains("super-secret-4388"), "{r1}");
+        assert!(!r1.contains("alice:"), "{r1}");
+
+        let malformed = "HTTPS://alice:pw-malformed-4388@bad:port/?%74oken=enc-tok-4388";
+        let r2 = redact_secrets(malformed, &[]);
+        assert!(!r2.contains("pw-malformed-4388"), "{r2}");
+        assert!(!r2.contains("enc-tok-4388"), "{r2}");
+
+        let secrets = vec!["super_long_secret_4388".to_string(), "ed".to_string()];
+        let once = redact_secrets("seen super_long_secret_4388 and ed", &secrets);
+        assert_eq!(once, "seen [redacted] and [redacted]");
+        let twice = redact_secrets(&once, &secrets);
+        assert_eq!(
+            twice, once,
+            "redaction must be idempotent for short secrets"
+        );
     }
 }

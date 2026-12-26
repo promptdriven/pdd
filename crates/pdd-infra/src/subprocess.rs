@@ -63,6 +63,25 @@ impl ExecResult {
     pub fn duration_ms(&self) -> u64 {
         self.duration_ms
     }
+
+    #[doc(hidden)]
+    pub fn synthetic(
+        exit_code: Option<i32>,
+        stdout: impl Into<String>,
+        stderr: impl Into<String>,
+        spawn_error_code: Option<&str>,
+    ) -> Self {
+        Self {
+            exit_code,
+            signal: None,
+            timed_out: false,
+            spawn_error_code: spawn_error_code.map(str::to_string),
+            spawn_error: spawn_error_code.map(|c| format!("synthetic {c}")),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            duration_ms: 0,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -275,9 +294,27 @@ pub fn run_prepared_command(
     }
 }
 
+const LOSSY_FAIL_CLOSED_ENDPOINT_ENV_KEYS: &[&str] =
+    &["PDD_ACCOUNTS_URL", "PDD_CLOUD_URL", "PDD_RUNTIME_URL"];
+
 pub fn current_env_map() -> BTreeMap<String, String> {
     std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter_map(|(k, v)| {
+            let key = k.into_string().ok()?;
+            match v.into_string() {
+                Ok(val) => Some((key, val)),
+                Err(os_val)
+                    if LOSSY_FAIL_CLOSED_ENDPOINT_ENV_KEYS
+                        .iter()
+                        .any(|ek| ek.eq_ignore_ascii_case(&key)) =>
+                {
+                    // Preserve undecodable configured endpoint variables lossily (producing
+                    // U+FFFD) so endpoint validators reject them instead of silently falling back.
+                    Some((key, os_val.to_string_lossy().into_owned()))
+                }
+                Err(_) => None,
+            }
+        })
         .collect()
 }
 

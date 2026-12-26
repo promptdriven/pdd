@@ -1,5 +1,6 @@
 // Prompt: prompts/cli/secret-redaction.prompt.md
 
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,7 +236,8 @@ fn redact_malformed_url(raw: &str, url_key_re: &Regex) -> String {
         .split('&')
         .map(|part| {
             if let Some((k, _)) = part.split_once('=') {
-                if url_key_re.is_match(k) {
+                let decoded_k = percent_decode_str(k).decode_utf8_lossy();
+                if url_key_re.is_match(k) || url_key_re.is_match(&decoded_k) {
                     changed = true;
                     return format!("{k}=[redacted]");
                 }
@@ -253,7 +255,8 @@ fn redact_malformed_url(raw: &str, url_key_re: &Regex) -> String {
 fn redact_url_secrets(input: &str) -> String {
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     static URL_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re = URL_RE.get_or_init(|| Regex::new(r#"https?://[^\s"'<>]+"#).expect("valid regex"));
+    let url_re =
+        URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s"'<>]+"#).expect("valid regex"));
     let url_key_re = URL_KEY_RE.get_or_init(|| {
         Regex::new(r"(?i)token|password|secret|api[_-]?key|authorization|cookie|credential|^(?:key|auth|signature|sig)$")
             .expect("valid regex")
@@ -386,13 +389,52 @@ pub fn redact_secrets(value: &str, extra_secrets: &[String]) -> String {
     redact_with_known_secrets(value, &known)
 }
 
-fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
-    let mut out = value.to_string();
-    for secret in known {
-        if !secret.is_empty() {
-            out = out.replace(secret, "[redacted]");
-        }
+fn replace_known_secrets_single_pass(value: &str, known: &[String]) -> String {
+    const PLACEHOLDER: &str = "[redacted]";
+    if known.is_empty()
+        || !known
+            .iter()
+            .any(|s| !s.is_empty() && value.contains(s.as_str()))
+    {
+        return value.to_string();
     }
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        let rest = &value[i..];
+        // Match any secret strictly longer than the placeholder first (e.g. a secret starting
+        // with `[redacted]`), then preserve existing `[redacted]` spans verbatim so short
+        // secrets such as `"ed"` never re-match inside already-redacted placeholders.
+        if let Some(matched) = known
+            .iter()
+            .find(|s| s.len() > PLACEHOLDER.len() && rest.starts_with(s.as_str()))
+        {
+            out.push_str(PLACEHOLDER);
+            i += matched.len();
+            continue;
+        }
+        if rest.starts_with(PLACEHOLDER) {
+            out.push_str(PLACEHOLDER);
+            i += PLACEHOLDER.len();
+            continue;
+        }
+        if let Some(matched) = known
+            .iter()
+            .find(|s| !s.is_empty() && rest.starts_with(s.as_str()))
+        {
+            out.push_str(PLACEHOLDER);
+            i += matched.len();
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
+    let out = replace_known_secrets_single_pass(value, known);
     let out = redact_url_secrets(&out);
     let out = redact_token_patterns(&out);
     strip_disallowed_control_chars(&out)

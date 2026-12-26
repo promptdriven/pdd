@@ -1,3 +1,5 @@
+#[path = "../../../test-support/cloud_stub.rs"]
+mod cloud_stub;
 mod mock_lint;
 #[path = "../../../test-support/executable.rs"]
 mod test_executable;

@@ -71,7 +71,29 @@
     },
     "access_checks": [],
     "git_checks": [],
-    "unused_calls": []
+    "unused_calls": [],
+    "cloud_probes": {
+      "https://accounts.promptdriven.ai": {
+        "reachable": false,
+        "error_chain": [
+          "error sending request for url (https://accounts.promptdriven.ai)",
+          "invalid peer certificate: no alternative certificate subject name matches target host name 'accounts.promptdriven.ai'"
+        ],
+        "is_timeout": false
+      },
+      "https://clean-accounts.example.invalid": {
+        "reachable": true,
+        "status": 200
+      },
+      "https://dns-fail.example.invalid": {
+        "reachable": false,
+        "error_chain": [
+          "error sending request for url (https://dns-fail.example.invalid)",
+          "dns error: failed to lookup address information: Name or service not known"
+        ],
+        "is_timeout": false
+      }
+    }
   },
   "simulation": {
     "access.get": {
@@ -90,47 +112,11 @@
       }
     },
     "cloud_accounts.probe": {
-      "action": "fixture.lookup",
-      "cases": [
-        {
-          "args": {
-            "url": "https://accounts.promptdriven.ai",
-            "timeout_ms": 1500
-          },
-          "result": {
-            "reachable": false,
-            "error_chain": [
-              "error sending request for url (https://accounts.promptdriven.ai)",
-              "invalid peer certificate: no alternative certificate subject name matches target host name 'accounts.promptdriven.ai'"
-            ],
-            "is_timeout": false
-          }
-        },
-        {
-          "args": {
-            "url": "https://clean-accounts.example.invalid",
-            "timeout_ms": 1500
-          },
-          "result": {
-            "reachable": true,
-            "status": 200
-          }
-        },
-        {
-          "args": {
-            "url": "https://dns-fail.example.invalid",
-            "timeout_ms": 1500
-          },
-          "result": {
-            "reachable": false,
-            "error_chain": [
-              "error sending request for url (https://dns-fail.example.invalid)",
-              "dns error: failed to lookup address information: Name or service not known"
-            ],
-            "is_timeout": false
-          }
-        }
-      ]
+      "action": "key-value.get",
+      "world_pointer": "/cloud_probes",
+      "key_argument_pointer": "/url",
+      "result_template": null,
+      "result_value_pointer": ""
     },
     "http.request": {
       "action": "port.write",

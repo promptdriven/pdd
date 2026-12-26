@@ -1,3 +1,4 @@
+use crate::cloud_stub::EphemeralCloudOkStub;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -22,16 +23,17 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn run_pdd(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
-    let cloud = EphemeralCloudOkStub::start();
-    let out = Command::new(pdd_bin())
-        .args(args)
+    let cloud = (args.first().copied() == Some("doctor")).then(EphemeralCloudOkStub::start);
+    let mut cmd = Command::new(pdd_bin());
+    cmd.args(args)
         .current_dir(cwd)
         .env("HOME", home)
         .env("PDD_NO_UPDATE_CHECK", "1")
-        .env("PDD_STATE_DIR", home.join(".pdd-state"))
-        .env("PDD_ACCOUNTS_URL", &cloud.origin)
-        .output()
-        .unwrap();
+        .env("PDD_STATE_DIR", home.join(".pdd-state"));
+    if let Some(ref stub) = cloud {
+        cmd.env("PDD_ACCOUNTS_URL", &stub.origin);
+    }
+    let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -98,56 +100,4 @@ fn compiled_pdd_binary_checks_version_pin_across_doctor_lint_and_prove() {
         prove_h_out.contains("⚠ CLI version:") && prove_h_out.contains("99.0.0"),
         "human prove output should warn on version drift: {prove_h_out}"
     );
-}
-
-struct EphemeralCloudOkStub {
-    origin: String,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl EphemeralCloudOkStub {
-    fn start() -> Self {
-        use std::io::{Read as _, Write as _};
-        use std::sync::atomic::Ordering;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cloud stub");
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_c = std::sync::Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut s, _)) => {
-                        let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-                        let mut buf = [0u8; 512];
-                        let _ = s.read(&mut buf);
-                        let _ = s.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        let _ = s.flush();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            origin: format!("http://{addr}"),
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for EphemeralCloudOkStub {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
 }

@@ -7,6 +7,7 @@
 //! - `pdd accounts auto status` stays read-only and `pdd accounts auto off` cleans up
 //! - `pdd doctor` stays strictly read-only
 
+use crate::cloud_stub::EphemeralCloudOkStub;
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -339,56 +340,4 @@ fn cli_accounts_auto_on_removed_and_first_run_cleans_all_three_profiles() {
         repo_profile_before,
         "pdd setup must never rewrite a profile symlinked into the user's repo"
     );
-}
-
-struct EphemeralCloudOkStub {
-    origin: String,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl EphemeralCloudOkStub {
-    fn start() -> Self {
-        use std::io::{Read as _, Write as _};
-        use std::sync::atomic::Ordering;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cloud stub");
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_c = std::sync::Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !stop_c.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut s, _)) => {
-                        let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-                        let mut buf = [0u8; 512];
-                        let _ = s.read(&mut buf);
-                        let _ = s.write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        let _ = s.flush();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            origin: format!("http://{addr}"),
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for EphemeralCloudOkStub {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
 }

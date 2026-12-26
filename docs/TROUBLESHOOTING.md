@@ -6,7 +6,7 @@
 pdd doctor
 ```
 
-`pdd doctor` checks your `pdd` binary, Node.js (>= 22.16.0), competing `pdd` installs, login-shell PATH splits, legacy shell blocks, `/pdd` and `/autopilot` skills, MCP configs, and `gh` sign-in — and prints the exact fix for each problem without changing any files.
+`pdd doctor` checks your `pdd` binary, Node.js (>= 22.16.0), competing `pdd` installs, login-shell PATH splits, legacy shell blocks, `/pdd` and `/autopilot` skills, MCP configs, `gh` sign-in, hosts-file overrides, and bounded strict-TLS Cloud Accounts reachability — and prints the exact fix for each problem without changing any files.
 
 Still stuck? Find your message in the tables below.
 
@@ -44,6 +44,7 @@ Still stuck? Find your message in the tables below.
 | `pdd` says an agent is not installed or signed in | Install and sign in to your agent (`codex login`, `claude`, `gemini`, or `agy`), or pass `--provider NAME` (for `pdd lint --ai`) or `--agent NAME` (for `pdd test --blind-build`). |
 | Cloud seat error with `pdd codex`, `pdd claude`, or `pdd agy` | Run `pdd accounts status` to inspect lease health, cooling windows, or `reauth_required` seats, then re-authenticate or switch seats with `pdd accounts add` / `pdd accounts use`. |
 | `pdd doctor` flags a legacy shell auto-switch block | Run `pdd accounts auto off` to remove `# >>> pdd accounts auto >>>` blocks cleanly from `~/.zshrc`, `~/.bashrc`, and `~/.config/fish/config.fish`. |
+| `Cloud Accounts unreachable (wrong TLS certificate ...)` or `/etc/hosts ... overrides ...` | Run `pdd doctor`. Remove any stale `accounts.promptdriven.ai` entry in `/etc/hosts` (or `C:\Windows\System32\drivers\etc\hosts`), sign in to a captive Wi-Fi portal, or disconnect a VPN/proxy intercepting TLS. PDD refuses invalid certificates and keeps Cloud wrappers closed on TLS errors. |
 
 ## Live preview and `pdd test`
 

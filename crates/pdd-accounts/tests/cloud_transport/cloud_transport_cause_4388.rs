@@ -7,6 +7,7 @@ use pdd_accounts::cloud::client::{
     should_retry_cloud_failure, CloudRequestOptions, CloudTransportErrorKind,
 };
 use pdd_accounts::wrappers::agy::run_pdd_agy_cli;
+use pdd_accounts::wrappers::claude::run_pdd_claude_cli;
 use pdd_accounts::wrappers::codex::run_pdd_codex_cli_with_tty;
 use pdd_accounts::wrappers::session::is_auto_fail_open_lease_error;
 use pdd_infra::http::{diagnose_io_error, diagnose_reqwest_error, no_redirect_client_builder};
@@ -219,7 +220,7 @@ fn seed_saved_accounts_state(home: &std::path::Path) {
         json!({
             "version": 1,
             "enrolled": true,
-            "providers": ["codex", "agy"],
+            "providers": ["codex", "claude", "agy"],
             "active": {
                 "codex": {
                     "account_id": "acc-codex-1",
@@ -896,4 +897,250 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
     assert_eq!(net.kind, CloudTransportErrorKind::Network);
     assert_eq!(net.code, "network_error");
     assert!(net.retryable);
+}
+
+#[test]
+fn get_with_tight_900ms_budget_does_not_split_prematurely_and_succeeds_at_650ms() {
+    let server = ManagedTcpServer::start(|_attempt, mut stream, _stop| {
+        let _ = read_http_request_headers(&mut stream);
+        std::thread::sleep(Duration::from_millis(650));
+        let body = r#"{"accounts":[]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+    let tmp = tempdir().unwrap();
+    let env = cloud_env(
+        &format!("http://{}", server.addr),
+        "tok_budget_900_4388",
+        tmp.path(),
+    );
+    let data = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            body: None,
+            cwd: tmp.path(),
+            env: &env,
+            timeout_ms: 900,
+            max_retries: Some(1),
+            deadline_ms: None,
+        },
+    )
+    .expect("GET responding at 650ms inside a 900ms budget must not time out prematurely");
+    assert_eq!(data, json!({"accounts": []}));
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn plain_invalid_utf8_response_reports_generic_decode_error_without_gzip_label() {
+    let server = ManagedTcpServer::start(|_attempt, mut stream, _stop| {
+        let _ = read_http_request_headers(&mut stream);
+        let raw = [0xffu8, 0xfe, 0xfd, 0xfc];
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            raw.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&raw);
+        let _ = stream.flush();
+    });
+    let tmp = tempdir().unwrap();
+    let env = cloud_env(
+        &format!("http://{}", server.addr),
+        "tok_bad_utf8_4388",
+        tmp.path(),
+    );
+    let err = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            body: None,
+            cwd: tmp.path(),
+            env: &env,
+            timeout_ms: 4_000,
+            max_retries: Some(1),
+            deadline_ms: None,
+        },
+    )
+    .expect_err("invalid UTF-8 identity response must fail");
+    assert_eq!(err.code(), "decode_error", "{}", err.message());
+    assert!(
+        !err.message().to_ascii_lowercase().contains("gzip"),
+        "plain UTF-8 decode error must not claim gzip: {}",
+        err.message()
+    );
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn double_trailing_dot_endpoint_is_rejected_identically_by_accounts_client() {
+    let tmp = tempdir().unwrap();
+    let env = cloud_env(
+        "https://accounts.example.invalid..",
+        "tok_double_dot_4388",
+        tmp.path(),
+    );
+    let err = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            body: None,
+            cwd: tmp.path(),
+            env: &env,
+            timeout_ms: 2_000,
+            max_retries: Some(0),
+            deadline_ms: None,
+        },
+    )
+    .expect_err("double-dot host must be rejected by Accounts client");
+    assert_eq!(err.code(), "invalid_endpoint", "{}", err.message());
+}
+
+#[cfg(unix)]
+#[test]
+fn real_claude_and_reusable_agy_shared_lease_fail_closed_in_one_call_on_tls_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = LocalTlsServer::start("wrong.example.invalid");
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let sentinel = tmp.path().join("personal-login-launched");
+
+    for bin_name in ["claude", "agy"] {
+        let fake_bin = bin_dir.join(bin_name);
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    seed_saved_accounts_state(tmp.path());
+    let secret_tok = "tok_claude_agy_reuse_tls_4388";
+    let mut env = cloud_env(&server.origin, secret_tok, tmp.path());
+    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+    env.insert("PDD_CLAUDE_AUTO_FAIL_OPEN".to_string(), "1".to_string());
+    env.insert("PDD_AGY_AUTO_FAIL_OPEN".to_string(), "1".to_string());
+
+    // 1. Real Claude wrapper with auto-fail-open enabled must fail closed in 1 TLS hit.
+    let hits_before_claude = server.hits();
+    let mut claude_out = Vec::new();
+    let mut claude_err_buf = Vec::new();
+    let claude_code = run_pdd_claude_cli(
+        &["-p".to_string(), "hello".to_string()],
+        tmp.path(),
+        &env,
+        &mut claude_out,
+        &mut claude_err_buf,
+    );
+    let claude_err = String::from_utf8_lossy(&claude_err_buf);
+    assert_eq!(
+        claude_code,
+        1,
+        "claude wrapper must fail closed on tls_error; stdout={} stderr={}",
+        String::from_utf8_lossy(&claude_out),
+        claude_err
+    );
+    assert_eq!(
+        server.hits() - hits_before_claude,
+        1,
+        "claude wrapper must fail closed in 1 HTTP call"
+    );
+    assert!(
+        !sentinel.exists(),
+        "claude wrapper fell back to personal login"
+    );
+    assert!(claude_err.contains("wrong TLS certificate"), "{claude_err}");
+    assert!(!claude_err.contains(secret_tok));
+
+    // 2. Real Antigravity wrapper with an existing reusable shared lease (stale heartbeat so
+    //    `validate_for_reuse` runs) must fail closed in 1 HTTP call AND preserve `shared.json`
+    //    and `lease.json` (`invalidated: false`) intact.
+    let state_dir = tmp.path().join("state");
+    let agy_root = state_dir.join("agy-runtime");
+    let group_id = "11111111-1111-4111-8111-111111111111";
+    let lease_dir = agy_root.join(format!("lease-{group_id}"));
+    let pids_dir = lease_dir.join("pids");
+    fs::create_dir_all(&pids_dir).unwrap();
+    fs::set_permissions(&agy_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&lease_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&pids_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let shared_path = agy_root.join("shared.json");
+    let lease_path = lease_dir.join("lease.json");
+    let pid_file = pids_dir.join(format!("{}", std::process::id()));
+    fs::write(&pid_file, "live").unwrap();
+    fs::write(
+        &shared_path,
+        serde_json::to_vec(&json!({ "group": group_id })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &lease_path,
+        serde_json::to_vec(&json!({
+            "lease_id": "lease-existing-4388",
+            "route": "https://127.0.0.1:443/v1/agy-gateway/lease-existing-4388",
+            "grant": "pddg_existing_grant_4388",
+            "email": "alice@example.invalid",
+            "account_id": "agy-seat-1",
+            "label": "seat-1",
+            "invalidated": false,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "last_heartbeat_at": "2020-01-01T00:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&shared_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&lease_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let hits_before_agy = server.hits();
+    let mut agy_out = Vec::new();
+    let mut agy_err_buf = Vec::new();
+    let agy_code = run_pdd_agy_cli(
+        &["chat".to_string()],
+        tmp.path(),
+        &env,
+        &mut agy_out,
+        &mut agy_err_buf,
+    );
+    let agy_err = String::from_utf8_lossy(&agy_err_buf);
+    assert_eq!(
+        agy_code,
+        1,
+        "reusable-lease agy wrapper must fail closed on tls_error; stdout={} stderr={}",
+        String::from_utf8_lossy(&agy_out),
+        agy_err
+    );
+    assert_eq!(
+        server.hits() - hits_before_agy,
+        1,
+        "reusable-lease agy wrapper must stop on heartbeat tls_error in 1 HTTP call (must not tear down lease and retry)"
+    );
+    assert!(
+        !sentinel.exists(),
+        "reusable-lease agy wrapper fell back to personal login"
+    );
+    assert!(agy_err.contains("wrong TLS certificate"), "{agy_err}");
+    assert!(!agy_err.contains(secret_tok));
+    assert!(
+        shared_path.is_file(),
+        "shared.json must stay intact on tls_error"
+    );
+    let lease_after: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lease_path).unwrap()).unwrap();
+    assert_eq!(
+        lease_after["invalidated"],
+        json!(false),
+        "lease.json must not be marked invalidated on tls_error: {lease_after}"
+    );
 }

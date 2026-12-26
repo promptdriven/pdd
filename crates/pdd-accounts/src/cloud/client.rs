@@ -4,11 +4,12 @@
 
 use super::classify::normalize_usage_percent_int;
 use crate::core::types::{now_epoch_ms, CloudAccountsError};
+use pdd_infra::http::{
+    collect_structured_transport_signals, diagnose_io_error, diagnose_reqwest_error,
+    strip_wrapper_urls, validate_cloud_accounts_endpoint, walk_error_chain,
+};
 pub use pdd_infra::http::{
     diagnose_cloud_transport_error, CloudTransportDiagnosis, CloudTransportErrorKind,
-};
-use pdd_infra::http::{
-    diagnose_io_error, diagnose_reqwest_error, is_loopback_host, walk_error_chain,
 };
 use pdd_infra::redact::{
     known_secret_values, redact_secrets, remember_secret, remember_secrets_from_json,
@@ -35,7 +36,6 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use url::Url;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
 pub const MAX_CLOUD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -58,30 +58,14 @@ pub fn resolve_cloud_accounts_endpoint(
     env: &BTreeMap<String, String>,
 ) -> Result<String, CloudAccountsError> {
     let raw = resolve_cloud_accounts_raw_url(env);
-
-    let parsed = Url::parse(&raw)
-        .map_err(|_| CloudAccountsError::new("Invalid Cloud Accounts URL.", "invalid_endpoint"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(CloudAccountsError::new(
-            "Cloud Accounts URL must not include embedded credentials.",
-            "invalid_endpoint",
-        ));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(CloudAccountsError::new(
-            "Cloud Accounts URL must not include query strings or fragments.",
-            "invalid_endpoint",
-        ));
-    }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let loopback = is_loopback_host(&host);
-    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
-        return Err(CloudAccountsError::new(
-            "Cloud Accounts requires an https:// endpoint.",
-            "invalid_endpoint",
-        ));
-    }
-    Ok(raw)
+    validate_cloud_accounts_endpoint(&raw)
+        .map(|ep| ep.request_url)
+        .map_err(|reason| {
+            CloudAccountsError::new(
+                format!("Invalid Cloud Accounts URL ({reason})."),
+                "invalid_endpoint",
+            )
+        })
 }
 
 fn system_hostname() -> String {
@@ -517,6 +501,7 @@ enum BoundedReadError {
 
 enum CloudBodyReadError {
     TooLarge,
+    GzipDecode(String),
     Decode(String),
     Transport(io::Error),
 }
@@ -570,8 +555,9 @@ impl<R: Read> Read for TransportCaptureReader<'_, R> {
     }
 }
 
-fn is_timeout_io_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::TimedOut {
+fn is_timeout_io_error(err: &io::Error, request_url: &str) -> bool {
+    if err.kind() == io::ErrorKind::TimedOut || collect_structured_transport_signals(err).is_timeout
+    {
         return true;
     }
     let mut found = false;
@@ -579,19 +565,8 @@ fn is_timeout_io_error(err: &io::Error) -> bool {
         if found {
             return;
         }
-        if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
-            if req_err.is_timeout() {
-                found = true;
-                return;
-            }
-        }
-        if let Some(io_e) = e.downcast_ref::<io::Error>() {
-            if io_e.kind() == io::ErrorKind::TimedOut {
-                found = true;
-                return;
-            }
-        }
-        let lower = e.to_string().to_ascii_lowercase();
+        let stripped = strip_wrapper_urls(&e.to_string(), request_url);
+        let lower = stripped.to_ascii_lowercase();
         if lower.contains("timed out")
             || lower.contains("timeout")
             || lower.contains("deadline has elapsed")
@@ -602,7 +577,7 @@ fn is_timeout_io_error(err: &io::Error) -> bool {
     found
 }
 
-fn is_decode_io_error(err: &io::Error) -> bool {
+fn is_decode_io_error(err: &io::Error, request_url: &str) -> bool {
     let mut has_transport_cause = matches!(
         err.kind(),
         io::ErrorKind::ConnectionReset
@@ -640,7 +615,8 @@ fn is_decode_io_error(err: &io::Error) -> bool {
                 found_decode = true;
             }
         }
-        let lower = e.to_string().to_ascii_lowercase();
+        let stripped = strip_wrapper_urls(&e.to_string(), request_url);
+        let lower = stripped.to_ascii_lowercase();
         if lower.contains("incomplete message")
             || lower.contains("connection closed before message completed")
             || lower.contains("end of file before message length reached")
@@ -662,6 +638,7 @@ fn is_decode_io_error(err: &io::Error) -> bool {
 
 fn read_bounded_cloud_response_text(
     resp: &mut reqwest::blocking::Response,
+    request_url: &str,
 ) -> Result<String, CloudBodyReadError> {
     let manual_gzip = resp
         .headers()
@@ -689,11 +666,14 @@ fn read_bounded_cloud_response_text(
             if let Some(transport_err) = captured_transport {
                 return Err(CloudBodyReadError::Transport(transport_err));
             }
-            if is_timeout_io_error(&err) {
+            if is_timeout_io_error(&err, request_url) {
                 return Err(CloudBodyReadError::Transport(err));
             }
-            if manual_gzip || is_decode_io_error(&err) {
-                return Err(CloudBodyReadError::Decode(err.to_string()));
+            if manual_gzip {
+                return Err(CloudBodyReadError::GzipDecode(err.to_string()));
+            }
+            if is_decode_io_error(&err, request_url) {
+                return Err(CloudBodyReadError::GzipDecode(err.to_string()));
             }
             return Err(CloudBodyReadError::Transport(err));
         }
@@ -782,9 +762,16 @@ pub(crate) fn cloud_accounts_request_with_status(
             let diag = diagnose_cloud_transport_error(&full_url, &[], true, &req_secrets);
             return Err(CloudAccountsError::new(diag.message, diag.code));
         }
-        // Keep time for a second attempt only when a timeout would be retried (GET).
+        const MIN_RETRY_REMAINING_MS: i64 = 1_000;
+        // Reserve time for a second attempt only when a timeout would be retried (GET) AND
+        // splitting 65% still leaves at least MIN_RETRY_REMAINING_MS (1,000 ms) for attempt 2.
         let attempt_limit = if attempt < retries && timeout_retryable {
-            ((remaining_ms as f64) * 0.65).ceil().max(1.0) as u64
+            let split = ((remaining_ms as f64) * 0.65).ceil().max(1.0) as i64;
+            if remaining_ms - split >= MIN_RETRY_REMAINING_MS {
+                split as u64
+            } else {
+                remaining_ms.max(1) as u64
+            }
         } else {
             remaining_ms.max(1) as u64
         };
@@ -817,19 +804,26 @@ pub(crate) fn cloud_accounts_request_with_status(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                match read_bounded_cloud_response_text(&mut resp) {
+                match read_bounded_cloud_response_text(&mut resp, &full_url) {
                     Err(CloudBodyReadError::TooLarge) => {
                         return Err(CloudAccountsError::new(
                             "Cloud Accounts response exceeded 4 MiB decoded limit.",
                             "response_too_large",
                         ));
                     }
-                    Err(CloudBodyReadError::Decode(detail)) => {
+                    Err(CloudBodyReadError::GzipDecode(detail)) => {
                         let safe_detail = redact_secrets(&detail, &req_secrets);
                         return Err(CloudAccountsError::new(
                             format!(
                                 "Cloud Accounts gzip response could not be decoded: {safe_detail}"
                             ),
+                            "decode_error",
+                        ));
+                    }
+                    Err(CloudBodyReadError::Decode(detail)) => {
+                        let safe_detail = redact_secrets(&detail, &req_secrets);
+                        return Err(CloudAccountsError::new(
+                            format!("Cloud Accounts response could not be decoded: {safe_detail}"),
                             "decode_error",
                         ));
                     }
@@ -951,9 +945,8 @@ pub(crate) fn cloud_accounts_request_with_status(
             return Err(error);
         }
         let wait_ms = cloud_retry_delay_ms(retry_after.as_deref(), failure, random_jitter_ms());
-        // After a wait, the next attempt needs at least 1 s to be useful; else keep the real error.
-        let min_left_ms = if wait_ms > 0 { 1_000 } else { 1 };
-        if effective_deadline - now_epoch_ms() - (wait_ms as i64) < min_left_ms {
+        // Skip retrying when less than 1,000 ms of the overall deadline remains after any wait.
+        if effective_deadline - now_epoch_ms() - (wait_ms as i64) < 1_000 {
             return Err(error);
         }
         if wait_ms > 0 {

@@ -483,10 +483,10 @@ impl Lease {
         pinned_default_id: Option<&str>,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
+    ) -> Result<(SharedLeaseDisposition, Option<Vec<Value>>), CloudAccountsError> {
         let (disposition, accounts) =
-            self.validate_for_reuse(requested, pinned_default_id, cwd, env);
-        match disposition {
+            self.validate_for_reuse(requested, pinned_default_id, cwd, env)?;
+        Ok(match disposition {
             SharedLeaseDisposition::Reuse if self.reusable() => {
                 (SharedLeaseDisposition::Reuse, accounts)
             }
@@ -498,7 +498,7 @@ impl Lease {
                 let _ = write_json(lease_path, self);
                 (SharedLeaseDisposition::Invalidate, accounts)
             }
-        }
+        })
     }
 
     fn refresh(&mut self, beat: &Value) -> bool {
@@ -534,22 +534,25 @@ impl Lease {
         pinned_default_id: Option<&str>,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
+    ) -> Result<(SharedLeaseDisposition, Option<Vec<Value>>), CloudAccountsError> {
         let heartbeat_ok = match heartbeat_cloud_lease(&self.id, cwd, env, REUSE_PROBE_TIMEOUT_MS) {
             Ok(Some(beat)) => {
                 self.refresh(&beat);
                 true
             }
+            Err(err) if err.code() == "tls_error" => {
+                return Err(err);
+            }
             Err(err) if matches!(err.status(), 401 | 403 | 404 | 409 | 429) => {
-                return (SharedLeaseDisposition::Invalidate, None);
+                return Ok((SharedLeaseDisposition::Invalidate, None));
             }
             _ => false,
         };
         if self.account_id.is_empty() {
-            return (SharedLeaseDisposition::Invalidate, None);
+            return Ok((SharedLeaseDisposition::Invalidate, None));
         }
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
-            Ok(listed) => match listed["accounts"].as_array() {
+            Ok(listed) => Ok(match listed["accounts"].as_array() {
                 Some(accounts) => (
                     shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
                     Some(accounts.clone()),
@@ -562,15 +565,16 @@ impl Lease {
                     },
                     None,
                 ),
-            },
-            Err(err) => (
+            }),
+            Err(err) if err.code() == "tls_error" => Err(err),
+            Err(err) => Ok((
                 if heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599) {
                     SharedLeaseDisposition::Reuse
                 } else {
                     SharedLeaseDisposition::Invalidate
                 },
                 None,
-            ),
+            )),
         }
     }
 }
@@ -745,7 +749,7 @@ fn find_shared_lease(
     }
 
     let (disposition, accounts) =
-        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env);
+        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env)?;
     match disposition {
         SharedLeaseDisposition::Reuse => {
             if !has_live_pids() {
@@ -788,7 +792,7 @@ fn find_shared_lease(
     }
 }
 
-fn fetch_agy_accounts_fail_open(
+fn fetch_agy_accounts_best_effort(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<Vec<Value>>, CloudAccountsError> {
@@ -1043,7 +1047,7 @@ fn join(
         } else {
             let accounts = match lookup.accounts {
                 Some(accounts) => Some(accounts),
-                None => fetch_agy_accounts_fail_open(cwd, env)?,
+                None => fetch_agy_accounts_best_effort(cwd, env)?,
             };
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");

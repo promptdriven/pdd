@@ -447,9 +447,6 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
-        let fake_git = bin_dir.join("git");
-        fs::write(&fake_git, "#!/bin/sh\necho 'git version 2.45.0'\n").unwrap();
-        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     // Install current bundled skills into the test home so skills check is ok and only
@@ -506,7 +503,18 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
         system_roots: Some(&[]),
         login_shells: Some(&[]),
         uid_override: Some(Some(1000)),
-        spawn_override: None,
+        spawn_override: Some(&|program, _args, _cwd, _env, _timeout_ms| {
+            if program == "git" {
+                pdd_infra::subprocess::ExecResult::synthetic(
+                    Some(0),
+                    "git version 2.45.0\n",
+                    "",
+                    None,
+                )
+            } else {
+                pdd_infra::subprocess::ExecResult::synthetic(None, "", "", Some("ENOENT"))
+            }
+        }),
         hosts_override_path: Some((hosts_file.as_path(), Some("/etc/hosts"))),
         cloud_probe_override: Some(&dns_probe),
     });
@@ -648,7 +656,9 @@ fn doctor_redacts_env_secrets_across_url_host_hosts_override_and_enforces_cap_an
     // 3. Invalid PDD_RUNTIME_URL must NOT suppress `cloud-access-unverified` when gh is signed in,
     //    enrolled_accounts == 0, hosts are clean, and accounts reachability is ok.
     let mut env_rt = BTreeMap::new();
+    let gh_tok = "gho_synthetic_mixed_advisory_4388";
     env_rt.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env_rt.insert("GH_TOKEN".to_string(), gh_tok.to_string());
     env_rt.insert(
         "PDD_RUNTIME_URL".to_string(),
         "http://insecure.example.invalid".to_string(),
@@ -676,24 +686,27 @@ fn doctor_redacts_env_secrets_across_url_host_hosts_override_and_enforces_cap_an
         hosts_override_path: Some((Path::new(""), Some("/etc/hosts"))),
         cloud_probe_override: Some(&ok_probe),
     });
-    let (check_rt, findings_rt) = check_cloud_access_health_with_hooks(
-        &env_rt,
-        &home.to_string_lossy(),
-        true,
-        1_500,
-        Some((Path::new(""), Some("/etc/hosts"))),
-        Some(&ok_probe),
+    assert_eq!(report_rt.checks.cloud_access.status, "warn");
+    assert!(report_rt.checks.cloud_access.gh_authenticated);
+    assert_eq!(
+        report_rt.checks.cloud_access.accounts_host,
+        "accounts.promptdriven.ai"
     );
-    assert_eq!(check_rt.status, "warn");
-    assert_eq!(check_rt.accounts_host, "accounts.promptdriven.ai");
-    assert!(findings_rt
-        .iter()
-        .any(|f| f.code == "cloud-runtime-url-invalid" && f.severity == "warn"));
     assert!(
-        findings_rt
+        report_rt
+            .findings
+            .iter()
+            .any(|f| f.code == "cloud-runtime-url-invalid" && f.severity == "warn"),
+        "expected cloud-runtime-url-invalid on report_rt: {:?}",
+        report_rt.findings
+    );
+    assert!(
+        report_rt
+            .findings
             .iter()
             .any(|f| f.code == "cloud-access-unverified" && f.severity == "advisory"),
-        "invalid PDD_RUNTIME_URL must not suppress cloud-access-unverified: {findings_rt:?}"
+        "invalid PDD_RUNTIME_URL must not suppress cloud-access-unverified on report_rt: {:?}",
+        report_rt.findings
     );
     let rendered_rt = format_doctor_report(&report_rt, Some(&home.to_string_lossy()));
     assert!(
@@ -701,6 +714,11 @@ fn doctor_redacts_env_secrets_across_url_host_hosts_override_and_enforces_cap_an
         "expected accurate mixed warn+advisory header:\n{rendered_rt}"
     );
     assert!(rendered_rt.contains("(advisory)"), "{rendered_rt}");
+    assert!(
+        rendered_rt.contains("pdd request-access --status"),
+        "expected cloud-access-unverified guidance on rendered_rt:\n{rendered_rt}"
+    );
+    assert!(!rendered_rt.contains(gh_tok), "{rendered_rt}");
 }
 
 #[test]
@@ -795,4 +813,97 @@ fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_an
         CloudProbeOutcome::Failed { is_timeout, .. } => assert!(is_timeout),
         other => panic!("expected capped timeout failure, got {other:?}"),
     }
+}
+
+#[test]
+fn doctor_never_leaks_credentials_in_rejected_uppercase_or_malformed_urls_json_and_human() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PDD_RUNTIME_URL".to_string(),
+        "HTTPS://alice:runtime-secret-pw-4388@runtime.example.invalid/?%74oken=rt-q-4388"
+            .to_string(),
+    );
+    env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        "HTTPS://bob:accounts-secret-pw-4388@accounts.example.invalid/?%74oken=ac-q-4388"
+            .to_string(),
+    );
+
+    let never_probe = |_u: &str, _t: u64| -> CloudProbeOutcome {
+        panic!("invalid accounts URL must not be probed");
+    };
+    let report = collect_doctor_report(&DoctorOptions {
+        package_root: None,
+        current_bin: None,
+        cwd: tmp.path(),
+        env: &env,
+        home: Some(&home),
+        json: true,
+        check_login_shells: false,
+        probe_timeout_ms: Some(1500),
+        node_version: Some("22.23.2"),
+        system_roots: Some(&[]),
+        login_shells: Some(&[]),
+        uid_override: Some(Some(1000)),
+        spawn_override: None,
+        hosts_override_path: Some((Path::new(""), Some("/etc/hosts"))),
+        cloud_probe_override: Some(&never_probe),
+    });
+
+    assert_eq!(report.exit_code, 1);
+    assert_eq!(report.checks.cloud_access.runtime_url, "[redacted]");
+    assert_eq!(report.checks.cloud_access.accounts_url, "[redacted]");
+    assert_eq!(report.checks.cloud_access.reachability.status, "skipped");
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "cloud-runtime-url-invalid"
+            && f.message.contains("embedded credentials are not allowed")));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "cloud-accounts-url-invalid"
+            && f.message.contains("embedded credentials are not allowed")));
+
+    let json_text = serde_json::to_string(&report).unwrap();
+    let human_text = format_doctor_report(&report, Some(&home.to_string_lossy()));
+    for secret in [
+        "runtime-secret-pw-4388",
+        "accounts-secret-pw-4388",
+        "rt-q-4388",
+        "ac-q-4388",
+        "alice:",
+        "bob:",
+    ] {
+        assert!(
+            !json_text.contains(secret),
+            "leaked {secret} in JSON: {json_text}"
+        );
+        assert!(
+            !human_text.contains(secret),
+            "leaked {secret} in human output: {human_text}"
+        );
+    }
+}
+
+#[test]
+fn resolve_hosts_file_path_rejects_windows_unc_device_and_traversal_bases() {
+    let mut env = BTreeMap::new();
+    env.insert("SystemRoot".to_string(), r"\\evil-host\share".to_string());
+    env.insert("WINDIR".to_string(), r"\\?\UNC\evil\share".to_string());
+    let (_fs_path, display) = resolve_hosts_file_path_for_platform(&env, true);
+    assert_eq!(display, r"C:\Windows\System32\drivers\etc\hosts");
+
+    env.insert("WINDIR".to_string(), r"D:\WinNT\".to_string());
+    let (_fs_path2, display2) = resolve_hosts_file_path_for_platform(&env, true);
+    assert_eq!(display2, r"D:\WinNT\System32\drivers\etc\hosts");
+
+    env.insert("SystemRoot".to_string(), r"C:\Windows\..\Evil".to_string());
+    let (_fs_path3, display3) = resolve_hosts_file_path_for_platform(&env, true);
+    assert_eq!(display3, r"D:\WinNT\System32\drivers\etc\hosts");
 }
