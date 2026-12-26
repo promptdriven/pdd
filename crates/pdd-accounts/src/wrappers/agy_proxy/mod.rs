@@ -332,7 +332,7 @@ impl SessionProxy {
 
     pub(super) fn start_with_hooks(
         dir: &Path,
-        initial_lease: LeaseRoute,
+        mut initial_lease: LeaseRoute,
         hooks: SessionProxyHooks,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
@@ -372,6 +372,7 @@ impl SessionProxy {
         let userinfo_path = format!("{USERINFO_OVERRIDE_PREFIX}{userinfo_token}");
         let userinfo_url = format!("http://127.0.0.1:{}{userinfo_path}", addr.port());
         let (shutdown, mut stop) = oneshot::channel();
+        initial_lease.lease_id = initial_lease.lease_id.trim().to_string();
         let router = Arc::new(Router {
             upstream,
             lease_route: Arc::new(RwLock::new(initial_lease)),
@@ -742,31 +743,31 @@ impl Router {
     }
 
     fn evict_cached_entries_for_active_lease(&self, candidate: &LeaseRoute) -> Option<u64> {
+        let candidate_id = candidate.lease_id.trim();
         let route_guard = self
             .lease_route
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        if route_guard.lease_id != candidate.lease_id {
+        if route_guard.lease_id.trim() != candidate_id {
             return None;
         }
         let end_guard = self
             .session_end
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        if end_guard.ended
-            && end_guard.ended_lease_id.as_deref() == Some(candidate.lease_id.as_str())
-        {
+        if end_guard.ended && end_guard.ended_lease_id.as_deref() == Some(candidate_id) {
             return None;
         }
         Some(self.dedupe.evict_cached_entries_for_recovery())
     }
 
     fn purge_dedupe_if_active_lease(&self, lease_id: &str, reason: PurgeReason) -> bool {
+        let target_id = lease_id.trim();
         let route_guard = self
             .lease_route
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        if route_guard.lease_id != lease_id {
+        if route_guard.lease_id.trim() != target_id {
             return false;
         }
         self.dedupe.purge(reason);
@@ -911,7 +912,24 @@ impl Router {
             }
         }
 
-        let req_body = match read_bounded_request_body(body, max_req_body).await {
+        let bounded = read_bounded_request_body(body, max_req_body).await;
+        if matches!(bounded, BoundedBody::Error) {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        // Re-check the active lease and session-ended gate AFTER asynchronously collecting the
+        // request body so a slow allowlisted POST cannot slip past a concurrent latch or dial with
+        // a retired lease snapshot.
+        let (current, url, local_ended) =
+            match self.snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path) {
+                Ok(snapshot) => snapshot,
+                Err(status) => return respond(status),
+            };
+        if let Some(local) = local_ended {
+            return local_ended_response_to_http(&local);
+        }
+        let start_generation = self.dedupe.generation();
+
+        let req_body = match bounded {
             BoundedBody::Complete(bytes) => bytes,
             BoundedBody::Exceeded {
                 prefix,
@@ -933,7 +951,7 @@ impl Router {
                     )
                     .await;
             }
-            BoundedBody::Error => return respond(StatusCode::BAD_REQUEST),
+            BoundedBody::Error => unreachable!("handled above"),
         };
 
         let body_sha = if req_body.is_empty() {
@@ -1385,13 +1403,23 @@ impl Router {
         let mut recovery_purge_guard = RecoveryPurgeGuard::new(
             Arc::clone(&self.lease_route),
             Arc::clone(&self.dedupe),
-            current.lease_id.clone(),
+            current.lease_id.trim().to_string(),
         );
-        if response_decision.invalidate_lease {
+        let mut peek_cancel_guard = if response_decision.invalidate_lease {
             if let Some(evicted_gen) = self.evict_cached_entries_for_active_lease(current) {
                 recovery_purge_guard.arm(evicted_gen);
             }
-        }
+            PeekCancelCommitGuard::arm(
+                self.transition_commit_context(),
+                current.clone(),
+                response_decision,
+                lease_invalid_header,
+                no_retry_header,
+                recovery_purge_guard,
+            )
+        } else {
+            PeekCancelCommitGuard::disarmed(recovery_purge_guard)
+        };
 
         // Once HTTP 403 status and headers have been received cleanly, a mid-body stream error
         // suppresses body-derived `error_code` extraction (`None`) while still honoring cleanly
@@ -1465,6 +1493,7 @@ impl Router {
             }
         };
 
+        let mut recovery_purge_guard = peek_cancel_guard.disarm_and_take_recovery_guard();
         let is_latch_candidate = canonical_definitive_code(error_code.as_deref()).is_some()
             || (lease_invalid_header && no_retry_header);
         let needs_transition_lock = response_decision.reacquire_lease || is_latch_candidate;
@@ -1953,7 +1982,7 @@ impl RecoveryPurgeGuard {
                 .lease_route
                 .read()
                 .unwrap_or_else(|err| err.into_inner());
-            if route_guard.lease_id == self.lease_id {
+            if route_guard.lease_id.trim() == self.lease_id.trim() {
                 self.dedupe.purge_if_generation(expected_gen, reason);
             }
         }
@@ -1963,6 +1992,92 @@ impl RecoveryPurgeGuard {
 impl Drop for RecoveryPurgeGuard {
     fn drop(&mut self) {
         self.purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
+    }
+}
+
+struct PendingHeaderCommit {
+    rt_handle: tokio::runtime::Handle,
+    ctx: TransitionCommitContext,
+    current: LeaseRoute,
+    response_decision: self::stream::GatewayResponseDecision,
+    lease_invalid_header: bool,
+    no_retry_header: bool,
+    recovery_purge_guard: RecoveryPurgeGuard,
+}
+
+enum PeekCancelCommitGuard {
+    Armed(Option<Box<PendingHeaderCommit>>),
+    Disarmed(Option<RecoveryPurgeGuard>),
+}
+
+impl PeekCancelCommitGuard {
+    fn arm(
+        ctx: TransitionCommitContext,
+        current: LeaseRoute,
+        response_decision: self::stream::GatewayResponseDecision,
+        lease_invalid_header: bool,
+        no_retry_header: bool,
+        recovery_purge_guard: RecoveryPurgeGuard,
+    ) -> Self {
+        Self::Armed(Some(Box::new(PendingHeaderCommit {
+            rt_handle: tokio::runtime::Handle::current(),
+            ctx,
+            current,
+            response_decision,
+            lease_invalid_header,
+            no_retry_header,
+            recovery_purge_guard,
+        })))
+    }
+
+    fn disarmed(recovery_purge_guard: RecoveryPurgeGuard) -> Self {
+        Self::Disarmed(Some(recovery_purge_guard))
+    }
+
+    fn disarm_and_take_recovery_guard(&mut self) -> RecoveryPurgeGuard {
+        match self {
+            Self::Armed(pending) => {
+                pending
+                    .take()
+                    .expect("disarm_and_take_recovery_guard called once")
+                    .recovery_purge_guard
+            }
+            Self::Disarmed(guard) => guard
+                .take()
+                .expect("disarm_and_take_recovery_guard called once"),
+        }
+    }
+}
+
+impl Drop for PeekCancelCommitGuard {
+    fn drop(&mut self) {
+        if let Self::Armed(pending) = self {
+            if let Some(p) = pending.take() {
+                let PendingHeaderCommit {
+                    rt_handle,
+                    ctx,
+                    current,
+                    response_decision,
+                    lease_invalid_header,
+                    no_retry_header,
+                    recovery_purge_guard,
+                } = *p;
+                // Hand off header-driven terminal latch or rotatable recovery when the downstream
+                // request future is cancelled during the bounded 403 body peek.
+                rt_handle.spawn(async move {
+                    let _ = ctx
+                        .commit_403_transition(
+                            current,
+                            response_decision,
+                            lease_invalid_header,
+                            no_retry_header,
+                            None,
+                            recovery_purge_guard,
+                        )
+                        .await;
+                });
+            }
+        }
     }
 }
 
@@ -2009,7 +2124,7 @@ impl TransitionCommitContext {
             .lease_route
             .read()
             .unwrap_or_else(|err| err.into_inner());
-        cur.lease_id == candidate.lease_id
+        cur.lease_id.trim() == candidate.lease_id.trim()
     }
 
     async fn commit_403_transition(
@@ -2169,6 +2284,7 @@ impl TransitionCommitContext {
             Proceed,
         }
 
+        let failed_id_trimmed = failed.lease_id.trim();
         let precheck = {
             let cur = self
                 .lease_route
@@ -2178,12 +2294,10 @@ impl TransitionCommitContext {
                 .session_end
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            if end_guard.ended
-                && end_guard.ended_lease_id.as_deref() == Some(failed.lease_id.as_str())
-            {
+            if end_guard.ended && end_guard.ended_lease_id.as_deref() == Some(failed_id_trimmed) {
                 // Never resurrect a session that has already been latched as ended.
                 RotationPrecheck::AlreadyEnded
-            } else if cur.lease_id != failed.lease_id
+            } else if cur.lease_id.trim() != failed_id_trimmed
                 || cur.grant != failed.grant
                 || cur.route != failed.route
             {
@@ -2236,7 +2350,7 @@ impl TransitionCommitContext {
         let dedupe = Arc::clone(&self.dedupe);
         let stop_heartbeat = self.stop_heartbeat.clone();
         let notice_sink = self.notice_sink.clone();
-        let failed_lease_id = failed.lease_id.clone();
+        let failed_lease_id = failed_id_trimmed.to_string();
 
         let join = tokio::task::spawn_blocking(move || {
             let mut ran_invalidation_cb = if let Some(inv) = invalidate {
@@ -2246,7 +2360,8 @@ impl TransitionCommitContext {
                 false
             };
             let reacquire_succeeded = if let Some(reacquire_fn) = reacquire {
-                if let Some(fresh) = reacquire_fn() {
+                if let Some(mut fresh) = reacquire_fn() {
+                    fresh.lease_id = fresh.lease_id.trim().to_string();
                     let published = {
                         let mut write = lease_route.write().unwrap_or_else(|err| err.into_inner());
                         let mut end_guard =

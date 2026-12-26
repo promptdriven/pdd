@@ -4877,3 +4877,615 @@ fn live_proxy_buffered_leader_delayed_429_purges_cache_after_intervening_mutatio
         );
     });
 }
+
+#[test]
+fn live_proxy_cancelled_during_403_body_peek_commits_terminal_latch_and_rotatable_recovery() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    // Subcase A: Cancelled during 500ms body peek with terminal header pair (X-PDD-Lease-Invalid + X-PDD-No-Retry)
+    // MUST still commit the latch, stop heartbeats, emit 1 notice, invalidate lease, and block follow-ups locally!
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let peek_entered = Arc::new(Notify::new());
+        let release_body = Arc::new(Notify::new());
+        let gw_hits = Arc::new(AtomicUsize::new(0));
+        let gw_addr = rt.block_on({
+            let peek_entered = Arc::clone(&peek_entered);
+            let release_body = Arc::clone(&release_body);
+            let gw_hits = Arc::clone(&gw_hits);
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let peek_entered = Arc::clone(&peek_entered);
+                        let release_body = Arc::clone(&release_body);
+                        let gw_hits = Arc::clone(&gw_hits);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(socket);
+                            let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                                let peek_entered = Arc::clone(&peek_entered);
+                                let release_body = Arc::clone(&release_body);
+                                let gw_hits = Arc::clone(&gw_hits);
+                                async move {
+                                    gw_hits.fetch_add(1, Ordering::SeqCst);
+                                    let body_stream = futures_util::stream::unfold(
+                                        (0u8, peek_entered, release_body),
+                                        |(step, entered, rel)| async move {
+                                            match step {
+                                                0 => {
+                                                    entered.notify_one();
+                                                    Some((
+                                                        Ok::<_, Infallible>(Frame::data(
+                                                            Bytes::from_static(br#"{"part":"#),
+                                                        )),
+                                                        (1, entered, rel),
+                                                    ))
+                                                }
+                                                1 => {
+                                                    rel.notified().await;
+                                                    Some((
+                                                        Ok::<_, Infallible>(Frame::data(
+                                                            Bytes::from_static(br#"true}"#),
+                                                        )),
+                                                        (2, entered, rel),
+                                                    ))
+                                                }
+                                                _ => None,
+                                            }
+                                        },
+                                    );
+                                    let mut resp =
+                                        Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(LEASE_INVALID_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(NO_RETRY_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    Ok::<_, Infallible>(resp)
+                                }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                });
+                addr
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+        let invalidated = Arc::new(Mutex::new(Vec::<String>::new()));
+        let n_cb = Arc::clone(&notices);
+        let hb_cb = Arc::clone(&hb_stops);
+        let inv_cb = Arc::clone(&invalidated);
+
+        let proxy = SessionProxy::start_with_hooks(
+            dir.path(),
+            LeaseRoute {
+                lease_id: "ls-peek-cancel-term".into(),
+                route: Url::parse(&format!(
+                    "http://{gw_addr}/v1/agy-gateway/ls-peek-cancel-term"
+                ))
+                .unwrap(),
+                grant: "pddg_peek_term".into(),
+            },
+            SessionProxyHooks {
+                invalidate_ended_lease: Some(Arc::new(move |lid| {
+                    inv_cb.lock().unwrap().push(lid.to_string());
+                })),
+                stop_heartbeat: Some(Arc::new(move |lid| {
+                    hb_cb.lock().unwrap().push(lid.to_string());
+                })),
+                notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+                ..Default::default()
+            },
+            None,
+            UpstreamProxyConfig::default(),
+            Arc::new(DedupeCache::new()),
+        )
+        .unwrap();
+
+        let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca.clone())
+            .build()
+            .unwrap();
+        let cancellable = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let f = tokio::spawn(async move {
+                let _ = cancellable
+                    .post("https://daily-cloudcode-pa.googleapis.com/v1internal:slowPeekTerm")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .body("{}")
+                    .send()
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(2), peek_entered.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Cancel downstream request DURING the 500ms peek!
+            f.abort();
+            let _ = f.await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while notices.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                notices.lock().unwrap().as_slice(),
+                &[SESSION_ENDED_STDERR_NOTICE.to_string()],
+                "cancelling during 403 peek with terminal headers must still latch"
+            );
+            assert_eq!(
+                hb_stops.lock().unwrap().as_slice(),
+                &["ls-peek-cancel-term".to_string()]
+            );
+            assert_eq!(
+                invalidated.lock().unwrap().as_slice(),
+                &["ls-peek-cancel-term".to_string()]
+            );
+
+            let follow = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(follow.status(), StatusCode::FORBIDDEN);
+            assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
+            release_body.notify_one();
+        });
+    }
+
+    // Subcase B: Cancelled during 500ms body peek with rotatable header (X-PDD-Lease-Invalid: 1 only)
+    // MUST still trigger invalidation + re-acquisition and publish the fresh lease!
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let peek_entered = Arc::new(Notify::new());
+        let release_body = Arc::new(Notify::new());
+        let gw_addr = rt.block_on({
+            let peek_entered = Arc::clone(&peek_entered);
+            let release_body = Arc::clone(&release_body);
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let peek_entered = Arc::clone(&peek_entered);
+                        let release_body = Arc::clone(&release_body);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(socket);
+                            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let peek_entered = Arc::clone(&peek_entered);
+                                let release_body = Arc::clone(&release_body);
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    if path.contains("slowPeekRot") {
+                                        let body_stream = futures_util::stream::unfold(
+                                            (0u8, peek_entered, release_body),
+                                            |(step, entered, rel)| async move {
+                                                match step {
+                                                    0 => {
+                                                        entered.notify_one();
+                                                        Some((
+                                                            Ok::<_, Infallible>(Frame::data(
+                                                                Bytes::from_static(br#"{"part":"#),
+                                                            )),
+                                                            (1, entered, rel),
+                                                        ))
+                                                    }
+                                                    1 => {
+                                                        rel.notified().await;
+                                                        Some((
+                                                            Ok::<_, Infallible>(Frame::data(
+                                                                Bytes::from_static(br#"true}"#),
+                                                            )),
+                                                            (2, entered, rel),
+                                                        ))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            },
+                                        );
+                                        let mut resp = Response::new(
+                                            StreamBody::new(body_stream).boxed_unsync(),
+                                        );
+                                        *resp.status_mut() = StatusCode::FORBIDDEN;
+                                        resp.headers_mut().insert(
+                                            HeaderName::from_static(LEASE_INVALID_HEADER),
+                                            HeaderValue::from_static("1"),
+                                        );
+                                        return Ok::<_, Infallible>(resp);
+                                    }
+                                    let resp = Response::new(
+                                        Full::new(Bytes::from(format!(r#"{{"path":"{path}"}}"#)))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    Ok::<_, Infallible>(resp)
+                                }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                });
+                addr
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let rotated = Arc::new(AtomicUsize::new(0));
+        let rot_cb = Arc::clone(&rotated);
+        let proxy = SessionProxy::start_with_hooks(
+            dir.path(),
+            LeaseRoute {
+                lease_id: "ls-peek-rot-old".into(),
+                route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-peek-rot-old"))
+                    .unwrap(),
+                grant: "pddg_peek_rot_old".into(),
+            },
+            SessionProxyHooks {
+                reacquire_lease: Some(Arc::new(move || {
+                    rot_cb.fetch_add(1, Ordering::SeqCst);
+                    Some(LeaseRoute {
+                        lease_id: "ls-peek-rot-new".into(),
+                        route: Url::parse(&format!(
+                            "http://{gw_addr}/v1/agy-gateway/ls-peek-rot-new"
+                        ))
+                        .unwrap(),
+                        grant: "pddg_peek_rot_new".into(),
+                    })
+                })),
+                ..Default::default()
+            },
+            None,
+            UpstreamProxyConfig::default(),
+            Arc::new(DedupeCache::new()),
+        )
+        .unwrap();
+
+        let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca.clone())
+            .build()
+            .unwrap();
+        let cancellable = reqwest::Client::builder()
+            .no_gzip()
+            .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+            .add_root_certificate(ca)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let f = tokio::spawn(async move {
+                let _ = cancellable
+                    .post("https://daily-cloudcode-pa.googleapis.com/v1internal:slowPeekRot")
+                    .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                    .body("{}")
+                    .send()
+                    .await;
+            });
+            tokio::time::timeout(Duration::from_secs(2), peek_entered.notified())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Cancel downstream request DURING the 500ms peek!
+            f.abort();
+            let _ = f.await;
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while rotated.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(rotated.load(Ordering::SeqCst), 1);
+
+            let check = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:afterPeekCancel")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(check.status(), StatusCode::OK);
+            assert!(check
+                .text()
+                .await
+                .unwrap()
+                .contains("/v1/agy-gateway/ls-peek-rot-new/"));
+            release_body.notify_one();
+        });
+    }
+}
+
+#[test]
+fn live_proxy_slow_allowlisted_post_rechecks_session_gate_after_body_collection() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let gw_hits = Arc::new(AtomicUsize::new(0));
+    let gw_addr = rt.block_on({
+        let gw_hits = Arc::clone(&gw_hits);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let gw_hits = Arc::clone(&gw_hits);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(socket);
+                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                            let gw_hits = Arc::clone(&gw_hits);
+                            async move {
+                                gw_hits.fetch_add(1, Ordering::SeqCst);
+                                let mut resp = Response::new(
+                                    Full::new(Bytes::from_static(
+                                        br#"{"code":"gateway_grant_revoked"}"#,
+                                    ))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                                );
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(NO_RETRY_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n_cb = Arc::clone(&notices);
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-slow-post".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-slow-post")).unwrap(),
+            grant: "pddg_slow_post".into(),
+        },
+        SessionProxyHooks {
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let first_chunk_sent = Arc::new(Notify::new());
+        let release_second_chunk = Arc::new(Notify::new());
+        let sent_cb = Arc::clone(&first_chunk_sent);
+        let rel_cb = Arc::clone(&release_second_chunk);
+        let slow_body_stream = futures_util::stream::unfold(0u8, move |step| {
+            let sent_cb = Arc::clone(&sent_cb);
+            let rel_cb = Arc::clone(&rel_cb);
+            async move {
+                match step {
+                    0 => {
+                        sent_cb.notify_one();
+                        Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{")), 1))
+                    }
+                    1 => {
+                        rel_cb.notified().await;
+                        Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"}")), 2))
+                    }
+                    _ => None,
+                }
+            }
+        });
+
+        // 1. Start allowlisted POST whose request body pauses mid-stream AFTER passing initial gate.
+        let c_slow = client.clone();
+        let f_slow = tokio::spawn(async move {
+            c_slow
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body(reqwest::Body::wrap_stream(slow_body_stream))
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(2), first_chunk_sent.notified())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 2. Second request triggers terminal revocation and latches `ls-slow-post`!
+        let r_term = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_term.status(), StatusCode::FORBIDDEN);
+        assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(notices.lock().unwrap().len(), 1);
+
+        // 3. Finish streaming slow POST body -> re-checked gate MUST block locally with ZERO extra upstream hit!
+        release_second_chunk.notify_one();
+        let r_slow = f_slow.await.unwrap();
+        assert_eq!(r_slow.status(), StatusCode::FORBIDDEN);
+        let slow_json: Value = r_slow.json().await.unwrap();
+        assert_eq!(slow_json["code"], "gateway_grant_revoked");
+        assert_eq!(
+            gw_hits.load(Ordering::SeqCst),
+            1,
+            "slow allowlisted POST must re-check session gate after body collection and never dial upstream after latch"
+        );
+    });
+}
+
+#[test]
+fn live_proxy_whitespace_padded_lease_id_is_normalized_and_cannot_resurrect_ended_session() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let gw_addr = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(socket);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if path.contains("endNow") {
+                            let mut resp = Response::new(
+                                Full::new(Bytes::from_static(br#"{"code":"lease_revoked"}"#))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                            );
+                            *resp.status_mut() = StatusCode::FORBIDDEN;
+                            resp.headers_mut().insert(
+                                HeaderName::from_static(LEASE_INVALID_HEADER),
+                                HeaderValue::from_static("1"),
+                            );
+                            resp.headers_mut().insert(
+                                HeaderName::from_static(NO_RETRY_HEADER),
+                                HeaderValue::from_static("1"),
+                            );
+                            return Ok::<_, Infallible>(resp);
+                        }
+                        let mut resp = Response::new(
+                            Full::new(Bytes::from_static(br#"{"error":"rotate"}"#))
+                                .map_err(|never| match never {})
+                                .boxed_unsync(),
+                        );
+                        *resp.status_mut() = StatusCode::FORBIDDEN;
+                        resp.headers_mut().insert(
+                            HeaderName::from_static(LEASE_INVALID_HEADER),
+                            HeaderValue::from_static("1"),
+                        );
+                        Ok::<_, Infallible>(resp)
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        addr
+    });
+
+    let reacq_calls = Arc::new(AtomicUsize::new(0));
+    let reacq_cb = Arc::clone(&reacq_calls);
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "  ls-pad  ".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-pad")).unwrap(),
+            grant: "pddg_pad".into(),
+        },
+        SessionProxyHooks {
+            reacquire_lease: Some(Arc::new(move || {
+                reacq_cb.fetch_add(1, Ordering::SeqCst);
+                Some(LeaseRoute {
+                    lease_id: "  ls-pad-new  ".into(),
+                    route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-pad-new"))
+                        .unwrap(),
+                    grant: "pddg_pad_new".into(),
+                })
+            })),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let r1 = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:endNow")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+        let r2 = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r2.json::<Value>().await.unwrap()["code"], "lease_revoked");
+        assert_eq!(reacq_calls.load(Ordering::SeqCst), 0);
+    });
+}
