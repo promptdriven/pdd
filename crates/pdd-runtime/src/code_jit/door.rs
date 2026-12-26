@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    time::Duration,
+    path::Path,
+    time::{Duration, Instant},
 };
 
 pub type Target = (String, String);
@@ -127,7 +128,7 @@ pub struct DoorConfig {
     pub fixed_time: Option<String>,
     /// Opt-in detailed capture recording (nested calls, DB calls, before/after tables).
     pub record: bool,
-    /// Optional per-frame read timeout override (defaults to 5 seconds).
+    /// Optional per-frame read/write timeout override (defaults to 5 seconds).
     pub timeout: Option<Duration>,
 }
 
@@ -150,6 +151,7 @@ pub struct CaseReport {
 pub struct DoorPool {
     dbs: DbPool,
     config: DoorConfig,
+    fixed_time: Option<String>,
     setups: BTreeMap<String, DoorSetup>,
     doors: BTreeMap<String, Wire>,
     sequence: u64,
@@ -165,27 +167,47 @@ struct State {
 
 impl DoorPool {
     pub fn new(config: DoorConfig, seed: &str) -> io::Result<Self> {
-        let fixed_dt = match config.fixed_time.as_deref() {
+        let mut effective_fixed_time = config.fixed_time.clone();
+        if let Some(raw) = effective_fixed_time.as_deref() {
+            parse_fixed_time(raw)?;
+        }
+        for setup in config.setups.values() {
+            validate_setup(setup, effective_fixed_time.as_deref())?;
+            if effective_fixed_time.is_none() {
+                if let Some(ts) = setup.fixed_time.as_deref() {
+                    effective_fixed_time = Some(ts.to_owned());
+                }
+            }
+        }
+        let fixed_dt = match effective_fixed_time.as_deref() {
             Some(raw) => Some(parse_fixed_time(raw)?),
             None => None,
         };
-        for setup in config.setups.values() {
-            validate_setup(setup, config.fixed_time.as_deref())?;
-        }
         let dbs = DbPool::open(
             &config.databases,
             seed,
             fixed_dt,
-            config.fixed_time.as_deref(),
+            effective_fixed_time.as_deref(),
         )?;
         Ok(Self {
             dbs,
             config,
+            fixed_time: effective_fixed_time,
             setups: BTreeMap::new(),
             doors: BTreeMap::new(),
             sequence: 0,
             state: State::default(),
         })
+    }
+
+    fn record_enabled(&self) -> bool {
+        self.config.record
+            || self.setups.values().any(|s| s.record)
+            || self
+                .config
+                .setups
+                .iter()
+                .any(|(name, s)| !self.setups.contains_key(name) && s.record)
     }
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
@@ -201,7 +223,17 @@ impl DoorPool {
         executor: Executor,
         setup: DoorSetup,
     ) -> io::Result<()> {
-        validate_setup(&setup, self.config.fixed_time.as_deref())?;
+        validate_setup(&setup, self.fixed_time.as_deref())?;
+        if let Some(ts) = setup.fixed_time.as_deref() {
+            if self.fixed_time.is_none() {
+                if self.doors.values().any(Wire::is_setup_done) {
+                    return Err(error("door-invalid-setup"));
+                }
+                let dt = parse_fixed_time(ts)?;
+                self.dbs.set_fixed_time(dt, ts)?;
+                self.fixed_time = Some(ts.to_owned());
+            }
+        }
         self.setups.insert(name.clone(), setup);
         self.bind(name, executor)
     }
@@ -219,7 +251,8 @@ impl DoorPool {
     }
 
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
-        let before_tables = if self.config.record {
+        let record_enabled = self.record_enabled();
+        let before_tables = if record_enabled {
             Some(self.dbs.snapshot_tables()?)
         } else {
             None
@@ -234,6 +267,8 @@ impl DoorPool {
             let mut turn = Turn {
                 dbs: &self.dbs,
                 config: &self.config,
+                fixed_time: self.fixed_time.as_deref(),
+                record_enabled,
                 setups: &self.setups,
                 doors: &mut self.doors,
                 sequence: &mut self.sequence,
@@ -291,9 +326,19 @@ impl DoorPool {
 
     /// Run sequential steps of a case against the same persistent door processes.
     /// Sends `setup` once per door process, preserves in-memory module state and
-    /// intermediate database/state mutations across steps, and tears down all
-    /// door child processes cleanly before returning.
+    /// intermediate database/state mutations across steps, and always tears down all
+    /// door child processes cleanly before returning (including on every error path).
     pub fn run_case(&mut self, steps: Vec<Call>, comparison_only: bool) -> io::Result<CaseReport> {
+        let res = self.run_case_inner(steps, comparison_only);
+        self.shutdown();
+        res
+    }
+
+    fn run_case_inner(
+        &mut self,
+        steps: Vec<Call>,
+        comparison_only: bool,
+    ) -> io::Result<CaseReport> {
         let initial_state = self.state.clone();
         self.dbs.savepoint_begin("pdd_case")?;
         let mut reports = Vec::with_capacity(steps.len());
@@ -303,20 +348,21 @@ impl DoorPool {
                 Err(err) => {
                     let _ = self.dbs.savepoint_rollback("pdd_case");
                     self.state = initial_state;
-                    self.shutdown();
                     return Err(err);
                 }
             }
         }
         let transaction = if comparison_only {
-            self.dbs.savepoint_rollback("pdd_case")?;
             self.state = initial_state;
+            self.dbs.savepoint_rollback("pdd_case")?;
             "rollback"
         } else {
-            self.dbs.savepoint_release("pdd_case")?;
+            if let Err(err) = self.dbs.savepoint_release("pdd_case") {
+                self.state = initial_state;
+                return Err(err);
+            }
             "retain"
         };
-        self.shutdown();
         Ok(CaseReport {
             steps: reports,
             transaction,
@@ -330,6 +376,8 @@ struct Turn<'a> {
     failed: Option<String>,
     dbs: &'a DbPool,
     config: &'a DoorConfig,
+    fixed_time: Option<&'a str>,
+    record_enabled: bool,
     setups: &'a BTreeMap<String, DoorSetup>,
     doors: &'a mut BTreeMap<String, Wire>,
     sequence: &'a mut u64,
@@ -353,14 +401,15 @@ impl Turn<'_> {
             .cloned()
             .unwrap_or_default();
         if setup.fixed_time.is_none() {
-            setup.fixed_time = self.config.fixed_time.clone();
+            setup.fixed_time = self.fixed_time.map(str::to_owned);
         }
         if !setup.record {
-            setup.record = self.config.record;
+            setup.record = self.record_enabled;
         }
-        validate_setup(&setup, self.config.fixed_time.as_deref())?;
-        wire.send(json!({"v": "pdd.door.v2", "setup": setup}))?;
-        let ack = wire.read()?;
+        validate_setup(&setup, self.fixed_time)?;
+        let deadline = Instant::now() + wire.timeout();
+        wire.send_until(json!({"v": "pdd.door.v2", "setup": setup}), deadline)?;
+        let ack = wire.read_until(deadline)?;
         validate_setup_ack(&ack)?;
         wire.mark_setup_done();
         Ok(())
@@ -403,13 +452,17 @@ impl Turn<'_> {
         if id > 9_007_199_254_740_991 {
             return Err(error("door-id-limit"));
         }
-        wire.send(json!({"v": "pdd.door.v2", "id": id, "call": call}))?;
+        let mut deadline = Instant::now() + wire.timeout();
+        wire.send_until(
+            json!({"v": "pdd.door.v2", "id": id, "call": call}),
+            deadline,
+        )?;
         loop {
             self.frames += 1;
             if self.frames > 256 {
                 return Err(error("door-frame-limit"));
             }
-            let frame = wire.read()?;
+            let frame = wire.read_until(deadline)?;
             if frame["id"].as_u64() != Some(id) || frame.as_object().is_none_or(|m| m.len() != 2) {
                 return Err(error("door-invalid-frame"));
             }
@@ -450,7 +503,8 @@ impl Turn<'_> {
                                 error: None,
                             });
                         }
-                        wire.send(json!({"id": id, "invoke_result": result}))?;
+                        deadline = Instant::now() + wire.timeout();
+                        wire.send_until(json!({"id": id, "invoke_result": result}), deadline)?;
                     }
                     Ok(Err(door_err)) => {
                         self.dbs.savepoint_rollback(&sp)?;
@@ -464,14 +518,18 @@ impl Turn<'_> {
                                 error: Some(door_err.clone()),
                             });
                         }
+                        deadline = Instant::now() + wire.timeout();
                         if door_err.declared {
-                            wire.send(json!({"id": id, "error": door_err}))?;
+                            wire.send_until(json!({"id": id, "error": door_err}), deadline)?;
                         } else {
                             self.failed = Some(door_err.code.clone());
-                            wire.send(json!({
-                                "id": id,
-                                "error": {"code": door_err.code, "declared": false}
-                            }))?;
+                            wire.send_until(
+                                json!({
+                                    "id": id,
+                                    "error": {"code": door_err.code, "declared": false}
+                                }),
+                                deadline,
+                            )?;
                         }
                     }
                     Err(err) => {
@@ -482,7 +540,8 @@ impl Turn<'_> {
                 }
             } else if let Some(action) = frame.get("port") {
                 let result = self.port(route, action)?;
-                wire.send(json!({"id": id, "reply": result}))?;
+                deadline = Instant::now() + wire.timeout();
+                wire.send_until(json!({"id": id, "reply": result}), deadline)?;
             } else {
                 return Err(error("door-invalid-frame"));
             }
@@ -606,7 +665,7 @@ impl Turn<'_> {
                     }
                 }
             }
-            "clock.now" => match &self.config.fixed_time {
+            "clock.now" => match self.fixed_time {
                 Some(ts) => json!(ts),
                 None => json!(chrono::Utc::now().to_rfc3339()),
             },
@@ -642,7 +701,7 @@ impl Turn<'_> {
                     SqlExecOptions {
                         fixed_time: self.dbs.fixed_time.as_ref(),
                         grants,
-                        enforce_single_stmt: false,
+                        enforce_single_stmt: true,
                         local_query: false,
                         timeout,
                     },
@@ -718,6 +777,22 @@ fn is_valid_error_code(code: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\0')
+        || Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
 fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError> {
     let obj = failure
         .as_object()
@@ -765,16 +840,22 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
     }
 }
 
-fn validate_setup(setup: &DoorSetup, config_fixed_time: Option<&str>) -> io::Result<()> {
-    if let Some(ts) = setup.fixed_time.as_deref() {
-        parse_fixed_time(ts)?;
-        if config_fixed_time != Some(ts) {
+fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::Result<()> {
+    if let Some(file) = setup.file.as_deref() {
+        if !is_safe_relative_path(file) {
             return Err(error("door-invalid-setup"));
         }
     }
+    if let Some(ts) = setup.fixed_time.as_deref() {
+        parse_fixed_time(ts)?;
+        if let Some(existing) = effective_fixed_time {
+            if existing != ts {
+                return Err(error("door-invalid-setup"));
+            }
+        }
+    }
     for (path, hash) in &setup.file_hashes {
-        if path.is_empty()
-            || path.contains('\0')
+        if !is_safe_relative_path(path)
             || hash.len() != 64
             || !hash.bytes().all(|b| b.is_ascii_hexdigit())
         {

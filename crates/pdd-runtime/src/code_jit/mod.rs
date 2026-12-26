@@ -4,5 +4,7 @@ mod door;
 mod door_sql;
 pub mod executor;
 pub use door::*;
-pub use door_sql::{classify_single_sql, DatabaseResource, DbGrants, SqlKind, TableSnapshots};
+pub use door_sql::{
+    classify_single_sql, scratch_db_filename, DatabaseResource, DbGrants, SqlKind, TableSnapshots,
+};
 pub use executor::*;

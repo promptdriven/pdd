@@ -184,3 +184,160 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
     assert.equal(res.status, 1);
   }
 });
+
+import { mkdirSync, symlinkSync } from 'node:fs';
+
+test('file_hashes rejects absolute paths, .. escapes, symlink escapes, and unpinned module imports', t => {
+  const outer = mkdtempSync(join(tmpdir(), 'pdd-door-contain-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  const root = join(outer, 'proj');
+  mkdirSync(root);
+  const outsidePath = join(outer, 'outside.mjs');
+  const appPath = join(root, 'app.mjs');
+  const otherPath = join(root, 'other.mjs');
+  const markerPath = join(outer, 'imported.marker');
+  writeFileSync(outsidePath, 'export const secret = "outside";\n');
+  writeFileSync(appPath, `
+    import { writeFileSync } from 'node:fs';
+    if (process.env.TOUCH_MARKER) writeFileSync(process.env.TOUCH_MARKER, 'imported');
+    export function ok() { return 'ok'; }
+  `);
+  writeFileSync(otherPath, 'export const x = 1;\n');
+  const outsideHash = createHash('sha256').update(readFileSync(outsidePath)).digest('hex');
+  const appHash = createHash('sha256').update(readFileSync(appPath)).digest('hex');
+  const otherHash = createHash('sha256').update(readFileSync(otherPath)).digest('hex');
+
+  const symlinkEscape = join(root, 'escape-link.mjs');
+  symlinkSync(outsidePath, symlinkEscape);
+
+  const cases = [
+    // 1. Absolute path in file_hashes must be rejected (even with matching hash!)
+    {
+      label: 'absolute file_hashes path',
+      target: appPath,
+      setup: { file: 'app.mjs', file_hashes: { 'app.mjs': appHash, [outsidePath]: outsideHash } },
+    },
+    // 2. Relative .. traversal in file_hashes must be rejected
+    {
+      label: 'dotdot traversal in file_hashes',
+      target: appPath,
+      setup: { file: 'app.mjs', file_hashes: { 'app.mjs': appHash, '../outside.mjs': outsideHash } },
+    },
+    // 3. Relative symlink escaping root must be rejected
+    {
+      label: 'symlink escape in file_hashes',
+      target: appPath,
+      setup: { file: 'app.mjs', file_hashes: { 'app.mjs': appHash, 'escape-link.mjs': outsideHash } },
+    },
+    // 4. Verifying another file while importing an unpinned module must be rejected
+    {
+      label: 'unpinned imported module (no setup.file)',
+      target: appPath,
+      setup: { file_hashes: { 'other.mjs': otherHash } },
+    },
+    // 5. setup.file pointing to a different file than the CLI modulePath must be rejected
+    {
+      label: 'setup.file disagrees with imported module',
+      target: appPath,
+      setup: { file: 'other.mjs', file_hashes: { 'other.mjs': otherHash } },
+    },
+    // 6. Symlinked CLI modulePath escaping root must be rejected
+    {
+      label: 'symlinked modulePath escaping root',
+      target: symlinkEscape,
+      setup: { file_hashes: {} },
+    },
+  ];
+
+  for (const tc of cases) {
+    const res = spawnSync(process.execPath, [host, tc.target], {
+      cwd: root,
+      env: { ...process.env, TOUCH_MARKER: markerPath },
+      encoding: 'utf8',
+      timeout: 5000,
+      input: JSON.stringify({ v: 'pdd.door.v2', setup: tc.setup }) + '\n',
+    });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, `${tc.label}: stderr=${res.stderr}`);
+    assert.deepEqual(
+      JSON.parse(res.stdout.trim()),
+      { v: 'pdd.door.v2', error: { code: 'door-hash-mismatch' } },
+      tc.label,
+    );
+    assert.equal(existsSync(markerPath), false, `${tc.label}: module must not execute`);
+  }
+
+  // Valid relative symlink INSIDE root pointing to a pinned file INSIDE root succeeds
+  const internalLink = join(root, 'alias.mjs');
+  symlinkSync(appPath, internalLink);
+  const okRes = spawnSync(process.execPath, [host, internalLink], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'app.mjs', file_hashes: { 'app.mjs': appHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'ok', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.ifError(okRes.error);
+  assert.equal(okRes.status, 0, okRes.stderr);
+  const okOut = okRes.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(okOut, [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: 'ok' },
+  ]);
+});
+
+test('undeclared filesystem and Node runtime exceptions never leak private paths or details to stdout', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-err-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'errors.mjs');
+  writeFileSync(appPath, `
+    import { readFileSync } from 'node:fs';
+    export function fsLeak() {
+      readFileSync('/private/home/alice/.ssh/id_ed25519_secret_test');
+    }
+    export function urlErr() {
+      return new URL('not a valid url');
+    }
+    export async function rethrowUndeclared(_input, ports) {
+      await ports.invoke('sub.prompt.md', 'boom', {});
+    }
+    export function domainNonJsonDetails() {
+      const err = new Error('Quota reached');
+      err.code = 'QUOTA_EXCEEDED';
+      err.details = { bad: undefined, inf: Infinity };
+      throw err;
+    }
+  `);
+
+  const frames = [
+    { v: 'pdd.door.v2', id: 1, call: { prompt: 'errors.prompt.md', op: 'fsLeak', input: {} } },
+    { v: 'pdd.door.v2', id: 2, call: { prompt: 'errors.prompt.md', op: 'urlErr', input: {} } },
+    { v: 'pdd.door.v2', id: 3, call: { prompt: 'errors.prompt.md', op: 'rethrowUndeclared', input: {} } },
+    { id: 3, error: { code: 'INTERNAL_SECRET', declared: false, message: 'secret /etc/shadow' } },
+    { v: 'pdd.door.v2', id: 4, call: { prompt: 'errors.prompt.md', op: 'domainNonJsonDetails', input: {} } },
+  ];
+
+  const res = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: frames.map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.includes('/private/home/alice'), false, 'filesystem path must never leak');
+  assert.equal(res.stdout.includes('ENOENT'), false, 'POSIX errno code must never leak');
+  assert.equal(res.stdout.includes('ERR_INVALID_URL'), false, 'Node ERR_* code must never leak');
+  assert.equal(res.stdout.includes('/etc/shadow'), false, 'undeclared invoke message must never leak');
+
+  const out = res.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(out, [
+    { id: 1, error: { code: 'door-application-error' } },
+    { id: 2, error: { code: 'door-application-error' } },
+    { id: 3, invoke: { prompt: 'sub.prompt.md', op: 'boom', input: {} } },
+    { id: 3, error: { code: 'door-application-error' } },
+    { id: 4, error: { code: 'QUOTA_EXCEEDED', message: 'Quota reached' } },
+  ]);
+});

@@ -1,13 +1,32 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, resolve, isAbsolute, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 
 const version = 'pdd.door.v2';
 const limit = 256 * 1024;
+const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
+
+const POSIX_ERRNO_CODES = new Set([
+  'E2BIG', 'EACCES', 'EADDRINUSE', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EAGAIN',
+  'EALREADY', 'EBADF', 'EBADMSG', 'EBUSY', 'ECANCELED', 'ECHILD', 'ECONNABORTED',
+  'ECONNREFUSED', 'ECONNRESET', 'EDEADLK', 'EDESTADDRREQ', 'EDOM', 'EDQUOT',
+  'EEXIST', 'EFAULT', 'EFBIG', 'EHOSTDOWN', 'EHOSTUNREACH', 'EIDRM', 'EILSEQ',
+  'EINPROGRESS', 'EINTR', 'EINVAL', 'EIO', 'EISCONN', 'EISDIR', 'ELOOP', 'EMFILE',
+  'EMLINK', 'EMSGSIZE', 'EMULTIHOP', 'ENAMETOOLONG', 'ENETDOWN', 'ENETRESET',
+  'ENETUNREACH', 'ENFILE', 'ENOBUFS', 'ENODATA', 'ENODEV', 'ENOENT', 'ENOEXEC',
+  'ENOLCK', 'ENOLINK', 'ENOMEM', 'ENOMSG', 'ENOPROTOOPT', 'ENOSPC', 'ENOSR',
+  'ENOSTR', 'ENOSYS', 'ENOTBLK', 'ENOTCONN', 'ENOTDIR', 'ENOTEMPTY', 'ENOTRECOVERABLE',
+  'ENOTSOCK', 'ENOTSUP', 'ENOTTY', 'ENXIO', 'EOPNOTSUPP', 'EOVERFLOW', 'EOWNERDEAD',
+  'EPERM', 'EPFNOSUPPORT', 'EPIPE', 'EPROTO', 'EPROTONOSUPPORT', 'EPROTOTYPE',
+  'ERANGE', 'EREMOTE', 'EROFS', 'ESHUTDOWN', 'ESOCKTNOSUPPORT', 'ESPIPE', 'ESRCH',
+  'ESTALE', 'ETIME', 'ETIMEDOUT', 'ETOOMANYREFS', 'ETXTBSY', 'EUSERS', 'EWOULDBLOCK',
+  'EXDEV', 'MODULE_NOT_FOUND',
+]);
+
 class ProtocolError extends Error {}
 function requireFrame(condition) {
   if (!condition) throw new ProtocolError('door-invalid-frame');
@@ -29,6 +48,81 @@ function isSafeErrorObject(err) {
   return true;
 }
 
+function isSystemOrRuntimeError(error) {
+  if (!error || typeof error !== 'object') return true;
+  if (error.declared === false) return true;
+  if (typeof error.code !== 'string' || !/^[\w.-]{1,128}$/.test(error.code)) return true;
+  if (error.declared === true) return false;
+  if (typeof error.errno === 'number' || typeof error.syscall === 'string') return true;
+  if (
+    typeof error.path === 'string'
+    || typeof error.dest === 'string'
+    || typeof error.address === 'string'
+    || typeof error.port === 'number'
+  ) {
+    return true;
+  }
+  if (
+    error.code.startsWith('ERR_')
+    || error.code.startsWith('UV_')
+    || error.code.startsWith('EAI_')
+    || error.code.startsWith('SQLITE_')
+    || POSIX_ERRNO_CODES.has(error.code)
+  ) {
+    return true;
+  }
+  if (
+    error instanceof TypeError
+    || error instanceof SyntaxError
+    || error instanceof ReferenceError
+    || error instanceof RangeError
+    || error instanceof URIError
+    || error instanceof EvalError
+    || error instanceof AggregateError
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeErrorDetails(details) {
+  if (details === undefined) return undefined;
+  try {
+    let valid = true;
+    const serialized = JSON.stringify(details, (_, value) => {
+      if (value === undefined || (typeof value === 'number' && !Number.isFinite(value))) {
+        valid = false;
+        return null;
+      }
+      return value;
+    });
+    if (!valid || typeof serialized !== 'string' || Buffer.byteLength(serialized) > MAX_ERROR_DETAILS_BYTES) {
+      return undefined;
+    }
+    return JSON.parse(serialized);
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeApplicationError(error) {
+  if (isSystemOrRuntimeError(error)) {
+    return { code: 'door-application-error' };
+  }
+  const errPayload = { code: error.code };
+  if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
+    const cleanMsg = error.message.replace(/\0/g, '').slice(0, 1024);
+    if (cleanMsg.length > 0 && cleanMsg !== error.code) {
+      errPayload.message = cleanMsg;
+    }
+  }
+  const details = sanitizeErrorDetails(error.details);
+  if (details !== undefined) {
+    errPayload.details = details;
+  }
+  return errPayload;
+}
+
 function installFixedClock(isoString) {
   const fixedMs = Date.parse(isoString);
   requireFrame(Number.isFinite(fixedMs));
@@ -45,29 +139,123 @@ function installFixedClock(isoString) {
   globalThis.Date = FixedDate;
 }
 
-function verifyFileHashes(fileHashes, baseDir) {
-  if (!fileHashes || typeof fileHashes !== 'object' || Array.isArray(fileHashes)) {
-    requireFrame(fileHashes === undefined);
-    return true;
+function isSafeRelativePath(relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0 || relPath.includes('\0')) {
+    return false;
   }
-  const root = resolve(baseDir);
-  for (const [relPath, expected] of Object.entries(fileHashes)) {
-    requireFrame(typeof relPath === 'string' && relPath.length > 0 && !relPath.includes('\0'));
-    requireFrame(typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected));
-    const target = isAbsolute(relPath) ? resolve(relPath) : resolve(root, relPath);
-    if (!isAbsolute(relPath)) {
-      const rel = relative(root, target);
-      if (rel.startsWith('..') || isAbsolute(rel)) return false;
+  if (
+    isAbsolute(relPath)
+    || relPath.startsWith('/')
+    || relPath.startsWith('\\')
+    || /^[a-zA-Z]:/.test(relPath)
+  ) {
+    return false;
+  }
+  const segments = relPath.split(/[\\/]/);
+  return !segments.includes('..');
+}
+
+function isContainedIn(realRoot, targetPath) {
+  const rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  if (!targetPath.startsWith(rootPrefix)) return false;
+  const rel = relative(realRoot, targetPath);
+  return rel.length > 0
+    && rel !== '.'
+    && rel !== '..'
+    && !rel.startsWith('..' + sep)
+    && !isAbsolute(rel);
+}
+
+function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath) {
+  if (rawModulePath && typeof setup.file === 'string' && isSafeRelativePath(setup.file)) {
+    const normModule = resolve(rawModulePath).split(sep).join('/');
+    const normRel = setup.file.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+    if (normRel.length > 0 && normModule.endsWith('/' + normRel)) {
+      return normModule.slice(0, normModule.length - normRel.length - 1) || '/';
     }
-    let bytes;
+  }
+  return defaultBaseDir;
+}
+
+function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath) {
+  if (setup.file !== undefined) {
+    requireFrame(typeof setup.file === 'string' && setup.file.length > 0 && !setup.file.includes('\0'));
+  }
+  let hashEntries = null;
+  if (setup.file_hashes !== undefined) {
+    requireFrame(setup.file_hashes && typeof setup.file_hashes === 'object' && !Array.isArray(setup.file_hashes));
+    hashEntries = Object.entries(setup.file_hashes);
+    for (const [relPath, expected] of hashEntries) {
+      requireFrame(typeof relPath === 'string' && relPath.length > 0 && !relPath.includes('\0'));
+      requireFrame(typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected));
+    }
+  }
+
+  if (setup.file !== undefined && !isSafeRelativePath(setup.file)) {
+    return false;
+  }
+
+  const rawRoot = deriveRawBaseDir(setup, defaultBaseDir, rawModulePath);
+  let realRoot;
+  try {
+    realRoot = realpathSync(resolve(rawRoot));
+  } catch {
+    return false;
+  }
+
+  if (canonicalModulePath) {
+    if (!isContainedIn(realRoot, canonicalModulePath)) {
+      return false;
+    }
     try {
-      bytes = readFileSync(target);
+      if (!statSync(canonicalModulePath).isFile()) return false;
     } catch {
       return false;
     }
-    const actual = createHash('sha256').update(bytes).digest('hex');
-    if (actual.toLowerCase() !== expected.toLowerCase()) return false;
+    if (setup.file !== undefined) {
+      const lexicalFile = resolve(realRoot, setup.file);
+      if (!isContainedIn(realRoot, lexicalFile)) return false;
+      let realSetupFile;
+      try {
+        realSetupFile = realpathSync(lexicalFile);
+      } catch {
+        return false;
+      }
+      if (!isContainedIn(realRoot, realSetupFile) || realSetupFile !== canonicalModulePath) {
+        return false;
+      }
+    }
   }
+
+  if (hashEntries !== null) {
+    const verifiedCanonical = new Set();
+    for (const [relPath, expected] of hashEntries) {
+      if (!isSafeRelativePath(relPath)) return false;
+      const lexical = resolve(realRoot, relPath);
+      if (!isContainedIn(realRoot, lexical)) return false;
+      let realTarget;
+      try {
+        realTarget = realpathSync(lexical);
+        if (!statSync(realTarget).isFile()) return false;
+      } catch {
+        return false;
+      }
+      if (!isContainedIn(realRoot, realTarget)) return false;
+      let bytes;
+      try {
+        bytes = readFileSync(realTarget);
+      } catch {
+        return false;
+      }
+      const actual = createHash('sha256').update(bytes).digest('hex');
+      if (actual.toLowerCase() !== expected.toLowerCase()) return false;
+      verifiedCanonical.add(realTarget);
+    }
+    if (hashEntries.length > 0 && canonicalModulePath && !verifiedCanonical.has(canonicalModulePath)) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -92,20 +280,15 @@ async function* frames(input) {
   requireFrame(!pending.length);
 }
 
-function deriveBaseDir(setup, defaultBaseDir, modulePath) {
-  if (modulePath && typeof setup.file === 'string' && setup.file.length > 0 && !isAbsolute(setup.file)) {
-    const normModule = resolve(modulePath).split(sep).join('/');
-    const normRel = setup.file.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (normModule.endsWith('/' + normRel)) {
-      return normModule.slice(0, normModule.length - normRel.length - 1) || '/';
-    }
-  }
-  return defaultBaseDir;
-}
-
 /** Named operations take (input, ports). A dispatch export receives (prompt, op, input, ports). */
 export async function serveDoor(moduleOrLoader, input, write, options = {}) {
-  const defaultBaseDir = options.baseDir ?? (options.modulePath ? dirname(resolve(options.modulePath)) : process.cwd());
+  const rawModulePath = options.rawModulePath ? resolve(options.rawModulePath)
+    : (options.modulePath ? resolve(options.modulePath) : undefined);
+  let canonicalModulePath = options.canonicalModulePath;
+  if (!canonicalModulePath && rawModulePath) {
+    canonicalModulePath = realpathSync(rawModulePath);
+  }
+  const defaultBaseDir = options.baseDir ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
   const stream = frames(input);
   let previous = 0;
   let seenCall = false;
@@ -115,7 +298,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
 
   async function ensureModule() {
     if (!loadedModule) {
-      loadedModule = await moduleOrLoader();
+      loadedModule = await moduleOrLoader(canonicalModulePath);
     }
     return loadedModule;
   }
@@ -135,8 +318,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       const setup = frame.setup;
       requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
       seenSetup = true;
-      const hashBase = deriveBaseDir(setup, defaultBaseDir, options.modulePath);
-      if (setup.file_hashes !== undefined && !verifyFileHashes(setup.file_hashes, hashBase)) {
+      if (!verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath)) {
         await send({ v: version, error: { code: 'door-hash-mismatch' } });
         return;
       }
@@ -197,18 +379,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       reply = { result };
     } catch (error) {
       if (error instanceof ProtocolError) throw error;
-      if (typeof error?.code === 'string' && /^[\w.-]{1,128}$/.test(error.code)) {
-        const errPayload = { code: error.code };
-        if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
-          errPayload.message = error.message.slice(0, 1024);
-        }
-        if (error.details !== undefined) {
-          errPayload.details = error.details;
-        }
-        reply = { error: errPayload };
-      } else {
-        reply = { error: { code: 'door-application-error' } };
-      }
+      reply = { error: sanitizeApplicationError(error) };
     } finally {
       active = false;
       await tail;
@@ -222,14 +393,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const wire = process.stdout.write.bind(process.stdout);
   process.stdout.write = process.stderr.write.bind(process.stderr);
   try {
-    const modulePath = resolve(process.argv[2]);
+    const rawModulePath = resolve(process.argv[2]);
+    const canonicalModulePath = realpathSync(rawModulePath);
     await serveDoor(
-      () => import(pathToFileURL(modulePath).href),
+      targetPath => import(pathToFileURL(targetPath).href),
       process.stdin,
       async line => {
         if (!wire(line)) await once(process.stdout, 'drain');
       },
-      { modulePath },
+      { rawModulePath, canonicalModulePath },
     );
   } catch {
     process.stderr.write('door-invalid-frame\n');
