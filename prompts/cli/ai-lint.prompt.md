@@ -75,6 +75,21 @@ Chooses which review checklists run for the selected targets, linked manifest, a
 - `coverage`: added when Stories, scenarios, product docs, or tests exist (noting inline tests such as Rust `#[cfg(test)]`).
 - `security`: added for `native-only` prompts, modules touching auth, trust, money, or security, or a `base -> head` security delta touching auth, trust, socket, IPC, receipt, or security terms. Includes prompt-amendment security laundering (`base -> head`), confused-deputy / IPC privilege separation, and fail-open scanner checks.
 
+The review also asks the questions that offline lint cannot prove:
+
+| Checklist | Question |
+|---|---|
+| `contracts` | Is one name used for two kinds of service? |
+| `contracts` | Does the text name an owned file that does not exist? |
+| `coverage` | Does a test load sample data that it seems to need but never uses? |
+| `coverage` | Does a test expect a change that nothing in it can make? |
+| `coverage` | Does a test use a control that the screen prompt does not describe? |
+| `coverage` | Does a simulated service get an input name that its prompt does not know? |
+| `coverage` | Is there a screen that a person cannot reach or leave? |
+| `coverage` | Is the first screen tested only with prepared data, and never empty? |
+
+Data from a shared sample file is not a problem because one test uses only a part of it.
+
 For example: a prompt linking `contracts/accounts.md` with paired Stories gets `contracts`, `coverage`, and `security`.
 
 ### `verify_candidate_findings`
