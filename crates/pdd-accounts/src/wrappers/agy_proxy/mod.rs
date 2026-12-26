@@ -450,10 +450,12 @@ impl SessionProxy {
                             Ok((socket, _)) => socket,
                             Err(error) => {
                                 if Instant::now() >= next_accept_warning {
-                                    let _ = writeln!(
-                                        io::stderr().lock(),
-                                        "pdd-agy: proxy accept failed: {error}"
-                                    );
+                                    let msg = format!("pdd-agy: proxy accept failed: {error}");
+                                    tokio::task::spawn_blocking(move || {
+                                        let mut err = io::stderr().lock();
+                                        let _ = writeln!(err, "{msg}");
+                                        let _ = err.flush();
+                                    });
                                     next_accept_warning = Instant::now() + ACCEPT_WARNING_INTERVAL;
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1106,11 +1108,10 @@ impl Router {
         match lookup {
             LiveLookup::CacheHit(cached) => cached_response_to_http(cached),
             LiveLookup::JoinSingleflight(waiter) => {
-                if let Some(cached) = waiter.wait(SINGLEFLIGHT_WAIT_TIMEOUT).await {
-                    return cached_response_to_http(cached);
-                }
-                // Waiter released (non-stored completion, purge, leader disconnect, or timeout):
-                // re-check the session-ended gate before dialing upstream under the active lease.
+                let awaited = waiter.wait(SINGLEFLIGHT_WAIT_TIMEOUT).await;
+                // Revalidate active lease identity, cache generation, and session-ended gate
+                // before either replaying a stored response or dialing upstream so a waiter can
+                // never replay a cached 200 across an intervening terminal latch or lease rotation.
                 let (latest, latest_url, latest_gen, local_ended) = match self
                     .snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path)
                 {
@@ -1119,6 +1120,13 @@ impl Router {
                 };
                 if let Some(local) = local_ended {
                     return local_ended_response_to_http(&local);
+                }
+                if let Some(cached) = awaited {
+                    if latest.lease_id.trim() == current.lease_id.trim()
+                        && latest_gen == start_generation
+                    {
+                        return cached_response_to_http(cached);
+                    }
                 }
                 self.forward_gateway_streaming(
                     &latest,
@@ -2078,6 +2086,9 @@ where
             recovery_purge_guard,
         ));
 
+        let mut upstream_stream = Some(upstream_stream);
+        let mut drained_during_commit_eof = false;
+
         let commit_result = loop {
             if downstream_closed {
                 if !can_defer_error_inspection {
@@ -2085,17 +2096,60 @@ where
                     // drop `upstream_stream` immediately while `commit_handle` finishes detached.
                     return;
                 }
-                let deadline = detached_deadline
-                    .expect("detached_deadline must be set whenever downstream_closed is true");
-                tokio::select! {
-                    biased;
-                    res = &mut commit_handle => break res,
-                    _ = tokio::time::sleep_until(deadline) => {
-                        // Enforce the detached drain cap independently of slow lock contention or
-                        // blocking re-acquisition: drop `upstream_stream` now while `commit_handle`
-                        // completes its cancellation-safe transition commit on the runtime.
-                        return;
+                if upstream_stream.is_some()
+                    && declared_content_length.is_some_and(|len| buf.len() >= len)
+                {
+                    // All declared bytes already arrived before EOF: release the upstream socket
+                    // immediately, keep the <=16 KiB body in memory, and await `commit_handle`.
+                    drained_during_commit_eof = true;
+                    upstream_stream = None;
+                }
+                if let Some(stream) = upstream_stream.as_mut() {
+                    let deadline = detached_deadline
+                        .expect("detached_deadline must be set whenever downstream_closed is true");
+                    tokio::select! {
+                        biased;
+                        res = &mut commit_handle => break res,
+                        read_res = tokio::time::timeout_at(deadline, stream.next()) => {
+                            match read_res {
+                                Ok(Some(Ok(chunk))) => {
+                                    if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+                                        // Exceeded 16 KiB cap: body-code inspection disabled.
+                                        // Drop the abandoned upstream stream immediately while
+                                        // `commit_handle` finishes detached.
+                                        return;
+                                    }
+                                    buf.extend_from_slice(&chunk);
+                                    if declared_content_length.is_some_and(|len| buf.len() >= len) {
+                                        drained_during_commit_eof = true;
+                                        upstream_stream = None;
+                                    }
+                                }
+                                Ok(Some(Err(_))) => {
+                                    // Mid-body stream error disables body-code inspection: drop
+                                    // the abandoned upstream stream while `commit_handle` finishes.
+                                    return;
+                                }
+                                Ok(None) => {
+                                    // Complete <=16 KiB body finished within the detached window:
+                                    // drop the upstream socket immediately, retain `buf`, and wait
+                                    // for `commit_handle` so a slow failed recovery cannot drop a
+                                    // definitive body revocation.
+                                    drained_during_commit_eof = true;
+                                    upstream_stream = None;
+                                }
+                                Err(_) => {
+                                    // Detached drain cap expired before EOF: drop `upstream_stream`
+                                    // now while `commit_handle` finishes detached on the runtime.
+                                    return;
+                                }
+                            }
+                        }
                     }
+                } else {
+                    // `upstream_stream` already completed within the detached window and has been
+                    // dropped; await `commit_handle` purely in memory with zero open sockets.
+                    break commit_handle.await;
                 }
             } else {
                 tokio::select! {
@@ -2162,15 +2216,16 @@ where
                 None
             };
 
-        if inspector
-            .as_ref()
-            .is_some_and(Deferred403Inspector::reached_declared_length)
+        if drained_during_commit_eof
+            || inspector
+                .as_ref()
+                .is_some_and(Deferred403Inspector::reached_declared_length)
         {
             if let Some(insp) = inspector.take() {
                 let mut fin_handle = tokio::spawn(insp.finalize_eof());
                 if downstream_closed {
-                    // Declared length already received and downstream is gone: drop
-                    // `upstream_stream` immediately while `fin_handle` finishes detached.
+                    // Complete body already in hand and downstream is gone: drop any remaining
+                    // upstream stream immediately while `fin_handle` commits detached.
                     return;
                 }
                 tokio::select! {
@@ -2186,6 +2241,9 @@ where
         if downstream_closed && inspector.is_none() {
             return;
         }
+        let Some(mut upstream_stream) = upstream_stream else {
+            return;
+        };
 
         let (tail_tx, tail_rx) = mpsc::channel(8);
         if !downstream_closed
@@ -2328,13 +2386,16 @@ struct TransitionCommitContext {
 }
 
 impl TransitionCommitContext {
-    fn emit_notice(&self, notice: &str) {
+    async fn emit_notice(&self, notice: &'static str) {
         if let Some(sink) = &self.notice_sink {
             sink(notice);
         } else {
-            let mut err = io::stderr().lock();
-            let _ = writeln!(err, "{notice}");
-            let _ = err.flush();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{notice}");
+                let _ = err.flush();
+            })
+            .await;
         }
     }
 
@@ -2510,7 +2571,7 @@ impl TransitionCommitContext {
             }
             if outcome.emit_stderr_notice {
                 if let Some(notice) = outcome.stderr_notice {
-                    self.emit_notice(notice);
+                    self.emit_notice(notice).await;
                 }
             }
             if outcome.invalidate_lease {
@@ -2899,9 +2960,12 @@ impl Deferred403Inspector {
                 if let Some(sink) = &self.router.notice_sink {
                     sink(notice);
                 } else {
-                    let mut err = io::stderr().lock();
-                    let _ = writeln!(err, "{notice}");
-                    let _ = err.flush();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut err = io::stderr().lock();
+                        let _ = writeln!(err, "{notice}");
+                        let _ = err.flush();
+                    })
+                    .await;
                 }
             }
         }

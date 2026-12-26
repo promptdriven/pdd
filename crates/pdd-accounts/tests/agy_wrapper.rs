@@ -2235,7 +2235,6 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
     let done_burst = tmp.path().join("done-burst");
     let allow_revoke = tmp.path().join("allow-revoke");
     let allow_exit = tmp.path().join("allow-exit");
-    let started_at = Instant::now();
     let mut child = run_wrapper(&env, &fixture)
         .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
         .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
@@ -2312,11 +2311,12 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             1,
             "direct passthrough must stay unblocked even after gateway latch"
         );
-        // Generous 60ms grace out of 350ms post-latch wait (50ms interval) eliminates timing flakiness.
+        // Grace window (20ms) is strictly below the 50ms heartbeat interval so no extra post-latch
+        // tick can slip through while still tolerating in-flight HTTP completion jitter.
         let heartbeats_after = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_A && *t > latched_at + Duration::from_millis(60))
+            .filter(|(id, t)| id == LEASE_A && *t > latched_at + Duration::from_millis(20))
             .count();
         assert_eq!(
             heartbeats_after, 0,
@@ -2332,7 +2332,6 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         "revoked_burst failed: stdout={} stderr={stderr}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(latched_at >= started_at);
     assert_eq!(
         stderr.matches(NOTICE).count(),
         1,
@@ -2496,7 +2495,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         let pinned_hb_after = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_B && *t > pinned_latched_at + Duration::from_millis(60))
+            .filter(|(id, t)| id == LEASE_B && *t > pinned_latched_at + Duration::from_millis(20))
             .count();
         assert_eq!(
             pinned_hb_after, 0,

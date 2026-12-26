@@ -1320,7 +1320,7 @@ pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
 }
 
 fn apply_agy_heartbeat_refresh_detect_rotation(path: &Path, id: &str, beat: &Value) -> bool {
-    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id == id) {
+    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id.trim() == id.trim()) {
         let rotated = lease.refresh(beat);
         let _ = write_json(path, &lease);
         return rotated;
@@ -1383,7 +1383,7 @@ fn heartbeat(
             }
         },
         move |id| {
-            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
+            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id.trim() == id.trim()) {
                 invalid_dedupe.purge(PurgeReason::LeaseInvalidated);
                 unlink_quiet(&invalid_path);
                 clear_shared_group(&invalid_root, group);

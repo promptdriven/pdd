@@ -6686,3 +6686,337 @@ fn live_proxy_detached_drain_drops_upstream_at_deadline_even_when_reacquire_outl
         );
     });
 }
+
+#[test]
+fn live_proxy_detached_completed_revocation_body_survives_failed_reacquire_exceeding_cap() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    struct DropNotifier(Arc<Notify>);
+    impl Drop for DropNotifier {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let gw_hits = Arc::new(AtomicUsize::new(0));
+    let release_body = Arc::new(Notify::new());
+    let stream_dropped = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let gw_hits = Arc::clone(&gw_hits);
+        let release_body = Arc::clone(&release_body);
+        let stream_dropped = Arc::clone(&stream_dropped);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let gw_hits = Arc::clone(&gw_hits);
+                    let release_body = Arc::clone(&release_body);
+                    let stream_dropped = Arc::clone(&stream_dropped);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                            let gw_hits = Arc::clone(&gw_hits);
+                            let release_body = Arc::clone(&release_body);
+                            let stream_dropped = Arc::clone(&stream_dropped);
+                            async move {
+                                gw_hits.fetch_add(1, Ordering::SeqCst);
+                                let guard = DropNotifier(stream_dropped);
+                                let body_stream = futures_util::stream::unfold(
+                                    (0u8, release_body, guard),
+                                    |(step, rel, guard)| async move {
+                                        match step {
+                                            0 => Some((
+                                                Ok::<_, Infallible>(Frame::data(
+                                                    Bytes::from_static(
+                                                        br#"{"error":{"code":"lease_"#,
+                                                    ),
+                                                )),
+                                                (1, rel, guard),
+                                            )),
+                                            1 => {
+                                                rel.notified().await;
+                                                Some((
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(br#"revoked"}}"#),
+                                                    )),
+                                                    (2, rel, guard),
+                                                ))
+                                            }
+                                            _ => {
+                                                drop(guard);
+                                                None
+                                            }
+                                        }
+                                    },
+                                );
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let invalidated = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reacquire_started = Arc::new(Notify::new());
+    let (release_reacquire_tx, release_reacquire_rx) = std::sync::mpsc::channel::<()>();
+    let release_reacquire_rx = Arc::new(Mutex::new(Some(release_reacquire_rx)));
+
+    let n_cb = Arc::clone(&notices);
+    let hb_cb = Arc::clone(&hb_stops);
+    let inv_cb = Arc::clone(&invalidated);
+    let rs_cb = Arc::clone(&reacquire_started);
+
+    // Detached drain cap = 200ms, while failed re-acquisition will stay blocked >300ms.
+    // The definitive JSON body completes inside the 200ms window and MUST be retained until
+    // failed recovery resolves so the session latches with `lease_revoked`.
+    let proxy = SessionProxy::start_with_hooks_and_detached_timeout(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-survive-cap".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-survive-cap")).unwrap(),
+            grant: "pddg_survive_cap".into(),
+        },
+        SessionProxyHooks {
+            invalidate_ended_lease: Some(Arc::new(move |lid| {
+                inv_cb.lock().unwrap().push(lid.to_string());
+            })),
+            reacquire_lease: Some(Arc::new(move || {
+                rs_cb.notify_one();
+                if let Some(rx) = release_reacquire_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            })),
+            stop_heartbeat: Some(Arc::new(move |lid| {
+                hb_cb.lock().unwrap().push(lid.to_string());
+            })),
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let drop_client = reqwest::Client::builder()
+        .no_gzip()
+        .pool_max_idle_per_host(0)
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca.clone())
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let req_task = tokio::spawn(async move {
+            let _ = drop_client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), reacquire_started.notified())
+            .await
+            .expect("blocking reacquire must start after 500ms peek");
+
+        // 1. Downstream disconnects while re-acquisition is blocked.
+        req_task.abort();
+        let _ = req_task.await;
+
+        // 2. Upstream completes the definitive `lease_revoked` body inside the 200ms window.
+        release_body.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), stream_dropped.notified())
+            .await
+            .expect("upstream stream must finish and drop promptly once body reaches EOF");
+
+        // 3. Keep failed re-acquisition blocked PAST the 200ms detached drain cap.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            notices.lock().unwrap().is_empty(),
+            "session must not latch before failed recovery resolves"
+        );
+
+        // 4. Now let re-acquisition fail -> retained body MUST commit the `lease_revoked` latch!
+        release_reacquire_tx.send(()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while notices.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            &[SESSION_ENDED_STDERR_NOTICE.to_string()],
+            "completed definitive body drained during recovery must latch once recovery fails past the cap"
+        );
+        assert_eq!(
+            hb_stops.lock().unwrap().as_slice(),
+            &["ls-survive-cap".to_string()]
+        );
+        assert_eq!(
+            invalidated.lock().unwrap().as_slice(),
+            &["ls-survive-cap".to_string()]
+        );
+
+        // 5. Follow-up poll MUST stay strictly local with `lease_revoked` and zero extra upstream hits!
+        let follow = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow.status(), StatusCode::FORBIDDEN);
+        let follow_json: Value = follow.json().await.unwrap();
+        assert_eq!(follow_json["code"], "lease_revoked");
+        assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn live_proxy_singleflight_waiter_revalidates_gate_on_healthy_and_post_latch_paths() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let lca_hits = Arc::new(AtomicUsize::new(0));
+    let leader_entered = Arc::new(Notify::new());
+    let release_leader = Arc::new(Notify::new());
+    let gw_addr = rt.block_on({
+        let lca_hits = Arc::clone(&lca_hits);
+        let leader_entered = Arc::clone(&leader_entered);
+        let release_leader = Arc::clone(&release_leader);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let lca_hits = Arc::clone(&lca_hits);
+                    let leader_entered = Arc::clone(&leader_entered);
+                    let release_leader = Arc::clone(&release_leader);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |_req: Request<hyper::body::Incoming>| {
+                            let lca_hits = Arc::clone(&lca_hits);
+                            let leader_entered = Arc::clone(&leader_entered);
+                            let release_leader = Arc::clone(&release_leader);
+                            async move {
+                                lca_hits.fetch_add(1, Ordering::SeqCst);
+                                leader_entered.notify_one();
+                                release_leader.notified().await;
+                                let body = Full::new(Bytes::from_static(br#"{"ok":true}"#))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync();
+                                let mut resp = Response::new(body);
+                                *resp.status_mut() = StatusCode::OK;
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dedupe = Arc::new(DedupeCache::new());
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-sf-reval".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-sf-reval")).unwrap(),
+            grant: "pddg_sf_reval".into(),
+        },
+        SessionProxyHooks::default(),
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::clone(&dedupe),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // Verify healthy singleflight waiter still replays cached 200 after post-wait revalidation
+        // (same lease_id, same generation, unlatched) with exactly 1 upstream hit.
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let f1 = tokio::spawn(async move {
+            c1.post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), leader_entered.notified())
+            .await
+            .expect("leader must reach upstream");
+        let f2 = tokio::spawn(async move {
+            c2.post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        let waiter_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while dedupe.singleflight_waiter_count() < 1 {
+            assert!(std::time::Instant::now() < waiter_deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        release_leader.notify_one();
+        let (r1, r2) = tokio::join!(f1, f2);
+        assert_eq!(r1.unwrap().status(), StatusCode::OK);
+        assert_eq!(r2.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            lca_hits.load(Ordering::SeqCst),
+            1,
+            "healthy singleflight waiter must replay stored 200 after post-wait revalidation"
+        );
+    });
+}
