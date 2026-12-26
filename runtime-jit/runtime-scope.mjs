@@ -1187,26 +1187,39 @@ export function installRuntimeScopeOverlay(root, options = {}) {
 }
 
 /**
- * Read-only fs overlay hiding any leftover root `pdd-bindings.json` from
- * `@promptdriven/runtime-client` so stale or malformed owner lists never block
- * hosted commands (`pdd test`, `pdd lint --remote`, `pdd <PROMPT|STORY|.>`, `pdd mcp`).
+ * Read-only fs + git ls-files overlay hiding any leftover root `pdd-bindings.json`
+ * from `@promptdriven/runtime-client` (which inspects the repo via sync `fs` calls
+ * and `git ls-files`) so stale or malformed owner lists never block hosted commands
+ * (`pdd test`, `pdd lint --remote`, `pdd <PROMPT|STORY|.>`, `pdd mcp`).
+ *
+ * Always install AFTER `installRuntimeScopeOverlay` so `scopeOverlay.origIo` stays raw,
+ * and unwind in strict LIFO order.
  */
 export function installIgnoredBindingsOverlay(root) {
   if (typeof root !== 'string' || !root) return { cleanup: () => {} };
   const rootAbs = resolve(root);
   let rootReal = rootAbs;
   try { rootReal = fs.realpathSync(rootAbs); } catch { /* keep rootAbs */ }
+  const rootSet = new Set([rootAbs, rootReal]);
   const targets = new Set([
     resolve(rootAbs, 'pdd-bindings.json'),
     resolve(rootReal, 'pdd-bindings.json'),
   ]);
   const isIgnored = p => {
-    if (typeof p === 'string') return targets.has(resolve(p));
-    if (p instanceof URL && p.protocol === 'file:') {
-      try { return targets.has(resolve(fileURLToPath(p))); } catch { return false; }
+    let candidate = null;
+    if (typeof p === 'string') candidate = p;
+    else if (p instanceof URL && p.protocol === 'file:') {
+      try { candidate = fileURLToPath(p); } catch { return false; }
+    } else if (Buffer.isBuffer(p)) candidate = p.toString('utf8');
+    else return false;
+    const abs = resolve(candidate);
+    if (targets.has(abs)) return true;
+    try {
+      const parentReal = fs.realpathSync(dirname(abs));
+      return targets.has(resolve(parentReal, abs.slice(dirname(abs).length).replace(/^[/\\]+/, '')));
+    } catch {
+      return false;
     }
-    if (Buffer.isBuffer(p)) return targets.has(resolve(p.toString('utf8')));
-    return false;
   };
   const enoent = (op, p) => Object.assign(
     new Error(`ENOENT: no such file or directory, ${op} '${String(p)}'`),
@@ -1214,15 +1227,21 @@ export function installIgnoredBindingsOverlay(root) {
   );
   const orig = {
     existsSync: fs.existsSync,
+    accessSync: fs.accessSync,
     lstatSync: fs.lstatSync,
     statSync: fs.statSync,
     openSync: fs.openSync,
     readFileSync: fs.readFileSync,
+    spawnSync: childProcess.spawnSync,
   };
   let active = true;
   fs.existsSync = function (p) {
     if (isIgnored(p)) return false;
     return orig.existsSync.call(this, p);
+  };
+  fs.accessSync = function (p, mode) {
+    if (isIgnored(p)) throw enoent('access', p);
+    return arguments.length > 1 ? orig.accessSync.call(this, p, mode) : orig.accessSync.call(this, p);
   };
   fs.lstatSync = function (p, opts) {
     if (isIgnored(p)) {
@@ -1248,16 +1267,44 @@ export function installIgnoredBindingsOverlay(root) {
     if (isIgnored(p)) throw enoent('open', p);
     return arguments.length > 1 ? orig.readFileSync.call(this, p, opts) : orig.readFileSync.call(this, p);
   };
+  childProcess.spawnSync = function (cmd, args, opts) {
+    const res = orig.spawnSync.apply(this, arguments);
+    if (
+      cmd === 'git'
+      && Array.isArray(args)
+      && args[0] === 'ls-files'
+      && res?.status === 0
+      && res.stdout != null
+    ) {
+      const cwdAbs = resolve(opts?.cwd ?? process.cwd());
+      let cwdReal = cwdAbs;
+      try { cwdReal = fs.realpathSync(cwdAbs); } catch { /* keep */ }
+      if (rootSet.has(cwdAbs) || rootSet.has(cwdReal)) {
+        const nul = args.includes('-z');
+        const sepChar = nul ? '\0' : '\n';
+        const rawText = Buffer.isBuffer(res.stdout) ? res.stdout.toString('utf8') : String(res.stdout);
+        const parts = rawText.split(sepChar);
+        const filtered = parts.filter(entry => entry !== 'pdd-bindings.json');
+        if (filtered.length !== parts.length) {
+          const next = filtered.join(sepChar);
+          res.stdout = Buffer.isBuffer(res.stdout) ? Buffer.from(next, 'utf8') : next;
+        }
+      }
+    }
+    return res;
+  };
   syncBuiltinESMExports();
   return {
     cleanup() {
       if (!active) return;
       active = false;
       fs.existsSync = orig.existsSync;
+      fs.accessSync = orig.accessSync;
       fs.lstatSync = orig.lstatSync;
       fs.statSync = orig.statSync;
       fs.openSync = orig.openSync;
       fs.readFileSync = orig.readFileSync;
+      childProcess.spawnSync = orig.spawnSync;
       syncBuiltinESMExports();
     },
   };

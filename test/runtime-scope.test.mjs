@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  accessSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -13,8 +14,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEPRECATED_SOURCE_IGNORED_WARNING,
   DEPRECATED_SOURCE_WARNING,
@@ -95,32 +97,6 @@ test('parseRuntimeUploadPolicy and allowsUploadPath enforce fail-closed rules', 
       err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
     );
   }
-});
-
-test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json and restores cleanly', t => {
-  const root = makeTmp(t);
-  writeRel(root, 'pdd-bindings.json', '{not-json');
-  writeRel(root, 'prompts/app.prompt.md', '# App\n');
-  const bindingsPath = join(root, 'pdd-bindings.json');
-  const promptPath = join(root, 'prompts/app.prompt.md');
-
-  const overlay = installIgnoredBindingsOverlay(root);
-  try {
-    assert.equal(existsSync(bindingsPath), false);
-    assert.equal(lstatSync(bindingsPath, { throwIfNoEntry: false }), undefined);
-    assert.equal(statSync(bindingsPath, { throwIfNoEntry: false }), undefined);
-    assert.throws(() => lstatSync(bindingsPath), err => err?.code === 'ENOENT');
-    assert.throws(() => statSync(bindingsPath), err => err?.code === 'ENOENT');
-    assert.throws(() => openSync(bindingsPath, 'r'), err => err?.code === 'ENOENT');
-    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
-    assert.equal(existsSync(promptPath), true);
-    assert.equal(readFileSync(promptPath, 'utf8'), '# App\n');
-  } finally {
-    overlay.cleanup();
-  }
-
-  assert.equal(existsSync(bindingsPath), true);
-  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
 });
 
 test('validateUploadEntries and checkRegularNoSymlink fail closed on symlinks and ancestors', t => {
@@ -646,28 +622,123 @@ test('runtime.include replaces pdd-source.json via virtual overlay with backward
   }
 });
 
-test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json and restores cleanly', t => {
+test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json across fs/git/symlinks and stacks cleanly over runtime scope', t => {
   const root = makeTmp(t);
+  initGit(root);
   writeRel(root, 'pdd-bindings.json', '{not-json');
   writeRel(root, 'prompts/app.prompt.md', '# App\n');
+  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' });
+  spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, encoding: 'utf8' });
+
+  const aliasParent = makeTmp(t);
+  const rootAlias = join(aliasParent, 'repo-link');
+  symlinkSync(root, rootAlias);
+
   const bindingsPath = join(root, 'pdd-bindings.json');
+  const aliasBindingsPath = join(rootAlias, 'pdd-bindings.json');
   const promptPath = join(root, 'prompts/app.prompt.md');
 
+  // Install after scope overlay so scopeOverlay.origIo stays raw.
+  const scopeOverlay = installRuntimeScopeOverlay(root);
   const overlay = installIgnoredBindingsOverlay(root);
   try {
-    assert.equal(existsSync(bindingsPath), false);
-    assert.equal(lstatSync(bindingsPath, { throwIfNoEntry: false }), undefined);
-    assert.equal(statSync(bindingsPath, { throwIfNoEntry: false }), undefined);
-    assert.throws(() => lstatSync(bindingsPath), err => err?.code === 'ENOENT');
-    assert.throws(() => statSync(bindingsPath), err => err?.code === 'ENOENT');
-    assert.throws(() => openSync(bindingsPath, 'r'), err => err?.code === 'ENOENT');
-    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
+    // scopeOverlay.origIo retains raw disk access
+    assert.equal(scopeOverlay.origIo.readFileSync(bindingsPath, 'utf8'), '{not-json');
+
+    // String, URL, Buffer, and symlinked-root alias paths are all hidden
+    for (const candidate of [
+      bindingsPath,
+      pathToFileURL(bindingsPath),
+      Buffer.from(bindingsPath, 'utf8'),
+      aliasBindingsPath,
+    ]) {
+      assert.equal(existsSync(candidate), false);
+      assert.throws(() => accessSync(candidate), err => err?.code === 'ENOENT');
+      assert.equal(lstatSync(candidate, { throwIfNoEntry: false }), undefined);
+      assert.equal(statSync(candidate, { throwIfNoEntry: false }), undefined);
+      assert.throws(() => lstatSync(candidate), err => err?.code === 'ENOENT');
+      assert.throws(() => statSync(candidate), err => err?.code === 'ENOENT');
+      assert.throws(() => openSync(candidate, 'r'), err => err?.code === 'ENOENT');
+      assert.throws(() => readFileSync(candidate, 'utf8'), err => err?.code === 'ENOENT');
+    }
+
+    // git ls-files (-z and newline) drops root pdd-bindings.json while keeping prompts
+    const nulList = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+    assert.equal(nulList.status, 0);
+    const nulEntries = nulList.stdout.split('\0').filter(Boolean);
+    assert.ok(!nulEntries.includes('pdd-bindings.json'), JSON.stringify(nulEntries));
+    assert.ok(nulEntries.includes('prompts/app.prompt.md'), JSON.stringify(nulEntries));
+
+    const lineList = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' });
+    assert.equal(lineList.status, 0);
+    const lineEntries = lineList.stdout.split('\n').filter(Boolean);
+    assert.ok(!lineEntries.includes('pdd-bindings.json'), JSON.stringify(lineEntries));
+    assert.ok(lineEntries.includes('prompts/app.prompt.md'), JSON.stringify(lineEntries));
+
+    // Other files pass through untouched
     assert.equal(existsSync(promptPath), true);
     assert.equal(readFileSync(promptPath, 'utf8'), '# App\n');
   } finally {
     overlay.cleanup();
+    scopeOverlay.cleanup();
   }
 
+  // Cleanup restores both fs and git ls-files cleanly
   assert.equal(existsSync(bindingsPath), true);
   assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
+  const afterList = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
+  assert.ok(afterList.stdout.split('\0').includes('pdd-bindings.json'));
+});
+
+test('runtime-runner capture-source succeeds on a tracked malformed pdd-bindings.json and omits it', t => {
+  const located = resolveRuntimeClientLocation(process.env);
+  if (!located) return;
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(
+    root,
+    'prompts/app.prompt.md',
+    '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'user_stories/app.md',
+    '# Ping app\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'pdd-bindings.json', '{not-json');
+  spawnSync('git', ['add', '-A'], { cwd: root, encoding: 'utf8' });
+  spawnSync('git', ['commit', '-q', '-m', 'seed'], { cwd: root, encoding: 'utf8' });
+
+  const runnerPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'runtime-jit', 'runtime-runner.mjs');
+  const res = spawnSync(process.execPath, [runnerPath, 'capture-source'], {
+    cwd: root,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_PATH: located.dir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify({ root, tests: ['tests/app.json'] }),
+    },
+  });
+  assert.equal(res.status, 0, `capture-source failed: stdout=${res.stdout}\nstderr=${res.stderr}`);
+  const out = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(out.files) && out.files.includes('tests/app.json'), res.stdout);
+  assert.ok(out.files.includes('prompts/app.prompt.md'), res.stdout);
+  assert.ok(!out.files.includes('pdd-bindings.json'), res.stdout);
 });

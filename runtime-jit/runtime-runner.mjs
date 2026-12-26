@@ -2547,15 +2547,16 @@ async function main() {
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
   const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
-  const bindingsOverlay = scopeRoot
-    ? installIgnoredBindingsOverlay(scopeRoot)
-    : { cleanup: () => {} };
   let restoreOverlay = () => {};
   let scopeOverlay = { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
+  let bindingsOverlay = { cleanup: () => {} };
 
   try {
     restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
-    if (scopeRoot) scopeOverlay = installRuntimeScopeOverlay(scopeRoot);
+    if (scopeRoot) {
+      scopeOverlay = installRuntimeScopeOverlay(scopeRoot);
+      bindingsOverlay = installIgnoredBindingsOverlay(scopeRoot);
+    }
   const opts = payload?.options ?? {};
   const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
     || command === 'try'
@@ -2850,12 +2851,18 @@ async function main() {
           cwd: payload.root, env: { ...runEnv, PDD_INTERNAL_MCP_SNAPSHOT: '1' },
           encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30000,
         });
+        bindingsOverlay.cleanup();
+        scopeOverlay.cleanup();
         restoreOverlay();
         const documents = snapshot.status === 0 ? JSON.parse(snapshot.stdout) : {};
         preOverlayAuthoredCounts = measurePreOverlayAuthoredLineCounts(documents, origReadFileSync);
         authoredLinePort.resetForwardedCounts(null);
         delete ports.authoredLineCounts;
         restoreOverlay = installCompiledScenarioOverlay(documents);
+        if (scopeRoot) {
+          scopeOverlay = installRuntimeScopeOverlay(scopeRoot, { emitWarning: false });
+          bindingsOverlay = installIgnoredBindingsOverlay(scopeRoot);
+        }
         return documents;
       });
       ports.stdin = namedCaseInput(mod, payload.compiled_scenarios, process.stdin, reload);
@@ -2920,9 +2927,9 @@ async function main() {
   process.stderr.write(`Unknown runtime-runner command: ${String(command)}\n`);
   return 2;
   } finally {
+    bindingsOverlay.cleanup();
     scopeOverlay.cleanup();
     restoreOverlay();
-    bindingsOverlay.cleanup();
   }
 }
 
