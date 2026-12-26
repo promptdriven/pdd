@@ -133,6 +133,9 @@ test('#3498 + #3677 release workflow builds once, verifies exact artifacts, publ
   assert.match(workflow, /verify-published-npm:[\s\S]*?Install live from npm, run expect checks, and verify real update[\s\S]*?GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/);
   assert.match(workflow, /verify-published-pypi:/);
   assert.match(workflow, /os:\s*\[ubuntu-latest,\s*macos-latest\]/);
+  // #4373: readiness waits for PEP 691 JSON /simple/ and pip install retries with clean venv reset.
+  assert.match(workflow, /verify-published-pypi:[\s\S]*?Accept: application\/vnd\.pypi\.simple\.v1\+json[\s\S]*?https:\/\/pypi\.org\/simple\/pdd-cli\//);
+  assert.match(workflow, /verify-published-pypi:[\s\S]*?max_install_attempts=6[\s\S]*?rm -rf "\$smoke_dir\/venv"[\s\S]*?"\$smoke_dir\/venv\/bin\/pip" install --no-cache-dir --pre "pdd-cli==\$EXPECTED_PY_VERSION"[\s\S]*?if \[ "\$install_ok" -ne 1 \]/);
   assert.doesNotMatch(workflow, /uses:\s*[^\s@]+@[0-9a-f]{40}/, 'no new action SHA hash pins');
 });
 
