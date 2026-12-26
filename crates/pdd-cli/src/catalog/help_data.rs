@@ -492,7 +492,6 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "  pdd test --read [BATCH]            Read saved test results (online)\n",
             "  pdd test --screen URL --drawing PATH  Compare page vs .ui.svg (offline)\n",
             "  pdd test --live-local [STORY...]   Sandboxed local proof (--sandbox os|vm)\n",
-            "\n",
             "Common options:\n",
             "  --no-jit, --interpreter-only  Force the Interpreter without builds.\n",
             "  --ci             Fail on stale code, including with either override.\n",
