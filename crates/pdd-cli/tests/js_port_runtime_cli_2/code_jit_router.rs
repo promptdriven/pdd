@@ -625,12 +625,23 @@ console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks
     let code = run(&["code"]);
     passed(&code);
     assert!(stderr(&code).lines().any(|l| l == "local code"));
+    // --no-jit stays accepted alongside --target code and --target both on legacy command bindings.
+    let code_no_jit = run(&["code", "--no-jit"]);
+    passed(&code_no_jit);
+    assert!(stderr(&code_no_jit).lines().any(|l| l == "local code"));
     let both = run(&["both"]);
     passed(&both);
     assert!(
         stderr(&both).contains("local code + Interpreter"),
         "{}",
         stderr(&both)
+    );
+    let both_no_jit = run(&["both", "--no-jit"]);
+    passed(&both_no_jit);
+    assert!(
+        stderr(&both_no_jit).contains("local code + Interpreter"),
+        "{}",
+        stderr(&both_no_jit)
     );
     fs::remove_file(&runner).unwrap();
     let partial = run(&["both"]);
@@ -641,4 +652,158 @@ console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks
         stderr(&partial)
     );
     assert!(!stderr(&partial).contains("local code + Interpreter"));
+}
+
+#[test]
+fn target_code_flag_precedence_and_affected_with_start_bindings() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    let git = |args: &[&str]| {
+        passed(
+            &Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    git(&["init", "-q"]);
+    let owner = "prompts/inc.prompt.md";
+    fs::write(repo.join(owner), "# Inc\n\nReturn n + 1.\n").unwrap();
+    fs::write(
+        repo.join("user_stories/inc.md"),
+        "# Inc\n\n## Acceptance criteria\n\n1. **inc** Return n + 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/inc.json"),
+        json!({
+            "entry_path": owner,
+            "steps": [{"id": "s1", "op": "inc", "input": {"n": 2}, "checks": {"inc": [["result", "/n", "=", 3]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("inc.py"),
+        r#"# Prompt: prompts/inc.prompt.md
+import sys, json
+setup = json.loads(next(sys.stdin))
+assert setup["v"] == "pdd.door.v2" and "setup" in setup
+print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "entry": owner,
+            "code": {"targets": {(owner): {"kind": "door", "start": ["python3", "inc.py"]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "base",
+    ]);
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(["test"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // --target code --approve-workspace works cleanly on start bindings.
+    let approved = run(&["--target", "code", "--approve-workspace"]);
+    passed(&approved);
+    assert!(
+        stderr(&approved).contains("local code"),
+        "{}",
+        stderr(&approved)
+    );
+
+    // --target code --no-jit / --interpreter-only reaches code_jit policy (exit 1, not exit 2 usage).
+    for flag in ["--no-jit", "--interpreter-only"] {
+        let blocked = run(&["--target", "code", flag]);
+        assert_eq!(blocked.status.code(), Some(1), "{}", stderr(&blocked));
+        assert!(
+            stderr(&blocked).contains("blocked: forced"),
+            "{}",
+            stderr(&blocked)
+        );
+    }
+
+    // --target both --no-jit reaches code_jit strict parity check (exit 1, not exit 2 usage).
+    let both_blocked = run(&["--target", "both", "--no-jit"]);
+    assert_eq!(
+        both_blocked.status.code(),
+        Some(1),
+        "{}",
+        stderr(&both_blocked)
+    );
+    assert!(
+        stderr(&both_blocked).contains("strict parity unavailable"),
+        "{}",
+        stderr(&both_blocked)
+    );
+
+    // Prompt-only edit: --target code --affected skips cleanly (exit 0) and --target code --ci blocks with ci-stale.
+    fs::write(repo.join(owner), "# Inc\n\nReturn n + 1 (updated).\n").unwrap();
+    let prompt_only = run(&["--target", "code", "--affected", "--base", "HEAD"]);
+    passed(&prompt_only);
+    assert!(
+        String::from_utf8_lossy(&prompt_only.stdout).contains("0 code scenarios run"),
+        "{}",
+        String::from_utf8_lossy(&prompt_only.stdout)
+    );
+    let ci_stale = run(&["--target", "code", "--ci"]);
+    assert_eq!(ci_stale.status.code(), Some(1), "{}", stderr(&ci_stale));
+    assert!(
+        stderr(&ci_stale).contains("ci-stale"),
+        "{}",
+        stderr(&ci_stale)
+    );
+
+    // Revert prompt edit, touch owned code: --target code --affected routes through local code_jit (not unsupported local selection).
+    git(&["checkout", "--", owner]);
+    let orig = fs::read_to_string(repo.join("inc.py")).unwrap();
+    fs::write(repo.join("inc.py"), format!("{orig}# comment\n")).unwrap();
+    let code_affected = run(&["--target", "code", "--affected", "--base", "HEAD"]);
+    assert!(
+        !stderr(&code_affected).contains("unsupported local selection"),
+        "{}",
+        stderr(&code_affected)
+    );
+    // Code changed without re-verification -> blocked as unverified (not unsupported local selection!).
+    assert_eq!(
+        code_affected.status.code(),
+        Some(1),
+        "{}",
+        stderr(&code_affected)
+    );
+    assert!(
+        stderr(&code_affected).contains("unverified"),
+        "{}",
+        stderr(&code_affected)
+    );
 }

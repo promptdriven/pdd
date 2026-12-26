@@ -680,6 +680,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--resume"
                     | "--json"
                     | "--target"
+                    | "--no-jit"
             )
         }) || opt_str(&plan.options, "--target").is_some_and(|t| t != "code");
         if disallowed {
@@ -712,7 +713,16 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let disallowed = plan.options.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "--target" | "--json" | "--verbose" | "--ports" | "--affected" | "--base"
+                "--target"
+                    | "--json"
+                    | "--verbose"
+                    | "--ports"
+                    | "--affected"
+                    | "--base"
+                    | "--no-jit"
+                    | "--interpreter-only"
+                    | "--ci"
+                    | "--approve-workspace"
             )
         });
         if disallowed {
@@ -720,9 +730,6 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 "pdd test --target code accepts only --affected, --base, --json, --verbose and Story selections.\n",
             );
             return 2;
-        }
-        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
-            return code;
         }
         if has_flag(&plan.options, "--affected") {
             let Some(root) = git_root(opts.cwd) else {
@@ -767,6 +774,15 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 AffectedCiMode::CodeAffected => ci_plan.selected_code_scenarios,
                 AffectedCiMode::CodeFull => plan.operands.clone(),
             };
+            if ci_plan.mode != AffectedCiMode::PromptOnly {
+                let mut scoped = plan.clone();
+                scoped.options.remove("--affected");
+                scoped.options.remove("--base");
+                scoped.operands = words.clone();
+                if let Some(code) = super::code_jit::dispatch(&scoped, opts, None) {
+                    return code;
+                }
+            }
             let run_cwd = match ci_plan.mode {
                 AffectedCiMode::CodeAffected => real_root.as_path(),
                 AffectedCiMode::PromptOnly | AffectedCiMode::CodeFull => opts.cwd,
@@ -779,6 +795,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 &code_opts,
                 opts.env,
             );
+        }
+        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+            return code;
         }
         return run_compiled_test_with_verbose(
             opts.cwd,
@@ -801,6 +820,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     | "--fresh"
                     | "--max-calls"
                     | "--timeout"
+                    | "--no-jit"
+                    | "--interpreter-only"
+                    | "--ci"
+                    | "--approve-workspace"
             )
         });
         if disallowed {

@@ -339,10 +339,16 @@ impl DoorPool {
         report.recording = recording;
 
         if comparison_only {
-            self.dbs.savepoint_rollback("pdd_turn")?;
+            if let Err(err) = self.dbs.savepoint_rollback("pdd_turn") {
+                self.uncertain = true;
+                return Err(err);
+            }
             report.transaction = "rollback";
         } else {
-            self.dbs.savepoint_release("pdd_turn")?;
+            if let Err(err) = self.dbs.savepoint_release("pdd_turn") {
+                self.uncertain = true;
+                return Err(err);
+            }
             self.state = staged;
             self.revision = advance.world_revision;
             report.transaction = "retain";
