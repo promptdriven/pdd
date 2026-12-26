@@ -4,13 +4,17 @@
 //! upload conflict/retry resolution, and single/loop enrollment orchestration
 //! matching `src/accounts/enroll-{login,upload,iteration}.mjs`.
 
+pub mod replace_hint;
+
 use super::agy_auth::{import_agy_bundle, login_agy, sweep_agy_login_directories};
 use super::enroll_upload::{
     ask_prompt_raw, upload_account_with_conflict_and_retry, UploadOutcome, UploadParams,
 };
 use super::format::{
     account_display_state, default_account_label, derive_email_base_label, detect_codex_plan,
-    extract_codex_email, next_disambiguated_label, sanitize_label, sanitize_status_text,
+    extract_account_response_email, extract_agy_email, extract_codex_email,
+    format_enrolled_email_suffix, next_disambiguated_label, resolve_enrolled_email, sanitize_label,
+    sanitize_status_text,
 };
 use super::import_auth::{
     assert_non_symlink_import_file, detect_import_provider, parse_claude_credential_bundle_text,
@@ -936,11 +940,40 @@ fn enroll_single_iteration(
 ) -> Result<IterationOutcome, CloudAccountsError> {
     let interactive = loop_state.is_some() || (stdin_is_tty && stdout_is_tty);
     let now_ms = now_epoch_ms();
+    let pre_login_target_label = if mode == "add" && replace {
+        if let Some(ls) = loop_state.as_deref_mut() {
+            ls.has_explicit_prefix
+                .then(|| ls.peek_next_numbered_label())
+                .filter(|label| !label.is_empty())
+        } else {
+            requested_label
+                .map(|raw| sanitize_label(raw, ""))
+                .filter(|label| !label.is_empty())
+        }
+    } else {
+        None
+    };
 
     if provider == "codex" {
         let mut temp_login_dir: Option<PathBuf> = None;
         let run_res = (|| -> Result<IterationOutcome, CloudAccountsError> {
+            let mut preloaded_accounts: Option<(Vec<Value>, Vec<Value>)> = None;
             let (codex_bundle, import_source_path) = if mode == "add" {
+                if let Some(ref target) = pre_login_target_label {
+                    let hint = replace_hint::prepare_replace_email_hint(
+                        "codex",
+                        target,
+                        loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                        cwd,
+                        env,
+                        stdin_is_tty,
+                        stdout_is_tty,
+                    );
+                    preloaded_accounts = hint.preloaded_accounts;
+                    if let Some(line) = hint.line {
+                        replace_hint::emit_replace_hint_line(&line);
+                    }
+                }
                 let dir = create_temp_private_dir("pdd-codex-login-", None, env)?;
                 temp_login_dir = Some(dir.clone());
                 let mut login_env = env.clone();
@@ -990,11 +1023,18 @@ fn enroll_single_iteration(
                     .as_deref()
                     .is_some_and(|ls| ls.has_explicit_prefix);
 
-            let mut known_accounts = loop_state.as_deref().map(|ls| ls.known_accounts.clone());
+            let (preloaded_list, preloaded_invites) = match preloaded_accounts {
+                Some((accs, invs)) => (Some(accs), invs),
+                None => (None, Vec::new()),
+            };
+            let mut known_accounts = loop_state
+                .as_deref()
+                .map(|ls| ls.known_accounts.clone())
+                .or(preloaded_list);
             let mut known_invites = loop_state
                 .as_deref()
                 .map(|ls| ls.known_pending_invites.clone())
-                .unwrap_or_default();
+                .unwrap_or(preloaded_invites);
             let mut used_labels = loop_state
                 .as_deref()
                 .map(|ls| ls.used_labels.clone())
@@ -1152,7 +1192,14 @@ fn enroll_single_iteration(
                     "provider": "codex",
                 })
             });
-            if acc.get("provider_email").is_none() && !email.is_empty() {
+            if acc
+                .get("provider_email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && !email.is_empty()
+            {
                 acc["provider_email"] = Value::String(email.clone());
             }
             let acc_id_str = acc
@@ -1245,6 +1292,10 @@ fn enroll_single_iteration(
                 )
             };
 
+            let display_email =
+                resolve_enrolled_email((!email.is_empty()).then_some(email.as_str()), &acc);
+            let email_suffix = format_enrolled_email_suffix(&final_label, display_email.as_deref());
+
             if is_duplicate {
                 return Ok(IterationOutcome {
                     exit_code: 0,
@@ -1253,15 +1304,14 @@ fn enroll_single_iteration(
                     duplicate: true,
                     label: final_label.clone(),
                     message: format!(
-                        "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
+                        "Already enrolled as {final_label}{email_suffix} — refreshed credentials. Existing shares remain active.{share_suffix}\n{interpreter_notice}{scrub_warning}"
                     ),
                 });
             }
 
-            let identity_note = if email.is_empty() {
-                String::new()
-            } else {
-                format!("{email} -> \"{final_label}\", ")
+            let identity_note = match display_email.as_deref() {
+                Some(e) => format!("{e} -> \"{final_label}\", "),
+                None => String::new(),
             };
             let managed_disp = pdd_managed_codex_home(env).display().to_string();
             let mat_note = if lease_materialized {
@@ -1284,11 +1334,27 @@ fn enroll_single_iteration(
         return run_res;
     }
 
+    let mut preloaded_accounts: Option<(Vec<Value>, Vec<Value>)> = None;
     let agy_bundle = if provider != "agy" {
         None
     } else if mode == "import" {
         Some(import_agy_bundle(cwd, env, from_option)?)
     } else {
+        if let Some(ref target) = pre_login_target_label {
+            let hint = replace_hint::prepare_replace_email_hint(
+                "agy",
+                target,
+                loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                cwd,
+                env,
+                stdin_is_tty,
+                stdout_is_tty,
+            );
+            preloaded_accounts = hint.preloaded_accounts;
+            if let Some(line) = hint.line {
+                replace_hint::emit_replace_hint_line(&line);
+            }
+        }
         match login_agy(cwd, env)? {
             Ok(bundle) => Some(bundle),
             Err(exit_code) => {
@@ -1316,6 +1382,23 @@ fn enroll_single_iteration(
                     piped_stdin,
                     now_ms,
                 )?));
+            }
+            if stdin_is_tty && stdout_is_tty {
+                if let Some(ref target) = pre_login_target_label {
+                    let hint = replace_hint::prepare_replace_email_hint(
+                        "claude",
+                        target,
+                        loop_state.as_deref().map(|ls| ls.known_accounts.as_slice()),
+                        cwd,
+                        env,
+                        stdin_is_tty,
+                        stdout_is_tty,
+                    );
+                    preloaded_accounts = hint.preloaded_accounts;
+                    if let Some(line) = hint.line {
+                        replace_hint::emit_replace_hint_line(&line);
+                    }
+                }
             }
             let dir = create_temp_private_dir("pdd-claude-login-", None, env)?;
             temp_claude_dir = Some(dir.clone());
@@ -1427,6 +1510,10 @@ fn enroll_single_iteration(
         });
     }
 
+    let (preloaded_list, preloaded_invites) = match preloaded_accounts {
+        Some((accs, invs)) => (Some(accs), invs),
+        None => (None, Vec::new()),
+    };
     let upload = upload_account_with_conflict_and_retry(UploadParams {
         provider,
         initial_label: &candidate_label,
@@ -1438,11 +1525,14 @@ fn enroll_single_iteration(
         bundle: &bundle,
         share_payloads,
         source_hint: None,
-        known_accounts: loop_state.as_deref().map(|ls| ls.known_accounts.clone()),
+        known_accounts: loop_state
+            .as_deref()
+            .map(|ls| ls.known_accounts.clone())
+            .or(preloaded_list),
         known_pending_invites: loop_state
             .as_deref()
             .map(|ls| ls.known_pending_invites.clone())
-            .unwrap_or_default(),
+            .unwrap_or(preloaded_invites),
         used_labels: loop_state
             .as_deref()
             .map(|ls| ls.used_labels.clone())
@@ -1500,13 +1590,29 @@ fn enroll_single_iteration(
         ),
     };
 
-    let acc = created.get("account").cloned().unwrap_or_else(|| {
+    let local_email = if provider == "agy" {
+        extract_agy_email(&bundle)
+    } else {
+        extract_account_response_email(&bundle)
+    };
+    let mut acc = created.get("account").cloned().unwrap_or_else(|| {
         json!({
             "account_id": created.get("account_id").and_then(Value::as_str).unwrap_or(&resolved_label),
             "label": resolved_label,
             "provider": provider,
         })
     });
+    if acc
+        .get("provider_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        if let Some(ref email) = local_email {
+            acc["provider_email"] = Value::String(email.clone());
+        }
+    }
     let acc_id_str = acc
         .get("account_id")
         .and_then(Value::as_str)
@@ -1565,13 +1671,17 @@ fn enroll_single_iteration(
     }
     let share_suffix = format_share_suffix(&share_notes);
 
+    let display_email = resolve_enrolled_email(local_email.as_deref(), &acc);
+    let email_suffix = format_enrolled_email_suffix(&final_label, display_email.as_deref());
     let message = if is_duplicate {
         format!(
-            "Already enrolled as {final_label} — refreshed credentials. Existing shares remain active.{share_suffix}"
+            "Already enrolled as {final_label}{email_suffix} — refreshed credentials. Existing shares remain active.{share_suffix}"
         )
     } else {
         let name = if provider == "agy" { "agy" } else { "Claude" };
-        format!("Enrolled {name} account \"{final_label}\" in PDD Cloud.{share_suffix}")
+        format!(
+            "Enrolled {name} account \"{final_label}\"{email_suffix} in PDD Cloud.{share_suffix}"
+        )
     };
 
     Ok(IterationOutcome {
