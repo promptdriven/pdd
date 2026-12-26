@@ -1,7 +1,12 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
-use super::builder::{Adapter, Generated, Proof, Request};
-use crate::compiled_test::binding::{load_code_config, validate_command_spec};
+use super::{
+    builder::{Adapter, Generated, Proof, Request},
+    sandbox::{prepare_builder_command, resolve_builder_read_limit},
+};
+use crate::compiled_test::binding::{
+    load_code_config, resolve_code_binding, validate_command_spec,
+};
 use pdd_core::code_jit::Binding;
 use serde_json::Value;
 use std::{
@@ -42,6 +47,7 @@ pub fn parse_binding(target: &Value) -> io::Result<Binding> {
         )?,
         build: target
             .get("build")
+            .filter(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
             .map(command)
             .transpose()?
             .unwrap_or_default(),
@@ -130,9 +136,46 @@ fn copy_answers(from: &Path, to: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Language-neutral instructions for the built-in Code-Space JIT builder.
+pub fn builder_instructions(owner: &str, request_json: &str) -> String {
+    let example_config = serde_json::json!({
+        "code": {
+            "targets": {
+                owner: {
+                    "kind": "cli",
+                    "build": ["<build-program>", "<build-argument>"],
+                    "command": ["<program>", "<argument>"]
+                }
+            }
+        }
+    });
+    format!(
+        "Look at the project first. Use the language, build tool and style of the code around it, and never add a new language. \
+Return only JSON {{\"files\":{{\"<relative/path>\":\"<full source>\",\"pdd.json\":\"<full pdd.json>\"}},\"binding\":{{\"kind\":\"cli\",\"build\":[\"<build-program>\",\"<build-argument>\"],\"start\":[\"<program>\",\"<argument>\"],\"env\":[]}},\"needs_package\":false}} (set \"build\":[] when no build step is needed). \
+Include a complete pdd.json entry keyed by the exact prompt path \"{owner}\" whose \"build\" and \"command\" match binding.build and binding.start, for example: {example_config}. \
+Preserve any other entries already in pdd.json. \
+When prompt_diff is non-null edit only that change, preserving helpers. \
+Put // Prompt: {owner} (# Prompt: {owner} for Python) on line one of each prompt-owned file; do not add a Prompt header to existing shared files such as src/lib.rs. \
+Use cli, http, mcp or pdd.door.v2. Never install packages. Report needs_package if required. Request: {request_json}"
+    )
+}
+
 impl Adapter for ProcessAdapter {
     fn validate_binding(&self, copy: &Path, owner: &str, expected: &Binding) -> io::Result<()> {
         if binding(copy, owner)?.as_ref() != Some(expected) || expected.start.is_empty() {
+            return Err(io::Error::other(
+                "candidate does not match its Story command",
+            ));
+        }
+        let cfg = load_code_config(copy, None);
+        if let Some(err) = cfg.error {
+            return Err(io::Error::other(err));
+        }
+        let resolved = resolve_code_binding(owner, None, &cfg);
+        if let Some(err) = resolved.error {
+            return Err(io::Error::other(err));
+        }
+        if resolved.binding.is_none() {
             return Err(io::Error::other(
                 "candidate does not match its Story command",
             ));
@@ -145,25 +188,47 @@ impl Adapter for ProcessAdapter {
         r: &Request,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<Generated> {
-        let mut input = serde_json::to_vec(r)?;
-        let mut cmd = if let Some(bin) = &self.builder {
-            Command::new(bin)
+        let raw_request = serde_json::to_string(r)?;
+        let scratch_parent = copy.parent().unwrap_or(copy);
+        let scratch = tempfile::Builder::new()
+            .prefix("builder-tmp-")
+            .tempdir_in(scratch_parent)?;
+        let limit = resolve_builder_read_limit(
+            copy,
+            scratch.path(),
+            self.builder.as_deref(),
+            dirs::home_dir().as_deref(),
+            None,
+        );
+        let (program, args, input) = if let Some(bin) = &self.builder {
+            (
+                bin.to_string_lossy().into_owned(),
+                Vec::new(),
+                raw_request.into_bytes(),
+            )
         } else {
-            let mut cmd = Command::new("codex");
-            cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only"]);
+            let mut args = vec![
+                "exec".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+            ];
             if let Some(m) = &r.model {
-                cmd.arg("--model").arg(m);
+                args.push("--model".to_string());
+                args.push(m.clone());
             }
             if let Some(e) = &r.effort {
-                cmd.arg("-c").arg(format!(
+                args.push("-c".to_string());
+                args.push(format!(
                     "model_reasoning_effort={}",
                     serde_json::to_string(e)?
                 ));
             }
-            cmd.arg("-");
-            input=format!(r#"Return only JSON {{"files":{{"relative/path":"full source"}},"binding":{{"kind":"cli","start":["python3","relative/path"],"build":[],"env":[]}},"needs_package":false}}. Implement the prompt as readable project code in its natural layout. When prompt_diff is non-null edit only that change, preserving helpers. Use // Prompt: <owner> (# for Python) on line one. Include pdd.json with code.commands or code.targets matching the binding. Use cli, http, mcp or pdd.door.v2. Never install packages. Report needs_package if required. Request: {}"#,String::from_utf8_lossy(&input)).into_bytes();
-            cmd
+            args.push("-".to_string());
+            let prompt_bytes = builder_instructions(&r.owner, &raw_request).into_bytes();
+            ("codex".to_string(), args, prompt_bytes)
         };
+        let mut cmd = prepare_builder_command(&program, &args, &limit)?;
         Ok(serde_json::from_slice(&run(
             &mut cmd, copy, &input, cancel,
         )?)?)
@@ -188,6 +253,10 @@ impl Adapter for ProcessAdapter {
             run(
                 Command::new("git").args([
                     "-c",
+                    "user.name=pdd",
+                    "-c",
+                    "user.email=pdd@local",
+                    "-c",
                     "commit.gpgSign=false",
                     "-c",
                     "core.hooksPath=/dev/null",
@@ -206,7 +275,9 @@ impl Adapter for ProcessAdapter {
         if let Some(bound) = binding(copy, owner)? {
             if let Some((program, args)) = bound.build.split_first() {
                 let mut build = Command::new(program);
-                build.args(args);
+                build
+                    .args(args)
+                    .env("CARGO_TARGET_DIR", copy.join("target"));
                 if program == "cargo" && !args.iter().any(|a| a == "--target-dir") {
                     build.arg("--target-dir").arg(copy.join("target"));
                 }
@@ -219,6 +290,7 @@ impl Adapter for ProcessAdapter {
         let result = run(
             Command::new(&self.pdd)
                 .args(["test", "--target", target, "--json"])
+                .env("CARGO_TARGET_DIR", copy.join("target"))
                 .env("PDD_JIT_VERIFY", "1"),
             copy,
             &[],

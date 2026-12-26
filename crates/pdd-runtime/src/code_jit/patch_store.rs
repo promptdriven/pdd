@@ -256,11 +256,11 @@ fn install(root: &Path, path: &str, content: &str, old: Option<&String>) -> io::
 impl Candidate {
     pub(super) fn live(&self, root: &Path) -> io::Result<Files> {
         let unit = self.pin.unit();
-        if self
-            .outputs
-            .keys()
-            .any(|p| p != "pdd.json" && !unit.owned().contains(p))
-        {
+        if self.outputs.keys().any(|p| {
+            p != "pdd.json"
+                && !unit.owned().contains(p)
+                && !(self.before.contains_key(p) && unit.inputs().contains(p))
+        }) {
             return Err(io::Error::other("unsafe target"));
         }
         scoped(root, unit)

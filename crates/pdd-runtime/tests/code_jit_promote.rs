@@ -482,23 +482,29 @@ fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
 #[test]
 fn prompt_edit_stops_a_real_inflight_process() {
     use pdd_runtime::code_jit::process::ProcessAdapter;
+    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     let (tmp, ws, unit) = project();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let compiler = tmp.path().join("compiler");
-    fs::write(&compiler, "#!/bin/sh\ntouch \"$0.started\"\nsleep 20\n").unwrap();
+    fs::write(
+        &compiler,
+        format!(
+            "#!/usr/bin/env python3\nimport socket, time\ns = socket.create_connection(('127.0.0.1', {port}))\ns.close()\ntime.sleep(20)\n"
+        ),
+    )
+    .unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
     let adapter = ProcessAdapter {
-        builder: Some(compiler.clone()),
+        builder: Some(compiler),
         pdd: tmp.path().join("unused"),
     };
     let pin = unit.capture(ws.root()).unwrap();
     thread::scope(|scope| {
         let worker = scope.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
         let start = Instant::now();
-        while !compiler.with_extension("started").exists() {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(5));
-        }
+        let _ = listener.accept().unwrap();
         fs::write(ws.root().join(OWNER), "edited").unwrap();
         assert_eq!(worker.join().unwrap().unwrap_err().to_string(), "conflict");
         assert!(start.elapsed() < Duration::from_secs(6));
@@ -714,4 +720,301 @@ fn verification_cannot_change_scoped_files_or_add_unsafe_inputs() {
     assert_eq!(calc.suites.load(Ordering::SeqCst), 0);
     assert!(pin.current(ws.root()));
     assert!(!ws.root().join(TARGET).exists());
+}
+
+#[test]
+fn language_neutral_instructions_and_foreign_language_rejection() {
+    use pdd_runtime::code_jit::process::builder_instructions;
+    let prompt_text = builder_instructions("prompts/tax.prompt.md", "{}");
+    assert!(
+        prompt_text.contains(
+            "Look at the project first. Use the language, build tool and style of the code around it, and never add a new language."
+        ),
+        "{prompt_text}"
+    );
+    assert!(
+        prompt_text.contains(r#""start":["<program>","<argument>"]"#),
+        "{prompt_text}"
+    );
+    assert!(
+        prompt_text.contains(r#""build":["<build-program>","<build-argument>"]"#),
+        "{prompt_text}"
+    );
+    assert!(!prompt_text.contains("python3"), "{prompt_text}");
+    assert!(
+        prompt_text.contains(r#""prompts/tax.prompt.md""#),
+        "{prompt_text}"
+    );
+    assert!(
+        prompt_text.contains(r#""command":["<program>","<argument>"]"#),
+        "{prompt_text}"
+    );
+    assert!(prompt_text.contains("src/lib.rs"), "{prompt_text}");
+
+    // Rust project rejects Python candidate deterministically without touching live files.
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(
+        ws.root().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.root().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    let err = promote(&ws, &pin, &explicit(), &calc)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("foreign language"), "{err}");
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 0);
+    assert!(!ws.root().join(TARGET).exists());
+
+    // JavaScript project also rejects Python candidate deterministically.
+    let (_tmp2, ws2, unit2) = project();
+    fs::write(
+        ws2.root().join("package.json"),
+        r#"{"name":"demo","type":"module"}"#,
+    )
+    .unwrap();
+    fs::write(ws2.root().join("index.js"), "export const x = 1;\n").unwrap();
+    let calc2 = Calculator::default();
+    let pin2 = unit2.capture(ws2.root()).unwrap();
+    let err2 = promote(&ws2, &pin2, &explicit(), &calc2)
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("foreign language"), "{err2}");
+    assert_eq!(calc2.suites.load(Ordering::SeqCst), 0);
+    assert!(!ws2.root().join(TARGET).exists());
+}
+
+#[test]
+fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
+    struct RustSharedAdapter {
+        target_other_owner: bool,
+        target_secret: bool,
+    }
+    impl Adapter for RustSharedAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(
+                "src/add.rs".into(),
+                format!("// Prompt: {OWNER}\npub fn add(n: i32) -> i32 {{ n + 1 }}\n"),
+            );
+            if self.target_other_owner {
+                files.insert(
+                    "src/other.rs".into(),
+                    "// Prompt: prompts/other.prompt.md\npub fn tampered() {}\n".into(),
+                );
+            } else if self.target_secret {
+                files.insert(".env".into(), "SECRET=1\n".into());
+            } else {
+                // Existing shared file src/lib.rs intentionally has NO `// Prompt:` header.
+                files.insert(
+                    "src/lib.rs".into(),
+                    "pub mod existing;\npub mod add;\n".into(),
+                );
+                files.insert(
+                    "pdd.json".into(),
+                    serde_json::json!({
+                        "code": {
+                            "targets": {
+                                (OWNER): {
+                                    "kind": "cli",
+                                    "build": ["cargo", "build"],
+                                    "command": ["target/debug/demo"]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            Ok(Generated {
+                files,
+                binding: Binding {
+                    kind: "cli".into(),
+                    build: vec!["cargo".into(), "build".into()],
+                    start: vec!["target/debug/demo".into()],
+                    env: vec![],
+                },
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _owner: &str,
+            copy: &Path,
+            _local: bool,
+            _answers: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            assert!(fs::read_to_string(copy.join("src/lib.rs"))?.contains("pub mod add;"));
+            assert!(fs::read_to_string(copy.join("src/add.rs"))?.contains("pub fn add"));
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(
+        ws.root().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.root().join("src/lib.rs"), "pub mod existing;\n").unwrap();
+    fs::write(
+        ws.root().join("src/other.rs"),
+        "// Prompt: prompts/other.prompt.md\npub fn keep() {}\n",
+    )
+    .unwrap();
+    let pin = unit.capture(ws.root()).unwrap();
+
+    // Editing a file owned by a different prompt is rejected.
+    let err = promote(
+        &ws,
+        &pin,
+        &explicit(),
+        &RustSharedAdapter {
+            target_other_owner: true,
+            target_secret: false,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(err, "owned by another prompt");
+    assert!(!ws.root().join("src/add.rs").exists());
+
+    // Editing protected paths (.env) is rejected.
+    let err = promote(
+        &ws,
+        &pin,
+        &explicit(),
+        &RustSharedAdapter {
+            target_other_owner: false,
+            target_secret: true,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(err, "unsafe target");
+
+    // Editing existing shared src/lib.rs without a Prompt header succeeds as a review patch!
+    let review = promote(
+        &ws,
+        &pin,
+        &explicit(),
+        &RustSharedAdapter {
+            target_other_owner: false,
+            target_secret: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(review.action, "review");
+    assert_eq!(review.written, ["src/add.rs"]);
+    assert_eq!(review.saved, ["pdd.json", "src/lib.rs"]);
+    assert_eq!(
+        fs::read_to_string(ws.root().join("src/lib.rs")).unwrap(),
+        "pub mod existing;\n"
+    );
+    let diff_text = fs::read_to_string(review.patch.unwrap()).unwrap();
+    assert!(diff_text.contains("+++ b/src/lib.rs"), "{diff_text}");
+    assert!(diff_text.contains("+pub mod add;"), "{diff_text}");
+    assert!(!diff_text.contains("// Prompt:"), "{diff_text}");
+
+    // Concurrent edit to src/lib.rs fences acceptance.
+    fs::write(ws.root().join("src/lib.rs"), "pub mod concurrent;\n").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        "conflict"
+    );
+    fs::write(ws.root().join("src/lib.rs"), "pub mod existing;\n").unwrap();
+
+    let applied = accept_pending_patch(&ws, OWNER).unwrap();
+    assert_eq!(applied.action, "publish");
+    assert_eq!(applied.written, ["src/add.rs", "pdd.json", "src/lib.rs"]);
+    assert_eq!(
+        fs::read_to_string(ws.root().join("src/lib.rs")).unwrap(),
+        "pub mod existing;\npub mod add;\n"
+    );
+
+    // Recorded inputs include src/lib.rs so receipt matches ready state.
+    let rust_binding = Binding {
+        kind: "cli".into(),
+        build: vec!["cargo".into(), "build".into()],
+        start: vec!["target/debug/demo".into()],
+        env: vec![],
+    };
+    let ws2 = Workspace::at(
+        ws.root(),
+        &tmp.path().join("home"),
+        [(OWNER.into(), rust_binding)].into(),
+    )
+    .unwrap();
+    unit.add_owned("src/add.rs".into());
+    for inp in ws2.recorded_inputs(OWNER).unwrap() {
+        unit.add_input(inp);
+    }
+    let pin2 = unit.capture(ws2.root()).unwrap();
+    assert_eq!(
+        ws2.workspace_trust(OWNER, &pin2).unwrap().route,
+        Route::Local
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn builder_process_cannot_read_sibling_host_project_or_live_repo() {
+    use pdd_runtime::code_jit::process::ProcessAdapter;
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, ws, unit) = project();
+    let sibling = tmp.path().join("other-project");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("secret.txt"), "top-secret").unwrap();
+    let builder = tmp.path().join("probe-builder.py");
+    fs::write(
+        &builder,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+_ = json.load(sys.stdin)
+assert Path({owner:?}).read_text().strip() == "1"
+for forbidden in [{sibling:?}, {live:?}]:
+    try:
+        os.listdir(forbidden)
+        sys.stderr.write(f"LEAKED:{{forbidden}}\n")
+        sys.exit(99)
+    except PermissionError:
+        pass
+print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "cli", "start": ["python3", "math/add.py"], "build": [], "env": []}}}}))
+"#,
+            owner = OWNER,
+            sibling = sibling.to_string_lossy(),
+            live = ws.root().to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    let adapter = ProcessAdapter {
+        builder: Some(builder),
+        pdd: tmp.path().join("unused"),
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    // Builder runs inside read-limit, proves sibling & live repo are blocked with PermissionError,
+    // and exits cleanly returning needs_package=true -> "package approval required".
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &adapter)
+            .unwrap_err()
+            .to_string(),
+        "package approval required"
+    );
 }

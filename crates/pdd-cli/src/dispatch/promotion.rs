@@ -110,11 +110,13 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             results.push(serde_json::to_value(accept_pending_patch(&ws, owner)?)?);
             continue;
         }
-        let inputs = target["inputs"]
+        let mut inputs: Vec<String> = target["inputs"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|p| p.as_str().map(String::from));
+            .filter_map(|p| p.as_str().map(String::from))
+            .collect();
+        inputs.extend(ws.recorded_inputs(owner)?);
         let unit = Unit::discover(
             &found,
             owner,

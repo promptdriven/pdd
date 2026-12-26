@@ -219,6 +219,13 @@ impl Workspace {
     pub fn history(&self, stem: &str) -> io::Result<Option<History>> {
         load(&self.checkpoint(stem))
     }
+    /// Extra input paths captured in the current local receipt baseline (such as edited shared files).
+    pub fn recorded_inputs(&self, stem: &str) -> io::Result<Vec<String>> {
+        Ok(load::<Record>(&self.path(stem))?
+            .filter(|r| r.passed && r.workspace == self.id && r.stem == stem)
+            .map(|r| r.baseline.unit().inputs().to_vec())
+            .unwrap_or_default())
+    }
     /// Serialize save, resume and worker events against the last local checkpoint.
     /// The host supplies Snapshot::code_revision() as code revision for pinned development calls.
     pub fn reconcile(&self, edit: Edit, reserve: impl FnOnce() -> bool) -> io::Result<Outcome> {

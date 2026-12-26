@@ -3,6 +3,7 @@
 use super::{
     cache::{directory, hash, read, revision, Flight},
     frequency::{self, Options},
+    language::{detect_project_languages, extension_language, validate_candidate_languages},
     patch_store::{
         copy_declared, copy_workspace, diff, patch_dir, safe, scoped, Candidate, Files, Pending,
         ResultInfo,
@@ -64,6 +65,47 @@ pub trait Adapter {
 }
 fn err(s: &str) -> io::Error {
     io::Error::other(s.to_owned())
+}
+
+fn is_protected_output(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".prompt.md")
+        || lower.starts_with("prompts/")
+        || lower.starts_with("user_stories/")
+        || lower.starts_with("contracts/")
+    {
+        return true;
+    }
+    for part in path.split('/') {
+        if part.starts_with('.') {
+            return true;
+        }
+        let part_lower = part.to_ascii_lowercase();
+        if matches!(
+            part_lower.as_str(),
+            "id_rsa" | "id_ed25519" | "id_ecdsa" | "credentials.json"
+        ) || part_lower.ends_with(".pem")
+            || part_lower.ends_with(".key")
+            || part_lower.ends_with(".p12")
+            || part_lower.ends_with(".pfx")
+            || part_lower.ends_with(".jks")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn require_ownership_header(path: &str, content: &str, owner: &str) -> io::Result<()> {
+    let prefix = if path.ends_with(".py") { "#" } else { "//" };
+    let header = format!("{prefix} Prompt: {owner}");
+    let head = &content.as_bytes()[..content.len().min(4096)];
+    if !content.lines().any(|line| line.trim() == header)
+        || !head.windows(header.len()).any(|s| s == header.as_bytes())
+    {
+        return Err(err("missing ownership header"));
+    }
+    Ok(())
 }
 fn queue(ws: &Workspace, owner: &str, previous: &Snapshot, pin: &Snapshot) -> io::Result<()> {
     let prior = ws.history(owner)?.unwrap_or_else(|| History {
@@ -167,12 +209,15 @@ pub fn promote(
         .has_owner()
         .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
+    let project_languages = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+    let lang_key: Vec<&'static str> = project_languages.iter().map(|l| l.label()).collect();
     let key = hash(serde_json::to_vec(&(
         revision(pin),
         opts.fresh,
         &opts.model,
         &opts.effort,
         ws.binding(owner).ok(),
+        &lang_key,
     ))?);
     let flight = Flight::acquire(ws, &key)?;
     let trust = build_trust(ws, owner, pin)?;
@@ -218,6 +263,7 @@ pub fn promote(
         if !candidate.pin.unit().has_owner() || candidate.pin.unit().owner() != owner {
             return Err(err("wrong artifact"));
         }
+        validate_candidate_languages(&project_languages, &candidate.outputs, &candidate.binding)?;
         let live = candidate.live(ws.root())?;
         if !opts.explicit && (opts.disabled || opts.consumer) {
             return Ok(ResultInfo::new(
@@ -349,8 +395,14 @@ fn build(
     generated
         .files
         .retain(|path, content| initial.get(path) != Some(&hash(content)));
+    let project_languages = detect_project_languages(copy, Some(&owner), unit.owned())?;
+    validate_candidate_languages(&project_languages, &generated.files, &generated.binding)?;
     for (path, content) in &generated.files {
-        if !safe(path) || path == &owner || unit.contracts().contains(path) {
+        if !safe(path)
+            || path == &owner
+            || unit.contracts().contains(path)
+            || (path != "pdd.json" && is_protected_output(path))
+        {
             return Err(err("unsafe target"));
         }
         if path == "pdd.json" {
@@ -368,46 +420,30 @@ fn build(
             }
             unit.add_input(path.clone());
         } else {
-            if !matches!(
-                Path::new(path).extension().and_then(|s| s.to_str()),
-                Some(
-                    "py" | "js"
-                        | "cjs"
-                        | "mjs"
-                        | "jsx"
-                        | "ts"
-                        | "tsx"
-                        | "mts"
-                        | "cts"
-                        | "rs"
-                        | "go"
-                        | "java"
-                        | "cs"
-                        | "cpp"
-                        | "cc"
-                        | "cxx"
-                        | "hpp"
-                        | "h"
-                        | "swift"
-                        | "kt"
-                        | "kts"
-                )
-            ) {
+            if extension_language(path).is_none() {
                 return Err(err("unsupported source path"));
             }
-            if copy.join(path).symlink_metadata().is_ok() && !unit.owned().contains(path) {
-                return Err(err("unowned target"));
+            let content_owners = pdd_core::ownership::header_prompts(content);
+            if content_owners.iter().any(|p| p != &owner) {
+                return Err(err("owned by another prompt"));
             }
-            let prefix = if path.ends_with(".py") { "#" } else { "//" };
-            let header = format!("{prefix} Prompt: {owner}");
-            if !content.lines().any(|line| line.trim() == header)
-                || !content.as_bytes()[..content.len().min(4096)]
-                    .windows(header.len())
-                    .any(|s| s == header.as_bytes())
-            {
-                return Err(err("missing ownership header"));
+            if unit.owned().contains(path) {
+                require_ownership_header(path, content, &owner)?;
+            } else if let Ok(meta) = copy.join(path).symlink_metadata() {
+                if !meta.is_file() {
+                    return Err(err("conflict"));
+                }
+                let existing_text = fs::read_to_string(copy.join(path))?;
+                if !pdd_core::ownership::header_prompts(&existing_text).is_empty() {
+                    return Err(err("owned by another prompt"));
+                }
+                // Existing shared/unowned file (for example src/lib.rs): no Prompt header required;
+                // track it as a scoped input so its diff is saved as a verified review patch.
+                unit.add_input(path.clone());
+            } else {
+                require_ownership_header(path, content, &owner)?;
+                unit.add_owned(path.clone());
             }
-            unit.add_owned(path.clone());
         }
     }
     // The generated binding can introduce helpers and destinations unknown at
