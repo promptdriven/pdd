@@ -36,6 +36,7 @@ import {
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
+  installIgnoredBindingsOverlay,
   installRuntimeScopeOverlay,
   loadPhysicalWorkspaceAllowedPaths,
   loadRuntimeUploadPolicy,
@@ -2543,15 +2544,18 @@ async function main() {
     forwardedCounts: payload.authored_line_counts,
     preOverlayCounts: () => preOverlayAuthoredCounts,
   });
-  let restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
   const scopeEnabledCommand = ['check', 'try', 'call', 'mcp', 'capture-source'].includes(command);
   const scopeBaseCwd = payload.root ?? payload.cwd ?? process.cwd();
   const scopeRoot = scopeEnabledCommand ? (findGitRoot(scopeBaseCwd) ?? scopeBaseCwd) : null;
-  const scopeOverlay = scopeRoot
-    ? installRuntimeScopeOverlay(scopeRoot)
-    : { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
+  const bindingsOverlay = scopeRoot
+    ? installIgnoredBindingsOverlay(scopeRoot)
+    : { cleanup: () => {} };
+  let restoreOverlay = () => {};
+  let scopeOverlay = { configured: false, policy: null, workspaceAllowedPaths: null, origIo: undefined, cleanup: () => {} };
 
   try {
+    restoreOverlay = installCompiledScenarioOverlay(payload.compiled_scenarios);
+    if (scopeRoot) scopeOverlay = installRuntimeScopeOverlay(scopeRoot);
   const opts = payload?.options ?? {};
   const stateNeedsWrite = (command === 'check' && !(opts['--files'] || opts['--explain-bindings'] || opts['--read']))
     || command === 'try'
@@ -2917,6 +2921,8 @@ async function main() {
   return 2;
   } finally {
     scopeOverlay.cleanup();
+    restoreOverlay();
+    bindingsOverlay.cleanup();
   }
 }
 

@@ -725,7 +725,7 @@ fn offline_lint_accepts_legacy_v1_and_rejects_broken_references() {
     assert_eq!(legacy_code, 0, "{legacy_doc}");
     assert_eq!(
         legacy_doc["warnings"],
-        json!(["Warning: Run pdd migrate to switch to named criteria"])
+        json!(["Warning: Switch Story criteria and tests to named criteria"])
     );
     write(
         legacy_dir.path(),
@@ -1016,7 +1016,7 @@ fn diff_lint_warns_untouched_legacy_unbound_scenario_and_errors_when_edited() {
     assert_eq!(diff_doc["problems"], json!([]), "{diff_doc}");
     assert_eq!(
         diff_doc["warnings"],
-        json!(["Warning: Run pdd migrate to switch to named criteria"])
+        json!(["Warning: Switch Story criteria and tests to named criteria"])
     );
     let (full_rc, full_doc) = lint_json(root);
     assert_eq!(full_rc, 0, "{full_doc}");

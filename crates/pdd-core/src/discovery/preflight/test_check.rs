@@ -321,7 +321,6 @@ fn exact_problem(path: &str, name: &str) -> PreflightProblem {
 #[derive(Debug, Clone)]
 pub struct StoryCoverage {
     covered: Vec<bool>,
-    exact: Vec<bool>,
     supplemental: Vec<bool>,
     names: Vec<String>,
     pub authored: bool,
@@ -330,9 +329,6 @@ pub struct StoryCoverage {
 impl StoryCoverage {
     pub fn include(&mut self, other: &Self) {
         for (covered, sibling) in self.covered.iter_mut().zip(&other.covered) {
-            *covered |= sibling;
-        }
-        for (covered, sibling) in self.exact.iter_mut().zip(&other.exact) {
             *covered |= sibling;
         }
         for (weak, sibling) in self.supplemental.iter_mut().zip(&other.supplemental) {
@@ -358,19 +354,6 @@ impl StoryCoverage {
 
     pub fn unchecked(&self, story_path: &str) -> Option<PreflightProblem> {
         self.unchecked_with(story_path, self.covered.iter().copied())
-    }
-
-    pub fn missing_exact(&self, story_path: &str) -> Option<PreflightProblem> {
-        self.unchecked_with(story_path, self.exact.iter().copied())
-    }
-
-    pub(crate) fn lost_exemption_coverage(&self, story_path: &str) -> Option<PreflightProblem> {
-        let preserved = self
-            .covered
-            .iter()
-            .zip(&self.exact)
-            .map(|(&covered, &exact)| !covered || exact);
-        self.unchecked_with(story_path, preserved)
     }
 
     fn unchecked_with(
@@ -1564,7 +1547,6 @@ fn check_test_inner(
 
     let mut assigned = vec![false; story.len()];
     let mut covered = vec![false; story.len()];
-    let mut exact_coverage = vec![false; story.len()];
     let mut weak = vec![false; story.len()];
     for criterion in criteria_arr {
         let id = criterion["id"].as_str().expect("resolved criterion ID");
@@ -1577,8 +1559,7 @@ fn check_test_inner(
             .expect("resolved criteria match the Story");
         assigned[index] = true;
         weak[index] = supplemental.contains(id);
-        exact_coverage[index] = exact.contains(id);
-        covered[index] = exact_coverage[index] || exemptions.contains(&id);
+        covered[index] = exact.contains(id) || exemptions.contains(&id);
     }
     *coverage = Some(StoryCoverage {
         names: story
@@ -1589,7 +1570,6 @@ fn check_test_inner(
             })
             .collect(),
         covered,
-        exact: exact_coverage,
         supplemental: weak,
         authored: !scope.is_empty() || !exemptions.is_empty(),
     });

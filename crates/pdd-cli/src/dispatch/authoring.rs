@@ -614,15 +614,9 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
     let explicit_base = opt_str(&plan.options, "--base");
     if explicit_base.is_some()
         && (!has_flag(&plan.options, "--affected")
-            || [
-                "--read",
-                "--retry",
-                "--explain-bindings",
-                "--bind-criteria",
-                "--journeys",
-            ]
-            .iter()
-            .any(|flag| plan.options.contains_key(*flag)))
+            || ["--read", "--retry", "--explain-bindings", "--journeys"]
+                .iter()
+                .any(|flag| plan.options.contains_key(*flag)))
     {
         write_stderr_safe("Use --base only with a new pdd test --affected selection.\n");
         return 2;

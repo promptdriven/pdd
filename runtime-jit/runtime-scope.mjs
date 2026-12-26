@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tarPaths } from './hosted-context.mjs';
 
 export const RUNTIME_CONFIG_FILE = 'pdd.json';
@@ -1183,4 +1184,81 @@ export function installRuntimeScopeOverlay(root, options = {}) {
   };
   activeOverlays.set(rootReal, handle);
   return handle;
+}
+
+/**
+ * Read-only fs overlay hiding any leftover root `pdd-bindings.json` from
+ * `@promptdriven/runtime-client` so stale or malformed owner lists never block
+ * hosted commands (`pdd test`, `pdd lint --remote`, `pdd <PROMPT|STORY|.>`, `pdd mcp`).
+ */
+export function installIgnoredBindingsOverlay(root) {
+  if (typeof root !== 'string' || !root) return { cleanup: () => {} };
+  const rootAbs = resolve(root);
+  let rootReal = rootAbs;
+  try { rootReal = fs.realpathSync(rootAbs); } catch { /* keep rootAbs */ }
+  const targets = new Set([
+    resolve(rootAbs, 'pdd-bindings.json'),
+    resolve(rootReal, 'pdd-bindings.json'),
+  ]);
+  const isIgnored = p => {
+    if (typeof p === 'string') return targets.has(resolve(p));
+    if (p instanceof URL && p.protocol === 'file:') {
+      try { return targets.has(resolve(fileURLToPath(p))); } catch { return false; }
+    }
+    if (Buffer.isBuffer(p)) return targets.has(resolve(p.toString('utf8')));
+    return false;
+  };
+  const enoent = (op, p) => Object.assign(
+    new Error(`ENOENT: no such file or directory, ${op} '${String(p)}'`),
+    { code: 'ENOENT', syscall: op, path: String(p) },
+  );
+  const orig = {
+    existsSync: fs.existsSync,
+    lstatSync: fs.lstatSync,
+    statSync: fs.statSync,
+    openSync: fs.openSync,
+    readFileSync: fs.readFileSync,
+  };
+  let active = true;
+  fs.existsSync = function (p) {
+    if (isIgnored(p)) return false;
+    return orig.existsSync.call(this, p);
+  };
+  fs.lstatSync = function (p, opts) {
+    if (isIgnored(p)) {
+      if (opts?.throwIfNoEntry === false) return undefined;
+      throw enoent('lstat', p);
+    }
+    return arguments.length > 1 ? orig.lstatSync.call(this, p, opts) : orig.lstatSync.call(this, p);
+  };
+  fs.statSync = function (p, opts) {
+    if (isIgnored(p)) {
+      if (opts?.throwIfNoEntry === false) return undefined;
+      throw enoent('stat', p);
+    }
+    return arguments.length > 1 ? orig.statSync.call(this, p, opts) : orig.statSync.call(this, p);
+  };
+  fs.openSync = function (p, flags, mode) {
+    if (isIgnored(p)) throw enoent('open', p);
+    if (arguments.length === 1) return orig.openSync.call(this, p);
+    if (arguments.length === 2) return orig.openSync.call(this, p, flags);
+    return orig.openSync.call(this, p, flags, mode);
+  };
+  fs.readFileSync = function (p, opts) {
+    if (isIgnored(p)) throw enoent('open', p);
+    return arguments.length > 1 ? orig.readFileSync.call(this, p, opts) : orig.readFileSync.call(this, p);
+  };
+  syncBuiltinESMExports();
+  return {
+    cleanup() {
+      if (!active) return;
+      active = false;
+      fs.existsSync = orig.existsSync;
+      fs.lstatSync = orig.lstatSync;
+      fs.statSync = orig.statSync;
+      fs.openSync = orig.openSync;
+      fs.readFileSync = orig.readFileSync;
+      syncBuiltinESMExports();
+    },
+  };
 }

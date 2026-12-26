@@ -25,7 +25,7 @@ As a person who keeps a to-do list in the terminal, I want to mark a task as don
 3. **missing-task** `todo done 9` prints "todo: no task #9" to stderr, exits with code 1 and saves nothing.
 ```
 
-Keep a criterion name when moving, renumbering, or clarifying the same promise; rename it and its checks only if the outcome changes. `pdd migrate` names unnamed criteria and updates paired tests.
+Keep a criterion name when moving, renumbering, or clarifying the same promise; rename it and its checks only if the outcome changes.
 
 ## 3. Compact scenario JSON (`tests/<slug>.json`)
 

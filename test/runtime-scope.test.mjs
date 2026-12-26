@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -19,6 +22,7 @@ import {
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
+  installIgnoredBindingsOverlay,
   installRuntimeScopeOverlay,
   loadRuntimeInclude,
   loadRuntimeUploadPolicy,
@@ -91,6 +95,32 @@ test('parseRuntimeUploadPolicy and allowsUploadPath enforce fail-closed rules', 
       err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
     );
   }
+});
+
+test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json and restores cleanly', t => {
+  const root = makeTmp(t);
+  writeRel(root, 'pdd-bindings.json', '{not-json');
+  writeRel(root, 'prompts/app.prompt.md', '# App\n');
+  const bindingsPath = join(root, 'pdd-bindings.json');
+  const promptPath = join(root, 'prompts/app.prompt.md');
+
+  const overlay = installIgnoredBindingsOverlay(root);
+  try {
+    assert.equal(existsSync(bindingsPath), false);
+    assert.equal(lstatSync(bindingsPath, { throwIfNoEntry: false }), undefined);
+    assert.equal(statSync(bindingsPath, { throwIfNoEntry: false }), undefined);
+    assert.throws(() => lstatSync(bindingsPath), err => err?.code === 'ENOENT');
+    assert.throws(() => statSync(bindingsPath), err => err?.code === 'ENOENT');
+    assert.throws(() => openSync(bindingsPath, 'r'), err => err?.code === 'ENOENT');
+    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
+    assert.equal(existsSync(promptPath), true);
+    assert.equal(readFileSync(promptPath, 'utf8'), '# App\n');
+  } finally {
+    overlay.cleanup();
+  }
+
+  assert.equal(existsSync(bindingsPath), true);
+  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
 });
 
 test('validateUploadEntries and checkRegularNoSymlink fail closed on symlinks and ancestors', t => {
@@ -614,4 +644,30 @@ test('runtime.include replaces pdd-source.json via virtual overlay with backward
       err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
     );
   }
+});
+
+test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json and restores cleanly', t => {
+  const root = makeTmp(t);
+  writeRel(root, 'pdd-bindings.json', '{not-json');
+  writeRel(root, 'prompts/app.prompt.md', '# App\n');
+  const bindingsPath = join(root, 'pdd-bindings.json');
+  const promptPath = join(root, 'prompts/app.prompt.md');
+
+  const overlay = installIgnoredBindingsOverlay(root);
+  try {
+    assert.equal(existsSync(bindingsPath), false);
+    assert.equal(lstatSync(bindingsPath, { throwIfNoEntry: false }), undefined);
+    assert.equal(statSync(bindingsPath, { throwIfNoEntry: false }), undefined);
+    assert.throws(() => lstatSync(bindingsPath), err => err?.code === 'ENOENT');
+    assert.throws(() => statSync(bindingsPath), err => err?.code === 'ENOENT');
+    assert.throws(() => openSync(bindingsPath, 'r'), err => err?.code === 'ENOENT');
+    assert.throws(() => readFileSync(bindingsPath, 'utf8'), err => err?.code === 'ENOENT');
+    assert.equal(existsSync(promptPath), true);
+    assert.equal(readFileSync(promptPath, 'utf8'), '# App\n');
+  } finally {
+    overlay.cleanup();
+  }
+
+  assert.equal(existsSync(bindingsPath), true);
+  assert.equal(readFileSync(bindingsPath, 'utf8'), '{not-json');
 });
