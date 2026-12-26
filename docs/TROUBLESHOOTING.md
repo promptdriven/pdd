@@ -123,7 +123,7 @@ Run `which -a pdd` after activating an environment to confirm the current Rust `
 ## Still stuck?
 
 - Ask on [Discord](https://discord.gg/Yp4RTh8bG7).
-- File a clean issue with [Report a problem](ISSUES.md) (your agent can follow it for you).
+- Follow [File an issue](ISSUES.md) to open a clean bug report or feature request (your agent can follow it for you).
 
 > [!CAUTION]
 > **Never paste tokens, passwords, private code, or Prompt Interpreter preview URLs (`.../s/...`) into GitHub issues or Discord.** Anyone with a preview link can use its session calls.

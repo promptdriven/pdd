@@ -265,7 +265,7 @@ Then uninstall the package (`npm uninstall -g @promptdriven/pdd` or `uv tool uni
 
 ## Troubleshooting
 
-Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md) (including [Two pdd commands on one machine](TROUBLESHOOTING.md#two-pdd-commands-on-one-machine) if an older Python `0.0.x` install is on your `PATH`), or follow [Report a problem](ISSUES.md) to file an issue.
+Run `pdd doctor` first. Then see [Troubleshooting](TROUBLESHOOTING.md) (including [Two pdd commands on one machine](TROUBLESHOOTING.md#two-pdd-commands-on-one-machine) if an older Python `0.0.x` install is on your `PATH`), or follow [File an issue](ISSUES.md) to open a bug report or feature request.
 
 ## Where to go next
 
