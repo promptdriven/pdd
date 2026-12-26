@@ -16,12 +16,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::{Host, Url};
 
 const DEFAULT_RUNTIME_URL: &str = "https://runtime.promptdriven.ai";
-const MAX_HOSTS_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_HOSTS_LINE_BYTES: usize = 64 * 1024;
+// DNS hostnames are <= 255 bytes and IP literals are <= 64 bytes; any single token longer than
+// 512 bytes cannot match either, keeping working memory strictly O(1) for arbitrarily long lines.
+const MAX_HOSTS_TOKEN_BYTES: usize = 512;
+const DEADLINE_CHECK_STRIDE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorHostsOverrideEntry {
@@ -185,6 +187,9 @@ fn validate_accounts_url(raw: &str) -> Result<ValidatedAccountsEndpoint, String>
         .host_str()
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "missing host".to_string())?;
+    if raw_host.ends_with("..") {
+        return Err("invalid trailing dots in host".to_string());
+    }
     // Match `pdd-accounts` client loopback predicate strictly before canonicalizing dots so
     // `http://localhost.:8080` is rejected identically by both doctor and the client.
     let loopback = is_loopback_host(raw_host);
@@ -213,33 +218,246 @@ fn is_valid_hosts_ip(token: &str) -> bool {
     false
 }
 
-fn parse_hosts_line(
-    raw_line: &str,
-    line_no: usize,
-    canonical_target: &str,
-) -> Option<DoctorHostsOverrideEntry> {
-    let line = if line_no == 1 {
-        raw_line.trim_start_matches('\u{feff}')
+fn candidate_matches_canonical_target(token: &str, canonical_target: &str) -> bool {
+    let candidate = if token.ends_with('.') && !token.ends_with("..") {
+        &token[..token.len() - 1]
     } else {
-        raw_line
+        token
     };
-    let active = line.split('#').next().unwrap_or("");
-    let mut tokens = active.split_ascii_whitespace();
-    let raw_addr = tokens.next()?;
-    if !is_valid_hosts_ip(raw_addr) {
-        return None;
+    candidate.eq_ignore_ascii_case(canonical_target)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostsScanOutcome {
+    Done(Option<DoctorHostsOverride>),
+    TimedOut,
+}
+
+/// Streams a hosts file token by token in O(1) working memory without arbitrary line-length or
+/// file-size truncation limits, honoring an optional wall-clock deadline so slow filesystems
+/// never exceed the doctor budget.
+fn inspect_hosts_reader_streaming<R: BufRead>(
+    reader: &mut R,
+    display_path: &str,
+    canonical_target: &str,
+    display_host: &str,
+    deadline: Option<Instant>,
+) -> HostsScanOutcome {
+    if canonical_target.is_empty() {
+        return HostsScanOutcome::Done(None);
     }
-    let matched = tokens.any(|tok| {
-        let candidate = tok.strip_suffix('.').unwrap_or(tok);
-        candidate.eq_ignore_ascii_case(canonical_target)
-    });
-    if matched {
-        Some(DoctorHostsOverrideEntry {
-            line: line_no,
-            address: clean_diag_text(raw_addr),
-        })
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        ExpectAddr,
+        InAddr,
+        ExpectHost,
+        InHost,
+        SkipLine,
+    }
+
+    let mut entries = Vec::new();
+    let mut state = State::ExpectAddr;
+    let mut line_no: usize = 1;
+    let mut at_file_start = true;
+    let mut bom_matched = 0usize;
+    let mut addr_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut tok_buf: Vec<u8> = Vec::with_capacity(128);
+    let mut tok_overflow = false;
+    let mut valid_addr = false;
+    let mut line_matched = false;
+    let mut bytes_since_check = 0usize;
+
+    let finish_addr = |addr_buf: &mut Vec<u8>, tok_overflow: &mut bool, valid_addr: &mut bool| {
+        if !*tok_overflow {
+            if let Ok(s) = std::str::from_utf8(addr_buf) {
+                *valid_addr = is_valid_hosts_ip(s);
+            } else {
+                *valid_addr = false;
+            }
+        } else {
+            *valid_addr = false;
+        }
+        *tok_overflow = false;
+    };
+
+    let finish_host = |tok_buf: &mut Vec<u8>,
+                       tok_overflow: &mut bool,
+                       valid_addr: bool,
+                       line_matched: &mut bool,
+                       addr_buf: &[u8],
+                       line_no: usize,
+                       entries: &mut Vec<DoctorHostsOverrideEntry>| {
+        if !*tok_overflow && valid_addr && !*line_matched {
+            if let Ok(tok) = std::str::from_utf8(tok_buf) {
+                if candidate_matches_canonical_target(tok, canonical_target) {
+                    *line_matched = true;
+                    let addr_str = String::from_utf8_lossy(addr_buf);
+                    entries.push(DoctorHostsOverrideEntry {
+                        line: line_no,
+                        address: clean_diag_text(&addr_str),
+                    });
+                }
+            }
+        }
+        tok_buf.clear();
+        *tok_overflow = false;
+    };
+
+    loop {
+        if let Some(dl) = deadline {
+            if bytes_since_check >= DEADLINE_CHECK_STRIDE_BYTES {
+                bytes_since_check = 0;
+                if Instant::now() >= dl {
+                    return HostsScanOutcome::TimedOut;
+                }
+            }
+        }
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return HostsScanOutcome::Done(None),
+        };
+        if buf.is_empty() {
+            // Flush any trailing host token at EOF without trailing newline.
+            if state == State::InHost {
+                finish_host(
+                    &mut tok_buf,
+                    &mut tok_overflow,
+                    valid_addr,
+                    &mut line_matched,
+                    &addr_buf,
+                    line_no,
+                    &mut entries,
+                );
+            }
+            break;
+        }
+
+        let consumed = buf.len();
+        bytes_since_check += consumed;
+
+        for &b in buf {
+            // Handle optional UTF-8 BOM (0xEF 0xBB 0xBF) at byte 0 of line 1.
+            if at_file_start {
+                const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+                if b == BOM[bom_matched] {
+                    bom_matched += 1;
+                    if bom_matched == 3 {
+                        at_file_start = false;
+                    }
+                    continue;
+                } else {
+                    at_file_start = false;
+                    if bom_matched > 0 {
+                        // Partial non-BOM bytes at start of file are not a valid IP address.
+                        state = State::SkipLine;
+                    }
+                }
+            }
+
+            if b == b'\n' {
+                if state == State::InHost {
+                    finish_host(
+                        &mut tok_buf,
+                        &mut tok_overflow,
+                        valid_addr,
+                        &mut line_matched,
+                        &addr_buf,
+                        line_no,
+                        &mut entries,
+                    );
+                }
+                line_no += 1;
+                state = State::ExpectAddr;
+                addr_buf.clear();
+                tok_buf.clear();
+                tok_overflow = false;
+                valid_addr = false;
+                line_matched = false;
+                continue;
+            }
+
+            match state {
+                State::SkipLine => {}
+                State::ExpectAddr => {
+                    if b == b'#' {
+                        state = State::SkipLine;
+                    } else if !b.is_ascii_whitespace() {
+                        addr_buf.push(b);
+                        state = State::InAddr;
+                    }
+                }
+                State::InAddr => {
+                    if b == b'#' {
+                        state = State::SkipLine;
+                    } else if b.is_ascii_whitespace() {
+                        finish_addr(&mut addr_buf, &mut tok_overflow, &mut valid_addr);
+                        state = if valid_addr {
+                            State::ExpectHost
+                        } else {
+                            State::SkipLine
+                        };
+                    } else if addr_buf.len() < MAX_HOSTS_TOKEN_BYTES {
+                        addr_buf.push(b);
+                    } else {
+                        tok_overflow = true;
+                    }
+                }
+                State::ExpectHost => {
+                    if b == b'#' {
+                        state = State::SkipLine;
+                    } else if !b.is_ascii_whitespace() {
+                        tok_buf.push(b);
+                        state = State::InHost;
+                    }
+                }
+                State::InHost => {
+                    if b == b'#' {
+                        finish_host(
+                            &mut tok_buf,
+                            &mut tok_overflow,
+                            valid_addr,
+                            &mut line_matched,
+                            &addr_buf,
+                            line_no,
+                            &mut entries,
+                        );
+                        state = State::SkipLine;
+                    } else if b.is_ascii_whitespace() {
+                        finish_host(
+                            &mut tok_buf,
+                            &mut tok_overflow,
+                            valid_addr,
+                            &mut line_matched,
+                            &addr_buf,
+                            line_no,
+                            &mut entries,
+                        );
+                        state = if line_matched {
+                            State::SkipLine
+                        } else {
+                            State::ExpectHost
+                        };
+                    } else if tok_buf.len() < MAX_HOSTS_TOKEN_BYTES {
+                        tok_buf.push(b);
+                    } else {
+                        tok_overflow = true;
+                    }
+                }
+            }
+        }
+
+        reader.consume(consumed);
+    }
+
+    if entries.is_empty() {
+        HostsScanOutcome::Done(None)
     } else {
-        None
+        HostsScanOutcome::Done(Some(DoctorHostsOverride {
+            path: clean_diag_text(display_path),
+            host: clean_diag_text(display_host),
+            entries,
+        }))
     }
 }
 
@@ -255,152 +473,10 @@ pub fn parse_hosts_overrides(
     if target.is_empty() {
         return None;
     }
-
-    let mut entries = Vec::new();
-    for (idx, raw_line) in content.lines().enumerate() {
-        if let Some(entry) = parse_hosts_line(raw_line, idx + 1, &target) {
-            entries.push(entry);
-        }
-    }
-
-    if entries.is_empty() {
-        None
-    } else {
-        Some(DoctorHostsOverride {
-            path: clean_diag_text(path_display),
-            host: target,
-            entries,
-        })
-    }
-}
-
-/// Streams a hosts file line by line with bounded memory and explicit truncation safety:
-/// - Lines exceeding `max_line_bytes` drop any incomplete trailing token before draining to `\n`.
-/// - If `max_file_bytes` is reached mid-line (before `\n` and before true EOF), that incomplete
-///   line is discarded so a cut hostname can never produce a false-positive exact match.
-fn inspect_hosts_reader_with_limits<R: BufRead>(
-    reader: &mut R,
-    display_path: &str,
-    accounts_host: &str,
-    max_file_bytes: u64,
-    max_line_bytes: usize,
-) -> Option<DoctorHostsOverride> {
-    let target = canonicalize_hostname(accounts_host);
-    if target.is_empty() || max_file_bytes == 0 || max_line_bytes == 0 {
-        return None;
-    }
-
-    let mut entries = Vec::new();
-    let mut line_buf: Vec<u8> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    let mut line_no: usize = 0;
-
-    loop {
-        line_buf.clear();
-        let mut saw_any_byte = false;
-        let mut hit_newline = false;
-        let mut line_truncated = false;
-        let mut line_trunc_delimited = false;
-        let mut file_truncated = false;
-
-        loop {
-            if total_bytes >= max_file_bytes {
-                // Check whether we landed on true EOF or actually truncated mid-line.
-                let more_bytes = match reader.fill_buf() {
-                    Ok(b) => !b.is_empty(),
-                    Err(_) => return None,
-                };
-                if more_bytes {
-                    file_truncated = true;
-                }
-                break;
-            }
-            let buf = match reader.fill_buf() {
-                Ok(b) => b,
-                Err(_) => return None,
-            };
-            if buf.is_empty() {
-                break;
-            }
-            saw_any_byte = true;
-
-            let remaining_file = (max_file_bytes - total_bytes) as usize;
-            let window_len = buf.len().min(remaining_file);
-            let window = &buf[..window_len];
-
-            let (consume_len, found_nl) = match window.iter().position(|&b| b == b'\n') {
-                Some(pos) => (pos + 1, true),
-                None => (window_len, false),
-            };
-
-            let slice = &window[..consume_len];
-            let content_slice = if found_nl {
-                &slice[..slice.len() - 1]
-            } else {
-                slice
-            };
-
-            if !line_truncated {
-                let space = max_line_bytes.saturating_sub(line_buf.len());
-                if content_slice.len() <= space {
-                    line_buf.extend_from_slice(content_slice);
-                } else {
-                    line_buf.extend_from_slice(&content_slice[..space]);
-                    let next_byte = content_slice[space];
-                    line_trunc_delimited = next_byte.is_ascii_whitespace() || next_byte == b'#';
-                    line_truncated = true;
-                }
-            }
-
-            reader.consume(consume_len);
-            total_bytes += consume_len as u64;
-
-            if found_nl {
-                hit_newline = true;
-                break;
-            }
-        }
-
-        if !saw_any_byte {
-            break;
-        }
-        line_no += 1;
-
-        if file_truncated && !hit_newline {
-            // Do not evaluate a line cut mid-stream by the total-file byte budget.
-            break;
-        }
-
-        if line_truncated && !line_trunc_delimited {
-            // Drop any incomplete trailing token split across `max_line_bytes`.
-            if let Some(last_ws) = line_buf.iter().rposition(|b| b.is_ascii_whitespace()) {
-                line_buf.truncate(last_ws);
-            } else {
-                line_buf.clear();
-            }
-        }
-
-        if line_buf.last() == Some(&b'\r') {
-            line_buf.pop();
-        }
-        let line_str = String::from_utf8_lossy(&line_buf);
-        if let Some(entry) = parse_hosts_line(&line_str, line_no, &target) {
-            entries.push(entry);
-        }
-
-        if file_truncated {
-            break;
-        }
-    }
-
-    if entries.is_empty() {
-        None
-    } else {
-        Some(DoctorHostsOverride {
-            path: clean_diag_text(display_path),
-            host: target,
-            entries,
-        })
+    let mut cursor = std::io::Cursor::new(content.as_bytes());
+    match inspect_hosts_reader_streaming(&mut cursor, path_display, &target, &target, None) {
+        HostsScanOutcome::Done(ov) => ov,
+        HostsScanOutcome::TimedOut => None,
     }
 }
 
@@ -423,16 +499,18 @@ fn open_hosts_file_readonly(path: &Path) -> Option<File> {
 
 #[cfg(windows)]
 fn open_hosts_file_readonly(path: &Path) -> Option<File> {
-    use std::fs;
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
 
-    let lmeta = fs::symlink_metadata(path).ok()?;
-    if !lmeta.file_type().is_file() || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        return None;
-    }
-    let file = File::open(path).ok()?;
+    // Open atomically without following symlinks/junctions, then verify handle metadata.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
     let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return None;
@@ -454,22 +532,38 @@ fn open_hosts_file_readonly(path: &Path) -> Option<File> {
     Some(file)
 }
 
-/// Reads the OS hosts file strictly read-only, atomically refusing symlinks and non-regular files
-/// (including FIFOs without blocking) and streaming lines with bounded memory.
+fn inspect_hosts_file_with_deadline(
+    path: &Path,
+    display_path: &str,
+    canonical_target: &str,
+    display_host: &str,
+    deadline: Option<Instant>,
+) -> HostsScanOutcome {
+    let Some(file) = open_hosts_file_readonly(path) else {
+        return HostsScanOutcome::Done(None);
+    };
+    let mut reader = BufReader::new(file);
+    inspect_hosts_reader_streaming(
+        &mut reader,
+        display_path,
+        canonical_target,
+        display_host,
+        deadline,
+    )
+}
+
+/// Reads the OS hosts file strictly read-only, atomically refusing symlinks/reparse points and
+/// non-regular files (including FIFOs without blocking) and streaming tokens in O(1) memory.
 pub fn inspect_hosts_file_readonly(
     path: &Path,
     display_path: &str,
     accounts_host: &str,
 ) -> Option<DoctorHostsOverride> {
-    let file = open_hosts_file_readonly(path)?;
-    let mut reader = BufReader::new(file);
-    inspect_hosts_reader_with_limits(
-        &mut reader,
-        display_path,
-        accounts_host,
-        MAX_HOSTS_FILE_BYTES,
-        MAX_HOSTS_LINE_BYTES,
-    )
+    let target = canonicalize_hostname(accounts_host);
+    match inspect_hosts_file_with_deadline(path, display_path, &target, &target, None) {
+        HostsScanOutcome::Done(ov) => ov,
+        HostsScanOutcome::TimedOut => None,
+    }
 }
 
 fn format_hosts_override_message(ov: &DoctorHostsOverride) -> String {
@@ -524,12 +618,12 @@ pub fn check_cloud_access_health_with_hooks(
     hosts_override_path: Option<(&Path, Option<&str>)>,
     probe_override: Option<CloudProbeFn<'_>>,
 ) -> (DoctorCloudAccessCheck, Vec<DoctorFinding>) {
-    let started = Instant::now();
     let budget_ms = if probe_timeout_ms == 0 {
         MAX_CLOUD_PROBE_TIMEOUT_MS
     } else {
         probe_timeout_ms.min(MAX_CLOUD_PROBE_TIMEOUT_MS)
     };
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let env_secrets = known_secret_values(env, &[]);
 
     let raw_runtime_url = non_blank_env(env, "PDD_RUNTIME_URL").unwrap_or(DEFAULT_RUNTIME_URL);
@@ -583,8 +677,10 @@ pub fn check_cloud_access_health_with_hooks(
         Ok(endpoint) => {
             let safe_accounts_url =
                 clean_diag_text(&redact_secrets(&endpoint.request_url, &env_secrets));
-            let hosts_override = if endpoint.skip_hosts_check {
-                None
+            let safe_accounts_host = clean_diag_text(&redact_secrets(&endpoint.host, &env_secrets));
+
+            let (hosts_override, hosts_timed_out) = if endpoint.skip_hosts_check {
+                (None, false)
             } else {
                 let (fs_path, display_path) = match hosts_override_path {
                     Some((p, Some(display))) => (p.to_path_buf(), display.to_string()),
@@ -592,18 +688,35 @@ pub fn check_cloud_access_health_with_hooks(
                     None => resolve_hosts_file_path(env),
                 };
                 if hosts_override_path.is_none() && !fs_path.is_absolute() {
-                    None
+                    (None, false)
                 } else {
-                    inspect_hosts_file_readonly(&fs_path, &display_path, &endpoint.host)
+                    let safe_display_path =
+                        clean_diag_text(&redact_secrets(&display_path, &env_secrets));
+                    match inspect_hosts_file_with_deadline(
+                        &fs_path,
+                        &safe_display_path,
+                        &endpoint.host,
+                        &safe_accounts_host,
+                        Some(deadline),
+                    ) {
+                        HostsScanOutcome::Done(ov) => (ov, false),
+                        HostsScanOutcome::TimedOut => (None, true),
+                    }
                 }
             };
 
             if let Some(ref ov) = hosts_override {
-                let msg = format_hosts_override_message(ov);
-                let rem = format!(
-                    "Remove the {} line from {} so PDD reaches the real Cloud Accounts server.",
-                    ov.host, ov.path
-                );
+                let msg = clean_diag_text(&redact_secrets(
+                    &format_hosts_override_message(ov),
+                    &env_secrets,
+                ));
+                let rem = clean_diag_text(&redact_secrets(
+                    &format!(
+                        "Remove the {} line from {} so PDD reaches the real Cloud Accounts server.",
+                        ov.host, ov.path
+                    ),
+                    &env_secrets,
+                ));
                 findings.push(DoctorFinding {
                     check: "cloud_access".to_string(),
                     severity: "warn".to_string(),
@@ -614,9 +727,9 @@ pub fn check_cloud_access_health_with_hooks(
                 });
             }
 
-            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            let remaining_ms = budget_ms.saturating_sub(elapsed_ms);
-            let outcome = if remaining_ms == 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
+            let outcome = if hosts_timed_out || remaining_ms == 0 {
                 CloudProbeOutcome::failed(Vec::new(), true)
             } else {
                 match probe_override {
@@ -675,7 +788,7 @@ pub fn check_cloud_access_health_with_hooks(
 
             (
                 safe_accounts_url,
-                endpoint.host,
+                safe_accounts_host,
                 hosts_override,
                 reachability,
             )
@@ -765,7 +878,7 @@ mod tests {
     fn hosts_parser_strips_comments_validates_ips_matches_exact_host_and_ignores_partials() {
         let text = "\u{feff}127.0.0.1 localhost\n\
             # 198.51.100.1 accounts.promptdriven.ai\n\
-            203.0.113.42 accounts.promptdriven.ai # old test server\n\
+            203.0.113.42 accounts.promptdriven.ai#inline-no-space-comment\n\
             203.0.113.9 my-accounts.promptdriven.ai\n\
             203.0.113.10 sub.accounts.promptdriven.ai accounts.promptdriven.ai.evil.com\n\
             2001:db8::42 ACCOUNTS.PROMPTDRIVEN.AI.\n\
@@ -813,7 +926,6 @@ mod tests {
             r"C:\Windows\System32\drivers\etc\hosts"
         );
 
-        // Blank SystemRoot must fall back to WINDIR, not C:\Windows.
         env.insert("SystemRoot".to_string(), "   ".to_string());
         env.insert("WINDIR".to_string(), r"D:\Win\".to_string());
         assert_eq!(
@@ -840,7 +952,8 @@ mod tests {
     }
 
     #[test]
-    fn skips_hosts_check_for_exact_loopback_and_ip_literals_and_rejects_query_or_dotted_loopback() {
+    fn skips_hosts_check_for_exact_loopback_and_ip_literals_and_rejects_query_double_dot_or_dotted_loopback(
+    ) {
         for raw in [
             "http://127.0.0.1:8080",
             "http://localhost:8080",
@@ -851,71 +964,59 @@ mod tests {
             let ep = validate_accounts_url(raw).expect("valid endpoint");
             assert!(ep.skip_hosts_check, "expected skip_hosts_check for {raw}");
         }
-        // Trailing-dot loopback and query/fragment URLs must be rejected.
         assert!(validate_accounts_url("http://localhost.:8080").is_err());
         assert!(validate_accounts_url("http://localhost...:8080").is_err());
+        assert!(validate_accounts_url("https://accounts.promptdriven.ai..").is_err());
         assert!(validate_accounts_url("https://accounts.promptdriven.ai/?token=secret").is_err());
         assert!(validate_accounts_url("https://accounts.promptdriven.ai/#frag").is_err());
 
-        // Single trailing dot on an HTTPS FQDN canonicalizes consistently.
         let ep = validate_accounts_url("https://accounts.promptdriven.ai.").unwrap();
         assert!(!ep.skip_hosts_check);
         assert_eq!(ep.host, "accounts.promptdriven.ai");
     }
 
     #[test]
-    fn streaming_reader_handles_large_hosts_files_and_never_false_matches_truncated_tokens() {
-        // 1. Entry beyond 2 MiB is found cleanly when streaming up to 32 MiB.
-        let padding = "127.0.0.1 ad-block-host-entry.example.invalid\n".repeat(60_000);
-        assert!(padding.len() > 2 * 1024 * 1024);
+    fn streaming_token_scanner_handles_large_files_and_very_long_alias_lines_in_constant_memory() {
+        // 1. Entry beyond 4 MiB is found cleanly.
+        let padding = "127.0.0.1 ad-block-host-entry.example.invalid\n".repeat(100_000);
+        assert!(padding.len() > 4 * 1024 * 1024);
         let full = format!("{padding}203.0.113.77 accounts.promptdriven.ai\n");
         let mut cursor = Cursor::new(full.as_bytes());
-        let ov = inspect_hosts_reader_with_limits(
+        let outcome = inspect_hosts_reader_streaming(
             &mut cursor,
             "/etc/hosts",
             "accounts.promptdriven.ai",
-            MAX_HOSTS_FILE_BYTES,
-            MAX_HOSTS_LINE_BYTES,
-        )
-        .expect("override past 2 MiB must be detected");
+            "accounts.promptdriven.ai",
+            None,
+        );
+        let HostsScanOutcome::Done(Some(ov)) = outcome else {
+            panic!("expected override past 4 MiB, got {outcome:?}");
+        };
         assert_eq!(ov.entries.len(), 1);
-        assert_eq!(ov.entries[0].line, 60_001);
+        assert_eq!(ov.entries[0].line, 100_001);
         assert_eq!(ov.entries[0].address, "203.0.113.77");
 
-        // 2. If total file cap slices `accounts.promptdriven.ai.evil.com` right after `.ai`,
-        //    the incomplete line must be discarded with zero false positive.
-        let line = "203.0.113.10 accounts.promptdriven.ai.evil.com\n";
-        let cut_at = "203.0.113.10 accounts.promptdriven.ai".len() as u64;
-        let mut cut_cursor = Cursor::new(line.as_bytes());
-        assert!(
-            inspect_hosts_reader_with_limits(
-                &mut cut_cursor,
-                "/etc/hosts",
-                "accounts.promptdriven.ai",
-                cut_at,
-                MAX_HOSTS_LINE_BYTES,
-            )
-            .is_none(),
-            "truncated final token must never produce a false-positive match"
+        // 2. Single line > 128 KiB with matching target after 10,000 aliases AND an adjacent `#`
+        //    comment with no intervening whitespace is still matched accurately.
+        let aliases = "a1234567890.ex ".repeat(10_000);
+        assert!(aliases.len() > 128 * 1024);
+        let long_line = format!(
+            "203.0.113.55 {aliases}accounts.promptdriven.ai#long-comment-{}",
+            "x".repeat(80_000)
         );
-
-        // 3. Per-line cap slicing a token drops the partial token without corrupting next line.
-        let long_and_next = format!(
-            "203.0.113.10 {} accounts.promptdriven.ai.evil.com\n203.0.113.55 accounts.promptdriven.ai\n",
-            "alias-a"
-        );
-        let line_cap = "203.0.113.10 alias-a accounts.promptdriven.ai".len();
-        let mut lc_cursor = Cursor::new(long_and_next.as_bytes());
-        let ov2 = inspect_hosts_reader_with_limits(
-            &mut lc_cursor,
+        let mut long_cursor = Cursor::new(long_line.as_bytes());
+        let outcome2 = inspect_hosts_reader_streaming(
+            &mut long_cursor,
             "/etc/hosts",
             "accounts.promptdriven.ai",
-            MAX_HOSTS_FILE_BYTES,
-            line_cap,
-        )
-        .expect("subsequent line 2 must still be detected");
+            "accounts.promptdriven.ai",
+            None,
+        );
+        let HostsScanOutcome::Done(Some(ov2)) = outcome2 else {
+            panic!("expected override in >128 KiB line, got {outcome2:?}");
+        };
         assert_eq!(ov2.entries.len(), 1);
-        assert_eq!(ov2.entries[0].line, 2);
+        assert_eq!(ov2.entries[0].line, 1);
         assert_eq!(ov2.entries[0].address, "203.0.113.55");
     }
 
@@ -948,7 +1049,6 @@ mod tests {
             "symlink hosts path must be rejected"
         );
 
-        // Create a real FIFO (named pipe) and confirm it returns None immediately without hanging.
         let fifo = dir.path().join("hosts-fifo");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
@@ -961,7 +1061,7 @@ mod tests {
             "FIFO hosts path must be rejected"
         );
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(1),
             "FIFO inspection blocked"
         );
     }

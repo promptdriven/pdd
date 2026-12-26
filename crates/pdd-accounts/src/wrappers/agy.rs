@@ -788,10 +788,15 @@ fn find_shared_lease(
     }
 }
 
-fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> Option<Vec<Value>> {
-    list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0))
-        .ok()
-        .and_then(|listed| listed["accounts"].as_array().cloned())
+fn fetch_agy_accounts_fail_open(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Vec<Value>>, CloudAccountsError> {
+    match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
+        Ok(listed) => Ok(listed["accounts"].as_array().cloned()),
+        Err(err) if err.code() == "tls_error" => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
@@ -1036,9 +1041,10 @@ fn join(
             }
             (group, lease, false)
         } else {
-            let accounts = lookup
-                .accounts
-                .or_else(|| fetch_agy_accounts_fail_open(cwd, env));
+            let accounts = match lookup.accounts {
+                Some(accounts) => Some(accounts),
+                None => fetch_agy_accounts_fail_open(cwd, env)?,
+            };
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
             let requested_pool = Some(

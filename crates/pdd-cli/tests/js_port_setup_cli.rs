@@ -42,6 +42,7 @@ struct Sandbox {
     project: PathBuf,
     /// A PATH folder that holds only `git`.
     tools: PathBuf,
+    cloud: EphemeralCloudOkStub,
 }
 
 fn sandbox() -> Sandbox {
@@ -70,6 +71,7 @@ fn sandbox() -> Sandbox {
         home,
         project,
         tools,
+        cloud: EphemeralCloudOkStub::start(),
     }
 }
 
@@ -82,7 +84,7 @@ impl Sandbox {
             ("PDD_NO_UPDATE_CHECK", "1".to_string()),
             ("PDD_PATH_DIAG_DONE", "1".to_string()),
             ("PDD_RUNTIME_CLIENT_NO_INSTALL", "1".to_string()),
-            ("PDD_ACCOUNTS_URL", "http://127.0.0.1:1".to_string()),
+            ("PDD_ACCOUNTS_URL", self.cloud.origin.clone()),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -1182,12 +1184,13 @@ fn doctor_counts_providers_from_local_accounts_state() {
     )
     .unwrap();
 
+    let cloud = EphemeralCloudOkStub::start();
     let env = [
         ("HOME".into(), s(home.path())),
         ("PDD_STATE_DIR".into(), s(&state)),
         ("PATH".into(), s(home.path())),
         ("PDD_NO_UPDATE_CHECK".into(), "1".into()),
-        ("PDD_ACCOUNTS_URL".into(), "http://127.0.0.1:1".into()),
+        ("PDD_ACCOUNTS_URL".into(), cloud.origin.clone()),
     ]
     .into();
     let output = pdd(home.path(), &env, &["doctor", "--json"]);
@@ -1329,5 +1332,92 @@ fn doctor_warns_init_refreshes_repo_and_setup_refreshes_global_pdd_blocks() {
             .iter()
             .all(|f| f["check"] != "instructions"),
         "{json_out}"
+    );
+}
+
+struct EphemeralCloudOkStub {
+    origin: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EphemeralCloudOkStub {
+    fn start() -> Self {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cloud stub");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = s.read(&mut buf);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = s.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            origin: format!("http://{addr}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for EphemeralCloudOkStub {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_handles_non_utf8_ambient_env_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cloud = EphemeralCloudOkStub::start();
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_pdd"))
+        .args(["doctor", "--json"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_ACCOUNTS_URL", &cloud.origin)
+        .env(
+            "NON_UTF8_AMBIENT_SECRET",
+            OsStr::from_bytes(b"raw\xff\xfeval"),
+        )
+        .output()
+        .expect("run pdd doctor with non-utf8 env");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "doctor panicked or failed unexpectedly: status={:?} stderr={stderr}",
+        out.status
+    );
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid json ({e}): stdout={stdout} stderr={stderr}"));
+    assert_eq!(
+        parsed["checks"]["cloud_access"]["reachability"]["status"],
+        "ok"
     );
 }

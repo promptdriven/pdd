@@ -16,12 +16,12 @@ pub use cloud::{
 };
 pub use pdd_infra::http::CloudProbeOutcome;
 
-/// Deterministic reachable probe callback for offline unit and integration tests.
+#[doc(hidden)]
 pub fn offline_reachable_cloud_probe(_url: &str, _timeout_ms: u64) -> CloudProbeOutcome {
     CloudProbeOutcome::Reachable { status: 200 }
 }
 
-/// Empty-path hosts override for offline tests so they never read the host machine's `/etc/hosts`.
+#[doc(hidden)]
 pub fn offline_no_hosts_override() -> Option<(&'static Path, Option<&'static str>)> {
     Some((Path::new(""), Some("/etc/hosts")))
 }

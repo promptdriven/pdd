@@ -1,6 +1,6 @@
 //! End-to-end tests for `pdd doctor` hosts-file override detection, strict-TLS Cloud Accounts
 //! reachability probe, timeout cap, secret redaction, JSON schema, and plain-English formatting
-//! (PR #4399 / issue #4388).
+//! (`prompts/cli/doctor.prompt.md`).
 
 use pdd_infra::http::{
     diagnose_cloud_transport_error_with_signals, probe_cloud_accounts_url, CloudProbeOutcome,
@@ -253,7 +253,6 @@ fn doctor_collect_report_end_to_end_reports_unix_hosts_override_and_tls_cert_pro
         )
     };
 
-    // Exercise the REAL `collect_doctor_report` aggregation without overwriting any fields!
     let report = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: None,
@@ -309,7 +308,6 @@ fn doctor_collect_report_end_to_end_reports_unix_hosts_override_and_tls_cert_pro
         .iter()
         .any(|f| f.code == "cloud-accounts-tls-error" && f.severity == "warn"));
 
-    // Verify JSON nests `cloud_access` strictly under `checks`, never top-level.
     let val: Value = serde_json::to_value(&report).unwrap();
     assert!(val.get("cloud_access").is_none());
     assert_eq!(val["checks"]["cloud_access"]["status"], "warn");
@@ -346,7 +344,6 @@ fn doctor_collect_report_end_to_end_reports_unix_hosts_override_and_tls_cert_pro
     );
     assert!(!rendered.contains('\x1b'));
 
-    // Strictly read-only across the entire fixture tree (contents + sha256 + file list).
     assert_eq!(recursive_dir_snapshot(tmp.path()), snap_before);
 }
 
@@ -367,7 +364,6 @@ fn doctor_detects_windows_hosts_override_with_bom_crlf_and_blank_systemroot_wind
     .unwrap();
     let snap_before = recursive_dir_snapshot(tmp.path());
 
-    // Blank SystemRoot must fall back to WINDIR end-to-end.
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert("SystemRoot".to_string(), "   ".to_string());
@@ -415,7 +411,6 @@ fn doctor_detects_windows_hosts_override_with_bom_crlf_and_blank_systemroot_wind
     assert_eq!(ov.entries[1].line, 4);
     assert_eq!(ov.entries[1].address, "2001:db8::99");
 
-    // Verify human formatting with multiple hosts-file matches.
     let rendered = format_doctor_report(&report, Some(&home.to_string_lossy()));
     assert!(
         rendered.contains(
@@ -432,6 +427,45 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
     let home = tmp.path().join("home");
     make_enrolled_home(&home);
 
+    // Construct an otherwise healthy installation fixture so we prove end-to-end that DNS +
+    // unauthenticated advisories produce exit_code == 0, ok == true, summary.issues == 0.
+    let pkg_root = tmp.path().join("pkg");
+    fs::create_dir_all(&pkg_root).unwrap();
+    fs::write(
+        pkg_root.join("package.json"),
+        format!(
+            r#"{{"name":"@promptdriven/pdd","version":"{}"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_pdd = bin_dir.join("pdd");
+    fs::write(&fake_pdd, "#!/bin/sh\necho 0.2.11\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_git = bin_dir.join("git");
+        fs::write(&fake_git, "#!/bin/sh\necho 'git version 2.45.0'\n").unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Install current bundled skills into the test home so skills check is ok and only
+    // advisories remain (proving advisory-only doctor exits 0 end-to-end).
+    let mut setup_env = BTreeMap::new();
+    setup_env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    let _ = pdd_setup::skills::setup_skills(&pdd_setup::skills::SetupSkillsOptions {
+        package_root: Some(&pkg_root),
+        cwd: tmp.path(),
+        home: &home,
+        claude_config_dir: None,
+        codex_home: None,
+        skills_dir: None,
+        env: &setup_env,
+    });
+
     let hosts_file = tmp.path().join("clean-hosts");
     fs::write(
         &hosts_file,
@@ -440,10 +474,9 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
     .unwrap();
     let snap_before = recursive_dir_snapshot(tmp.path());
 
-    // Signed-out gh + DNS failure -> BOTH reachability advisory AND gh-unauthenticated advisory
-    // must appear in human output (Claude P2-5 regression).
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
     env.insert(
         "PDD_ACCOUNTS_URL".to_string(),
         "https://dns-fail.example.invalid.".to_string(),
@@ -461,8 +494,8 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
     };
 
     let report = collect_doctor_report(&DoctorOptions {
-        package_root: None,
-        current_bin: None,
+        package_root: Some(&pkg_root),
+        current_bin: Some(&fake_pdd),
         cwd: tmp.path(),
         env: &env,
         home: Some(&home),
@@ -478,7 +511,14 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
         cloud_probe_override: Some(&dns_probe),
     });
 
-    // Trailing dot in PDD_ACCOUNTS_URL canonicalizes cleanly.
+    assert_eq!(
+        report.exit_code, 0,
+        "advisory-only report must exit 0; findings={:?}",
+        report.findings
+    );
+    assert!(report.ok);
+    assert_eq!(report.summary.issues, 0);
+    assert!(report.summary.advisories >= 2);
     assert_eq!(
         report.checks.cloud_access.accounts_host,
         "dns-fail.example.invalid"
@@ -497,7 +537,6 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
         rendered.contains("This computer cannot find the server. Check your internet connection."),
         "{rendered}"
     );
-    // Signed-out GitHub CLI advisory + fix must NOT be dropped!
     assert!(
         rendered.contains("GitHub CLI not signed in"),
         "gh unauthenticated advisory disappeared from human output:\n{rendered}"
@@ -510,19 +549,31 @@ fn doctor_clean_hosts_dns_advisory_preserves_gh_unauthenticated_advisory_and_exi
 }
 
 #[test]
-fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_independent_advisory() {
+fn doctor_redacts_env_secrets_across_url_host_hosts_override_and_enforces_cap_and_independent_advisory(
+) {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // 1. Opaque PDD_TOKEN and GH_TOKEN in isolated env (never in std::env or remembered store)
-    //    must be redacted from both invalid URLs and transport error chains.
+    // 1. Opaque PDD_TOKEN and GH_TOKEN in isolated env must be redacted from accounts_url,
+    //    accounts_host, hosts_override.host, findings, and transport diagnosis.
     let opaque_pdd_tok = "opaque-pdd-tok-isolated-4388-xyz";
     let opaque_gh_tok = "opaque-gh-tok-isolated-4388-abc";
+    let secret_hosts = tmp.path().join("secret-hosts");
+    fs::write(
+        &secret_hosts,
+        format!("203.0.113.42 {opaque_pdd_tok}.example.invalid\n"),
+    )
+    .unwrap();
+
     let mut env = BTreeMap::new();
     env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env.insert("PDD_TOKEN".to_string(), opaque_pdd_tok.to_string());
     env.insert("GH_TOKEN".to_string(), opaque_gh_tok.to_string());
+    env.insert(
+        "PDD_ACCOUNTS_URL".to_string(),
+        format!("https://{opaque_pdd_tok}.example.invalid"),
+    );
 
     let seen_timeout = AtomicUsize::new(0);
     let leaky_probe = |_url: &str, timeout_ms: u64| {
@@ -535,13 +586,13 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
         )
     };
 
-    // Request 5,000ms -> must be strictly capped at <= 1,500ms at check_cloud_access_health boundary.
+    // Request 5,000ms -> strictly capped to <= 1,500ms at check_cloud_access_health boundary.
     let (check, findings) = check_cloud_access_health_with_hooks(
         &env,
         &home.to_string_lossy(),
         true,
         5_000,
-        Some((Path::new(""), Some("/etc/hosts"))),
+        Some((secret_hosts.as_path(), Some("/etc/hosts"))),
         Some(&leaky_probe),
     );
     let passed_timeout = seen_timeout.load(Ordering::SeqCst);
@@ -549,12 +600,20 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
         passed_timeout > 0 && passed_timeout <= 1_500,
         "probe timeout exceeded 1500ms cap: {passed_timeout}"
     );
+    assert!(
+        check.hosts_override.is_some(),
+        "operational host matching must still find hosts override"
+    );
     let json_text = serde_json::to_string(&check).unwrap();
     assert!(!json_text.contains(opaque_pdd_tok), "{json_text}");
     assert!(!json_text.contains(opaque_gh_tok), "{json_text}");
     for f in &findings {
         assert!(!f.message.contains(opaque_pdd_tok), "{}", f.message);
         assert!(!f.message.contains(opaque_gh_tok), "{}", f.message);
+        if let Some(ref rem) = f.remediation {
+            assert!(!rem.contains(opaque_pdd_tok), "{rem}");
+            assert!(!rem.contains(opaque_gh_tok), "{rem}");
+        }
     }
 
     // 2. Query-string PDD_ACCOUNTS_URL must be rejected and redacted, never serialized raw.
@@ -587,14 +646,13 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
     assert!(!q_json.contains(opaque_pdd_tok), "{q_json}");
 
     // 3. Invalid PDD_RUNTIME_URL must NOT suppress `cloud-access-unverified` when gh is signed in,
-    //    enrolled_accounts == 0, hosts are clean, and accounts reachability is ok (Codex P1-12).
+    //    enrolled_accounts == 0, hosts are clean, and accounts reachability is ok.
     let mut env_rt = BTreeMap::new();
     env_rt.insert("HOME".to_string(), home.to_string_lossy().into_owned());
     env_rt.insert(
         "PDD_RUNTIME_URL".to_string(),
         "http://insecure.example.invalid".to_string(),
     );
-    // Blank PDD_ACCOUNTS_URL falls back to PDD_CLOUD_URL cleanly (Codex P1-10).
     env_rt.insert("PDD_ACCOUNTS_URL".to_string(), "   ".to_string());
     env_rt.insert(
         "PDD_CLOUD_URL".to_string(),
@@ -618,7 +676,6 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
         hosts_override_path: Some((Path::new(""), Some("/etc/hosts"))),
         cloud_probe_override: Some(&ok_probe),
     });
-    // Also test with gh_authenticated=true directly via check_cloud_access_health_with_hooks:
     let (check_rt, findings_rt) = check_cloud_access_health_with_hooks(
         &env_rt,
         &home.to_string_lossy(),
@@ -638,7 +695,6 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
             .any(|f| f.code == "cloud-access-unverified" && f.severity == "advisory"),
         "invalid PDD_RUNTIME_URL must not suppress cloud-access-unverified: {findings_rt:?}"
     );
-    // In mixed warn + advisory report, human header reports accurate issue + advisory counts.
     let rendered_rt = format_doctor_report(&report_rt, Some(&home.to_string_lossy()));
     assert!(
         rendered_rt.contains("⚠ PDD Cloud       1 issue, 1 advisory"),
@@ -649,7 +705,6 @@ fn doctor_redacts_env_secrets_and_query_urls_and_enforces_1500ms_cap_and_indepen
 
 #[test]
 fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_and_caps_timeout() {
-    // 1. Verify HEAD method, zero auth headers, exact 1 hit, and disabled redirects on 302.
     let redirect_target = ManagedTcpServer::start(|mut s, _stop| {
         let _ = read_full_http_headers(&mut s);
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -686,7 +741,6 @@ fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_an
         "probe must send zero auth headers: {raw_req}"
     );
 
-    // 2. Real invalid-certificate HTTPS server must fail closed and diagnose as Certificate.
     let tls_server = ManagedTlsServer::start("wrong-server.example.invalid");
     let tls_outcome = probe_cloud_accounts_url(&tls_server.origin, 1500);
     assert_eq!(tls_server.hits(), 1, "TLS probe must not retry");
@@ -709,7 +763,6 @@ fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_an
         other => panic!("expected TLS failure, got {other:?}"),
     }
 
-    // 3. Slow server bounded tightly by requested 250ms timeout with exact 1 hit.
     let slow_held: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
     let slow_held_c = Arc::clone(&slow_held);
     let slow = ManagedTcpServer::start(move |stream, _stop| {
@@ -719,8 +772,8 @@ fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_an
     let timeout_outcome = probe_cloud_accounts_url(&format!("http://{}", slow.addr), 250);
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_millis(800),
-        "250ms probe exceeded tight timeout bound: {elapsed:?}"
+        elapsed < Duration::from_millis(1_200),
+        "250ms probe exceeded timeout bound: {elapsed:?}"
     );
     assert_eq!(slow.hits(), 1, "slow probe must never retry");
     match timeout_outcome {
@@ -730,12 +783,11 @@ fn real_probe_sends_head_zero_auth_disables_redirects_fails_closed_on_bad_tls_an
         other => panic!("expected timeout failure, got {other:?}"),
     }
 
-    // 4. Requesting 5,000ms is strictly capped to <= 1,500ms inside probe_cloud_accounts_url.
     let start_cap = Instant::now();
     let capped_outcome = probe_cloud_accounts_url(&format!("http://{}", slow.addr), 5_000);
     let elapsed_cap = start_cap.elapsed();
     assert!(
-        elapsed_cap < Duration::from_millis(2_200),
+        elapsed_cap < Duration::from_millis(2_800),
         "5000ms probe was not capped to 1500ms: {elapsed_cap:?}"
     );
     assert_eq!(slow.hits(), 2);

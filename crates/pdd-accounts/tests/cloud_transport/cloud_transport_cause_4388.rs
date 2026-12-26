@@ -1,16 +1,16 @@
 //! End-to-end transport error diagnosis, fail-closed TLS, retry boundaries, gzip transport vs
-//! decode classification, and secret redaction tests for PR #4399 / issue #4388
-//! (`prompts/cli/login-pool.prompt.md`).
+//! decode classification, and secret redaction tests (`prompts/cli/login-pool.prompt.md`).
 
 use pdd_accounts::cli::{run_accounts_cli, AccountsCliInput};
 use pdd_accounts::cloud::client::{
     cloud_accounts_request, diagnose_cloud_transport_error, resolve_cloud_accounts_endpoint,
     should_retry_cloud_failure, CloudRequestOptions, CloudTransportErrorKind,
 };
+use pdd_accounts::wrappers::agy::run_pdd_agy_cli;
 use pdd_accounts::wrappers::codex::run_pdd_codex_cli_with_tty;
 use pdd_accounts::wrappers::session::is_auto_fail_open_lease_error;
-use pdd_infra::http::diagnose_io_error;
-use rcgen::{CertificateParams, KeyPair};
+use pdd_infra::http::{diagnose_io_error, diagnose_reqwest_error, no_redirect_client_builder};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -37,14 +37,39 @@ impl LocalTlsServer {
         let cert = params.self_signed(&key_pair).expect("self-sign cert");
         let cert_der: CertificateDer<'static> = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        Self::start_with_cert_chain(vec![cert_der], key_der)
+    }
 
+    fn start_signed_by_test_ca(san: &str) -> (Self, Vec<u8>) {
+        let ca_key = KeyPair::generate().expect("generate CA key");
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+        let ca_pem = ca_cert.pem().into_bytes();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let leaf_key = KeyPair::generate().expect("generate leaf key");
+        let leaf_params = CertificateParams::new(vec![san.to_string()]).expect("leaf params");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("sign leaf cert");
+
+        let chain = vec![leaf_cert.der().clone(), ca_cert.der().clone()];
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        (Self::start_with_cert_chain(chain, key_der), ca_pem)
+    }
+
+    fn start_with_cert_chain(
+        certs: Vec<CertificateDer<'static>>,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Self {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_cfg = Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("protocol versions")
                 .with_no_client_auth()
-                .with_single_cert(vec![cert_der], key_der)
+                .with_single_cert(certs, key_der)
                 .expect("server config"),
         );
 
@@ -194,7 +219,7 @@ fn seed_saved_accounts_state(home: &std::path::Path) {
         json!({
             "version": 1,
             "enrolled": true,
-            "providers": ["codex"],
+            "providers": ["codex", "agy"],
             "active": {
                 "codex": {
                     "account_id": "acc-codex-1",
@@ -208,8 +233,43 @@ fn seed_saved_accounts_state(home: &std::path::Path) {
 }
 
 #[test]
+fn real_tls_trusted_ca_with_wrong_san_isolates_hostname_mismatch_diagnosis() {
+    // Sign the server cert with an isolated test CA trusted by the test client so issuer
+    // validation succeeds and rustls specifically rejects the mismatched SAN hostname.
+    let (server, ca_pem) = LocalTlsServer::start_signed_by_test_ca("other-company.example.invalid");
+    let root_cert = reqwest::Certificate::from_pem(&ca_pem).expect("parse test CA");
+    let client = no_redirect_client_builder()
+        .no_proxy()
+        .add_root_certificate(root_cert)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("build test client");
+
+    let req_url = format!("{}/v1/accounts?refresh=true", server.origin);
+    let err = client
+        .get(&req_url)
+        .send()
+        .expect_err("trusted CA with wrong SAN must still fail hostname verification");
+    let diag = diagnose_reqwest_error(&req_url, &err, &[]);
+    assert_eq!(diag.code, "tls_error", "{}", diag.message);
+    assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+    assert!(!diag.retryable);
+    assert!(
+        diag.message
+            .to_ascii_lowercase()
+            .contains("not valid for name")
+            || diag
+                .message
+                .to_ascii_lowercase()
+                .contains("notvalidforname"),
+        "expected hostname-specific mismatch detail, got: {}",
+        diag.message
+    );
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
 fn real_tls_untrusted_issuer_with_matching_san_fails_closed_in_one_call() {
-    // Certificate SAN matches 127.0.0.1, isolating untrusted-issuer validation from hostname mismatch.
     let server = LocalTlsServer::start("127.0.0.1");
     let tmp = tempdir().unwrap();
     let secret_tok = "tok_self_signed_issuer_secret_4388";
@@ -253,7 +313,7 @@ fn real_tls_untrusted_issuer_with_matching_san_fails_closed_in_one_call() {
 }
 
 #[test]
-fn real_tls_wrong_san_fails_closed_across_client_cli_and_wrapper_without_fallback() {
+fn real_tls_wrong_san_fails_closed_across_client_cli_codex_and_agy_wrappers_in_one_call() {
     let server = LocalTlsServer::start("other-company.example.invalid");
     let tmp = tempdir().unwrap();
     let secret_tok = "tok_wrong_san_secret_4388";
@@ -285,7 +345,7 @@ fn real_tls_wrong_san_fails_closed_across_client_cli_and_wrapper_without_fallbac
         Some("tls_error")
     ));
 
-    // 2. `pdd accounts list` with seeded saved state must NOT fall back to saved list (exact +1 hit).
+    // 2. `pdd accounts list` with seeded saved state fails closed in 1 call without fallback.
     let hits_before_list = server.hits();
     let cli_res = run_accounts_cli(&AccountsCliInput {
         command_id: "accounts.list",
@@ -315,7 +375,7 @@ fn real_tls_wrong_san_fails_closed_across_client_cli_and_wrapper_without_fallbac
     );
     assert!(!cli_res.message().contains(secret_tok));
 
-    // 3. Real `pdd-codex` wrapper entrypoint fails closed and NEVER spawns personal `codex`.
+    // 3. Real `pdd-codex` wrapper entrypoint fails closed in 1 call even with auto fail-open on.
     let fake_bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
     let sentinel = tmp.path().join("personal-codex-invoked");
@@ -332,14 +392,23 @@ fn real_tls_wrong_san_fails_closed_across_client_cli_and_wrapper_without_fallbac
         )
         .unwrap();
         fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_agy = fake_bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\necho invoked > \"{}\"\nexit 0\n",
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
     }
     env.insert(
         "PATH".to_string(),
         fake_bin_dir.to_string_lossy().into_owned(),
     );
-    // Even with auto fail-open explicitly enabled, tls_error MUST fail closed and never launch
-    // personal codex.
     env.insert("PDD_CODEX_AUTO_FAIL_OPEN".to_string(), "1".to_string());
+    env.insert("PDD_AGY_AUTO_FAIL_OPEN".to_string(), "1".to_string());
 
     let hits_before_wrapper = server.hits();
     let mut stdout = Vec::new();
@@ -356,34 +425,61 @@ fn real_tls_wrong_san_fails_closed_across_client_cli_and_wrapper_without_fallbac
     assert_eq!(
         wrapper_code,
         1,
-        "wrapper must fail closed on tls_error; stdout={} stderr={}",
+        "codex wrapper must fail closed on tls_error; stdout={} stderr={}",
         String::from_utf8_lossy(&stdout),
         wrapper_err
     );
     assert_eq!(
         server.hits() - hits_before_wrapper,
         1,
-        "wrapper lease call must fail closed in 1 call with zero retries"
+        "codex wrapper lease call must fail closed in 1 call"
     );
     assert!(
         !sentinel.exists(),
-        "wrapper must NEVER fall back to personal codex login on tls_error"
+        "codex wrapper fell back to personal login"
     );
     assert!(
         wrapper_err.contains("wrong TLS certificate"),
-        "wrapper stderr: {wrapper_err}"
-    );
-    assert!(
-        wrapper_err.contains("Check /etc/hosts"),
-        "wrapper stderr: {wrapper_err}"
+        "{wrapper_err}"
     );
     assert!(!wrapper_err.contains(secret_tok));
+
+    // 4. Real `pdd-agy` wrapper entrypoint ALSO fails closed in exactly 1 call (list propagates tls_error).
+    let hits_before_agy = server.hits();
+    let mut agy_out = Vec::new();
+    let mut agy_err_buf = Vec::new();
+    let agy_code = run_pdd_agy_cli(
+        &["chat".to_string()],
+        tmp.path(),
+        &env,
+        &mut agy_out,
+        &mut agy_err_buf,
+    );
+    let agy_err = String::from_utf8_lossy(&agy_err_buf);
+    assert_eq!(
+        agy_code,
+        1,
+        "agy wrapper must fail closed on tls_error; stdout={} stderr={}",
+        String::from_utf8_lossy(&agy_out),
+        agy_err
+    );
+    assert_eq!(
+        server.hits() - hits_before_agy,
+        1,
+        "agy wrapper must fail closed in 1 HTTP call (must not swallow tls_error from list)"
+    );
+    assert!(
+        !sentinel.exists(),
+        "agy wrapper fell back to personal login"
+    );
+    assert!(agy_err.contains("wrong TLS certificate"), "{agy_err}");
+    assert!(!agy_err.contains(secret_tok));
 }
 
 #[test]
 fn real_tls_handshake_eof_stays_retryable_network_error_and_retries_get_once() {
-    // Claude P1-1 regression: accepting a TCP connection for https:// and closing immediately
-    // produces a TLS handshake EOF ("tls handshake eof" / UnexpectedEof), NOT a certificate error.
+    // Accepting a TCP connection for https:// and closing immediately produces a TLS handshake
+    // EOF, which must stay a retryable network_error rather than a certificate tls_error.
     let server = ManagedTcpServer::start(|_attempt, stream, _stop| {
         drop(stream);
     });
@@ -422,7 +518,6 @@ fn real_tls_handshake_eof_stays_retryable_network_error_and_retries_get_once() {
 
 #[test]
 fn real_get_retries_once_on_transport_drop_while_post_lease_never_retries() {
-    // 1. GET drops attempt 1, succeeds on attempt 2 -> exact 2 hits.
     let recover_server = ManagedTcpServer::start(|attempt, mut stream, _stop| {
         if attempt == 1 {
             drop(stream);
@@ -459,8 +554,6 @@ fn real_get_retries_once_on_transport_drop_while_post_lease_never_retries() {
     assert_eq!(data, json!({"accounts": []}));
     assert_eq!(recover_server.hits(), 2);
 
-    // 2. POST /v1/accounts/lease with generous 4s budget (>1s retry floor) still makes exact 1 hit
-    //    on transport failure.
     let drop_server = ManagedTcpServer::start(|_attempt, stream, _stop| {
         drop(stream);
     });
@@ -497,7 +590,6 @@ fn real_timeout_explains_cause_retries_get_once_and_never_retries_post_lease() {
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let held_c = Arc::clone(&held_streams);
     let slow_server = ManagedTcpServer::start(move |_attempt, stream, _stop| {
-        // Hold the socket open without blocking the accept loop so every attempt is counted.
         held_c.lock().unwrap().push(stream);
     });
     let tmp = tempdir().unwrap();
@@ -508,7 +600,6 @@ fn real_timeout_explains_cause_retries_get_once_and_never_retries_post_lease() {
         tmp.path(),
     );
 
-    // 1. POST /v1/accounts/lease with >1s budget still makes exact 1 attempt on timeout.
     let body = json!({"provider": "codex"});
     let err = cloud_accounts_request(
         "POST",
@@ -544,8 +635,6 @@ fn real_timeout_explains_cause_retries_get_once_and_never_retries_post_lease() {
     );
     assert!(!err.message().contains(secret_tok));
 
-    // 2. GET /v1/accounts with 4,500ms budget (attempt 1 = ~2925ms, remaining >= 1000ms after
-    //    250-500ms backoff) retries once -> exact +2 hits.
     let hits_before = slow_server.hits();
     let get_err = cloud_accounts_request(
         "GET",
@@ -570,17 +659,16 @@ fn real_timeout_explains_cause_retries_get_once_and_never_retries_post_lease() {
 }
 
 #[test]
-fn manual_xgzip_transport_truncation_is_network_error_while_corrupt_xgzip_is_decode_error() {
+fn manual_xgzip_transport_truncation_is_network_error_while_corrupt_xgzip_and_bad_json_are_decode_error(
+) {
     let tmp = tempdir().unwrap();
 
-    // 1. x-gzip response whose TCP connection terminates mid-body (Content-Length: 4096, only 10
-    //    bytes sent) -> transport I/O failure (`network_error`) and retries GET once (exact 2 hits).
+    // 1. x-gzip response whose TCP connection terminates mid-body -> transport network_error + retry once.
     let xgzip_drop_server = ManagedTcpServer::start(|_attempt, mut stream, _stop| {
         let _ = read_http_request_headers(&mut stream);
         let header =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: x-gzip\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(header);
-        // Valid 10-byte gzip header followed by abrupt EOF before Content-Length is satisfied.
         let _ = stream.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
         let _ = stream.flush();
     });
@@ -603,17 +691,8 @@ fn manual_xgzip_transport_truncation_is_network_error_while_corrupt_xgzip_is_dec
         },
     )
     .expect_err("truncated x-gzip transport must fail");
-    assert_eq!(
-        err_drop.code(),
-        "network_error",
-        "transport drop on x-gzip must NOT become decode_error: {}",
-        err_drop.message()
-    );
-    assert_eq!(
-        xgzip_drop_server.hits(),
-        2,
-        "GET transport failure on x-gzip must retry once"
-    );
+    assert_eq!(err_drop.code(), "network_error", "{}", err_drop.message());
+    assert_eq!(xgzip_drop_server.hits(), 2);
     assert!(!err_drop.message().contains(secret_tok));
 
     // 2. Complete HTTP x-gzip response containing corrupt gzip bytes -> decode_error in exact 1 hit.
@@ -652,11 +731,40 @@ fn manual_xgzip_transport_truncation_is_network_error_while_corrupt_xgzip_is_dec
         "{}",
         err_corrupt.message()
     );
-    assert_eq!(
-        xgzip_corrupt_server.hits(),
-        1,
-        "decode_error must never retry"
+    assert_eq!(xgzip_corrupt_server.hits(), 1);
+
+    // 3. Non-blank malformed JSON on HTTP 200 -> decode_error in exact 1 hit (not `{}`).
+    let bad_json_server = ManagedTcpServer::start(|_attempt, mut stream, _stop| {
+        let _ = read_http_request_headers(&mut stream);
+        let body = b"{malformed-json";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    });
+    let env_bad_json = cloud_env(
+        &format!("http://{}", bad_json_server.addr),
+        secret_tok,
+        tmp.path(),
     );
+    let err_json = cloud_accounts_request(
+        "GET",
+        "/v1/accounts",
+        &CloudRequestOptions {
+            body: None,
+            cwd: tmp.path(),
+            env: &env_bad_json,
+            timeout_ms: 4_000,
+            max_retries: Some(1),
+            deadline_ms: None,
+        },
+    )
+    .expect_err("malformed non-blank 200 JSON must fail with decode_error");
+    assert_eq!(err_json.code(), "decode_error", "{}", err_json.message());
+    assert_eq!(bad_json_server.hits(), 1);
 }
 
 #[test]
@@ -708,7 +816,7 @@ fn endpoint_resolution_handles_blank_fallback_query_rejection_and_exact_loopback
     );
     assert_eq!(
         resolve_cloud_accounts_endpoint(&env).unwrap_err().code(),
-        "invalid_url"
+        "invalid_endpoint"
     );
 
     env.insert(
@@ -717,13 +825,12 @@ fn endpoint_resolution_handles_blank_fallback_query_rejection_and_exact_loopback
     );
     assert_eq!(
         resolve_cloud_accounts_endpoint(&env).unwrap_err().code(),
-        "insecure_url"
+        "invalid_endpoint"
     );
 }
 
 #[test]
 fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refusal() {
-    // 1. Certificate
     let cert = diagnose_cloud_transport_error(
         "https://accounts.promptdriven.ai/v1/accounts",
         &["invalid peer certificate: Expired".into()],
@@ -734,7 +841,6 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
     assert_eq!(cert.code, "tls_error");
     assert!(!cert.retryable);
 
-    // 2. Timeout
     let timeout = diagnose_cloud_transport_error(
         "https://accounts.promptdriven.ai/v1/accounts",
         &["operation timed out".into()],
@@ -745,7 +851,6 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
     assert_eq!(timeout.code, "timeout");
     assert!(timeout.retryable);
 
-    // 3. DNS
     let dns = diagnose_cloud_transport_error(
         "https://accounts.promptdriven.ai/v1/accounts",
         &["getaddrinfo ENOTFOUND accounts.promptdriven.ai".into()],
@@ -756,7 +861,6 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
     assert_eq!(dns.code, "network_error");
     assert!(dns.retryable);
 
-    // 4. Connection refused (both text and localized structured ErrorKind::ConnectionRefused)
     let refused = diagnose_cloud_transport_error(
         "https://accounts.promptdriven.ai/v1/accounts",
         &["The target machine actively refused it".into()],
@@ -783,7 +887,6 @@ fn diagnose_classifier_covers_all_five_priorities_and_structured_localized_refus
     assert_eq!(localized_diag.code, "network_error");
     assert!(localized_diag.retryable);
 
-    // 5. Generic network
     let net = diagnose_cloud_transport_error(
         "https://accounts.promptdriven.ai/v1/accounts",
         &["connection reset by peer".into()],

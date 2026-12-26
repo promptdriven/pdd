@@ -205,9 +205,11 @@ fn collect_known_secrets(extra_secrets: &[String]) -> Vec<String> {
         known.extend(guard.iter().cloned());
     }
     known.extend(extra_secrets.iter().filter(|s| !s.is_empty()).cloned());
-    for (k, v) in std::env::vars() {
+    for (raw_k, raw_v) in std::env::vars_os() {
+        let k = raw_k.to_string_lossy();
+        let v = raw_v.to_string_lossy();
         if !v.is_empty() && !is_non_secret_flag_value(&v) && name_re.is_match(&k) {
-            known.push(v);
+            known.push(v.into_owned());
         }
     }
     known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));

@@ -60,17 +60,17 @@ pub fn resolve_cloud_accounts_endpoint(
     let raw = resolve_cloud_accounts_raw_url(env);
 
     let parsed = Url::parse(&raw)
-        .map_err(|_| CloudAccountsError::new("Invalid Cloud Accounts URL.", "invalid_url"))?;
+        .map_err(|_| CloudAccountsError::new("Invalid Cloud Accounts URL.", "invalid_endpoint"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CloudAccountsError::new(
             "Cloud Accounts URL must not include embedded credentials.",
-            "invalid_url",
+            "invalid_endpoint",
         ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(CloudAccountsError::new(
             "Cloud Accounts URL must not include query strings or fragments.",
-            "invalid_url",
+            "invalid_endpoint",
         ));
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
@@ -78,7 +78,7 @@ pub fn resolve_cloud_accounts_endpoint(
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
         return Err(CloudAccountsError::new(
             "Cloud Accounts requires an https:// endpoint.",
-            "insecure_url",
+            "invalid_endpoint",
         ));
     }
     Ok(raw)
@@ -557,6 +557,7 @@ impl<R: Read> Read for TransportCaptureReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.inner.read(buf) {
             Ok(n) => Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => Err(err),
             Err(err) => {
                 let kind = err.kind();
                 let msg = err.to_string();
@@ -865,6 +866,12 @@ pub(crate) fn cloud_accounts_request_with_status(
                             remember_lease_secrets(p);
                         }
                         if ok {
+                            if !detail.is_empty() && parsed.is_none() {
+                                return Err(CloudAccountsError::new(
+                                    "Cloud Accounts response contained invalid JSON.",
+                                    "decode_error",
+                                ));
+                            }
                             return Ok((status, parsed.unwrap_or_else(|| json!({}))));
                         }
                         if status == 401 && resolved_token.source == CloudTokenSource::GhAuth {

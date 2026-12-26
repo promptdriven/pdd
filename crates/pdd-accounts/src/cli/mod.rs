@@ -1033,6 +1033,17 @@ fn handle_accept(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Clou
 pub const STALE_LIST_NOTE: &str =
     "Note: PDD Cloud could not refresh live quota, so this is the last saved list. The numbers may be old.";
 
+fn select_saved_list_fallback_error(
+    primary: CloudAccountsError,
+    fallback: CloudAccountsError,
+) -> CloudAccountsError {
+    if fallback.code() == "tls_error" {
+        fallback
+    } else {
+        primary
+    }
+}
+
 /// A failed live refresh falls back to the saved Cloud list when the failure is a short server
 /// problem. The `bool` is true when the list is the saved one.
 fn fetch_accounts_list_or_saved(
@@ -1053,7 +1064,8 @@ fn fetch_accounts_list_or_saved(
     if !should_retry_cloud_failure("GET", "/v1/accounts", status, err.payload(), failure) {
         return Err(err);
     }
-    let listed = share::fetch_saved_accounts_list(cwd, env).map_err(|_| err)?;
+    let listed = share::fetch_saved_accounts_list(cwd, env)
+        .map_err(|fallback_err| select_saved_list_fallback_error(err, fallback_err))?;
     Ok((listed, true))
 }
 
@@ -1989,5 +2001,25 @@ pub fn run_accounts_cli(input: &AccountsCliInput<'_>) -> AccountsCliResult {
     match dispatch_accounts_inner(sub, input) {
         Ok(res) => res,
         Err(err) => AccountsCliResult::new(err.exit_code(), redact_secrets(err.message(), &[])),
+    }
+}
+
+#[cfg(test)]
+mod saved_list_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn saved_list_fallback_preserves_tls_error_over_prior_transient_error() {
+        let primary = CloudAccountsError::new("HTTP 503", "http_error").with_status(503);
+        let tls_fallback = CloudAccountsError::new("wrong TLS certificate", "tls_error");
+        let chosen = select_saved_list_fallback_error(primary, tls_fallback);
+        assert_eq!(chosen.code(), "tls_error");
+        assert!(chosen.message().contains("wrong TLS certificate"));
+
+        let primary2 = CloudAccountsError::new("HTTP 503", "http_error").with_status(503);
+        let net_fallback = CloudAccountsError::new("timed out", "timeout");
+        let chosen2 = select_saved_list_fallback_error(primary2, net_fallback);
+        assert_eq!(chosen2.code(), "http_error");
+        assert_eq!(chosen2.status(), 503);
     }
 }

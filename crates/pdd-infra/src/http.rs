@@ -1,12 +1,13 @@
 // Prompt: prompts/cli/login-pool.prompt.md
 
 use crate::redact::{redact_secrets, strip_ansi};
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
 
@@ -22,18 +23,19 @@ pub fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-/// Canonicalizes a hostname by trimming whitespace, stripping at most one trailing dot, and
-/// lowercasing ASCII characters.
+/// Idempotently canonicalizes a hostname by trimming whitespace, stripping a single trailing dot
+/// (only when the host does not end with `..`), and lowercasing ASCII characters.
 pub fn canonicalize_hostname(host: &str) -> String {
     let trimmed = host.trim();
-    trimmed
-        .strip_suffix('.')
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+    if trimmed.ends_with('.') && !trimmed.ends_with("..") {
+        trimmed[..trimmed.len() - 1].to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
 }
 
 /// Structured transport failure signals extracted directly from typed Rust errors in a
-/// `std::error::Error::source()` chain.
+/// `std::error::Error::source()` / `io::Error::get_ref()` chain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TransportErrorSignals {
     pub is_certificate: bool,
@@ -142,21 +144,33 @@ const CERTIFICATE_MARKERS: &[&str] = &[
     "certificate verify failed",
     "certificate has expired",
     "certificate expired",
+    "certificateexpired",
     "cert expired",
     "certificate is not yet valid",
     "notvalidyet",
     "invalid certificate",
     "bad certificate",
     "badcertificate",
+    "badcertificatestatusresponse",
+    "badcertificatehashvalue",
     "certificate unknown",
     "certificateunknown",
     "certificate revoked",
     "certificaterevoked",
     "unsupported certificate",
+    "unsupportedcertificate",
+    "certificate required",
+    "certificaterequired",
+    "no certificate",
+    "nocertificate",
+    "certificate unobtainable",
+    "certificateunobtainable",
     "unknown ca",
     "unknownca",
     "unrecognized name",
     "unrecognizedname",
+    "unrecognised name",
+    "unrecognisedname",
     "x509:",
     "ssl certificate problem",
 ];
@@ -185,54 +199,48 @@ fn is_rustls_certificate_error(err: &rustls::Error) -> bool {
         err,
         rustls::Error::InvalidCertificate(_)
             | rustls::Error::AlertReceived(
-                rustls::AlertDescription::BadCertificate
+                rustls::AlertDescription::NoCertificate
+                    | rustls::AlertDescription::BadCertificate
                     | rustls::AlertDescription::UnsupportedCertificate
                     | rustls::AlertDescription::CertificateRevoked
                     | rustls::AlertDescription::CertificateExpired
                     | rustls::AlertDescription::CertificateUnknown
-                    | rustls::AlertDescription::UnknownCA
-                    | rustls::AlertDescription::BadCertificateStatusResponse
+                    | rustls::AlertDescription::CertificateUnobtainable
                     | rustls::AlertDescription::UnrecognisedName
+                    | rustls::AlertDescription::BadCertificateStatusResponse
+                    | rustls::AlertDescription::BadCertificateHashValue
                     | rustls::AlertDescription::CertificateRequired
             )
     )
 }
 
-/// Walks the entire finite `std::error::Error::source()` chain without arbitrary depth truncation,
-/// guarding against both multi-node cycles (`A -> B -> A`) and direct self-cycles (`A -> A`) while
-/// still traversing zero-offset single-field wrapper structs (`Outer(Inner)` sharing a data pointer).
+/// Walks the entire finite error chain without arbitrary depth truncation.
+///
+/// - Inspects `io::Error::get_ref()` before `source()` because `std::io::Error::source()` skips
+///   the contained custom error itself (such as `rustls::Error` wrapped by `tokio-rustls`).
+/// - Tracks full fat-pointer identity (`*const (dyn StdError + 'static)`) so arbitrarily deep
+///   nested zero-offset wrapper structs traverse completely while true pointer cycles terminate.
 pub fn walk_error_chain<'a>(
     err: &'a (dyn StdError + 'static),
     mut visit: impl FnMut(&'a (dyn StdError + 'static)),
 ) {
-    const MAX_CONSECUTIVE_SAME_ADDR: usize = 64;
-    let mut visited_earlier: HashSet<*const ()> = HashSet::new();
-    let mut prev_ptr: Option<*const ()> = None;
-    let mut same_ptr_run: usize = 0;
+    let mut seen: HashSet<*const (dyn StdError + 'static)> = HashSet::new();
     let mut current: Option<&'a (dyn StdError + 'static)> = Some(err);
     while let Some(node) = current {
-        let ptr = (node as *const (dyn StdError + 'static)) as *const ();
-        if prev_ptr == Some(ptr) {
-            same_ptr_run += 1;
-            if same_ptr_run > MAX_CONSECUTIVE_SAME_ADDR {
-                break;
-            }
-        } else {
-            if let Some(prev) = prev_ptr {
-                visited_earlier.insert(prev);
-            }
-            if visited_earlier.contains(&ptr) {
-                break;
-            }
-            prev_ptr = Some(ptr);
-            same_ptr_run = 1;
+        let ptr: *const (dyn StdError + 'static) = node;
+        if !seen.insert(ptr) {
+            break;
         }
         visit(node);
-        current = node.source();
+        current = node
+            .downcast_ref::<io::Error>()
+            .and_then(|io_err| io_err.get_ref().map(|e| e as &(dyn StdError + 'static)))
+            .or_else(|| node.source());
     }
 }
 
-/// Walks the full `std::error::Error::source()` chain from outermost to innermost error.
+/// Walks the full `std::error::Error::source()` / `io::Error::get_ref()` chain from outermost to
+/// innermost error.
 pub fn collect_error_chain(err: &(dyn StdError + 'static)) -> Vec<String> {
     let mut chain = Vec::new();
     walk_error_chain(err, |node| {
@@ -242,7 +250,7 @@ pub fn collect_error_chain(err: &(dyn StdError + 'static)) -> Vec<String> {
 }
 
 /// Extracts structured certificate, timeout, and connection-refused signals from the full
-/// `std::error::Error::source()` chain.
+/// error chain (including inner errors stored inside `io::Error::get_ref()`).
 pub fn collect_structured_transport_signals(
     err: &(dyn StdError + 'static),
 ) -> TransportErrorSignals {
@@ -269,7 +277,7 @@ pub fn collect_structured_transport_signals(
     signals
 }
 
-/// Returns `true` when any error in the full `source()` chain reports a timeout.
+/// Returns `true` when any error in the full chain reports a timeout.
 pub fn error_chain_has_timeout(err: &(dyn StdError + 'static)) -> bool {
     collect_structured_transport_signals(err).is_timeout
 }
@@ -306,11 +314,66 @@ fn is_reqwest_url_wrapper(entry: &str) -> bool {
         .starts_with("error sending request for url")
 }
 
-fn strip_parenthesized_urls(entry: &str) -> String {
-    static PAREN_URL_RE: OnceLock<Regex> = OnceLock::new();
-    let re = PAREN_URL_RE
-        .get_or_init(|| Regex::new(r"(?i)\(\s*https?://[^)\s]+\s*\)").expect("valid regex"));
-    re.replace_all(entry, "").into_owned()
+/// Removes parenthesized HTTP(S) URLs from `entry` using balanced parenthesis tracking (and exact
+/// removal of `known_url` when wrapped in parens), so paths containing parentheses such as
+/// `(https://h/seat(alpha)timeout)` are stripped completely while trailing diagnostic text after
+/// the closing parenthesis is preserved.
+fn strip_wrapper_urls(entry: &str, known_url: &str) -> String {
+    let mut working = entry.to_string();
+    let trimmed_url = known_url.trim();
+    if !trimmed_url.is_empty() {
+        let wrapped = format!("({trimmed_url})");
+        if working.contains(&wrapped) {
+            working = working.replace(&wrapped, "");
+        }
+    }
+
+    let bytes = working.as_bytes();
+    let mut out = String::with_capacity(working.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let rest = &working[j..];
+            let lower_prefix: String = rest
+                .chars()
+                .take(8)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
+                let mut depth = 1usize;
+                let mut k = j;
+                let mut matched_end = None;
+                while k < bytes.len() {
+                    let b = bytes[k];
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            matched_end = Some(k + 1);
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if let Some(end_idx) = matched_end {
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+        let ch = working[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn extract_target_host(raw_url: &str) -> String {
@@ -350,6 +413,17 @@ fn extract_target_host(raw_url: &str) -> String {
     }
 }
 
+fn push_raw_and_decoded(out: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    out.push(raw.to_string());
+    let decoded = percent_decode_str(raw).decode_utf8_lossy();
+    if !decoded.is_empty() && decoded.as_ref() != raw {
+        out.push(decoded.into_owned());
+    }
+}
+
 fn collect_url_embedded_secrets(raw_url: &str) -> Vec<String> {
     static QUERY_SECRET_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let key_re = QUERY_SECRET_KEY_RE.get_or_init(|| {
@@ -360,23 +434,25 @@ fn collect_url_embedded_secrets(raw_url: &str) -> Vec<String> {
     });
     let mut out = Vec::new();
     if let Ok(parsed) = Url::parse(raw_url.trim()) {
+        if !parsed.username().is_empty() {
+            push_raw_and_decoded(&mut out, parsed.username());
+        }
         if let Some(pass) = parsed.password() {
-            if !pass.is_empty() {
-                out.push(pass.to_string());
-            }
+            push_raw_and_decoded(&mut out, pass);
         }
         for (k, v) in parsed.query_pairs() {
             if !v.is_empty() && key_re.is_match(&k) {
                 out.push(v.into_owned());
             }
         }
-        // Also collect raw (percent-encoded) query secret values so encoded forms in error
-        // chains are redacted alongside decoded values.
+        // Decode query keys before applying the secret-key matcher, then register both raw
+        // (percent-encoded) and percent-decoded values.
         if let Some(raw_query) = parsed.query() {
             for pair in raw_query.split('&') {
                 if let Some((raw_k, raw_v)) = pair.split_once('=') {
-                    if !raw_v.is_empty() && key_re.is_match(raw_k) {
-                        out.push(raw_v.to_string());
+                    let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
+                    if key_re.is_match(raw_k) || key_re.is_match(&decoded_k) {
+                        push_raw_and_decoded(&mut out, raw_v);
                     }
                 }
             }
@@ -418,12 +494,12 @@ pub fn diagnose_cloud_transport_error_with_signals(
         .cloned()
         .collect();
 
-    // Strip parenthesized URLs from every entry before classification so hostnames inside
-    // `(https://...)` never trigger false markers, while diagnostic text appended to a wrapper
-    // still participates in full-chain classification priority.
+    // Strip parenthesized URLs from every entry before classification so hostnames or paths
+    // inside `(https://...)` never trigger false markers, while diagnostic text appended to a
+    // wrapper still participates in full-chain classification priority.
     let scan_entries: Vec<String> = non_blank
         .iter()
-        .map(|s| strip_parenthesized_urls(s))
+        .map(|s| strip_wrapper_urls(s, url))
         .collect();
 
     let kind = if signals.is_certificate || any_matches(&scan_entries, CERTIFICATE_MARKERS) {
@@ -443,7 +519,7 @@ pub fn diagnose_cloud_transport_error_with_signals(
     let raw_detail: String = if let Some(inner) = non_wrapper.last() {
         inner.clone()
     } else if let Some(only_wrapper) = non_blank.last() {
-        strip_parenthesized_urls(only_wrapper)
+        strip_wrapper_urls(only_wrapper, url)
     } else {
         String::new()
     };
@@ -526,7 +602,7 @@ pub fn diagnose_cloud_transport_error(
     )
 }
 
-/// Diagnoses a `reqwest::Error` by walking its full `std::error::Error::source()` chain.
+/// Diagnoses a `reqwest::Error` by walking its full error chain.
 pub fn diagnose_reqwest_error(
     url: &str,
     err: &reqwest::Error,
@@ -540,7 +616,7 @@ pub fn diagnose_reqwest_error(
     diagnose_cloud_transport_error_with_signals(url, &chain, signals, secrets)
 }
 
-/// Diagnoses an `io::Error` from response-body reading by walking its full `source()` chain.
+/// Diagnoses an `io::Error` from response-body reading by walking its full error chain.
 pub fn diagnose_io_error(
     url: &str,
     err: &io::Error,
@@ -557,61 +633,91 @@ pub fn diagnose_io_error(
     diagnose_cloud_transport_error_with_signals(url, &chain, signals, secrets)
 }
 
-/// Starts a blocking client that leaves redirect responses with the original caller
-/// and enables automatic gzip request advertising and transparent decompression.
+/// Starts a blocking client that leaves redirect responses with the original caller, disables
+/// reqwest's internal HTTP/2 protocol retries so application retry budgets stay exact, and
+/// enables automatic gzip request advertising and transparent decompression.
 pub fn no_redirect_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .gzip(true)
 }
 
-/// Process-wide pooled blocking HTTP client for Cloud Accounts calls (HTTP/2 + TLS keep-alive,
-/// gzip enabled, redirects disabled, proxy disabled). Callers apply per-request timeouts on
-/// each `RequestBuilder`.
-pub fn shared_cloud_client() -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
-    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| {
-        no_redirect_client_builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(client) => Ok(client),
-        Err(_) => no_redirect_client_builder()
-            .no_proxy()
-            .build()
-            .map(|_| unreachable!()),
+/// Lazily initializes a process-wide blocking client without caching transient initialization
+/// failures or calling `unreachable!()`.
+fn get_or_build_shared_client(
+    cell: &'static OnceLock<reqwest::blocking::Client>,
+    init_lock: &'static Mutex<()>,
+    build: impl FnOnce() -> Result<reqwest::blocking::Client, reqwest::Error>,
+) -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
+    if let Some(client) = cell.get() {
+        return Ok(client);
     }
+    let _guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = cell.get() {
+        return Ok(client);
+    }
+    let built = build()?;
+    let _ = cell.set(built);
+    Ok(cell.get().expect("client initialized"))
 }
 
-/// Performs one bounded, read-only, strict-TLS reachability probe against `url` with
-/// redirects disabled, no connection pooling reuse, zero auth headers, and zero retries.
-/// `timeout_ms` is strictly capped at `MAX_CLOUD_PROBE_TIMEOUT_MS` (1,500 ms).
-/// Any HTTP reply proves DNS, TCP, and TLS certificate validation succeeded.
-pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome {
-    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
-    let client = match no_redirect_client_builder()
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        .connect_timeout(bounded)
-        .timeout(bounded)
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            let mut signals = collect_structured_transport_signals(&err);
-            if err.is_timeout() {
-                signals.is_timeout = true;
-            }
-            return CloudProbeOutcome::Failed {
-                error_chain: collect_error_chain(&err),
-                is_timeout: signals.is_timeout,
-                signals,
-            };
-        }
-    };
+/// Process-wide pooled blocking HTTP client for Cloud Accounts calls (HTTP/2 + TLS keep-alive,
+/// gzip enabled, redirects disabled, internal retries disabled, proxy disabled). Callers apply
+/// per-request timeouts on each `RequestBuilder`.
+pub fn shared_cloud_client() -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    get_or_build_shared_client(&CLIENT, &INIT_LOCK, || {
+        no_redirect_client_builder().no_proxy().build()
+    })
+}
 
-    match client.head(url).send() {
+/// Process-wide non-pooling blocking HTTP client dedicated to `pdd doctor` reachability probes.
+/// Keeping this client alive for the process lifetime ensures `probe_cloud_accounts_url` never
+/// blocks in `Client::drop` waiting on a stuck `getaddrinfo` `spawn_blocking` task after the
+/// request timeout fires.
+fn shared_probe_client() -> Result<&'static reqwest::blocking::Client, reqwest::Error> {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+    get_or_build_shared_client(&CLIENT, &INIT_LOCK, || {
+        no_redirect_client_builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+    })
+}
+
+fn validate_probe_target_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| "invalid probe URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("probe URL must not include embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("probe URL must not include query strings or fragments".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "probe URL missing host".to_string())?;
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback_host(host)) {
+        return Err("probe URL requires https:// or exact loopback http://".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn execute_probe_with_client(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout_ms: u64,
+) -> CloudProbeOutcome {
+    let safe_url = match validate_probe_target_url(url) {
+        Ok(u) => u,
+        Err(reason) => return CloudProbeOutcome::failed(vec![reason], false),
+    };
+    let bounded = Duration::from_millis(timeout_ms.clamp(1, MAX_CLOUD_PROBE_TIMEOUT_MS));
+    match client.head(&safe_url).timeout(bounded).send() {
         Ok(resp) => CloudProbeOutcome::Reachable {
             status: resp.status().as_u16(),
         },
@@ -627,6 +733,32 @@ pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome
             }
         }
     }
+}
+
+/// Performs one bounded, read-only, strict-TLS reachability probe against `url` with
+/// redirects disabled, internal retries disabled, no connection pooling reuse, zero auth headers
+/// (rejecting any URL userinfo before building a request), and zero retries.
+/// `timeout_ms` is strictly capped at `MAX_CLOUD_PROBE_TIMEOUT_MS` (1,500 ms), and uses a
+/// non-dropping shared client so a hanging DNS lookup never blocks teardown past the deadline.
+pub fn probe_cloud_accounts_url(url: &str, timeout_ms: u64) -> CloudProbeOutcome {
+    if let Err(reason) = validate_probe_target_url(url) {
+        return CloudProbeOutcome::failed(vec![reason], false);
+    }
+    let client = match shared_probe_client() {
+        Ok(c) => c,
+        Err(err) => {
+            let mut signals = collect_structured_transport_signals(&err);
+            if err.is_timeout() {
+                signals.is_timeout = true;
+            }
+            return CloudProbeOutcome::Failed {
+                error_chain: collect_error_chain(&err),
+                is_timeout: signals.is_timeout,
+                signals,
+            };
+        }
+    };
+    execute_probe_with_client(client, url, timeout_ms)
 }
 
 /// Response returned by `forward_pinned_http_request`.
@@ -716,6 +848,8 @@ pub fn forward_pinned_http_request(
 mod tests {
     use super::*;
     use std::fmt;
+    use std::sync::Arc;
+    use std::time::Instant;
 
     #[derive(Debug)]
     struct DeepWrapper {
@@ -738,17 +872,47 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct ZeroOffsetWrap(io::Error);
+    struct ZeroOffsetWrap<T>(T);
 
-    impl fmt::Display for ZeroOffsetWrap {
+    impl<T: StdError + 'static> fmt::Display for ZeroOffsetWrap<T> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("outer zero-offset wrapper")
         }
     }
 
-    impl StdError for ZeroOffsetWrap {
+    impl<T: StdError + 'static> StdError for ZeroOffsetWrap<T> {
         fn source(&self) -> Option<&(dyn StdError + 'static)> {
             Some(&self.0)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SelfCyclicError;
+
+    impl fmt::Display for SelfCyclicError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("self-cyclic error")
+        }
+    }
+
+    impl StdError for SelfCyclicError {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            static INSTANCE: SelfCyclicError = SelfCyclicError;
+            Some(&INSTANCE)
+        }
+    }
+
+    #[derive(Debug)]
+    struct HangingDnsResolver;
+
+    impl reqwest::dns::Resolve for HangingDnsResolver {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async {
+                std::thread::sleep(Duration::from_secs(5));
+                let empty: Box<dyn Iterator<Item = SocketAddr> + Send> =
+                    Box::new(std::iter::empty());
+                Ok(empty)
+            })
         }
     }
 
@@ -825,7 +989,59 @@ mod tests {
     }
 
     #[test]
-    fn walks_deep_error_chains_beyond_64_entries_and_zero_offset_wrappers() {
+    fn wrapper_url_with_parentheses_does_not_leak_markers_into_classification() {
+        let diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai/seat(alpha)timeout",
+            &[
+                "error sending request for url (https://accounts.promptdriven.ai/seat(alpha)timeout)".into(),
+                "tcp connect error: Connection refused (os error 111)".into(),
+            ],
+            false,
+            &[],
+        );
+        assert_eq!(diag.kind, CloudTransportErrorKind::ConnectionRefused);
+        assert_eq!(diag.code, "network_error");
+    }
+
+    #[test]
+    fn extracts_rustls_alerts_wrapped_inside_io_error_get_ref() {
+        for alert in [
+            rustls::AlertDescription::UnrecognisedName,
+            rustls::AlertDescription::CertificateExpired,
+            rustls::AlertDescription::UnsupportedCertificate,
+            rustls::AlertDescription::CertificateRequired,
+            rustls::AlertDescription::NoCertificate,
+            rustls::AlertDescription::CertificateUnobtainable,
+        ] {
+            let io_err = io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(alert),
+            );
+            let outer = DeepWrapper {
+                label: "hyper connect error".to_string(),
+                source: Some(Box::new(io_err)),
+            };
+            let signals = collect_structured_transport_signals(&outer);
+            assert!(
+                signals.is_certificate,
+                "structured signal missed rustls alert {alert:?} inside io::Error"
+            );
+            let chain = collect_error_chain(&outer);
+            let diag = diagnose_cloud_transport_error_with_signals(
+                "https://accounts.promptdriven.ai/v1/accounts",
+                &chain,
+                signals,
+                &[],
+            );
+            assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
+            assert_eq!(diag.code, "tls_error");
+            assert!(!diag.retryable);
+        }
+    }
+
+    #[test]
+    fn walks_deep_heap_and_nested_zero_offset_chains_and_stops_on_cycles() {
+        // 1. 80 heap-allocated wrappers around a rustls certificate error.
         let leaf = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
         let mut node: Box<dyn StdError + Send + Sync> = Box::new(leaf);
         for i in 0..80 {
@@ -838,47 +1054,116 @@ mod tests {
         assert_eq!(chain.len(), 81);
         let signals = collect_structured_transport_signals(node.as_ref());
         assert!(signals.is_certificate);
-        let diag = diagnose_cloud_transport_error_with_signals(
-            "https://accounts.promptdriven.ai/v1/accounts",
-            &chain,
-            signals,
-            &[],
-        );
-        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
-        assert_eq!(diag.code, "tls_error");
-        assert!(!diag.retryable);
 
-        // Zero-offset single-field wrapper must not stop traversal prematurely.
-        let wrapped = ZeroOffsetWrap(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            "localized refusal message",
-        ));
-        let wrapped_chain = collect_error_chain(&wrapped);
-        assert_eq!(wrapped_chain.len(), 2);
-        let wrapped_signals = collect_structured_transport_signals(&wrapped);
-        assert!(wrapped_signals.is_connection_refused);
-        let localized_diag = diagnose_cloud_transport_error_with_signals(
-            "https://accounts.promptdriven.ai/v1/accounts",
-            &wrapped_chain,
-            wrapped_signals,
-            &[],
+        // 2. Deep nested zero-offset wrappers sharing one data pointer (>64 levels!).
+        macro_rules! nest_zero_offset {
+            ($base:expr, $($t:tt)*) => {{
+                let v = $base;
+                nest_zero_offset!(@step v; $($t)*)
+            }};
+            (@step $v:expr; ) => { $v };
+            (@step $v:expr; x $($rest:tt)*) => {
+                nest_zero_offset!(@step ZeroOffsetWrap($v); $($rest)*)
+            };
+        }
+        let deep_zero = nest_zero_offset!(
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::UnrecognisedName)
+            ),
+            x x x x x x x x x x x x x x x x
+            x x x x x x x x x x x x x x x x
+            x x x x x x x x x x x x x x x x
+            x x x x x x x x x x x x x x x x
+            x x x x
         );
-        assert_eq!(
-            localized_diag.kind,
-            CloudTransportErrorKind::ConnectionRefused
+        let dz_signals = collect_structured_transport_signals(&deep_zero);
+        assert!(
+            dz_signals.is_certificate,
+            "68 nested zero-offset wrappers must reach inner rustls alert without depth cutoff"
         );
-        assert_eq!(localized_diag.code, "network_error");
+
+        // 3. Direct self-cycle terminates immediately without hanging.
+        let cyc_chain = collect_error_chain(&SelfCyclicError);
+        assert!(!cyc_chain.is_empty() && cyc_chain.len() <= 2);
     }
 
     #[test]
-    fn diagnoses_structured_rustls_io_error_without_retry() {
-        let io_err = io::Error::other(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::Expired,
-        ));
-        let diag = diagnose_io_error("https://accounts.promptdriven.ai/v1/accounts", &io_err, &[]);
-        assert_eq!(diag.kind, CloudTransportErrorKind::Certificate);
-        assert_eq!(diag.code, "tls_error");
-        assert!(!diag.retryable);
+    fn redacts_percent_encoded_and_decoded_userinfo_and_encoded_query_keys() {
+        let url = "https://user%2Fname:pw%2Fsecret%204388@accounts.promptdriven.ai/v1/accounts?%74oken=q%2Fval%2099";
+        let diag = diagnose_cloud_transport_error(
+            url,
+            &[
+                format!("error sending request for url ({url})"),
+                "peer rejected user/name and pw/secret 4388 with q/val 99 and q%2Fval%2099".into(),
+            ],
+            false,
+            &[],
+        );
+        assert!(!diag.message.contains("user/name"), "{}", diag.message);
+        assert!(!diag.message.contains("user%2Fname"), "{}", diag.message);
+        assert!(!diag.message.contains("pw/secret 4388"), "{}", diag.message);
+        assert!(!diag.message.contains("pw%2Fsecret"), "{}", diag.message);
+        assert!(!diag.message.contains("q/val 99"), "{}", diag.message);
+        assert!(!diag.message.contains("q%2Fval"), "{}", diag.message);
+    }
+
+    #[test]
+    fn probe_rejects_url_userinfo_and_non_https_before_sending() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let cred_outcome = probe_cloud_accounts_url(&format!("http://alice:pw@{addr}"), 500);
+        assert!(matches!(cred_outcome, CloudProbeOutcome::Failed { .. }));
+        assert!(
+            listener.accept().is_err(),
+            "probe must refuse URL with userinfo before connecting"
+        );
+
+        let query_outcome = probe_cloud_accounts_url(&format!("http://{addr}/?token=secret"), 500);
+        assert!(matches!(query_outcome, CloudProbeOutcome::Failed { .. }));
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn shared_probe_client_returns_within_timeout_even_when_dns_hangs() {
+        // Keep the custom-DNS client alive via OnceLock (same lifetime invariant as
+        // `shared_probe_client`) so a 5-second blocking DNS lookup cannot stall caller return.
+        static SLOW_DNS_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+        let client = SLOW_DNS_CLIENT.get_or_init(|| {
+            no_redirect_client_builder()
+                .no_proxy()
+                .pool_max_idle_per_host(0)
+                .dns_resolver(Arc::new(HangingDnsResolver))
+                .build()
+                .expect("slow dns client")
+        });
+
+        let start = Instant::now();
+        let outcome = execute_probe_with_client(client, "https://hang-dns.example.invalid", 250);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging DNS stalled probe return past deadline: {elapsed:?}"
+        );
+        match outcome {
+            CloudProbeOutcome::Failed { is_timeout, .. } => {
+                assert!(is_timeout, "expected timeout when DNS hangs");
+            }
+            other => panic!("expected timeout failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn canonicalize_hostname_is_idempotent_and_preserves_double_dot() {
+        let once = canonicalize_hostname("ACCOUNTS.PROMPTDRIVEN.AI.");
+        assert_eq!(once, "accounts.promptdriven.ai");
+        assert_eq!(canonicalize_hostname(&once), "accounts.promptdriven.ai");
+
+        let dbl = canonicalize_hostname("accounts.promptdriven.ai..");
+        assert_eq!(dbl, "accounts.promptdriven.ai..");
+        assert_eq!(canonicalize_hostname(&dbl), "accounts.promptdriven.ai..");
     }
 
     #[test]

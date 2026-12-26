@@ -276,7 +276,9 @@ pub fn run_prepared_command(
 }
 
 pub fn current_env_map() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
 }
 
 /// Ignore SIGPIPE so piped commands (`pdd files | head -1`, `pdd status | head -1`)
