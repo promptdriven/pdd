@@ -16,6 +16,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+const MAX_WIRE_FRAME_BYTES: usize = 262_144;
+const TEARDOWN_WAIT_BUDGET: Duration = Duration::from_millis(250);
+
 pub(super) fn error(reason: &str) -> io::Error {
     io::Error::other(reason.to_owned())
 }
@@ -65,6 +68,11 @@ pub struct Plan {
     pub protocol: Option<&'static str>,
     pub pool: Option<&'static str>,
 }
+
+/// Plans local boundary dispatch for `cli`, `http`, `mcp`, and `door` bindings.
+/// Live `pdd.door.v2` `door_check` protocol exchanges, multi-database routing,
+/// fixed-clock enforcement, and recording execute through `DoorPool::door_check`
+/// and `DoorPool::run_case`.
 pub fn plan_execute_real_dispatch(
     states: &[State],
     binding: &Binding,
@@ -403,7 +411,7 @@ impl Executor {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = Process::spawn(&mut cmd)?;
-        let mut http = Http {
+        let http = Http {
             child,
             host: self,
             client,
@@ -411,7 +419,7 @@ impl Executor {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if http.child.try_wait()?.is_some() {
+            if http.child.has_exited()? {
                 break;
             }
             if http
@@ -457,14 +465,32 @@ impl Process {
     fn id(&self) -> u32 {
         self.child.id()
     }
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            self.reaped = true;
+    /// Non-reaping liveness check on Unix (`WNOWAIT`) so the child PID/PGID remains pinned
+    /// until `terminate()` kills the entire process group and reaps the child.
+    fn has_exited(&self) -> io::Result<bool> {
+        if self.reaped {
+            return Ok(true);
         }
-        Ok(status)
+        #[cfg(unix)]
+        {
+            if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+                let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        pid as libc::id_t,
+                        &mut siginfo,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(unsafe { siginfo.si_pid() != 0 });
+                }
+            }
+        }
+        Ok(false)
     }
-    fn terminate(&mut self) {
+    fn terminate_until(&mut self, deadline: Instant) {
         if self.reaped {
             return;
         }
@@ -480,21 +506,43 @@ impl Process {
         }
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
+            if let Ok(mut killer) = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .spawn()
+            {
+                while Instant::now() < deadline {
+                    if killer.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = killer.kill();
+                let _ = killer.try_wait();
+            }
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.reaped = true;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    self.reaped = true;
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        self.terminate();
+        self.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
     }
 }
 
@@ -574,6 +622,31 @@ enum DoorFrame {
     },
 }
 
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+impl BoundedVecWriter {
+    fn new(max_len: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(max_len.min(4096)),
+            max_len,
+        }
+    }
+}
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_len {
+            return Err(error("door-invalid-frame"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) struct Wire {
     process: Process,
     host: Executor,
@@ -623,8 +696,11 @@ impl Wire {
             loop {
                 let mut line = vec![];
                 if !matches!(
-                    reader.by_ref().take(262145).read_until(b'\n', &mut line),
-                    Ok(1..=262144)
+                    reader
+                        .by_ref()
+                        .take((MAX_WIRE_FRAME_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut line),
+                    Ok(1..=MAX_WIRE_FRAME_BYTES)
                 ) || !line.ends_with(b"\n")
                 {
                     break;
@@ -677,7 +753,8 @@ impl Wire {
         self.write_tx.take();
         self.write_ack.take();
         self.lines.take();
-        self.process.terminate();
+        self.process
+            .terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
         error("door-timeout")
     }
     pub fn send_until(&mut self, frame: Value, deadline: Instant) -> io::Result<()> {
@@ -685,11 +762,12 @@ impl Wire {
         if self.broken {
             return Err(error("door-invalid-frame"));
         }
-        let mut bytes = serde_json::to_vec(&frame)?;
-        bytes.push(b'\n');
-        if bytes.len() > 262144 {
-            return Err(error("door-invalid-frame"));
-        }
+        // Serialize through a bounded writer so oversized frames fail without unbounded allocation.
+        let mut writer = BoundedVecWriter::new(MAX_WIRE_FRAME_BYTES);
+        serde_json::to_writer(&mut writer, &frame).map_err(|_| error("door-invalid-frame"))?;
+        writer.write_all(b"\n")?;
+        let bytes = writer.buf;
+
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(self.abort_on_timeout());
         };
@@ -710,9 +788,9 @@ impl Wire {
         };
         match ack.recv_timeout(remaining) {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
+            Ok(Err(_)) => {
                 self.broken = true;
-                Err(err)
+                Err(error("door-invalid-frame"))
             }
             Err(mpsc::RecvTimeoutError::Timeout) => Err(self.abort_on_timeout()),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -751,16 +829,16 @@ impl Wire {
 }
 impl Drop for Wire {
     fn drop(&mut self) {
+        let teardown_deadline = Instant::now() + TEARDOWN_WAIT_BUDGET;
         // Release channels first so blocked worker sends wake up immediately.
         self.write_tx.take();
         self.write_ack.take();
         self.lines.take();
-        // Kill the entire process group (child + grandchildren) so stdin/stdout pipes close.
-        self.process.terminate();
-        // Bound joins so even an escaped descendant holding an fd can never hang teardown.
-        let join_deadline = Instant::now() + Duration::from_millis(250);
+        // Kill the entire process group (child + grandchildren) within the shared teardown budget.
+        self.process.terminate_until(teardown_deadline);
+        // Bound joins within the same shared teardown budget.
         if let Some(done) = self.writer_done.take() {
-            let rem = join_deadline.saturating_duration_since(Instant::now());
+            let rem = teardown_deadline.saturating_duration_since(Instant::now());
             if done.recv_timeout(rem).is_ok() {
                 if let Some(h) = self.writer_thread.take() {
                     let _ = h.join();
@@ -768,7 +846,7 @@ impl Drop for Wire {
             }
         }
         if let Some(done) = self.reader_done.take() {
-            let rem = join_deadline.saturating_duration_since(Instant::now());
+            let rem = teardown_deadline.saturating_duration_since(Instant::now());
             if done.recv_timeout(rem).is_ok() {
                 if let Some(h) = self.reader_thread.take() {
                     let _ = h.join();

@@ -2,12 +2,14 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, resolve, isAbsolute, relative, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, resolve, isAbsolute, relative, sep, parse } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 
 const version = 'pdd.door.v2';
 const limit = 256 * 1024;
+const MAX_ERROR_MESSAGE_BYTES = 1024;
 const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
 
 const POSIX_ERRNO_CODES = new Set([
@@ -85,6 +87,18 @@ function isSystemOrRuntimeError(error) {
   return false;
 }
 
+function truncateUtf8Bytes(text, maxBytes) {
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
+
 function sanitizeErrorDetails(details) {
   if (details === undefined) return undefined;
   try {
@@ -111,7 +125,7 @@ function sanitizeApplicationError(error) {
   }
   const errPayload = { code: error.code };
   if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
-    const cleanMsg = error.message.replace(/\0/g, '').slice(0, 1024);
+    const cleanMsg = truncateUtf8Bytes(error.message.replace(/\0/g, ''), MAX_ERROR_MESSAGE_BYTES);
     if (cleanMsg.length > 0 && cleanMsg !== error.code) {
       errPayload.message = cleanMsg;
     }
@@ -166,7 +180,19 @@ function isContainedIn(realRoot, targetPath) {
     && !isAbsolute(rel);
 }
 
-function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath) {
+function isFilesystemOrTempRoot(dirPath) {
+  if (parse(dirPath).root === dirPath) return true;
+  try {
+    const realTmp = realpathSync(tmpdir());
+    if (dirPath === realTmp) return true;
+  } catch {
+    // ignore if tmpdir cannot be resolved
+  }
+  return false;
+}
+
+function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath, explicitBaseDir) {
+  if (explicitBaseDir) return explicitBaseDir;
   if (rawModulePath && typeof setup.file === 'string' && isSafeRelativePath(setup.file)) {
     const normModule = resolve(rawModulePath).split(sep).join('/');
     const normRel = setup.file.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
@@ -177,7 +203,7 @@ function deriveRawBaseDir(setup, defaultBaseDir, rawModulePath) {
   return defaultBaseDir;
 }
 
-function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath) {
+function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir) {
   if (setup.file !== undefined) {
     requireFrame(typeof setup.file === 'string' && setup.file.length > 0 && !setup.file.includes('\0'));
   }
@@ -195,12 +221,28 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
     return false;
   }
 
-  const rawRoot = deriveRawBaseDir(setup, defaultBaseDir, rawModulePath);
+  const rawRoot = deriveRawBaseDir(setup, defaultBaseDir, rawModulePath, explicitBaseDir);
   let realRoot;
   try {
     realRoot = realpathSync(resolve(rawRoot));
   } catch {
     return false;
+  }
+
+  // Never allow setup.file to widen the containment root to filesystem root, system tmpdir,
+  // or above process.cwd() when the target module resides inside process.cwd().
+  if (!explicitBaseDir) {
+    if (isFilesystemOrTempRoot(realRoot)) return false;
+    try {
+      const realCwd = realpathSync(process.cwd());
+      if (canonicalModulePath && isContainedIn(realCwd, canonicalModulePath)) {
+        if (realRoot !== realCwd && !isContainedIn(realCwd, realRoot)) {
+          return false;
+        }
+      }
+    } catch {
+      // ignore if cwd cannot be resolved
+    }
   }
 
   if (canonicalModulePath) {
@@ -288,7 +330,8 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   if (!canonicalModulePath && rawModulePath) {
     canonicalModulePath = realpathSync(rawModulePath);
   }
-  const defaultBaseDir = options.baseDir ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
+  const explicitBaseDir = options.baseDir ? resolve(options.baseDir) : undefined;
+  const defaultBaseDir = explicitBaseDir ?? (rawModulePath ? dirname(rawModulePath) : process.cwd());
   const stream = frames(input);
   let previous = 0;
   let seenCall = false;
@@ -318,7 +361,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       const setup = frame.setup;
       requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
       seenSetup = true;
-      if (!verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath)) {
+      if (!verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir)) {
         await send({ v: version, error: { code: 'door-hash-mismatch' } });
         return;
       }

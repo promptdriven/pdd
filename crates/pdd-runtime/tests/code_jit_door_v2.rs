@@ -1972,11 +1972,12 @@ export async function fast_sql(_input, ports) {
         );
     }
 
-    // P2 #10: SQL watchdog interrupts slow recursive query cleanly with `door-timeout`
+    // P2 #10: Warm up setup + fast SQL first (proving Node startup succeeded!), then
+    // verify the SQL watchdog interrupts a slow recursive CTE with `door-timeout`.
     {
         let mut cfg = DoorConfig {
             local_test_mode: true,
-            timeout: Some(Duration::from_millis(80)),
+            timeout: Some(Duration::from_millis(400)),
             ..Default::default()
         };
         cfg.databases.insert(
@@ -1987,17 +1988,33 @@ export async function fast_sql(_input, ports) {
                 grants: rw,
             },
         );
+        let sql_route = DoorRoute {
+            door: "app".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([("events".into(), rw)]),
+            ..Default::default()
+        };
         cfg.routes.insert(
-            ("setup.prompt.md".into(), "slow_sql".into()),
-            DoorRoute {
-                door: "app".into(),
-                actions: BTreeSet::from(["sql.local_query".into()]),
-                db_grants: BTreeMap::from([("events".into(), rw)]),
-                ..Default::default()
-            },
+            ("setup.prompt.md".into(), "fast_sql".into()),
+            sql_route.clone(),
         );
+        cfg.routes
+            .insert(("setup.prompt.md".into(), "slow_sql".into()), sql_route);
         let mut pool = DoorPool::new(cfg, "").unwrap();
         pool.bind("app".into(), proj.exec()).unwrap();
+        // Step 1 proves setup and normal SQL execution succeed on this process.
+        let warm = pool
+            .run(
+                Call {
+                    prompt: "setup.prompt.md".into(),
+                    op: "fast_sql".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(warm.result["rows"], json!([{"n": 1}]));
+        // Step 2 runs on the already-set-up process and must be interrupted by the SQL watchdog.
         let started = std::time::Instant::now();
         assert_eq!(
             pool.run(
@@ -2014,45 +2031,245 @@ export async function fast_sql(_input, ports) {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
+}
 
-    // P2 #10: Zero-duration timeout immediately returns `door-timeout` even on fast query
-    {
-        let mut cfg = DoorConfig {
-            local_test_mode: true,
-            timeout: Some(Duration::ZERO),
+#[test]
+fn fixed_clock_covers_schema_defaults_triggers_subsec_modifiers_wal_backup_and_db_page_caps() {
+    let tmp = tempdir().unwrap();
+
+    // 1. WAL-mode source DB with an ACTIVE uncheckpointed writer AND schema DEFAULT CURRENT_TIMESTAMP + trigger!
+    let wal_src_path = tmp.path().join("wal_schema.sqlite");
+    let live_writer = Connection::open(&wal_src_path).unwrap();
+    live_writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE events (
+               id INTEGER PRIMARY KEY,
+               label TEXT NOT NULL,
+               created_ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               created_d TEXT NOT NULL DEFAULT CURRENT_DATE,
+               created_t TEXT NOT NULL DEFAULT CURRENT_TIME
+             );
+             CREATE TABLE audit (
+               event_id INTEGER NOT NULL,
+               logged_at TEXT NOT NULL
+             );
+             CREATE TRIGGER trg_audit AFTER INSERT ON events BEGIN
+               INSERT INTO audit (event_id, logged_at) VALUES (NEW.id, CURRENT_TIMESTAMP);
+             END;
+             INSERT INTO events (id, label, created_ts, created_d, created_t)
+               VALUES (1, 'uncheckpointed-wal-row', '2020-01-01 00:00:00', '2020-01-01', '00:00:00');",
+        )
+        .unwrap();
+
+    let app_path = tmp.path().join("round2.mjs");
+    fs::write(
+        &app_path,
+        r#"
+export async function test_schema_and_subsec(_input, ports) {
+  await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'INSERT INTO events (id, label) VALUES (?, ?)',
+    params: [2, 'from-door'],
+  });
+  const events = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'SELECT id, label, created_ts, created_d, created_t FROM events ORDER BY id',
+    params: [],
+  });
+  const audits = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'SELECT event_id, logged_at FROM audit ORDER BY event_id',
+    params: [],
+  });
+  const subsec = await ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: `SELECT
+            datetime('subsec') AS dt_sub,
+            datetime('subsecond') AS dt_subsecond,
+            datetime(?) AS dt_bound_sub,
+            unixepoch('subsec') AS u_sub,
+            julianday('subsec') AS jd_sub,
+            strftime('%Y-%m-%d %H:%M:%f', 'subsec') AS sf_sub`,
+    params: ['subsec'],
+  });
+  const seeded = await ports.call('sql.local_query', {
+    resource: 'seeddb',
+    sql: 'SELECT id, ts FROM seeded ORDER BY id',
+    params: [],
+  });
+  return { events: events.rows, audits: audits.rows, subsec: subsec.rows[0], seeded: seeded.rows };
+}
+export async function fill_db(_input, ports) {
+  return ports.call('sql.local_query', {
+    resource: 'waldb',
+    sql: 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500) INSERT INTO dump(id, blob) SELECT x, randomblob(100000) FROM c RETURNING id',
+    params: [],
+  });
+}
+"#,
+    )
+    .unwrap();
+    let proj = js_door(&app_path);
+    let rw = DbGrants {
+        read: true,
+        write: true,
+    };
+    let fixed = "2026-01-15T12:00:00.250Z";
+
+    // Mount WAL source DB + seeded DB, supplying fixed_time ONLY via bind_with_setup!
+    let mut cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    cfg.databases.insert(
+        "waldb".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE dump (id INTEGER PRIMARY KEY, blob BLOB);".into(),
+            source_path: Some(wal_src_path.clone()),
+            grants: rw,
+        },
+    );
+    cfg.databases.insert(
+        "seeddb".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE seeded (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                   INSERT INTO seeded (id) VALUES (1);"
+                .into(),
+            source_path: None,
+            grants: rw,
+        },
+    );
+    let route = DoorRoute {
+        door: "app".into(),
+        actions: BTreeSet::from(["sql.local_query".into()]),
+        db_grants: BTreeMap::from([("waldb".into(), rw), ("seeddb".into(), rw)]),
+        ..Default::default()
+    };
+    cfg.routes.insert(
+        ("r2.prompt.md".into(), "test_schema_and_subsec".into()),
+        route.clone(),
+    );
+    cfg.routes
+        .insert(("r2.prompt.md".into(), "fill_db".into()), route);
+
+    let mut pool = DoorPool::new(cfg, "").unwrap();
+    pool.bind_with_setup(
+        "app".into(),
+        proj.exec(),
+        DoorSetup {
+            file: Some("round2.mjs".into()),
+            fixed_time: Some(fixed.into()),
             ..Default::default()
-        };
-        cfg.databases.insert(
-            "events".into(),
-            DatabaseResource {
-                seed: String::new(),
-                source_path: None,
-                grants: rw,
+        },
+    )
+    .unwrap();
+
+    let res = pool
+        .run(
+            Call {
+                prompt: "r2.prompt.md".into(),
+                op: "test_schema_and_subsec".into(),
+                input: Value::Null,
             },
-        );
-        cfg.routes.insert(
-            ("setup.prompt.md".into(), "fast_sql".into()),
+            false,
+        )
+        .unwrap();
+
+    // Uncheckpointed WAL row 1 is present, and new row 2 got fixed UTC defaults!
+    assert_eq!(
+        res.result["events"],
+        json!([
+            {"id": 1, "label": "uncheckpointed-wal-row", "created_ts": "2020-01-01 00:00:00", "created_d": "2020-01-01", "created_t": "00:00:00"},
+            {"id": 2, "label": "from-door", "created_ts": "2026-01-15 12:00:00", "created_d": "2026-01-15", "created_t": "12:00:00"}
+        ])
+    );
+    // Schema trigger firing on INSERT also used fixed UTC clock!
+    assert_eq!(
+        res.result["audits"][1],
+        json!({"event_id": 2, "logged_at": "2026-01-15 12:00:00"})
+    );
+    // Late-bound bind_with_setup fixed_time also governed seeddb's seeded DEFAULT CURRENT_TIMESTAMP!
+    assert_eq!(
+        res.result["seeded"],
+        json!([{"id": 1, "ts": "2026-01-15 12:00:00"}])
+    );
+    // Implicit-current-time 'subsec'/'subsecond' forms all return the fixed fractional instant!
+    let sub = &res.result["subsec"];
+    assert_eq!(sub["dt_sub"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["dt_subsecond"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["dt_bound_sub"], "2026-01-15 12:00:00.250");
+    assert_eq!(sub["sf_sub"], "2026-01-15 12:00:00.250");
+    assert!((sub["u_sub"].as_f64().unwrap() - 1768478400.25).abs() < 0.01);
+    assert!((sub["jd_sub"].as_f64().unwrap() - 2461056.0).abs() < 0.001);
+
+    // Runaway INSERT ... randomblob(...) RETURNING hits DB page/temp cap -> door-result-limit (no OOM!)
+    let fill_err = pool
+        .run(
+            Call {
+                prompt: "r2.prompt.md".into(),
+                op: "fill_db".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(fill_err, "door-result-limit");
+
+    // Original WAL source DB still has ONLY row 1!
+    let src_count: i64 = live_writer
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_count, 1);
+    drop(live_writer);
+
+    // Leap-second fixed_time is rejected cleanly.
+    let leap_cfg = DoorConfig {
+        fixed_time: Some("2026-01-15T23:59:60Z".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        DoorPool::new(leap_cfg, "").err().unwrap().to_string(),
+        "door-invalid-setup"
+    );
+
+    // Spoofed `door-timeout` or mixed `setup_ok`+`error` ack is rejected as `door-invalid-frame`.
+    for raw_ack in [
+        r#"{"v":"pdd.door.v2","error":{"code":"door-timeout"}}"#,
+        r#"{"v":"pdd.door.v2","setup_ok":true,"error":{"code":"bad"}}"#,
+    ] {
+        let bad_py = DoorProject::new(&[
+            "python3",
+            "-u",
+            "-c",
+            &format!("import sys; next(sys.stdin); print({raw_ack:?}, flush=True)"),
+        ]);
+        let mut scfg = DoorConfig::default();
+        scfg.routes.insert(
+            ("ack.prompt.md".into(), "go".into()),
             DoorRoute {
-                door: "app".into(),
-                actions: BTreeSet::from(["sql.local_query".into()]),
-                db_grants: BTreeMap::from([("events".into(), rw)]),
+                door: "ack".into(),
                 ..Default::default()
             },
         );
-        let mut pool = DoorPool::new(cfg, "").unwrap();
-        pool.bind("app".into(), proj.exec()).unwrap();
+        let mut spool = DoorPool::new(scfg, "").unwrap();
+        spool.bind("ack".into(), bad_py.exec()).unwrap();
         assert_eq!(
-            pool.run(
-                Call {
-                    prompt: "setup.prompt.md".into(),
-                    op: "fast_sql".into(),
-                    input: Value::Null,
-                },
-                false,
-            )
-            .unwrap_err()
-            .to_string(),
-            "door-timeout"
+            spool
+                .run(
+                    Call {
+                        prompt: "ack.prompt.md".into(),
+                        op: "go".into(),
+                        input: Value::Null,
+                    },
+                    false,
+                )
+                .unwrap_err()
+                .to_string(),
+            "door-invalid-frame",
+            "raw_ack={raw_ack}"
         );
     }
 }

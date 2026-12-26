@@ -341,3 +341,50 @@ test('undeclared filesystem and Node runtime exceptions never leak private paths
     { id: 4, error: { code: 'QUOTA_EXCEEDED', message: 'Quota reached' } },
   ]);
 });
+
+test('setup.file cannot widen containment root to / or /tmp, and UTF-8 error messages truncate by byte length', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-widen-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'app.mjs');
+  writeFileSync(appPath, `
+    export function bigUtf8() {
+      const err = new Error('🔥'.repeat(500));
+      err.code = 'UTF8_LIMIT';
+      throw err;
+    }
+  `);
+  const appHash = createHash('sha256').update(readFileSync(appPath)).digest('hex');
+
+  // Attempt to widen root all the way up to '/' by encoding the full path without leading '/'
+  const relFromFsRoot = appPath.replace(/^\/+/, '');
+  const widenRes = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({
+      v: 'pdd.door.v2',
+      setup: { file: relFromFsRoot, file_hashes: { [relFromFsRoot]: appHash } },
+    }) + '\n',
+  });
+  assert.ifError(widenRes.error);
+  assert.equal(widenRes.status, 0, widenRes.stderr);
+  assert.deepEqual(
+    JSON.parse(widenRes.stdout.trim()),
+    { v: 'pdd.door.v2', error: { code: 'door-hash-mismatch' } },
+  );
+
+  // Multibyte UTF-8 error message truncates cleanly to <= 1024 UTF-8 bytes at code-point boundary
+  const utf8Res = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({ v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'bigUtf8', input: {} } }) + '\n',
+  });
+  assert.ifError(utf8Res.error);
+  assert.equal(utf8Res.status, 0, utf8Res.stderr);
+  const frame = JSON.parse(utf8Res.stdout.trim());
+  assert.equal(frame.id, 1);
+  assert.equal(frame.error.code, 'UTF8_LIMIT');
+  assert.ok(Buffer.byteLength(frame.error.message, 'utf8') <= 1024);
+  assert.equal(Buffer.byteLength(frame.error.message, 'utf8'), 1024); // 256 * 4-byte '🔥'
+});

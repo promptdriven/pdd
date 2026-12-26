@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_SESSION_STATE_BYTES: usize = 4 * 1024 * 1024;
+
 pub type Target = (String, String);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +152,7 @@ pub struct CaseReport {
 
 pub struct DoorPool {
     dbs: DbPool,
+    seed: String,
     config: DoorConfig,
     fixed_time: Option<String>,
     setups: BTreeMap<String, DoorSetup>,
@@ -163,6 +166,88 @@ struct State {
     values: BTreeMap<String, Value>,
     collections: BTreeMap<String, BTreeMap<String, Value>>,
     next: u64,
+    approx_bytes: usize,
+}
+
+impl State {
+    fn value_bytes(val: &Value) -> usize {
+        serde_json::to_vec(val).map_or(0, |b| b.len())
+    }
+
+    fn set_kv(&mut self, key: &str, value: Value) -> io::Result<()> {
+        let new_bytes = key.len().saturating_add(Self::value_bytes(&value));
+        let old_bytes = self
+            .values
+            .get(key)
+            .map_or(0, |v| key.len().saturating_add(Self::value_bytes(v)));
+        let next_total = self
+            .approx_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_SESSION_STATE_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.values.insert(key.into(), value);
+        self.approx_bytes = next_total;
+        Ok(())
+    }
+
+    fn delete_kv(&mut self, key: &str) -> bool {
+        if let Some(old) = self.values.remove(key) {
+            let old_bytes = key.len().saturating_add(Self::value_bytes(&old));
+            self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn put_collection(&mut self, collection: &str, key: String, value: Value) -> io::Result<()> {
+        let new_bytes = collection
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(Self::value_bytes(&value));
+        let old_bytes = self
+            .collections
+            .get(collection)
+            .and_then(|c| c.get(&key))
+            .map_or(0, |v| {
+                collection
+                    .len()
+                    .saturating_add(key.len())
+                    .saturating_add(Self::value_bytes(v))
+            });
+        let next_total = self
+            .approx_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_SESSION_STATE_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.collections
+            .entry(collection.into())
+            .or_default()
+            .insert(key, value);
+        self.approx_bytes = next_total;
+        Ok(())
+    }
+
+    fn delete_collection(&mut self, collection: &str, key: &str) -> bool {
+        if let Some(old) = self
+            .collections
+            .get_mut(collection)
+            .and_then(|c| c.remove(key))
+        {
+            let old_bytes = collection
+                .len()
+                .saturating_add(key.len())
+                .saturating_add(Self::value_bytes(&old));
+            self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl DoorPool {
@@ -183,14 +268,17 @@ impl DoorPool {
             Some(raw) => Some(parse_fixed_time(raw)?),
             None => None,
         };
+        let timeout = config.timeout.unwrap_or(Duration::from_secs(5));
         let dbs = DbPool::open(
             &config.databases,
             seed,
             fixed_dt,
             effective_fixed_time.as_deref(),
+            timeout,
         )?;
         Ok(Self {
             dbs,
+            seed: seed.to_owned(),
             config,
             fixed_time: effective_fixed_time,
             setups: BTreeMap::new(),
@@ -198,6 +286,10 @@ impl DoorPool {
             sequence: 0,
             state: State::default(),
         })
+    }
+
+    fn timeout(&self) -> Duration {
+        self.config.timeout.unwrap_or(Duration::from_secs(5))
     }
 
     fn record_enabled(&self) -> bool {
@@ -211,9 +303,8 @@ impl DoorPool {
     }
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
-        let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
-        self.doors
-            .insert(name, Wire::with_timeout(executor, "door", timeout)?);
+        let wire = Wire::with_timeout(executor, "door", self.timeout())?;
+        self.doors.insert(name, wire);
         Ok(())
     }
 
@@ -224,18 +315,36 @@ impl DoorPool {
         setup: DoorSetup,
     ) -> io::Result<()> {
         validate_setup(&setup, self.fixed_time.as_deref())?;
-        if let Some(ts) = setup.fixed_time.as_deref() {
+        // Stage DB clock re-seeding and child process startup BEFORE mutating pool state so
+        // a failed bind never leaves stale setup or clock configuration behind.
+        let staged_clock = if let Some(ts) = setup.fixed_time.as_deref() {
             if self.fixed_time.is_none() {
                 if self.doors.values().any(Wire::is_setup_done) {
                     return Err(error("door-invalid-setup"));
                 }
                 let dt = parse_fixed_time(ts)?;
-                self.dbs.set_fixed_time(dt, ts)?;
-                self.fixed_time = Some(ts.to_owned());
+                let new_dbs = DbPool::open(
+                    &self.config.databases,
+                    &self.seed,
+                    Some(dt),
+                    Some(ts),
+                    self.timeout(),
+                )?;
+                Some((ts.to_owned(), new_dbs))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let wire = Wire::with_timeout(executor, "door", self.timeout())?;
+        if let Some((ts, new_dbs)) = staged_clock {
+            self.dbs = new_dbs;
+            self.fixed_time = Some(ts);
         }
         self.setups.insert(name.clone(), setup);
-        self.bind(name, executor)
+        self.doors.insert(name, wire);
+        Ok(())
     }
 
     pub fn door_pid(&self, name: &str) -> Option<u32> {
@@ -265,7 +374,7 @@ impl DoorPool {
         });
         let outcome = {
             let mut turn = Turn {
-                dbs: &self.dbs,
+                dbs: &mut self.dbs,
                 config: &self.config,
                 fixed_time: self.fixed_time.as_deref(),
                 record_enabled,
@@ -374,7 +483,7 @@ type Reply = Result<Value, DoorError>;
 
 struct Turn<'a> {
     failed: Option<String>,
-    dbs: &'a DbPool,
+    dbs: &'a mut DbPool,
     config: &'a DoorConfig,
     fixed_time: Option<&'a str>,
     record_enabled: bool,
@@ -628,10 +737,10 @@ impl Turn<'_> {
         let result = match op {
             "key-value.get" => self.state.values.get(key).cloned().unwrap_or_default(),
             "key-value.set" => {
-                self.state.values.insert(key.into(), value.clone());
+                self.state.set_kv(key, value.clone())?;
                 Value::Null
             }
-            "key-value.delete" => json!(self.state.values.remove(key).is_some()),
+            "key-value.delete" => json!(self.state.delete_kv(key)),
             "collection.list" => json!(self
                 .state
                 .collections
@@ -641,29 +750,26 @@ impl Turn<'_> {
                 .collect::<Vec<_>>()),
             "collection.put" => {
                 self.state
-                    .collections
-                    .entry(collection.into())
-                    .or_default()
-                    .insert(key.into(), value.clone());
+                    .put_collection(collection, key.into(), value.clone())?;
                 Value::Null
             }
-            "collection.delete" => json!(self
-                .state
-                .collections
-                .entry(collection.into())
-                .or_default()
-                .remove(key)
-                .is_some()),
+            "collection.delete" => json!(self.state.delete_collection(collection, key)),
             "collection.append" => {
-                let items = self.state.collections.entry(collection.into()).or_default();
-                loop {
+                let id = loop {
                     self.state.next += 1;
-                    let id = format!("{:020}", self.state.next);
-                    if !items.contains_key(&id) {
-                        items.insert(id.clone(), value.clone());
-                        break json!(id);
+                    let candidate = format!("{:020}", self.state.next);
+                    let exists = self
+                        .state
+                        .collections
+                        .get(collection)
+                        .is_some_and(|items| items.contains_key(&candidate));
+                    if !exists {
+                        break candidate;
                     }
-                }
+                };
+                self.state
+                    .put_collection(collection, id.clone(), value.clone())?;
+                json!(id)
             }
             "clock.now" => match self.fixed_time {
                 Some(ts) => json!(ts),
@@ -895,7 +1001,9 @@ fn validate_setup_ack(ack: &Value) -> io::Result<()> {
             return Err(error("door-invalid-frame"));
         }
     }
-    if obj.get("id").is_some() {
+    let has_v = obj.contains_key("v");
+    let expected_len = if has_v { 2 } else { 1 };
+    if obj.len() != expected_len {
         return Err(error("door-invalid-frame"));
     }
     if obj.get("setup_ok") == Some(&Value::Bool(true))
@@ -904,10 +1012,18 @@ fn validate_setup_ack(ack: &Value) -> io::Result<()> {
         return Ok(());
     }
     if let Some(err_val) = obj.get("error") {
-        let code = err_val["code"]
-            .as_str()
+        let err_obj = err_val
+            .as_object()
+            .ok_or_else(|| error("door-invalid-frame"))?;
+        let code = err_obj
+            .get("code")
+            .and_then(Value::as_str)
             .filter(|s| is_valid_error_code(s))
             .ok_or_else(|| error("door-invalid-frame"))?;
+        // Never allow an adapter to spoof host-owned `door-timeout`.
+        if code == "door-timeout" {
+            return Err(error("door-invalid-frame"));
+        }
         return Err(error(code));
     }
     Err(error("door-invalid-frame"))
