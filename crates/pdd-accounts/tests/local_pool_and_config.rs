@@ -29,8 +29,10 @@ use pdd_infra::subprocess::run_direct_command;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 fn make_base_env(home: &std::path::Path, state: &std::path::Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -124,7 +126,7 @@ fn local_login_pool_validates_isolates_env_rotates_and_honors_cooldowns_and_guar
     let bin_dir = tmp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let fake_codex = bin_dir.join("fake-codex");
-    fs::write(
+    test_executable::write_executable(
         &fake_codex,
         r#"#!/bin/sh
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then
@@ -149,17 +151,15 @@ fi
 exit 0
 "#
         .replace("LIMITED_HOME", &cx_a.to_string_lossy()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let fake_claude = bin_dir.join("fake-claude");
-    fs::write(
+    test_executable::write_executable(
         &fake_claude,
         "#!/bin/sh\necho '{\"loggedIn\":true}'\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
 
     let pool_file = tmp.path().join("pool.json");
     fs::write(

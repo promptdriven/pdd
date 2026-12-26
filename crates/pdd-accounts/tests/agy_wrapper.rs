@@ -19,6 +19,8 @@ use tempfile::tempdir;
 
 #[path = "support/agy_exec_guard.rs"]
 mod agy_exec_guard;
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 use agy_exec_guard::*;
 
 const GRANT: &str = "pddg_fake_lease_grant";
@@ -39,6 +41,7 @@ struct Captured {
     heartbeat_account_id: Option<String>,
     heartbeat_status: Option<u16>,
     heartbeats: Vec<String>,
+    list_calls: usize,
     list_status: Option<u16>,
     accepts: usize,
     enrollments: Vec<Value>,
@@ -316,7 +319,8 @@ Connection: close
             }}),
         );
     } else {
-        let cloud = captured.lock().unwrap();
+        let mut cloud = captured.lock().unwrap();
+        cloud.list_calls += 1;
         if let Some(status) = cloud.list_status {
             respond_status(socket, status, json!({"error":"synthetic list rejection"}));
         } else {
@@ -968,7 +972,16 @@ fn proxy_child() {
         .body("synthetic telemetry")
         .send()
         .unwrap();
-    assert_eq!(telemetry.status().as_u16(), 204);
+    assert_eq!(telemetry.status().as_u16(), 200);
+    assert_eq!(telemetry.text().unwrap(), "");
+    let telemetry_json = client
+        .post("https://play.googleapis.com/log?format=json")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(telemetry_json.status().as_u16(), 200);
+    assert_eq!(telemetry_json.text().unwrap(), "{}");
     let mut stream = client
         .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
         .bearer_auth("pdd-agy-placeholder")
@@ -1212,6 +1225,12 @@ fn assert_split_and_released(cloud: &FakeCloud, first: RunningAgy, second: Runni
     assert!(!shared.exists());
 }
 
+fn age_lease_heartbeat(lease_path: &Path) {
+    let mut lease = read_record(lease_path);
+    lease["last_heartbeat_at"] = json!("2020-01-01T00:00:00Z");
+    fs::write(lease_path, serde_json::to_vec(&lease).unwrap()).unwrap();
+}
+
 #[test]
 fn shared_launch_leaves_a_cooling_seat_even_when_its_heartbeat_succeeds() {
     let tmp = tempdir().unwrap();
@@ -1220,6 +1239,7 @@ fn shared_launch_leaves_a_cooling_seat_even_when_its_heartbeat_succeeds() {
     let mut seat_a = pool_account("acc_a", "pool-a");
     cloud.captured.lock().unwrap().pool = Some(vec![seat_a.clone()]);
     let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    age_lease_heartbeat(&first.lease_path);
     seat_a["state"] = json!("cooling");
     {
         let mut state = cloud.captured.lock().unwrap();
@@ -1246,6 +1266,7 @@ fn shared_launch_fails_open_for_a_transient_list_error_only_with_a_good_heartbea
         let env = cloud.env(tmp.path());
         cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
         let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        age_lease_heartbeat(&first.lease_path);
         {
             let mut state = cloud.captured.lock().unwrap();
             state.heartbeat_status = heartbeat_status;
@@ -1278,6 +1299,7 @@ fn terminal_heartbeat_errors_override_a_healthy_account_list() {
         let env = cloud.env(tmp.path());
         cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
         let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+        age_lease_heartbeat(&first.lease_path);
         {
             let mut state = cloud.captured.lock().unwrap();
             state.heartbeat_status = Some(status);
@@ -1439,6 +1461,7 @@ fn join_uses_the_rebound_account_id_and_persists_the_heartbeat() {
     let env = cloud.env(tmp.path());
     cloud.captured.lock().unwrap().pool = Some(vec![pool_account("acc_a", "pool-a")]);
     let first = RunningAgy::start(tmp.path(), &env, "first", None, None);
+    age_lease_heartbeat(&first.lease_path);
     {
         let mut state = cloud.captured.lock().unwrap();
         state.pool = Some(vec![pool_account("acc_b", "pool-b")]);

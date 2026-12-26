@@ -1,0 +1,104 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "prepare": {"state": "ready"},
+    "run": {"evidence": [{"clause": "check", "part": "app", "status": "passed"}]},
+    "release": {"ok": true}
+  },
+  "simulation": {
+    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "run-without-manifest",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}}
+      },
+      "checks": {
+        "sandboxed-pass": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Proved"],
+          ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Live-local"],
+          ["calls", "sandbox.prepare", "=", 1],
+          ["calls", "sandbox.run", "=", 1],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "run-with-manifest",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}, "manifest": "valid", "manifestNeeds": ["git"]}
+      },
+      "checks": {
+        "sandboxed-pass": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout#json:/live_local/coverage/check/parts/app", "=", "Live-local"],
+          ["calls", "sandbox.prepare", "=", 1],
+          ["calls", "sandbox.run", "=", 1],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "reject-malformed-manifest",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--command-manifest", "/tmp/my-app-commands.json", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}, "manifest": "invalid"}
+      },
+      "checks": {
+        "invalid-manifest": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-unsandboxed-option",
+      "op": "main",
+      "input": {
+        "argv": ["test", "my-app", "--live-local", "--unsafe-no-sandbox", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app"],
+          "clauses": {"check": {"parts": ["app"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}}
+      },
+      "checks": {
+        "sandbox-required": [
+          ["result", "/exit_code", "=", 2],
+          ["calls", "sandbox.prepare", "=", 0],
+          ["calls", "sandbox.run", "=", 0],
+          ["calls", "sandbox.release", "=", 0]
+        ]
+      }
+    }
+  ]
+}

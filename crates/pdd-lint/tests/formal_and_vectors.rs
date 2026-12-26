@@ -12,8 +12,10 @@ use pdd_lint::ui::screen_compare::{
 use pdd_lint::ui::{collect_svg_layout_findings, SvgLayoutRequest};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 #[test]
 fn screen_id_sizes_use_viewport_tolerance_and_text_uses_centers() {
@@ -658,7 +660,7 @@ fn screen_compare_validation_parts_order_and_live_cdp_pipe() {
     let svg_path = tmp.path().join("demo.ui.svg");
     fs::write(&svg_path, safe_svg).unwrap();
     let fake_chrome = tmp.path().join("fake-chrome");
-    fs::write(
+    test_executable::write_executable(
         &fake_chrome,
         r#"#!/usr/bin/env python3
 import os, sys, json
@@ -704,11 +706,8 @@ while True:
             res = {}
         w.write((json.dumps({'id': mid, 'result': res}) + '\x00').encode())
 "#,
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&fake_chrome).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_chrome, perms).unwrap();
+        0o755,
+    );
 
     let mut env = BTreeMap::new();
     env.insert(

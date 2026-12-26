@@ -126,7 +126,13 @@
   "simulation": {
     "fs.read": "kv.get(/files, key=/path)",
     "fs.write": "kv.put(/files, key=/path, value=/content)",
-    "http.request": "kv.get(/cloud_replies, key=/url)",
+    "http.request": {
+      "action": "key-value.get",
+      "world_pointer": "/cloud_replies",
+      "key_argument_pointer": "/url",
+      "result_template": null,
+      "result_value_pointer": ""
+    },
     "credentials.read_token": {"action": "port.write", "world_pointer": "/credential_reads", "result_template": {"token": "fixture-cloud-token"}},
     "process.spawn": {"action": "port.write", "world_pointer": "/daemon_calls", "result_template": {"exit_code": 0}}
   },

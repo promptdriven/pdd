@@ -1,0 +1,428 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "initial_world": {
+    "released_leases": [],
+    "lease_requests": [],
+    "shared_leases": {
+      "codex": {
+        "lease_id": "fixture-lease-warm",
+        "account_id": "fixture-a",
+        "label": "cx6",
+        "provider": "codex",
+        "expires_at": "2030-01-01T00:20:00Z",
+        "auto_rotate": true,
+        "pinned": false,
+        "holder_id": "pdd-codex",
+        "isolated_home": "/fixture/runtime/pdd-codex-501",
+        "gateway_bearer_token": "pddg_synthetic_warm_grant_a",
+        "selected_account_id": "fixture-a",
+        "billing_mode": "included"
+      }
+    },
+    "unlinks": [],
+    "writes": [],
+    "lock_calls": [],
+    "materialized": [],
+    "spawn_calls": []
+  },
+  "simulation": {
+    "cloud.release_lease": {
+      "action": "port.write",
+      "world_pointer": "/released_leases",
+      "result_template": {"ok": true}
+    },
+    "login-pool.lease_cloud_account": {
+      "action": "port.write",
+      "world_pointer": "/lease_requests",
+      "result_template": {
+        "ok": true,
+        "state": "leased",
+        "account": {
+          "account_id": "fixture-b",
+          "label": "cx7",
+          "provider": "codex",
+          "state": "ready",
+          "is_owner": true
+        },
+        "lease": {
+          "lease_id": "fixture-lease-fresh",
+          "account_id": "fixture-b",
+          "label": "cx7",
+          "provider": "codex",
+          "expires_at": "2030-01-01T00:30:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-codex",
+          "isolated_home": "/fixture/runtime/pdd-codex-501",
+          "gateway_bearer_token": "pddg_synthetic_fresh_grant_b"
+        }
+      }
+    },
+    "login-pool.materialize_local_codex_auth": {
+      "action": "port.write",
+      "world_pointer": "/materialized",
+      "result_template": {
+        "ok": true,
+        "codex_home": "/fixture/runtime/pdd-codex-501",
+        "auth_path": "/fixture/runtime/pdd-codex-501/auth.json",
+        "config_path": "/fixture/runtime/pdd-codex-501/config.toml"
+      }
+    },
+    "fs.lock": {
+      "action": "port.write",
+      "world_pointer": "/lock_calls",
+      "result_template": {"ok": true}
+    },
+    "fs.unlink": {
+      "action": "port.write",
+      "world_pointer": "/unlinks",
+      "result_template": {"ok": true}
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/writes",
+      "result_template": {"ok": true}
+    },
+    "fs.read_shared_lease": "kv.get(/shared_leases, key=/provider)",
+    "fs.write_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawn_calls",
+      "result_template": {"exit_code": 0, "stdout": "", "stderr": ""}
+    }
+  },
+  "steps": [
+    {
+      "id": "herdr-home-heal-fast-daemon-and-gc",
+      "op": "plan_codex_runtime_home_hygiene",
+      "input": {
+        "is_herdr_pane": true,
+        "is_pinned": false,
+        "preferred_label": null,
+        "existing_runtime_entries": [
+          {"name": "session_index.jsonl.lock", "kind": "file"},
+          {"name": "slash_command_usage.lock", "kind": "file"},
+          {"name": "slash_command_usage.json", "kind": "file"},
+          {"name": "installation_id", "kind": "file"},
+          {"name": "version.json", "kind": "file"},
+          {"name": "mcp-oauth-locks", "kind": "dir", "lock_only_children": true},
+          {"name": "auth.json", "kind": "file"},
+          {"name": "state_5.sqlite", "kind": "file"}
+        ],
+        "daemon_socket_exists": false,
+        "live_daemon_pids": [],
+        "abandoned_dirs": [
+          {"name": "pane-5tS6pZ", "is_symlink": false, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": false, "mtime_unix_s": 1700000000},
+          {"name": "pane-fresh1", "is_symlink": false, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": false, "mtime_unix_s": 1700000100},
+          {"name": "pdd-codex-login-old1", "is_symlink": false, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": false, "mtime_unix_s": 1699998000},
+          {"name": "pdd-codex-login-dead", "is_symlink": false, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": true, "mtime_unix_s": 1700000110},
+          {"name": "pane-symlink", "is_symlink": true, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": true, "mtime_unix_s": 1699990000},
+          {"name": "pane-foreign", "is_symlink": false, "owned_by_uid": false, "has_live_pid": false, "has_dead_pid": true, "mtime_unix_s": 1699990000},
+          {"name": "pane-live1", "is_symlink": false, "owned_by_uid": true, "has_live_pid": true, "has_dead_pid": false, "mtime_unix_s": 1699990000},
+          {"name": "pdd-codex-pin-501-abc123", "is_symlink": false, "owned_by_uid": true, "has_live_pid": false, "has_dead_pid": true, "mtime_unix_s": 1699990000}
+        ],
+        "now_unix_s": 1700000120
+      },
+      "checks": {
+        "stable-home-and-dead-gc": [
+          ["result", "/codex_home_kind", "=", "shared_runtime"],
+          ["result", "/creates_random_tempdir", "=", false],
+          ["result", "/preserve_sessions_on_exit", "=", true],
+          ["result", "/hooks_mode", "=", "stable_runtime_overlay"],
+          ["result", "/gc_remove_dirs", "=", ["pdd-codex-login-old1", "pdd-codex-login-dead"]]
+        ],
+        "heal-split-brain-locks-and-state": [
+          ["result", "/replace_with_symlink", "=", ["session_index.jsonl.lock", "slash_command_usage.lock", "installation_id", "version.json", "mcp-oauth-locks"]],
+          ["result", "/merge_then_symlink", "=", ["slash_command_usage.json"]],
+          ["result", "/keep_isolated", "=", ["auth.json", "state_5.sqlite"]]
+        ],
+        "daemon-stop-fast-path": [
+          ["result", "/should_spawn_daemon_stop", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "pinned-slot-non-lock-mcp-and-live-daemon",
+      "op": "plan_codex_runtime_home_hygiene",
+      "input": {
+        "is_herdr_pane": false,
+        "is_pinned": true,
+        "preferred_label": "cx6",
+        "existing_runtime_entries": [
+          {"name": "mcp-oauth-locks", "kind": "dir", "lock_only_children": false}
+        ],
+        "daemon_socket_exists": false,
+        "live_daemon_pids": [4242],
+        "abandoned_dirs": [],
+        "now_unix_s": 1700000120
+      },
+      "checks": {
+        "stable-home-and-dead-gc": [
+          ["result", "/codex_home_kind", "=", "pinned_slot"],
+          ["result", "/creates_random_tempdir", "=", false],
+          ["result", "/preserve_sessions_on_exit", "=", true],
+          ["result", "/hooks_mode", "=", "symlink_user_hooks"]
+        ],
+        "heal-split-brain-locks-and-state": [
+          ["result", "/replace_with_symlink", "=", []],
+          ["result", "/keep_isolated", "=", ["mcp-oauth-locks"]]
+        ],
+        "daemon-stop-fast-path": [
+          ["result", "/should_spawn_daemon_stop", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "daemon-socket-triggers-stop",
+      "op": "plan_codex_runtime_home_hygiene",
+      "input": {
+        "is_herdr_pane": false,
+        "is_pinned": false,
+        "existing_runtime_entries": [],
+        "daemon_socket_exists": true,
+        "live_daemon_pids": [],
+        "abandoned_dirs": [],
+        "now_unix_s": 1700000120
+      },
+      "checks": {
+        "daemon-stop-fast-path": [
+          ["result", "/should_spawn_daemon_stop", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "clean-exit-enters-120s-warm-grace",
+      "op": "release_shared_runtime_session",
+      "input": {
+        "env": {},
+        "lease_id": "fixture-lease-warm",
+        "now": "2030-01-01T00:00:00Z",
+        "live_lease_ids": []
+      },
+      "checks": {
+        "bounded-warm-lease-grace": [
+          ["result", "", "=", null],
+          ["calls", "cloud.release_lease", "=", 0],
+          ["world", "/shared_leases/codex/lease_id", "=", "fixture-lease-warm"],
+          ["world", "/shared_leases/codex/warm_grace_until", "=", "2030-01-01T00:02:00Z"]
+        ]
+      }
+    },
+    {
+      "id": "sequential-run-reuses-warm-lease",
+      "op": "acquire_shared_runtime_session",
+      "input": {
+        "env": {},
+        "cwd": "/fixture",
+        "now": "2030-01-01T00:00:45Z",
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "bounded-warm-lease-grace": [
+          ["result", "/lease_id", "=", "fixture-lease-warm"],
+          ["result", "/account_id", "=", "fixture-a"],
+          ["calls", "login-pool.lease_cloud_account", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "expired-warm-grace-acquires-fresh",
+      "op": "acquire_shared_runtime_session",
+      "input": {
+        "env": {},
+        "cwd": "/fixture",
+        "now": "2030-01-01T00:03:00Z",
+        "cached_lease": {
+          "lease_id": "fixture-lease-warm",
+          "account_id": "fixture-a",
+          "label": "cx6",
+          "provider": "codex",
+          "expires_at": "2030-01-01T00:20:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-codex",
+          "isolated_home": "/fixture/runtime/pdd-codex-501",
+          "gateway_bearer_token": "pddg_synthetic_warm_grant_a",
+          "selected_account_id": "fixture-a",
+          "warm_grace_until": "2030-01-01T00:02:00Z"
+        },
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "bounded-warm-lease-grace": [
+          ["result", "/lease_id", "=", "fixture-lease-fresh"],
+          ["calls", "login-pool.lease_cloud_account", "=", 1],
+          ["calls", "fs.unlink", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "abrupt-orphan-without-grace-never-reused",
+      "op": "acquire_shared_runtime_session",
+      "input": {
+        "env": {},
+        "cwd": "/fixture",
+        "now": "2030-01-01T00:00:30Z",
+        "cached_lease": {
+          "lease_id": "fixture-lease-orphan",
+          "account_id": "fixture-a",
+          "label": "cx6",
+          "provider": "codex",
+          "expires_at": "2030-01-01T00:20:00Z",
+          "auto_rotate": true,
+          "pinned": false,
+          "holder_id": "pdd-codex",
+          "isolated_home": "/fixture/runtime/pdd-codex-501",
+          "gateway_bearer_token": "pddg_synthetic_orphan_a",
+          "selected_account_id": "fixture-a"
+        },
+        "live_lease_ids": [],
+        "selected_account_id": "fixture-a",
+        "revoked_account_ids": []
+      },
+      "checks": {
+        "bounded-warm-lease-grace": [
+          ["result", "/lease_id", "=", "fixture-lease-fresh"],
+          ["calls", "login-pool.lease_cloud_account", "=", 1],
+          ["calls", "fs.unlink", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "seat-scoped-synthetic-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business",
+        "seat_scoped_ids": true
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_a1b2c3d4e5f6"],
+          ["result", "/email", "=", "team-cx-6@pdd.local"],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_a1b2c3d4e5f6"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_a1b2c3d4e5f6"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_a1b2c3d4e5f6"]
+        ]
+      }
+    },
+    {
+      "id": "fallback-synthetic-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "   ",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "!!!",
+        "plan_type": "bad plan!",
+        "seat_scoped_ids": true
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "pro"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "legacy-cloud-keeps-gateway-id-token",
+      "op": "build_codex_synthetic_id_token_claims",
+      "input": {
+        "account_id": "acc_cx6",
+        "account_id_hash12": "a1b2c3d4e5f6",
+        "label": "Team CX / 6!",
+        "plan_type": "Business"
+      },
+      "checks": {
+        "aligned-synthetic-id-token": [
+          ["result", "/exp", "=", 4102444800],
+          ["result", "/iat", "=", 1700000000],
+          ["result", "/sub", "=", "user_pdd_gateway"],
+          ["result", "/email", "=", null],
+          ["result", "/chatgpt_account_id", "=", "acct_pdd_gateway"],
+          ["result", "/chatgpt_user_id", "=", "user_pdd_gateway"],
+          ["result", "/chatgpt_plan_type", "=", "team"],
+          ["result", "/tokens_account_id", "=", "acct_pdd_gateway"]
+        ]
+      }
+    },
+    {
+      "id": "doctor-offline-no-lease",
+      "op": "run_pdd_codex",
+      "input": {
+        "argv": ["doctor", "--summary"],
+        "cwd": "/fixture",
+        "env": {},
+        "is_tty": false
+      },
+      "checks": {
+        "codex-0179-offline-routing": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "login-pool.lease_cloud_account", "=", 0],
+          ["calls", "process.spawn", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "debug-offline-no-lease",
+      "op": "run_pdd_codex",
+      "input": {
+        "argv": ["debug", "models"],
+        "cwd": "/fixture",
+        "env": {},
+        "is_tty": false
+      },
+      "checks": {
+        "codex-0179-offline-routing": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "login-pool.lease_cloud_account", "=", 0],
+          ["calls", "process.spawn", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "queue-offline-no-lease",
+      "op": "run_pdd_codex",
+      "input": {
+        "argv": ["queue", "--thread", "t1", "--message", "hi"],
+        "cwd": "/fixture",
+        "env": {},
+        "is_tty": false
+      },
+      "checks": {
+        "codex-0179-offline-routing": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "login-pool.lease_cloud_account", "=", 0],
+          ["calls", "process.spawn", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "invalid-dash-account-rejected",
+      "op": "parse_pdd_codex_args",
+      "input": {
+        "argv": ["--account", "-bad", "doctor"],
+        "subcommand_mode": true
+      },
+      "checks": {
+        "codex-0179-offline-routing": [
+          ["error", "/code", "=", "invalid_args"]
+        ]
+      }
+    }
+  ]
+}

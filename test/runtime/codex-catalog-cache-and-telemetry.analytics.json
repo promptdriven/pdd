@@ -1,0 +1,180 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "steps": [
+    {
+      "id": "env-opt-out-emits-analytics-false",
+      "op": "resolve_codex_analytics_flag",
+      "input": {
+        "codex_args": ["exec", "--skip-git-repo-check", "hi"],
+        "env_analytics": "false",
+        "config_analytics_enabled": null
+      },
+      "checks": {
+        "respect-explicit-analytics-opt-out-and-opt-in": [
+          ["result", "/cli_override", "=", "analytics.enabled=false"],
+          ["result", "/effective_source", "=", "env"],
+          ["result", "/analytics_disabled", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "cli-opt-in-beats-env-opt-out",
+      "op": "resolve_codex_analytics_flag",
+      "input": {
+        "codex_args": ["-c", "analytics.enabled=true", "exec", "hi"],
+        "env_analytics": "0",
+        "config_analytics_enabled": false
+      },
+      "checks": {
+        "respect-explicit-analytics-opt-out-and-opt-in": [
+          ["result", "/cli_override", "=", null],
+          ["result", "/effective_source", "=", "cli"],
+          ["result", "/analytics_disabled", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "config-opt-out-preserved-without-env",
+      "op": "resolve_codex_analytics_flag",
+      "input": {
+        "codex_args": ["exec", "hi"],
+        "env_analytics": null,
+        "config_analytics_enabled": false
+      },
+      "checks": {
+        "respect-explicit-analytics-opt-out-and-opt-in": [
+          ["result", "/cli_override", "=", null],
+          ["result", "/effective_source", "=", "config"],
+          ["result", "/analytics_disabled", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "config-opt-in-never-silently-overridden",
+      "op": "resolve_codex_analytics_flag",
+      "input": {
+        "codex_args": ["exec", "hi"],
+        "env_analytics": null,
+        "config_analytics_enabled": true
+      },
+      "checks": {
+        "respect-explicit-analytics-opt-out-and-opt-in": [
+          ["result", "/cli_override", "=", null],
+          ["result", "/effective_source", "=", "config"],
+          ["result", "/analytics_disabled", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "native-default-untouched",
+      "op": "resolve_codex_analytics_flag",
+      "input": {
+        "codex_args": ["exec", "--", "-c", "analytics.enabled=false"],
+        "env_analytics": "",
+        "config_analytics_enabled": null
+      },
+      "checks": {
+        "respect-explicit-analytics-opt-out-and-opt-in": [
+          ["result", "/cli_override", "=", null],
+          ["result", "/effective_source", "=", "native_default"],
+          ["result", "/analytics_disabled", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "telemetry-post-never-cached-or-faked",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "POST",
+        "path": "/backend-api/codex/analytics-events/events",
+        "query": null,
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "has_request_body": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": null
+      },
+      "checks": {
+        "never-cache-or-fake-telemetry-and-inference": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/http_status", "=", null],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "responses-websocket-always-passthrough",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/responses",
+        "query": null,
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "has_upgrade_header": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": null
+      },
+      "checks": {
+        "never-cache-or-fake-telemetry-and-inference": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/http_status", "=", null],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "invalid-lease-bypasses-cache",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": false,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|",
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "never-cache-or-fake-telemetry-and-inference": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/http_status", "=", null],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    }
+  ]
+}

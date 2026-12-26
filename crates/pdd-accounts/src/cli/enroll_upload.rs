@@ -4,7 +4,9 @@
 //! for `pdd accounts add` and `pdd accounts import`.
 
 use super::agy_auth::validate_agy_bundle;
-use super::format::{extract_codex_email, next_disambiguated_label, sanitize_label};
+use super::format::{
+    extract_agy_email, extract_codex_email, next_disambiguated_label, sanitize_label,
+};
 use super::share::{
     extract_share_payloads_from_account, fetch_accounts_list, is_owned_account,
     merge_share_payloads, SharePayload,
@@ -367,9 +369,22 @@ pub(super) fn upload_account_with_conflict_and_retry(
                             "invalid_account",
                         ));
                     }
-                    if p.provider == "codex" && account.get("provider_email").is_none() {
-                        let email = extract_codex_email(&p.bundle["auth_json"]);
-                        if !email.is_empty() {
+                    let missing_email = account
+                        .get("provider_email")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none();
+                    if missing_email {
+                        let fallback_email = if p.provider == "codex" {
+                            let email = extract_codex_email(&p.bundle["auth_json"]);
+                            (!email.is_empty()).then_some(email)
+                        } else if p.provider == "agy" {
+                            extract_agy_email(p.bundle)
+                        } else {
+                            None
+                        };
+                        if let Some(email) = fallback_email {
                             created["account"]["provider_email"] = json!(email);
                         }
                     }

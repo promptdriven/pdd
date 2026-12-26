@@ -19,6 +19,7 @@ pub use detect::{
 pub use exec::{exec_shell, summarize_output, CommandResult, ExecConfig, DEFAULT_TIMEOUT_MS};
 pub use runner::{run_prove, run_prove_with_options};
 pub use types::{
-    ProveOptions, ProveOutput, ProveRequest, EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE,
-    OUTCOME_FAILED, OUTCOME_NOT_PROVED, OUTCOME_PROVED,
+    LiveLocalProveHook, LiveLocalProveOutcome, ProveOptions, ProveOutput, ProveRequest,
+    EXIT_FAILED, EXIT_NOT_PROVED, EXIT_PROVED, EXIT_USAGE, OUTCOME_FAILED, OUTCOME_NOT_PROVED,
+    OUTCOME_PROVED,
 };

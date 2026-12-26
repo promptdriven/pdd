@@ -14,9 +14,9 @@ Before asking for approval, read each changed `.prompt.md` as a newcomer and ver
 
 ## 2. Advisory AI lint (`pdd lint --ai`)
 
-- Run `pdd lint --ai [TARGETS...]` (or `pdd lint --ai --diff`) for adaptive, read-only semantic review.
-- Built-in checklists (`contract`, `interfaces`, `trace`, `abuse`, `design`, `architecture`) are compiled into `pdd` and selected automatically — no separate checklist files are needed.
-- AI lint is strictly advisory (exits `0` on warnings when offline structural checks pass). Inside `/pdd` subagent hosts, use `--ai-emit-pack`, `--ai-emit-verify`, and `--ai-apply` with a fresh read-only subagent to avoid nested CLI spawns.
+- Skip `pdd lint --ai` during authoring; rely on offline `pdd lint --fix` plus one lean native read-only review covering contracts, coverage, and security.
+- Three streamlined built-in checklists are compiled into `pdd` and selected automatically: `contracts` (internal soundness, cross-file interfaces, and boundaries), `coverage` (Story/scenario alignment, negative probes, and secondary UI/round-trip paths), and `security` (authz, masking, abuse, and `base -> head` security deltas).
+- AI lint is strictly advisory (exits `0` on warnings when offline checks pass). Inside subagent hosts, use `--ai-emit-pack`, `--ai-emit-verify`, and `--ai-apply` with a fresh read-only subagent to avoid nested CLI spawns.
 
 ## 3. External-premise challenge (Step 3, high-stakes prompts only)
 
@@ -33,14 +33,9 @@ Give a fresh challenger only the prompt, Stories, linked contracts, and cited so
 
 For non-trivial Code Space changes, give a strictly read-only reviewer only clean file paths (`git diff`, owning prompts/Stories, harness outputs, and the Fresh Verifier's Deliberate-Break Probe result — zero Builder chat history). The reviewer never edits files; it inspects every changed Story in full (flagging leaked implementation code or internal plumbing while allowing exact user-visible values and short examples), verifies AC1 exercises the real user surface with 1-to-1 criterion coverage, and checks whether an empty stub or weakened test could pass.
 
-### Security-posture delta & confused-deputy checks
+### Security-posture delta & boundary checks
 
-- **`base -> head` prompt-amendment delta:** Never treat modified `HEAD` prompts or contracts as trusted security authority. Inspect the `base -> head` diff and flag any edit that weakens authentication, broadens trust boundaries, drops an authorization or refusal check, or adds a fallback emitting synthetic delivery or verification receipts.
-- **Confused-deputy, IPC privilege separation & domain-separated credentials:** Flag proxy RPCs or shared dispatchers exposed across listeners of differing trust levels (for example, an unauthenticated local socket proxying privileged control-socket operations), shared bearer tokens or credentials reused across distinct trust domains without domain separation (such as local control sockets and HTTP endpoints), and untrusted-caller target-echo or forged receipt paths.
-- **Fail-open scanners and validators:** Flag exception swallowing, catch-all error recovery, or fallback defaults that let security scanners, policy checks, or validators pass open on error.
-- **Lifecycle and revocation races:** Flag stop, termination, or revocation paths that leave queued writes, pending claims, or sessions usable after teardown instead of draining and invalidating pending state atomically.
-- **Mocked-away verification boundaries:** Flag scenario wiring, specs, or test harnesses that mock out authentication, signature, or callback verifiers, neutralizing the security invariant under test.
-- **Negative-probe erasure & tautological receipts:** Flag scenario-selector or delta-file swaps that silently drop baseline security negative probes (such as symlink/path traversal or revocation checks), and flag tautological receipt checks or omitted binding fields (such as delivery mode or target identity) that let mismatched deliveries appear verified.
+Apply the compiled `security` checklist criteria from `pdd lint --ai` (`base -> head` prompt-amendment laundering, confused-deputy / IPC privilege separation, fail-open scanners, lifecycle/revocation races, mocked-away verification boundaries, and erased negative probes) against the full diff before approving Code Space changes.
 
 ### Production entrypoint reachability
 

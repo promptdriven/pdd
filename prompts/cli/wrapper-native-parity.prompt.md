@@ -6,7 +6,7 @@ Applying shared-seat restrictions to owners on solo seats, stripping personal de
 
 **In short**
 - Starts when `pdd codex`, `pdd claude`, or `pdd accounts` prepares a launch or validates a Claude credential enrollment.
-- Limits: zero file, network, process, or clock I/O; scrubs all `11` modern Claude routing/auth environment variables; only enables Codex `features.apps` for solo non-rotating owner seats (`is_owner` true and `auto_rotate` false).
+- Limits: zero file, network, process, or clock I/O; scrubs all `11` modern Claude routing/auth environment variables; keeps Codex `features.apps` enabled on every leased seat (zero Bucket B feature stripping) and exports `PDD_ACTIVE_SEAT` / `PDD_ACTIVE_ACCOUNT_OWNER` for Claude statuslines without forcing gateway model discovery.
 - When it says no: detached Claude `--bg`/`--background` launches return `route: "refuse_detached"`, and blank or missing Claude enrollment tokens return `ok: false` with `error: "missing_access_token"` or `"missing_refresh_token"`.
 
 ![Inputs, outputs and dependencies of cli/wrapper-native-parity](../../.pdd/cards/cli/wrapper-native-parity.prompt.svg)
@@ -19,7 +19,7 @@ Applying shared-seat restrictions to owners on solo seats, stripping personal de
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
 | `resolve_codex_launch_policy` | `{ argv: text[], is_owner: bool, auto_rotate: bool, lease_id: text, gateway_base_url: text, is_tty: bool, has_user_color_flag: bool, is_json_output: bool }` | `{ route: text, features_apps: bool, shell_snapshot: bool, preserve_user_openai_api_key: bool, refresh_token_url_override: text?, suppress_seat_notice: bool, color_mode: text, mirror_policy: object }` | — | — |
-| `resolve_claude_launch_policy` | `{ argv: text[], env_keys: text[], is_owner: bool, auto_rotate: bool, lease_id: text, pddg_grant: text, gateway_origin: text, rate_limit_tier?: text, has_bare_flag: bool, has_print_flag: bool, output_format?: text, inject_effort_opt_in: bool, is_window_1_with_replaced_cache: bool }` | `{ route: text, auth_env_mode: text?, gateway_env: object, stripped_env_vars: text[], mutate_json_stdout: bool, keep_heartbeat_alive: bool }` | — | — |
+| `resolve_claude_launch_policy` | `{ argv: text[], env_keys: text[], is_owner: bool, auto_rotate: bool, lease_id: text, pddg_grant: text, gateway_origin: text, rate_limit_tier?: text, seat_label?: text, owner_login?: text, has_bare_flag: bool, has_print_flag: bool, output_format?: text, inject_effort_opt_in: bool, is_window_1_with_replaced_cache: bool }` | `{ route: text, auth_env_mode: text?, gateway_env: object, stripped_env_vars: text[], mutate_json_stdout: bool, keep_heartbeat_alive: bool }` | — | — |
 | `classify_claude_enrollment` | `{ mode: text, access_token?: text, has_refresh_token: bool, scopes?: text[], subscription_type?: text, rate_limit_tier?: text }` | `{ ok: bool, mode?: text, inference_only?: bool, has_refresh_token?: bool, scopes?: text[], subscription_type?: text, rate_limit_tier?: text, error?: text }` | `invalid_mode`, `missing_access_token`, `missing_refresh_token` | — |
 
 ## Dependencies
@@ -38,7 +38,7 @@ Alex runs `pdd codex` on his own pinned seat (`is_owner: true`, `auto_rotate: fa
 
 ### `resolve_codex_launch_policy`
 
-Computes the route, feature flags, refresh hook, notice suppression, color handling, and runtime mirror policy for a `pdd codex` launch after leading PDD flags have been stripped. **Only an account owner running without auto-rotation (`is_owner: true` and `auto_rotate: false`) unlocks `features_apps: true`; shared or auto-rotating seats keep `features_apps: false`.**
+Computes the route, feature flags, refresh hook, notice suppression, color handling, and runtime mirror policy for a `pdd codex` launch after leading PDD flags have been stripped. **Under the zero-Bucket-B native-parity policy, every leased Codex launch enables `features_apps: true` regardless of `is_owner` or `auto_rotate`, while non-leased routes return `features_apps: false`.**
 
 Scan `argv` before `--` (supporting combined short or long flag forms such as `-C=dir`, `-m=model`, `-c=key=val`, `--model=o3`, `--cd=dir`, and skipping the next token after spaced global value flags `-c`, `--config`, `--enable`, `--disable`, `--remote`, `--remote-auth-token-env`, `-i`, `--image`, `-m`, `--model`, `--local-provider`, `-p`, `--profile`, `-s`, `--sandbox`, `-C`, `--cd`, `--add-dir`, `-a`, `--ask-for-approval`, `--color`, `--env`):
 
@@ -50,8 +50,8 @@ Scan `argv` before `--` (supporting combined short or long flag forms such as `-
    - First positional subcommand is `exec`, `e`, or `review` → `"leased_exec"`.
    - Anything else — including bare TUI, interactive prompt, `resume`, `fork`, `remote-control`, `plugin` (other than `plugin marketplace`), or launches carrying `--cloud` or `--env <name>` → `"leased_interactive"`.
 
-2. **Owner solo vs shared flags:**
-   - `features_apps`: `true` only when `is_owner` is `true` and `auto_rotate` is `false`; otherwise `false`.
+2. **Native feature flags (zero Bucket B stripping):**
+   - `features_apps`: `true` on every leased route (`"leased_interactive"` and `"leased_exec"`), even when `auto_rotate` is `true` or `is_owner` is `false`; `false` on non-leased routes (`"offline_passthrough"`, `"offline_config_mirror"`, `"login_help"`, `"logout"`).
    - `shell_snapshot`: always `true` (the wrapper relies on `shell_environment_policy` to exclude only PDD and gateway secrets rather than disabling snapshots).
    - `preserve_user_openai_api_key`: always `true` (subshells keep the user's ambient `OPENAI_API_KEY` instead of stripping it unnecessarily).
 
@@ -71,7 +71,7 @@ Scan `argv` before `--` (supporting combined short or long flag forms such as `-
 6. **Runtime home mirror policy (`mirror_policy`):**
    - Always return `{ "symlink_sqlite": false, "preserve_lock_siblings": true, "preserve_new_user_files": true, "preserve_config_comments": true }` so SQLite databases stay intact with `-wal`/`-shm` siblings, lock files stay beside their targets (`session_index.jsonl.lock`, `mcp-oauth-locks`), new top-level files survive exit, and `config.toml` comments are preserved on writeback.
 
-For example: Alex runs `pdd codex -C=/tmp/repo review --json` on a shared seat (`is_owner: false`, `auto_rotate: true`, `is_tty: true`, `has_user_color_flag: false`, `is_json_output: true`). It returns `route: "leased_exec"`, `features_apps: false`, `shell_snapshot: true`, `suppress_seat_notice: true`, `color_mode: "always"`, and `refresh_token_url_override: "<gateway_base_url>/oauth/token"`.
+For example: Alex runs `pdd codex -C=/tmp/repo review --json` on an auto-rotating seat (`is_owner: false`, `auto_rotate: true`, `is_tty: true`, `has_user_color_flag: false`, `is_json_output: true`). It returns `route: "leased_exec"`, `features_apps: true`, `shell_snapshot: true`, `suppress_seat_notice: true`, `color_mode: "always"`, and `refresh_token_url_override: "<gateway_base_url>/oauth/token"`.
 
 ## Claude native-parity launch policy
 
@@ -98,11 +98,14 @@ Scan `argv` before `--`, recognizing Claude Code `v2.1.349` value flags (such as
        - `CLAUDE_CODE_API_BASE_URL`: `<origin>`
        - `CLAUDE_CODE_GB_BASE_URL`: `<origin>`
        - `CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH`: `"1"`
-       - `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`: `"1"`
        - `DISABLE_LOGIN_COMMAND`: `"1"`
        - `DISABLE_LOGOUT_COMMAND`: `"1"` (prevents in-TUI `/logout` from wiping personal Keychain)
        - `ANTHROPIC_AUTH_TOKEN`: `""`
-     - Optional tier key: when `rate_limit_tier` is a non-empty string after trimming, also set `CLAUDE_CODE_RATE_LIMIT_TIER` to that trimmed string; when `rate_limit_tier` is absent, `null`, or blank, omit `CLAUDE_CODE_RATE_LIMIT_TIER` from `gateway_env`.
+     - Do not set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` in `gateway_env` (omit it so OAuth sessions rely on Claude Code's native catalog without dead gateway discovery overhead).
+     - Optional tier and live-seat statusline keys:
+       - When `rate_limit_tier` is a non-empty string after trimming, set `CLAUDE_CODE_RATE_LIMIT_TIER` to that trimmed string; when absent, `null`, or blank, omit `CLAUDE_CODE_RATE_LIMIT_TIER` from `gateway_env`.
+       - When `seat_label` is a non-empty string after trimming, set `PDD_ACTIVE_SEAT` to that trimmed string so user statuslines (`~/.claude/statusline.sh`) can display the live seat at all times; when absent, `null`, or blank, omit `PDD_ACTIVE_SEAT`.
+       - When `owner_login` is a non-empty string after trimming, set `PDD_ACTIVE_ACCOUNT_OWNER` to that trimmed string; when absent, `null`, or blank, omit `PDD_ACTIVE_ACCOUNT_OWNER`.
      - When `has_bare_flag` is `true`: set `auth_env_mode` to `"api_key"`, set `gateway_env.ANTHROPIC_API_KEY` to `pddg_grant`, and omit `CLAUDE_CODE_OAUTH_TOKEN` from `gateway_env`.
      - When `has_bare_flag` is `false`: set `auth_env_mode` to `"oauth_token"`, set `gateway_env.CLAUDE_CODE_OAUTH_TOKEN` to `pddg_grant`, and set `gateway_env.ANTHROPIC_API_KEY` to `""`.
 

@@ -49,6 +49,8 @@ For example: Ken runs `pdd test --no-jit` on a server without Node.js installed;
 
 ## Validating flags, finding Node and the bridge, and spawning
 
+After flag validation, `pdd test --jit` (including `--offline`) refuses a selected indexed `fixture.lookup` case missing `call_index` before starting the host. Exit `4` with `invalid-simulation-binding`, the field path and repair advice in text or JSON. Unselected fixtures do not interfere.
+
 ### `jit_request_for_plan`
 
 Validates parsed Client JIT arguments and builds `{ command, args, json, offline }`.

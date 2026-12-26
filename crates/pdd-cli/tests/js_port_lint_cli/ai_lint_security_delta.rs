@@ -136,7 +136,7 @@ Sam calls `broker_exec` on `client.sock` with token `{secret}`.
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(checklists.contains(&"abuse"));
+    assert!(checklists.contains(&"security"));
 
     // Without a diff against HEAD, the delta section must be omitted and cache key must differ.
     let no_diff = Command::new(pdd_bin())

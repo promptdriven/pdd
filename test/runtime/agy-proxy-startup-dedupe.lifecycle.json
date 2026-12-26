@@ -1,0 +1,414 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-dedupe.prompt.md",
+  "steps": [
+    {
+      "id": "classify-fetch-user-info-post",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchUserInfo",
+        "req_body_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "req_body_bytes": 2,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 30],
+          ["result", "/cache_key/path", "=", "/v1internal:fetchUserInfo"]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-429-response",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {"content-type": "application/json"},
+              "body": "cfg",
+              "response_bytes": 15683,
+              "stored_at_ms": 1000,
+              "last_accessed_ms": 1000,
+              "expires_at_ms": 61000
+            }
+          ],
+          "in_flight": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "www.googleapis.com",
+                "path": "/oauth2/v2/userinfo",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "generation": 0,
+              "ttl_seconds": 60,
+              "waiter_count": 0
+            }
+          ],
+          "entry_count": 1,
+          "total_bytes": 15683
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "www.googleapis.com",
+          "path": "/oauth2/v2/userinfo",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2000,
+        "status": 429,
+        "response_bytes": 64
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", true],
+          ["result", "/store_reason", "=", "lease_invalidated"],
+          ["result", "/cache/generation", "=", 1],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0],
+          ["result", "/cache/entries", "=", []],
+          ["result", "/cache/in_flight", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "reject-stale-gen-late-429-keeps-new-cache",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 1,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-2",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "fresh-ls2",
+              "response_bytes": 2048,
+              "stored_at_ms": 2050,
+              "last_accessed_ms": 2050,
+              "expires_at_ms": 62050
+            }
+          ],
+          "in_flight": [],
+          "entry_count": 1,
+          "total_bytes": 2048
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchLicenses",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2100,
+        "status": 429,
+        "response_bytes": 64
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", false],
+          ["result", "/store_reason", "=", "stale_generation"],
+          ["result", "/cache/generation", "=", 1],
+          ["result", "/cache/entry_count", "=", 1],
+          ["result", "/cache/total_bytes", "=", 2048]
+        ]
+      }
+    },
+    {
+      "id": "reject-stale-gen-late-200-keeps-new-cache",
+      "op": "complete_flight",
+      "input": {
+        "cache": {"$step": "reject-stale-gen-late-429-keeps-new-cache#/cache"},
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchLicenses",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2150,
+        "status": 200,
+        "body": "late-ls1",
+        "response_bytes": 500
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", false],
+          ["result", "/store_reason", "=", "stale_generation"],
+          ["result", "/cache/generation", "=", 1],
+          ["result", "/cache/entry_count", "=", 1],
+          ["result", "/cache/total_bytes", "=", 2048]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-401-response",
+      "op": "complete_flight",
+      "input": {
+        "cache": {"$step": "reject-stale-gen-late-200-keeps-new-cache#/cache"},
+        "cache_key": {
+          "lease_id": "ls-2",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchLicenses",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 1,
+        "ttl_seconds": 60,
+        "now_ms": 3500,
+        "status": 401,
+        "response_bytes": 32
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", true],
+          ["result", "/store_reason", "=", "lease_invalidated"],
+          ["result", "/cache/generation", "=", 2],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-lease-invalid-header-even-on-200",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 2,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-3",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "cfg3",
+              "response_bytes": 1024,
+              "stored_at_ms": 4000,
+              "last_accessed_ms": 4000,
+              "expires_at_ms": 64000
+            }
+          ],
+          "in_flight": [],
+          "entry_count": 1,
+          "total_bytes": 1024
+        },
+        "cache_key": {
+          "lease_id": "ls-3",
+          "host": "www.googleapis.com",
+          "path": "/oauth2/v2/userinfo",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 2,
+        "ttl_seconds": 60,
+        "now_ms": 4500,
+        "status": 200,
+        "lease_invalid_header": true,
+        "body": "{}",
+        "response_bytes": 256
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", true],
+          ["result", "/store_reason", "=", "lease_invalidated"],
+          ["result", "/cache/generation", "=", 3],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-low-credit-detected",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 3,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-4",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "cfg4",
+              "response_bytes": 512,
+              "stored_at_ms": 5000,
+              "last_accessed_ms": 5000,
+              "expires_at_ms": 65000
+            }
+          ],
+          "in_flight": [],
+          "entry_count": 1,
+          "total_bytes": 512
+        },
+        "cache_key": {
+          "lease_id": "ls-4",
+          "host": "daily-cloudcode-pa.googleapis.com",
+          "path": "/v1internal:loadCodeAssist",
+          "query": "",
+          "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 3,
+        "ttl_seconds": 15,
+        "now_ms": 5200,
+        "status": 200,
+        "low_credit_detected": true,
+        "body": "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\"}}",
+        "response_bytes": 42
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", true],
+          ["result", "/store_reason", "=", "lease_invalidated"],
+          ["result", "/cache/generation", "=", 4],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-lease-rotation",
+      "op": "purge_dedupe_cache",
+      "input": {
+        "cache": {
+          "generation": 4,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-5",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "cfg5",
+              "response_bytes": 4096,
+              "stored_at_ms": 6000,
+              "last_accessed_ms": 6000,
+              "expires_at_ms": 66000
+            }
+          ],
+          "in_flight": [
+            {
+              "cache_key": {
+                "lease_id": "ls-5",
+                "host": "www.googleapis.com",
+                "path": "/oauth2/v2/userinfo",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "generation": 4,
+              "ttl_seconds": 60,
+              "waiter_count": 1
+            }
+          ],
+          "entry_count": 1,
+          "total_bytes": 4096
+        },
+        "reason": "lease_rotated"
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/purged", "=", true],
+          ["result", "/cleared_entries", "=", 1],
+          ["result", "/cleared_in_flight", "=", 1],
+          ["result", "/generation", "=", 5],
+          ["result", "/reason", "=", "lease_rotated"],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-mutation-rpc",
+      "op": "purge_dedupe_cache",
+      "input": {
+        "cache": {"$step": "purge-on-lease-rotation#/cache"},
+        "reason": "mutation_rpc"
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/purged", "=", true],
+          ["result", "/cleared_entries", "=", 0],
+          ["result", "/generation", "=", 6],
+          ["result", "/reason", "=", "mutation_rpc"]
+        ]
+      }
+    },
+    {
+      "id": "purge-on-proxy-shutdown-advances-generation",
+      "op": "purge_dedupe_cache",
+      "input": {
+        "cache": {"$step": "purge-on-mutation-rpc#/cache"},
+        "reason": "proxy_shutdown"
+      },
+      "checks": {
+        "purge-immediately-on-invalidation-rotation-or-shutdown": [
+          ["result", "/purged", "=", true],
+          ["result", "/cleared_entries", "=", 0],
+          ["result", "/cleared_in_flight", "=", 0],
+          ["result", "/generation", "=", 7],
+          ["result", "/reason", "=", "proxy_shutdown"],
+          ["result", "/cache/generation", "=", 7]
+        ]
+      }
+    }
+  ]
+}

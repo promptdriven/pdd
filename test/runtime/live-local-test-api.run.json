@@ -1,0 +1,408 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "human_auth": {
+      "verified": false
+    },
+    "prepare": {
+      "state": "ready",
+      "mode": "os"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "billing",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "doctor-lists-unconnected-test-api",
+      "op": "main",
+      "input": {
+        "argv": [
+          "doctor",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": false
+            }
+          }
+        }
+      },
+      "checks": {
+        "doctor-and-unconnected-run": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/stdout#json:/checklist/once",
+            "=",
+            [
+              "Connect stripe. Run pdd connect stripe."
+            ]
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unconnected-or-unlinked-test-api-not-proved",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "billing": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "stripe"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "server_signed": true
+            }
+          }
+        }
+      },
+      "checks": {
+        "doctor-and-unconnected-run": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/billing/status",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/reasons/billing",
+            "=",
+            "test-api need stripe is not connected. Run pdd connect stripe."
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "connected-test-api-passes",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "billing": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "stripe"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "repo_linked": true,
+              "server_signed": true,
+              "approved_hosts": [
+                "api.stripe.com"
+              ],
+              "approved_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "profile_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "pdd_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 100
+              },
+              "used_24h": 2
+            }
+          }
+        }
+      },
+      "checks": {
+        "doctor-and-unconnected-run": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/billing/parts/app",
+            "=",
+            "Live-local"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "test-api-24h-cap-reached-blocks-run",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 200
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "billing": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "stripe"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "repo_linked": true,
+              "server_signed": true,
+              "approved_hosts": [
+                "api.stripe.com"
+              ],
+              "approved_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 200
+              },
+              "profile_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 100
+              },
+              "pdd_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 40
+              },
+              "used_24h": 40
+            }
+          }
+        }
+      },
+      "checks": {
+        "unbypassable-caps": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "PDD blocked test-api stripe: 24h cap reached.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

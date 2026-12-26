@@ -598,6 +598,10 @@ impl CloudAccountsState {
         &self.reauth
     }
 
+    pub(crate) fn sign_in_clearances(&self) -> &BTreeMap<String, i64> {
+        &self.sign_in_clearances
+    }
+
     pub(crate) fn sign_in_supersedes_fetch(&self, id: &str, fetch_started_ms: i64) -> bool {
         self.sign_in_clearances
             .get(id)
@@ -743,11 +747,38 @@ pub fn write_cloud_accounts_state(
 }
 
 pub(crate) fn write_locked_cloud_accounts_state(
+    lock: &File,
+    update: &StateUpdate,
+    env: &BTreeMap<String, String>,
+    now_ms: Option<i64>,
+    sign_in_clearance: Option<(&str, i64)>,
+) -> Result<CloudAccountsState, String> {
+    write_locked_cloud_accounts_state_inner(lock, update, env, now_ms, sign_in_clearance, None)
+}
+
+pub(crate) fn write_locked_cloud_accounts_state_pruning_clearances(
+    lock: &File,
+    update: &StateUpdate,
+    env: &BTreeMap<String, String>,
+    retain_clearance_ids: &BTreeSet<&str>,
+) -> Result<CloudAccountsState, String> {
+    write_locked_cloud_accounts_state_inner(
+        lock,
+        update,
+        env,
+        None,
+        None,
+        Some(retain_clearance_ids),
+    )
+}
+
+fn write_locked_cloud_accounts_state_inner(
     _lock: &File,
     update: &StateUpdate,
     env: &BTreeMap<String, String>,
     now_ms: Option<i64>,
     sign_in_clearance: Option<(&str, i64)>,
+    retain_clearance_ids: Option<&BTreeSet<&str>>,
 ) -> Result<CloudAccountsState, String> {
     let mut active = Map::new();
     for provider in CLOUD_PROVIDERS {
@@ -783,6 +814,9 @@ pub(crate) fn write_locked_cloud_accounts_state(
         None => Map::new(),
     };
     let mut sign_in_clearances = existing.sign_in_clearances;
+    if let Some(retain) = retain_clearance_ids {
+        sign_in_clearances.retain(|id, _| retain.contains(id.as_str()));
+    }
     if let Some((id, cleared_at)) = sign_in_clearance {
         sign_in_clearances.insert(id.to_string(), cleared_at);
     }

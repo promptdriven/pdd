@@ -291,12 +291,10 @@ fn real_bash_type_shows_user_alias_and_stock_binary_after_cleanup() {
     fs::create_dir_all(&fake_bin).unwrap();
 
     let codex_bin = fake_bin.join("codex");
-    fs::write(&codex_bin, "#!/bin/sh\necho stock-codex\n").unwrap();
-    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&codex_bin, "#!/bin/sh\necho stock-codex\n", 0o755);
 
     let claude_bin = fake_bin.join("claude");
-    fs::write(&claude_bin, "#!/bin/sh\necho stock-claude\n").unwrap();
-    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&claude_bin, "#!/bin/sh\necho stock-claude\n", 0o755);
 
     let bashrc = home.join(".bashrc");
     fs::write(

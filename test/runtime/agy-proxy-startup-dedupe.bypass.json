@@ -1,0 +1,352 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-dedupe.prompt.md",
+  "steps": [
+    {
+      "id": "reject-stream-generate-content",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:streamGenerateContent",
+        "query": "alt=sse",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 512,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/cache_key", "=", null],
+          ["result", "/ttl_seconds", "=", null],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-generate-content",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:generateContent",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 256,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-count-tokens",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:countTokens",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 128,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-claim-banked-quota-reset",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:claimBankedQuotaReset",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 32,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-set-user-settings",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:setUserSettings",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 48,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-onboard-user",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:onboardUser",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 48,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "rpc_not_allowlisted"],
+          ["result", "/purge_cache", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "reject-direct-passthrough",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": false,
+        "lease_id": "ls-1",
+        "method": "GET",
+        "host": "aicode.googleapis.com",
+        "path": "/v1alpha:fetchConfig",
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "not_gateway_route"],
+          ["result", "/purge_cache", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-unsafe-request-headers",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "GET",
+        "host": "aicode.googleapis.com",
+        "path": "/v1alpha:fetchConfig",
+        "accept_encoding": "gzip",
+        "has_unsafe_request_headers": true
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "unsafe_request_headers"]
+        ]
+      }
+    },
+    {
+      "id": "reject-streaming-query-alt-sse",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "GET",
+        "host": "aicode.googleapis.com",
+        "path": "/v1alpha:fetchConfig",
+        "query": "alt=%73se",
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "streaming_query"]
+        ]
+      }
+    },
+    {
+      "id": "reject-missing-post-body-size",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchUserInfo",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "missing_body_size"]
+        ]
+      }
+    },
+    {
+      "id": "reject-oversized-post-body",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchUserInfo",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 65537,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "never-cache-streaming-mutations-or-passthrough": [
+          ["result", "/eligible", "=", false],
+          ["result", "/bypass_reason", "=", "request_body_too_large"]
+        ]
+      }
+    },
+    {
+      "id": "classify-fetch-licenses-get",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "GET",
+        "host": "aicode.googleapis.com",
+        "path": "/v1alpha:fetchLicenses",
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 60]
+        ]
+      }
+    },
+    {
+      "id": "never-cache-403-fetch-licenses",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {"content-type": "application/json"},
+              "body": "{}",
+              "response_bytes": 1000,
+              "stored_at_ms": 1000,
+              "last_accessed_ms": 1000,
+              "expires_at_ms": 61000
+            }
+          ],
+          "in_flight": [
+            {
+              "cache_key": {"$step": "classify-fetch-licenses-get#/cache_key"},
+              "generation": 0,
+              "ttl_seconds": 60,
+              "waiter_count": 0
+            }
+          ],
+          "entry_count": 1,
+          "total_bytes": 1000
+        },
+        "cache_key": {"$step": "classify-fetch-licenses-get#/cache_key"},
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2000,
+        "status": 403,
+        "lease_invalid_header": false,
+        "response_bytes": 120
+      },
+      "checks": {
+        "never-cache-non-200-responses": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", false],
+          ["result", "/store_reason", "=", "non_200_status"],
+          ["result", "/cache/entry_count", "=", 1],
+          ["result", "/cache/total_bytes", "=", 1000],
+          ["result", "/cache/in_flight", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "never-cache-503-fetch-user-info",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [],
+          "in_flight": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "daily-cloudcode-pa.googleapis.com",
+                "path": "/v1internal:fetchUserInfo",
+                "query": "",
+                "req_body_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "accept_encoding": "gzip"
+              },
+              "generation": 0,
+              "ttl_seconds": 30,
+              "waiter_count": 0
+            }
+          ],
+          "entry_count": 0,
+          "total_bytes": 0
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "daily-cloudcode-pa.googleapis.com",
+          "path": "/v1internal:fetchUserInfo",
+          "query": "",
+          "req_body_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 30,
+        "now_ms": 2500,
+        "status": 503,
+        "response_bytes": 80
+      },
+      "checks": {
+        "never-cache-non-200-responses": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", false],
+          ["result", "/store_reason", "=", "non_200_status"],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/in_flight", "=", []]
+        ]
+      }
+    }
+  ]
+}

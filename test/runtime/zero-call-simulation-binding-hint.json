@@ -1,0 +1,110 @@
+{
+  "entry_path": "prompts/cli/test-selection.prompt.md",
+  "steps": [
+    {
+      "id": "preset-branch-missing-binding",
+      "op": "check_step_port_binding",
+      "input": {
+        "entry_path": "prompts/lookup.prompt.md",
+        "declared_ports": [
+          { "port": "store.read", "explicitly_called": true }
+        ],
+        "bound_ports": [],
+        "call_assertions": []
+      },
+      "checks": {
+        "reject-unbound-omitted-branch": [
+          ["result", "/ok", "=", false],
+          ["result", "/code", "=", "invalid-simulation-binding"],
+          ["result", "/missing_ports", "=", ["store.read"]],
+          ["result", "/message", "=", "Missing simulation binding(s) for store.read."],
+          ["result", "/hint", "=", "Add or rename a binding for store.read in simulation, or supply it in this step's simulation_overrides. If this step must never call store.read, assert [\"calls\", \"store.read\", \"=\", 0] in the step's checks instead (use only when the Story forbids the call; see the pdd skill reference stories.md#checks-and-transitions)."]
+        ]
+      }
+    },
+    {
+      "id": "preset-branch-zero-call-assertion",
+      "op": "check_step_port_binding",
+      "input": {
+        "entry_path": "prompts/lookup.prompt.md",
+        "declared_ports": [
+          { "port": "store.read", "explicitly_called": true }
+        ],
+        "bound_ports": [],
+        "call_assertions": [
+          { "port": "store.read", "op": "equals", "value": 0 }
+        ]
+      },
+      "checks": {
+        "accept-explicit-zero-call-assertion": [
+          ["result", "/ok", "=", true],
+          ["result", "/missing_ports", "=", []],
+          ["result", "/code", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "saved-branch-required-read-missing-binding",
+      "op": "check_step_port_binding",
+      "input": {
+        "entry_path": "prompts/lookup.prompt.md",
+        "declared_ports": [
+          { "port": "store.read", "explicitly_called": true }
+        ],
+        "bound_ports": [],
+        "call_assertions": [
+          { "port": "store.read", "op": "equals", "value": 1 }
+        ]
+      },
+      "checks": {
+        "reject-unbound-required-read": [
+          ["result", "/ok", "=", false],
+          ["result", "/code", "=", "invalid-simulation-binding"],
+          ["result", "/missing_ports", "=", ["store.read"]],
+          ["result", "/hint", "contains", "stories.md#checks-and-transitions"]
+        ]
+      }
+    },
+    {
+      "id": "peer-port-missing-binding-hint",
+      "op": "check_step_port_binding",
+      "input": {
+        "entry_path": "prompts/board.prompt.md",
+        "declared_ports": [
+          { "port": "remote.read", "owner_path": "prompts/peer.prompt.md", "explicitly_called": true }
+        ],
+        "bound_ports": [],
+        "call_assertions": []
+      },
+      "checks": {
+        "reject-unbound-required-read": [
+          ["result", "/ok", "=", false],
+          ["result", "/code", "=", "invalid-simulation-binding"],
+          ["result", "/missing_ports", "=", ["remote.read"]],
+          ["result", "/hint", "=", "Add or rename a binding for remote.read in simulation, or supply it in this step's simulation_overrides. If this step must never call remote.read, assert [\"calls\", \"peer.remote.read\", \"=\", 0] in the step's checks instead (use only when the Story forbids the call; see the pdd skill reference stories.md#checks-and-transitions)."]
+        ]
+      }
+    },
+    {
+      "id": "saved-branch-required-read-bound",
+      "op": "check_step_port_binding",
+      "input": {
+        "entry_path": "prompts/lookup.prompt.md",
+        "declared_ports": [
+          { "port": "store.read", "explicitly_called": true }
+        ],
+        "bound_ports": ["store.read"],
+        "call_assertions": [
+          { "port": "store.read", "op": "equals", "value": 1 }
+        ]
+      },
+      "checks": {
+        "accept-bound-required-read": [
+          ["result", "/ok", "=", true],
+          ["result", "/missing_ports", "=", []],
+          ["result", "/code", "=", null]
+        ]
+      }
+    }
+  ]
+}

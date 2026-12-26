@@ -22,8 +22,14 @@ pdd-setup = { path = "../pdd-setup" }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
 roxmltree.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

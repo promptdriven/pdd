@@ -268,7 +268,7 @@ fn offline_lint_admits_html_layout_checks_and_catches_world_shapes_and_scalar_in
             "code.next": {
                 "action": "fixture.lookup",
                 "world_pointer": "/counter",
-                "cases": [{"args": {}, "result": {"code": "1"}}]
+                "cases": [{"call_index": 1, "args": {}, "result": {"code": "1"}}]
             },
             "db.query": "sql.rows(/db)",
             "time.now": "clock.now"
@@ -1173,4 +1173,41 @@ fn offline_lint_validates_file_seed_paths_and_rejects_v1_top_level_entry_path() 
         "compact Short JSON with top-level entry_path must pass: {short_doc}"
     );
     assert_eq!(short_doc["problems"], json!([]), "{short_doc}");
+}
+
+#[test]
+fn indexed_fixture_lint_locates_single_and_partial_omissions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "prompts/worker.prompt.md",
+        "# Worker\n\n## Operations\n\n- `run`: read clock.\n",
+    );
+    let story: Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    for step in story["steps"].as_array().unwrap() {
+        let Some(source) = step["input"]["storySource"].as_str() else {
+            continue;
+        };
+        write(root, "user_stories/worker.md", source);
+        write(root, "tests/worker.json", &step["input"]["doc"].to_string());
+        let (code, report) = lint_json(root);
+        let id = step["id"].as_str().unwrap();
+        if matches!(id, "explicit-calls" | "repeatable") {
+            assert_eq!(code, 0, "{report}");
+            continue;
+        }
+        assert_ne!(code, 0, "{id} accepted missing call_index: {report}");
+        let section = step["checks"][id][1][3].as_str().unwrap();
+        assert!(
+            report["findings"].as_array().unwrap().iter().any(|f| {
+                let message = f["message"].as_str().unwrap_or_default();
+                f["code"] == "invalid-simulation-binding"
+                    && message.contains(section)
+                    && message.contains("world_pointer")
+            }),
+            "{report}"
+        );
+    }
 }

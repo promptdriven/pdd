@@ -1,0 +1,596 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "clipboard_writes": [],
+    "lookup_503_calls": 0,
+    "reauth": {},
+    "shared_leases": {},
+    "lease_requests": [],
+    "lock_calls": [],
+    "read_calls": [],
+    "writes": [],
+    "spawn_calls": [],
+    "side_effects": []
+  },
+  "simulation": {
+    "clipboard.copy": {
+      "action": "port.write",
+      "world_pointer": "/clipboard_writes",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "credentials.read_bundle": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "provider": "codex" },
+          "result": {
+            "bundle": {
+              "auth_json": {
+                "tokens": {
+                  "access_token": "synthetic-codex-access",
+                  "refresh_token": "synthetic-codex-refresh",
+                  "id_token": "synthetic-codex-id",
+                  "account_id": "fixture-subject-codex"
+                }
+              }
+            }
+          }
+        },
+        {
+          "args": { "provider": "claude" },
+          "result": {
+            "bundle": {
+              "oauth_token": "synthetic-claude-sign-in"
+            }
+          }
+        },
+        {
+          "args": { "provider": "agy" },
+          "result": {
+            "bundle": {
+              "auth_method": "consumer",
+              "token": {
+                "access_token": "synthetic-agy-access",
+                "refresh_token": "synthetic-agy-refresh",
+                "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "agy.sign_in": {
+      "action": "port.write",
+      "world_pointer": "/side_effects",
+      "result_template": {
+        "bundle": {
+          "auth_method": "consumer",
+          "token": {
+            "access_token": "synthetic-agy-access",
+            "refresh_token": "synthetic-agy-refresh",
+            "token_type": "Bearer",
+            "expiry": "2099-01-01T00:00:00Z"
+          }
+        }
+      }
+    },
+    "fs.clear_reauth": "kv.put(/reauth, key=/account_id, value=/value)",
+    "fs.unlink_shared_lease": "kv.put(/shared_leases, key=/provider, value=/value)",
+    "fs.lock": {
+      "action": "port.write",
+      "world_pointer": "/lock_calls",
+      "result_template": { "ok": true }
+    },
+    "fs.read": {
+      "action": "port.write",
+      "world_pointer": "/read_calls",
+      "result_template": { "value": null }
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/writes",
+      "result_template": { "ok": true }
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawn_calls",
+      "result_template": { "exit_code": 0, "stdout": "", "stderr": "" }
+    },
+    "login-pool.lease_cloud_account": {
+      "action": "port.write",
+      "world_pointer": "/lease_requests",
+      "result_template": { "ok": false, "state": "all_cooling" }
+    },
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/main" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya@example.com" },
+                { "account_id": "acc_claude", "label": "maya-claude", "provider": "claude", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya-claude@example.com" },
+                { "account_id": "acc_agy", "label": "maya-agy", "provider": "agy", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya-agy@example.com" },
+                { "account_id": "acc_ansi", "label": "maya-ansi", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "\u001b[31mMaya@Example.COM\u001b[0m\n" },
+                { "account_id": "acc_secret", "label": "maya-secret", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "sk-ant-oat01-secret@example.com" },
+                { "account_id": "acc_multiline", "label": "maya-multiline", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya@example.com\nsecret-line" },
+                { "account_id": "acc_borrowed", "label": "team-codex", "provider": "codex", "state": "ready", "is_owner": false, "shared": true, "revoked": false, "provider_email": "owner@example.com" },
+                { "account_id": "acc_revoked", "label": "old-codex", "provider": "codex", "state": "ready", "is_owner": true, "revoked": true, "provider_email": "old@example.com" },
+                { "account_id": "acc_no_email", "label": "no-email-codex", "provider": "codex", "state": "ready", "is_owner": true, "revoked": false }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/main", "CI": "true" } },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya@example.com" }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_codex/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_codex/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main", "CI": "true" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_claude/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "claude", "bundle": { "oauth_token": "synthetic-claude-sign-in" }, "plan": "max" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_claude", "label": "maya-claude", "provider": "claude", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_agy/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "agy", "bundle": { "auth_method": "consumer", "token": { "access_token": "synthetic-agy-access", "refresh_token": "synthetic-agy-refresh", "token_type": "Bearer", "expiry": "2099-01-01T00:00:00Z" } }, "plan": "unknown" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_agy", "label": "maya-agy", "provider": "agy", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_ansi/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_ansi", "label": "maya-ansi", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_secret/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_secret", "label": "maya-secret", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_multiline/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_multiline", "label": "maya-multiline", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_no_email/credentials",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+          },
+          "result": {
+            "status": 200,
+            "data": { "account": { "account_id": "acc_no_email", "label": "no-email-codex", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro", "label": "team-codex", "interpreter_enabled": true }
+          },
+          "result": {
+            "status": 201,
+            "data": { "account": { "account_id": "acc_new_team", "label": "team-codex", "provider": "codex", "state": "ready", "is_owner": true } }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts",
+            "env": { "PDD_STATE_DIR": "/state/main" },
+            "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro", "label": "old-codex", "interpreter_enabled": true }
+          },
+          "result": {
+            "status": 201,
+            "data": { "account": { "account_id": "acc_new_old", "label": "old-codex", "provider": "codex", "state": "ready", "is_owner": true } }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "codex-interactive-copy",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "interactive-replace-copies-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-work (maya@example.com) — copied email to clipboard."],
+          ["calls", "clipboard.copy", "=", 1],
+          ["world", "/clipboard_writes/0/text", "=", "maya@example.com"],
+          ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "claude-interactive-copy",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "claude", "--plan": "pro", "--label": "maya-claude", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "interactive-replace-copies-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-claude (maya-claude@example.com) — copied email to clipboard."],
+          ["calls", "clipboard.copy", "=", 1],
+          ["world", "/clipboard_writes/1/text", "=", "maya-claude@example.com"]
+        ]
+      }
+    },
+    {
+      "id": "agy-interactive-copy",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "agy", "--label": "maya-agy", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "interactive-replace-copies-email": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-agy (maya-agy@example.com) — copied email to clipboard."],
+          ["calls", "clipboard.copy", "=", 1],
+          ["world", "/clipboard_writes/2/text", "=", "maya-agy@example.com"]
+        ]
+      }
+    },
+    {
+      "id": "ci-skips-clipboard",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main", "CI": "true" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "ci-and-non-tty-skip-clipboard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-work (maya@example.com)."],
+          ["result", "/message", "not_contains", "copied email to clipboard"],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "non-tty-skips-clipboard",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": false,
+        "stdout_is_tty": false
+      },
+      "checks": {
+        "ci-and-non-tty-skip-clipboard": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-work (maya@example.com)."],
+          ["result", "/message", "not_contains", "copied email to clipboard"],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "clipboard-failure-fallback",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "simulation_overrides": [
+        {
+          "operation": "clipboard.copy",
+          "criterion_id": "clipboard-failure-falls-back",
+          "failure_quote": "copying to the clipboard fails",
+          "reason": "Simulate unavailable or failing OS clipboard command",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/side_effects",
+            "result_template": { "ok": false }
+          }
+        }
+      ],
+      "checks": {
+        "clipboard-failure-falls-back": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-work (maya@example.com)."],
+          ["result", "/message", "not_contains", "copied email to clipboard"],
+          ["calls", "clipboard.copy", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "sanitize-ansi-email",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-ansi", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "sanitize-email-and-reject-secrets": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Replacing maya-ansi (maya@example.com) — copied email to clipboard."],
+          ["calls", "clipboard.copy", "=", 1],
+          ["world", "/clipboard_writes/3/text", "=", "maya@example.com"]
+        ]
+      }
+    },
+    {
+      "id": "reject-secret-email",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-secret", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "sanitize-email-and-reject-secrets": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["result", "/message", "not_contains", "sk-ant-oat01"],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "reject-multiline-email",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-multiline", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "sanitize-email-and-reject-secrets": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "borrowed-seat-emits-nothing",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "team-codex", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "borrowed-revoked-or-missing-emits-nothing": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["result", "/message", "not_contains", "owner@example.com"],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "revoked-seat-emits-nothing",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "old-codex", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "borrowed-revoked-or-missing-emits-nothing": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["result", "/message", "not_contains", "old@example.com"],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "missing-email-emits-nothing",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "no-email-codex", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/main" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "checks": {
+        "borrowed-revoked-or-missing-emits-nothing": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "lookup-503-never-blocks",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.add",
+        "operands": [],
+        "options": { "--provider": "codex", "--plan": "pro", "--label": "maya-work", "--replace": true },
+        "cwd": "/work",
+        "env": { "PDD_STATE_DIR": "/state/lookup-503" },
+        "stdin_is_tty": true,
+        "stdout_is_tty": true
+      },
+      "simulation_overrides": [
+        {
+          "operation": "http.accounts_request",
+          "criterion_id": "lookup-failure-never-blocks",
+          "failure_quote": "pre-login `GET /v1/accounts` lookup fails with HTTP `503`",
+          "reason": "Fail pre-login GET /v1/accounts with 503 while allowing post-login upload to proceed",
+          "binding": {
+            "action": "fixture.lookup",
+            "world_pointer": "/lookup_503_calls",
+            "cases": [
+              {
+                "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/lookup-503" } },
+                "call_index": 1,
+                "result": { "status": 503, "data": { "detail": "Service Unavailable" } }
+              },
+              {
+                "args": { "method": "GET", "path": "/v1/accounts", "env": { "PDD_STATE_DIR": "/state/lookup-503" } },
+                "call_index": 2,
+                "result": {
+                  "status": 200,
+                  "data": {
+                    "accounts": [
+                      { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "reauth_required", "is_owner": true, "revoked": false, "provider_email": "maya@example.com" }
+                    ],
+                    "pending_invites": []
+                  }
+                }
+              },
+              {
+                "args": {
+                  "method": "POST",
+                  "path": "/v1/accounts/acc_codex/credentials",
+                  "env": { "PDD_STATE_DIR": "/state/lookup-503" },
+                  "body": { "provider": "codex", "bundle": { "auth_json": { "tokens": { "access_token": "synthetic-codex-access", "refresh_token": "synthetic-codex-refresh", "id_token": "synthetic-codex-id", "account_id": "fixture-subject-codex" } } }, "plan": "pro" }
+                },
+                "call_index": 3,
+                "result": {
+                  "status": 200,
+                  "data": { "account": { "account_id": "acc_codex", "label": "maya-work", "provider": "codex", "state": "ready", "is_owner": true }, "replaced": true }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "checks": {
+        "lookup-failure-never-blocks": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "not_contains", "Replacing "],
+          ["calls", "clipboard.copy", "=", 0]
+        ]
+      }
+    }
+  ]
+}

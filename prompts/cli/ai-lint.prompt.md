@@ -69,15 +69,13 @@ For example: Eli runs `pdd lint --ai` inside a Claude Code session (`CLAUDECODE`
 
 Chooses which review checklists run for the selected targets, linked manifest, and `graph_facts`.
 
-**The `contract` checklist always runs, and extra checklists turn on only when matching files or risks are present.**
+**The `contracts` checklist always runs, and extra checklists turn on only when matching files or risks are present (3 streamlined checklists total; style-only `design` is dropped).**
 
-- `interfaces`: added when targets link contracts, drawings, owned code, or `native-only` adapters.
-- `trace`: added when Stories, scenarios, or tests exist (noting inline tests such as Rust `#[cfg(test)]`).
-- `abuse`: added for `native-only` prompts, modules touching auth, trust, money, or security, or a `base -> head` security delta that touches auth, trust, socket, IPC, receipt, or security terms (or modifies a prompt/contract eligible for `abuse` review). The `abuse` checklist includes rules for prompt-amendment security laundering (`base -> head`), confused-deputy and IPC privilege separation (including untrusted-caller target-echo or synthetic receipt forgery), and fail-open security scanners.
-- `design`: added for new prompts or prompts longer than 350 lines.
-- `architecture`: added when `product/plan.md ## Boundaries` or architecture docs exist.
+- `contracts`: always runs; covers internal soundness, cross-file interfaces, `native-only` adapters, and `product/plan.md ## Boundaries` / architecture alignment.
+- `coverage`: added when Stories, scenarios, product docs, or tests exist (noting inline tests such as Rust `#[cfg(test)]`).
+- `security`: added for `native-only` prompts, modules touching auth, trust, money, or security, or a `base -> head` security delta touching auth, trust, socket, IPC, receipt, or security terms. Includes prompt-amendment security laundering (`base -> head`), confused-deputy / IPC privilege separation, and fail-open scanner checks.
 
-For example: a new 400-line prompt linking `contracts/accounts.md` gets `contract`, `interfaces`, `abuse`, and `design`.
+For example: a prompt linking `contracts/accounts.md` with paired Stories gets `contracts`, `coverage`, and `security`.
 
 ### `verify_candidate_findings`
 

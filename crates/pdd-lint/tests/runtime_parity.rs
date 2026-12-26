@@ -763,3 +763,447 @@ fn supplemental_checks_do_not_replace_required_companion_checks() {
     );
     assert!(result.1["problems"].to_string().contains("omitted"));
 }
+
+#[test]
+fn missing_simulation_binding_hint_explains_zero_call_assertions_and_all_four_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let prompt = "# Lookup\n\nReturns a preset value immediately or reads a saved value from `store.read`.\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `resolve` | `{ mode: text }` | `{ value: text }` | `store.read` |\n\n## External ports\n\n- `store.read`\n";
+    let story = "# Resolve value\n\n## Acceptance criteria\n\n1. **resolve-value** Resolves the requested value.\n";
+    write(root, "prompts/lookup.prompt.md", prompt);
+    write(root, "user_stories/lookup.md", story);
+
+    // 1. Preset branch, output checked, binding omitted, no zero-call assertion -> rejected with hint.
+    let preset_missing = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "steps": [{
+            "id": "preset-branch",
+            "op": "resolve",
+            "input": {"mode": "preset"},
+            "checks": {"resolve-value": [["result", "/value", "=", "default"]]}
+        }]
+    });
+    write(root, "tests/lookup.json", &preset_missing.to_string());
+    let out1 = lint(root);
+    assert_finding(
+        "preset branch without binding or zero-call assertion",
+        &out1,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let f1 = out1.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .expect("missing binding finding");
+    let formatted1 = f1["formatted"].as_str().unwrap();
+    for needle in [
+        "Missing simulation binding(s) for store.read.",
+        "simulation",
+        "simulation_overrides",
+        r#"["calls", "store.read", "=", 0]"#,
+        "use only when the Story forbids the call",
+        "stories.md#checks-and-transitions",
+    ] {
+        assert!(
+            formatted1.contains(needle),
+            "expected {needle:?} in formatted diagnostic:
+{formatted1}"
+        );
+    }
+
+    // 2. Preset branch, declaration kept, binding omitted, explicit zero-call assertion -> accepted.
+    let preset_zero_call = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "steps": [{
+            "id": "preset-branch",
+            "op": "resolve",
+            "input": {"mode": "preset"},
+            "checks": {
+                "resolve-value": [
+                    ["result", "/value", "=", "default"],
+                    ["calls", "store.read", "=", 0]
+                ]
+            }
+        }]
+    });
+    write(root, "tests/lookup.json", &preset_zero_call.to_string());
+    assert_finding(
+        "preset branch with explicit zero-call assertion",
+        &lint(root),
+        None,
+    );
+
+    // 3. Saved-value branch requiring one read, binding omitted -> rejected (even if conflicting 0 check added).
+    for checks in [
+        json!([
+            ["result", "/value", "=", "saved"],
+            ["calls", "store.read", "=", 1]
+        ]),
+        json!([
+            ["result", "/value", "=", "saved"],
+            ["calls", "store.read", "=", 1],
+            ["calls", "store.read", "=", 0]
+        ]),
+    ] {
+        let saved_missing = json!({
+            "entry_path": "prompts/lookup.prompt.md",
+            "steps": [{
+                "id": "saved-branch",
+                "op": "resolve",
+                "input": {"mode": "saved"},
+                "checks": {"resolve-value": checks}
+            }]
+        });
+        write(root, "tests/lookup.json", &saved_missing.to_string());
+        let out3 = lint(root);
+        assert_finding(
+            "saved-value branch requiring read without binding",
+            &out3,
+            Some(("invalid-simulation-binding", "error")),
+        );
+        let fmt3 = out3.1["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == "invalid-simulation-binding")
+            .unwrap()["formatted"]
+            .as_str()
+            .unwrap();
+        assert!(
+            fmt3.contains(r#"["calls", "store.read", "=", 0]"#),
+            "{fmt3}"
+        );
+        assert!(fmt3.contains("stories.md#checks-and-transitions"), "{fmt3}");
+    }
+
+    // 4. Saved-value branch requiring one read, valid binding supplied -> accepted.
+    let saved_bound = json!({
+        "entry_path": "prompts/lookup.prompt.md",
+        "initial_world": {"kv": {"saved": "saved"}},
+        "simulation": {"store.read": "kv.get(/kv, key=/key)"},
+        "steps": [{
+            "id": "saved-branch",
+            "op": "resolve",
+            "input": {"mode": "saved"},
+            "checks": {
+                "resolve-value": [
+                    ["result", "/value", "=", "saved"],
+                    ["calls", "store.read", "=", 1]
+                ]
+            }
+        }]
+    });
+    write(root, "tests/lookup.json", &saved_bound.to_string());
+    assert_finding("saved-value branch with valid binding", &lint(root), None);
+
+    // 5. Transitive peer port missing binding suggests <peer_stem>.<port>.<op>, and asserting it passes.
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_root = peer_dir.path();
+    let entry_prompt = "# Entry\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `peer.fetch` |\n\n### Peer calls from run\n\n- `peer.fetch`\n\n## Dependencies\n\n- [Peer](peer.prompt.md)\n";
+    let peer_prompt = "# Peer\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `fetch` | Object | Object | `remote.read` |\n\n## External ports\n\n- `remote.read`\n";
+    write(peer_root, "prompts/entry.prompt.md", entry_prompt);
+    write(peer_root, "prompts/peer.prompt.md", peer_prompt);
+    write(
+        peer_root,
+        "user_stories/entry.md",
+        "# Entry\n\n## Acceptance criteria\n\n1. **done** Done.\n",
+    );
+    let peer_missing = json!({
+        "entry_path": "prompts/entry.prompt.md",
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"done": [["result", "/ok", "=", true]]}
+        }]
+    });
+    write(peer_root, "tests/entry.json", &peer_missing.to_string());
+    let peer_out = lint(peer_root);
+    assert_finding(
+        "peer missing binding",
+        &peer_out,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let peer_fmt = peer_out.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .unwrap()["formatted"]
+        .as_str()
+        .unwrap();
+    assert!(
+        peer_fmt.contains(r#"["calls", "peer.remote.read", "=", 0]"#),
+        "peer port hint should use peer_stem.port.op:
+{peer_fmt}"
+    );
+    let peer_zero = json!({
+        "entry_path": "prompts/entry.prompt.md",
+        "steps": [{
+            "id": "s1",
+            "op": "run",
+            "input": {},
+            "checks": {"done": [["result", "/ok", "=", true], ["calls", "peer.remote.read", "=", 0]]}
+        }]
+    });
+    write(peer_root, "tests/entry.json", &peer_zero.to_string());
+    assert_finding("peer zero-call assertion accepted", &lint(peer_root), None);
+
+    // 6. Multi-port missing bindings show the generic zero-call form with a concrete example.
+    let multi_dir = tempfile::tempdir().unwrap();
+    let multi_root = multi_dir.path();
+    write(
+        multi_root,
+        "prompts/multi.prompt.md",
+        "# Multi\n\n## Interface\n\n| Operation | Takes | Returns | Calls |\n|---|---|---|---|\n| `run` | Object | Object | `audit.append`, `storage.save` |\n\n### Calls from run\n\n- `audit.append`\n- `storage.save`\n\n## External ports\n\n- `audit.append`\n- `storage.save`\n",
+    );
+    write(
+        multi_root,
+        "user_stories/multi.md",
+        "# Multi\n\n## Acceptance criteria\n\n1. **done** Done.\n",
+    );
+    write(
+        multi_root,
+        "tests/multi.json",
+        &json!({
+            "entry_path": "prompts/multi.prompt.md",
+            "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"done": [["result", "/ok", "=", true]]}}]
+        })
+        .to_string(),
+    );
+    let multi_out = lint(multi_root);
+    assert_finding(
+        "multi missing bindings",
+        &multi_out,
+        Some(("invalid-simulation-binding", "error")),
+    );
+    let multi_fmt = multi_out.1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "invalid-simulation-binding")
+        .unwrap()["formatted"]
+        .as_str()
+        .unwrap();
+    assert!(
+        multi_fmt.contains(
+            r#"["calls", "<port>.<op>", "=", 0] (for example ["calls", "audit.append", "=", 0])"#
+        ),
+        "multi-port hint mismatch:\n{multi_fmt}"
+    );
+    assert!(
+        multi_fmt.contains("stories.md#checks-and-transitions"),
+        "{multi_fmt}"
+    );
+}
+
+#[test]
+fn offline_lint_checks_authored_story_line_counts_from_root_and_subdir() {
+    use pdd_lint::runner::{run_local_lint_buffered, LocalLintRequest};
+
+    let build_compact_json = |blank_lines_before_close: usize| -> String {
+        let mut lines = vec![
+            "{".to_string(),
+            r#"  "entry_path": "prompts/board.prompt.md","#.to_string(),
+            r#"  "steps": [{"#.to_string(),
+            r#"    "id": "s1", "op": "render", "input": {},"#.to_string(),
+            r#"    "checks": {"read-ready": ["#.to_string(),
+        ];
+        // 96 lines of 2 checks each = 192 compact checks -> expands to >1,300 compiled v1 lines.
+        for i in 0..96 {
+            let a = format!(r#"["result", "/f{}", "=", {}]"#, i * 2, i * 2);
+            let b = format!(r#"["result", "/f{}", "=", {}]"#, i * 2 + 1, i * 2 + 1);
+            let suffix = if i == 95 { "" } else { "," };
+            lines.push(format!("      {a}, {b}{suffix}"));
+        }
+        lines.push("    ]}".to_string());
+        lines.push("  }]".to_string());
+        for _ in 0..blank_lines_before_close {
+            lines.push(String::new());
+        }
+        lines.push("}".to_string());
+        format!("{}\n", lines.join("\n"))
+    };
+
+    let make_exact_lines = |target: usize| -> String {
+        let base = build_compact_json(0);
+        let base_lines = pdd_core::discovery::count_text_lines(&base);
+        if target < base_lines {
+            let compacted = base.replacen("{\n  \"entry_path\":", "{ \"entry_path\":", 1);
+            assert_eq!(pdd_core::discovery::count_text_lines(&compacted), target);
+            compacted
+        } else {
+            let padded = build_compact_json(target - base_lines);
+            assert_eq!(pdd_core::discovery::count_text_lines(&padded), target);
+            padded
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    write(root, PROMPT_PATH, PROMPT);
+    let story = "# Board\n\n## Acceptance criteria\n\n1. **read-ready** Ready.\n";
+    write(root, STORY_PATH, story);
+    let nested = root.join("nested/work");
+    fs::create_dir_all(&nested).unwrap();
+
+    let run_from = |cwd: &Path| -> (i32, Value) {
+        let mut out = String::new();
+        let mut err = String::new();
+        let code = run_local_lint_buffered(
+            &LocalLintRequest {
+                cwd,
+                words: &[],
+                json: true,
+                diff: None,
+                base_ref: None,
+                include_svg: false,
+            },
+            &mut out,
+            &mut err,
+        );
+        let doc: Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("bad json: {e}\nout={out}\nerr={err}"));
+        (code, doc)
+    };
+
+    // Fixture A: 103 authored lines expanding to >1,300 compiled v1 lines -> 0 warnings from root and nested/work.
+    let fixture_a = make_exact_lines(103);
+    write(root, TEST_PATH, &fixture_a);
+    let compiled_a = pdd_core::scenario::compile_scenario(
+        &serde_json::from_str::<Value>(&fixture_a).unwrap(),
+        TEST_PATH,
+        Some(STORY_PATH),
+        Some(story),
+    );
+    let compiled_a_pretty = serde_json::to_string_pretty(compiled_a.doc()).unwrap();
+    let compiled_a_lines = pdd_core::discovery::count_text_lines(&compiled_a_pretty);
+    assert!(
+        compiled_a_lines > 1300,
+        "expected >1300 compiled v1 lines, got {compiled_a_lines}"
+    );
+
+    for cwd in [root, nested.as_path()] {
+        let (code, doc) = run_from(cwd);
+        assert_eq!(code, 0, "fixture A should exit 0: {doc}");
+        assert_eq!(
+            doc["counts"]["tests"], 1,
+            "fixture A must inspect 1 test from {cwd:?}: {doc}"
+        );
+        let oversized: Vec<_> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "scenario-oversized")
+            .collect();
+        assert!(
+            oversized.is_empty(),
+            "fixture A should emit 0 oversized warnings from {cwd:?}: {oversized:?}"
+        );
+    }
+
+    // Exact boundary: 1,000 authored lines -> 0 warnings.
+    write(root, TEST_PATH, &make_exact_lines(1000));
+    let (code_1000, doc_1000) = run_from(root);
+    assert_eq!(code_1000, 0, "{doc_1000}");
+    assert!(
+        !doc_1000["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "scenario-oversized"),
+        "1000 authored lines must not warn: {doc_1000}"
+    );
+
+    // Just over boundary: 1,001 authored lines -> 1 non-blocking warning quoting 1001 lines.
+    write(root, TEST_PATH, &make_exact_lines(1001));
+    let (code_1001, doc_1001) = run_from(root);
+    assert_eq!(code_1001, 0, "{doc_1001}");
+    let w1001: Vec<_> = doc_1001["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "scenario-oversized")
+        .collect();
+    assert_eq!(w1001.len(), 1, "{doc_1001}");
+    assert_eq!(w1001[0]["severity"], "warn");
+    assert!(
+        w1001[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("1001 lines (advisory limit: 1000)"),
+        "{w1001:?}"
+    );
+
+    // Control B: 1,004 authored lines expanding to >1,300 compiled v1 lines -> 1 warning quoting 1004 lines from root and nested/work.
+    write(root, TEST_PATH, &make_exact_lines(1004));
+    for cwd in [root, nested.as_path()] {
+        let (code, doc) = run_from(cwd);
+        assert_eq!(code, 0, "warnings alone must exit 0: {doc}");
+        assert_eq!(
+            doc["counts"]["tests"], 1,
+            "control B must inspect 1 test from {cwd:?}: {doc}"
+        );
+        let oversized: Vec<_> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "scenario-oversized")
+            .collect();
+        assert_eq!(oversized.len(), 1, "control B from {cwd:?}: {doc}");
+        assert_eq!(oversized[0]["severity"], "warn");
+        let msg = oversized[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("1004 lines (advisory limit: 1000)"),
+            "from {cwd:?}: {msg}"
+        );
+        assert!(
+            !msg.contains(&compiled_a_lines.to_string()),
+            "must quote authored count not compiled: {msg}"
+        );
+        let fmt = oversized[0]["formatted"].as_str().unwrap();
+        assert!(fmt.contains("<slug>.<variant>.json"), "{fmt}");
+    }
+
+    // Combined >15 steps AND >1000 authored lines -> 1 combined scenario-oversized warning.
+    let mut big_steps = Vec::new();
+    for i in 1..=16 {
+        big_steps.push(json!({
+            "id": format!("s{i}"), "op": "render", "input": {},
+            "checks": {"read-ready": [["result", "/status", "=", "ready"]]}
+        }));
+    }
+    let mut combined = serde_json::to_string_pretty(&json!({
+        "entry_path": PROMPT_PATH,
+        "steps": big_steps
+    }))
+    .unwrap();
+    let cur = pdd_core::discovery::count_text_lines(&combined);
+    let pad = "\n".repeat(1004 - cur);
+    let last_brace = combined.rfind('}').unwrap();
+    combined.insert_str(last_brace, &pad);
+    combined.push('\n');
+    assert_eq!(pdd_core::discovery::count_text_lines(&combined), 1004);
+    write(root, TEST_PATH, &combined);
+    let (code_both, doc_both) = run_from(root);
+    assert_eq!(code_both, 0, "{doc_both}");
+    let both: Vec<_> = doc_both["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["code"] == "scenario-oversized")
+        .collect();
+    assert_eq!(both.len(), 1, "{doc_both}");
+    let msg_both = both[0]["message"].as_str().unwrap();
+    assert!(
+        msg_both.contains("16 steps (advisory limit: 15) and 1004 lines (advisory limit: 1000)"),
+        "{msg_both}"
+    );
+}

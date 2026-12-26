@@ -136,6 +136,7 @@
               "--version"
             ]
           },
+          "call_index": 1,
           "result": {
             "exit_code": 0,
             "stdout": "git version 2.43.0\n"
@@ -148,6 +149,7 @@
               "--version"
             ]
           },
+          "call_index": 2,
           "result": {
             "exit_code": 0,
             "stdout": "v22.23.5\n"
@@ -160,6 +162,7 @@
               "--version"
             ]
           },
+          "call_index": 3,
           "result": {
             "exit_code": 0,
             "stdout": "gh version 2.80.0\n"
@@ -172,6 +175,7 @@
               "--version"
             ]
           },
+          "call_index": 4,
           "result": {
             "exit_code": 0,
             "stdout": "codex 0.100.0\n"

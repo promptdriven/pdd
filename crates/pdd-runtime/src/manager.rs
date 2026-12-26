@@ -508,9 +508,18 @@ impl Drop for LockGuard {
     }
 }
 
-fn acquire_refresh_lock(base_dir: &Path) -> Option<LockGuard> {
-    if fs::create_dir_all(base_dir).is_err() {
-        return None;
+enum RefreshLockResult {
+    Acquired(LockGuard),
+    Busy,
+    Unwritable(String),
+}
+
+fn acquire_refresh_lock(base_dir: &Path) -> RefreshLockResult {
+    if let Err(err) = fs::create_dir_all(base_dir) {
+        return RefreshLockResult::Unwritable(format!(
+            "Cannot write managed runtime-client directory \"{}\" ({err}). Set PDD_RUNTIME_CLIENT_HOME or PDD_RUNTIME_CLIENT_PATH to a writable directory.",
+            base_dir.display()
+        ));
     }
     #[cfg(unix)]
     {
@@ -534,7 +543,7 @@ fn acquire_refresh_lock(base_dir: &Path) -> Option<LockGuard> {
                     "{}",
                     serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string())
                 );
-                return Some(LockGuard { path: lock_path });
+                return RefreshLockResult::Acquired(LockGuard { path: lock_path });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = match fs::read_to_string(&lock_path)
@@ -554,14 +563,19 @@ fn acquire_refresh_lock(base_dir: &Path) -> Option<LockGuard> {
                         .is_some_and(|age| age.as_secs() > LOCK_STALE_SECS),
                 };
                 if !stale {
-                    return None;
+                    return RefreshLockResult::Busy;
                 }
                 let _ = fs::remove_file(&lock_path);
             }
-            Err(_) => return None,
+            Err(e) => {
+                return RefreshLockResult::Unwritable(format!(
+                    "Cannot create refresh lock in \"{}\" ({e}). Set PDD_RUNTIME_CLIENT_HOME or PDD_RUNTIME_CLIENT_PATH to a writable directory.",
+                    base_dir.display()
+                ));
+            }
         }
     }
-    None
+    RefreshLockResult::Busy
 }
 
 fn find_npm(env: &BTreeMap<String, String>) -> Option<PathBuf> {
@@ -661,10 +675,19 @@ fn install_client(
             active: current_active(env, package_root, current_exe),
         };
     };
-    let Some(_guard) = acquire_refresh_lock(&base_dir) else {
-        return RefreshOutcome::SkippedLockBusy {
-            active: current_active(env, package_root, current_exe),
-        };
+    let _guard = match acquire_refresh_lock(&base_dir) {
+        RefreshLockResult::Acquired(guard) => guard,
+        RefreshLockResult::Busy => {
+            return RefreshOutcome::SkippedLockBusy {
+                active: current_active(env, package_root, current_exe),
+            };
+        }
+        RefreshLockResult::Unwritable(reason) => {
+            return RefreshOutcome::Failed {
+                reason,
+                active: current_active(env, package_root, current_exe),
+            };
+        }
     };
     let Some(npm_bin) = find_npm(env) else {
         return RefreshOutcome::Failed {

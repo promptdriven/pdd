@@ -98,6 +98,26 @@ impl MockCloudServer {
             handle: Some(handle),
         }
     }
+
+    fn set_force_all_cooling(&self, value: bool) {
+        self.state.lock().unwrap().force_all_cooling = value;
+    }
+
+    fn lease_calls(&self) -> Vec<RecordedLeaseCall> {
+        self.state.lock().unwrap().lease_calls.clone()
+    }
+
+    fn released_leases(&self) -> Vec<String> {
+        self.state.lock().unwrap().released_leases.clone()
+    }
+
+    fn usage_reports(&self) -> Vec<RecordedUsageReport> {
+        self.state.lock().unwrap().usage_reports.clone()
+    }
+
+    fn is_cooling(&self, account_id: &str) -> bool {
+        self.state.lock().unwrap().cooling_ids.contains(account_id)
+    }
 }
 
 impl Drop for MockCloudServer {
@@ -260,9 +280,7 @@ fn handle_http(
 
 fn write_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, content).unwrap();
-    #[cfg(unix)]
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(&p, content, 0o755);
     p
 }
 
@@ -497,22 +515,20 @@ exit 0
         "expected piped stdin to be replayed to rotated seat"
     );
 
-    let st = server.state.lock().unwrap();
-    assert_eq!(
-        st.lease_calls.len(),
-        1,
-        "expected 1 fresh rotation lease call"
-    );
+    let lease_calls = server.lease_calls();
+    assert_eq!(lease_calls.len(), 1, "expected 1 fresh rotation lease call");
     assert!(
-        st.lease_calls[0].skip_ids.contains(&"acc_a".to_string()),
+        lease_calls[0].skip_ids.contains(&"acc_a".to_string()),
         "expected rotation lease request to skip failed acc_a"
     );
     assert!(
-        st.released_leases.contains(&"lse_stale_a".to_string()),
+        server
+            .released_leases()
+            .contains(&"lse_stale_a".to_string()),
         "expected dead cached lease to be released"
     );
     assert!(
-        st.usage_reports.is_empty(),
+        server.usage_reports().is_empty(),
         "shared_account_inactive must not report fake quota exhaustion"
     );
 
@@ -528,7 +544,7 @@ fn workspace_routing_failed_evicts_lease_and_subsequent_run_hits_all_cooling_fai
     let server = MockCloudServer::start(vec![
         json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
     ]);
-    server.state.lock().unwrap().force_all_cooling = true;
+    server.set_force_all_cooling(true);
 
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -620,7 +636,7 @@ fn orphaned_lease_without_live_pids_is_never_reused_and_fails_fast_on_all_coolin
     let server = MockCloudServer::start(vec![
         json!({ "account_id": "acc_a", "label": "alpha", "provider": "codex", "state": "ready" }),
     ]);
-    server.state.lock().unwrap().force_all_cooling = true;
+    server.set_force_all_cooling(true);
 
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -714,10 +730,10 @@ exit 0
     assert!(String::from_utf8_lossy(&run.stdout).contains("SUCCESS_ON_BETA"));
 
     {
-        let st = server.state.lock().unwrap();
-        assert_eq!(st.usage_reports.len(), 1, "expected 1 usage-report call");
-        assert_eq!(st.usage_reports[0].account_id, "acc_a");
-        let rep = st.usage_reports[0].body.as_object().unwrap();
+        let usage_reports = server.usage_reports();
+        assert_eq!(usage_reports.len(), 1, "expected 1 usage-report call");
+        assert_eq!(usage_reports[0].account_id, "acc_a");
+        let rep = usage_reports[0].body.as_object().unwrap();
         assert_eq!(
             rep.len(),
             5,
@@ -729,8 +745,9 @@ exit 0
         assert!(rep["five_hour_reset_at"].is_string());
         assert!(rep["weekly_reset_at"].is_null());
 
-        assert_eq!(st.lease_calls.len(), 2);
-        assert!(st.lease_calls[1].skip_ids.contains(&"acc_a".to_string()));
+        let lease_calls = server.lease_calls();
+        assert_eq!(lease_calls.len(), 2);
+        assert!(lease_calls[1].skip_ids.contains(&"acc_a".to_string()));
     }
 
     // Part B: Only Seat A exists -> out of credits -> reports depletion -> all_cooling structured error.
@@ -760,10 +777,10 @@ exit 0
             && err_b.contains("workspace_out_of_credits"),
         "expected structured all_cooling + workspace_out_of_credits error when no seat remains"
     );
-    let st_b = server_single.state.lock().unwrap();
-    assert_eq!(st_b.usage_reports.len(), 1);
-    assert_eq!(st_b.usage_reports[0].account_id, "acc_only");
-    assert!(st_b.cooling_ids.contains("acc_only"));
+    let usage_reports_b = server_single.usage_reports();
+    assert_eq!(usage_reports_b.len(), 1);
+    assert_eq!(usage_reports_b[0].account_id, "acc_only");
+    assert!(server_single.is_cooling("acc_only"));
 }
 
 #[test]
@@ -808,18 +825,19 @@ exit 1
         "expected structured pinned error without rotation"
     );
 
-    let st = server.state.lock().unwrap();
+    let lease_calls = server.lease_calls();
     assert_eq!(
-        st.lease_calls.len(),
+        lease_calls.len(),
         1,
         "pinned --account must never lease a second account"
     );
-    assert_eq!(st.lease_calls[0].preferred_label.as_deref(), Some("alpha"));
-    assert_eq!(st.usage_reports.len(), 1);
-    assert_eq!(st.usage_reports[0].account_id, "acc_a");
-    assert_eq!(st.released_leases, vec!["lse_1"]);
+    assert_eq!(lease_calls[0].preferred_label.as_deref(), Some("alpha"));
+    let usage_reports = server.usage_reports();
+    assert_eq!(usage_reports.len(), 1);
+    assert_eq!(usage_reports[0].account_id, "acc_a");
+    assert_eq!(server.released_leases(), vec!["lse_1"]);
 
-    // Verify no leaked pin dir remains in runtime root.
+    // Verify pinned slot cleaned up auth.json and lease.json while preserving the stable sessions symlink.
     let pin_dirs: Vec<_> = fs::read_dir(&rt_root)
         .unwrap()
         .flatten()
@@ -829,7 +847,24 @@ exit 1
                 .starts_with("pdd-codex-pin-")
         })
         .collect();
-    assert!(pin_dirs.is_empty(), "pinned runtime dir must be cleaned up");
+    assert_eq!(
+        pin_dirs.len(),
+        1,
+        "stable pinned slot dir should persist for sessions symlink"
+    );
+    let slot = pin_dirs[0].path();
+    assert!(
+        !slot.join("auth.json").exists(),
+        "pinned auth.json must be unlinked on exit"
+    );
+    assert!(
+        !slot.join("lease.json").exists(),
+        "pinned lease.json must be unlinked on exit"
+    );
+    assert!(
+        fs::symlink_metadata(slot.join("sessions")).is_ok_and(|m| m.file_type().is_symlink()),
+        "pinned sessions symlink must stay intact on exit"
+    );
 }
 
 #[test]
@@ -949,7 +984,7 @@ exit 1
         !shared_dir.join("lease.json").exists(),
         "lease.json must still be evicted after partial-output failure"
     );
-    assert_eq!(server.state.lock().unwrap().usage_reports.len(), 1);
+    assert_eq!(server.usage_reports().len(), 1);
 
     // Part B: -o output file written before workspace_routing_failed (with 0 stdout).
     let out_file = tmp.path().join("last-message.txt");
@@ -1070,5 +1105,5 @@ exit 1
         4,
         "1 initial + 3 bounded rotations = 4 attempts max"
     );
-    assert_eq!(server.state.lock().unwrap().lease_calls.len(), 4);
+    assert_eq!(server.lease_calls().len(), 4);
 }

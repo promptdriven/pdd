@@ -8,6 +8,7 @@ pub(crate) use crate::cloud::state::{account_provider_email, normalize_provider_
 use crate::core::types::{
     base64url_decode, iso_from_epoch_ms, now_epoch_ms, parse_iso_to_epoch_ms,
 };
+use pdd_infra::redact::redact_secrets;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -511,6 +512,77 @@ pub fn extract_codex_email(auth_json: &Value) -> String {
     String::new()
 }
 
+pub(crate) fn sanitize_enrolled_email(raw: &str) -> Option<String> {
+    let normalized = normalize_provider_email(raw)?;
+    let sanitized = sanitize_status_text(Some(&normalized));
+    if sanitized.is_empty() || pdd_infra::redact::redact_secrets(&sanitized, &[]) != sanitized {
+        return None;
+    }
+    Some(sanitized)
+}
+
+pub(crate) fn extract_agy_email(bundle: &Value) -> Option<String> {
+    for candidate in [
+        bundle.get("id_token_email").and_then(Value::as_str),
+        bundle.get("provider_email").and_then(Value::as_str),
+        bundle.get("email").and_then(Value::as_str),
+        bundle.get("account_email").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(email) = sanitize_enrolled_email(candidate) {
+            return Some(email);
+        }
+    }
+    if let Some(claims) = decode_jwt_payload(
+        bundle
+            .pointer("/token/id_token")
+            .or_else(|| bundle.get("id_token"))
+            .and_then(Value::as_str),
+    ) {
+        if let Some(email) = claims
+            .get("email")
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_account_response_email(account: &Value) -> Option<String> {
+    for key in ["provider_email", "email", "account_email", "id_token_email"] {
+        if let Some(email) = account
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(sanitize_enrolled_email)
+        {
+            return Some(email);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_enrolled_email(local_email: Option<&str>, account: &Value) -> Option<String> {
+    local_email
+        .and_then(sanitize_enrolled_email)
+        .or_else(|| extract_account_response_email(account))
+}
+
+pub(crate) fn format_enrolled_email_suffix(
+    final_label: &str,
+    display_email: Option<&str>,
+) -> String {
+    match display_email {
+        Some(email) if !email.is_empty() && !final_label.eq_ignore_ascii_case(email) => {
+            format!(" ({email})")
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn derive_email_base_label(auth_json: &Value) -> String {
     let email = extract_codex_email(auth_json);
     let prefix = email.split('@').next().unwrap_or("");
@@ -715,6 +787,196 @@ pub fn extract_reset_credits_mode(account: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+const MAX_REAUTH_REASON_DISPLAY_CHARS: usize = 80;
+const MAX_REAUTH_FIELD_CHARS: usize = 256;
+
+fn sanitize_reauth_field(raw: Option<&str>) -> Option<String> {
+    let clean = sanitize_status_text(raw);
+    let safe: String = redact_secrets(&clean, &[])
+        .trim()
+        .chars()
+        .take(MAX_REAUTH_FIELD_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    (!safe.is_empty()).then_some(safe)
+}
+
+/// Extract sanitized `reauth_reason` from an account payload (`None` when absent, null, or blank).
+pub fn extract_reauth_reason(account: &Value) -> Option<String> {
+    sanitize_reauth_field(account.get("reauth_reason").and_then(Value::as_str))
+}
+
+/// Extract sanitized RFC 3339 `reauth_at` from an account payload verbatim
+/// (`None` when absent, null, blank, or not a valid RFC 3339 timestamp).
+pub fn extract_reauth_at(account: &Value) -> Option<String> {
+    let safe = sanitize_reauth_field(account.get("reauth_at").and_then(Value::as_str))?;
+    parse_iso_to_epoch_ms(&safe).map(|_| safe)
+}
+
+/// Extract the effective re-auth reason for human display: `reauth_reason` first,
+/// falling back to owner-only `last_refresh_error` only when `owned` is true.
+pub fn extract_effective_reauth_reason(account: &Value, owned: bool) -> Option<String> {
+    extract_reauth_reason(account).or_else(|| {
+        owned
+            .then(|| {
+                sanitize_reauth_field(account.get("last_refresh_error").and_then(Value::as_str))
+            })
+            .flatten()
+    })
+}
+
+/// Normalize and sanitize server-supplied `reauth_reason` and `reauth_at` on a JSON
+/// account object (preserving omission for older servers that do not send them, and
+/// clearing them to `null` when `display_state != "reauth_required"`), while removing
+/// owner-only `last_refresh_error` for borrowed seats.
+pub fn insert_reauth_json_fields(
+    obj: &mut Map<String, Value>,
+    source: &Value,
+    display_state: &str,
+    owned: bool,
+) {
+    if source.get("reauth_reason").is_some() {
+        let val = if display_state == "reauth_required" {
+            extract_reauth_reason(source).map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
+        obj.insert("reauth_reason".to_string(), val);
+    }
+    if source.get("reauth_at").is_some() {
+        let val = if display_state == "reauth_required" {
+            extract_reauth_at(source).map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
+        obj.insert("reauth_at".to_string(), val);
+    }
+    if !owned {
+        obj.remove("last_refresh_error");
+    }
+}
+
+fn canonical_reauth_reason_key(raw: &str) -> String {
+    let lower = sanitize_status_text(Some(raw)).trim().to_ascii_lowercase();
+    for prefix in [
+        "codex_oauth_",
+        "agy_oauth_",
+        "claude_oauth_",
+        "codex_",
+        "agy_",
+        "claude_",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if matches!(
+                rest,
+                "refresh_token_reused"
+                    | "refresh_token_invalidated"
+                    | "refresh_token_expired"
+                    | "token_revoked"
+                    | "oauth_token_revoked"
+                    | "invalid_grant"
+                    | "oauth_not_allowed_for_organization"
+                    | "oauth_org_not_allowed"
+                    | "refresh_outcome_uncertain"
+                    | "oauth_unauthorized"
+                    | "unknown"
+            ) {
+                return rest.to_string();
+            }
+        }
+    }
+    lower
+}
+
+/// Convert a sanitized `reauth_reason` (or owner-only `last_refresh_error` fallback)
+/// into a concise, single-line human-readable label.
+pub fn humanize_reauth_reason(raw: &str) -> String {
+    let Some(safe) = sanitize_reauth_field(Some(raw)) else {
+        return String::new();
+    };
+    match canonical_reauth_reason_key(&safe).as_str() {
+        "refresh_token_reused" => "refresh token reused".to_string(),
+        "refresh_token_invalidated" => "refresh token invalidated".to_string(),
+        "refresh_token_expired" => "refresh token expired".to_string(),
+        "token_revoked" | "oauth_token_revoked" => "token revoked".to_string(),
+        "invalid_grant" => "invalid grant".to_string(),
+        "oauth_not_allowed_for_organization" | "oauth_org_not_allowed" => {
+            "org OAuth not allowed".to_string()
+        }
+        "refresh_outcome_uncertain" => "refresh outcome uncertain".to_string(),
+        "oauth_unauthorized" => "OAuth unauthorized".to_string(),
+        "unknown" => "unknown".to_string(),
+        _ => {
+            let spaced = sanitize_status_text(Some(&safe.replace('_', " ")));
+            let redacted = redact_secrets(&spaced, &[]);
+            redacted
+                .trim()
+                .chars()
+                .take(MAX_REAUTH_REASON_DISPLAY_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+    }
+}
+
+/// Return a crisp actionable hint for specific re-auth causes, or `None` when the
+/// standard re-sign-in command is already sufficient.
+pub fn reauth_reason_action_hint(raw: &str, provider: Option<&str>) -> Option<String> {
+    let safe = sanitize_reauth_field(Some(raw))?;
+    let prov = match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+        Some("claude") => "claude",
+        Some("agy") => "agy",
+        _ => "codex",
+    };
+    match canonical_reauth_reason_key(&safe).as_str() {
+        "refresh_token_reused" => Some(format!(
+            "Check for older pdd versions or stock {prov} logins on machines sharing this seat."
+        )),
+        "refresh_token_invalidated" => Some(format!(
+            "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {prov} --label <label> --replace."
+        )),
+        "oauth_not_allowed_for_organization" | "oauth_org_not_allowed" => {
+            Some("Check organization/workspace OAuth settings.".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Format optional `Re-auth:` / `Hint:` lines appended to `pdd accounts show` when a seat
+/// requires sign-in.
+pub fn format_reauth_show_lines(account: &Value, display_state: &str, owned: bool) -> String {
+    if display_state != "reauth_required" {
+        return String::new();
+    }
+    let raw_reason = extract_effective_reauth_reason(account, owned);
+    let since = extract_reauth_at(account)
+        .as_deref()
+        .map(|iso| format_utc_timestamp(Some(iso)))
+        .filter(|s| !s.is_empty());
+    let mut out = String::new();
+    if let Some(raw) = raw_reason {
+        let human = humanize_reauth_reason(&raw);
+        if !human.is_empty() {
+            match since {
+                Some(ts) => out.push_str(&format!("\nRe-auth:       {human} (since {ts})")),
+                None => out.push_str(&format!("\nRe-auth:       {human}")),
+            }
+            if let Some(hint) =
+                reauth_reason_action_hint(&raw, account.get("provider").and_then(Value::as_str))
+            {
+                out.push_str(&format!("\nHint:          {hint}"));
+            }
+        } else if let Some(ts) = since {
+            out.push_str(&format!("\nRe-auth since: {ts}"));
+        }
+    } else if let Some(ts) = since {
+        out.push_str(&format!("\nRe-auth since: {ts}"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1057,6 +1319,209 @@ mod tests {
             );
             let other = json!({ "account_id": "agy-2", "state": "cooling" });
             assert_eq!(account_display_state(&other, None, Some(&marks)), "cooling");
+        }
+
+        #[test]
+        fn reauth_reason_humanizes_enum_aliases_sanitizes_and_scopes_hints() {
+            use super::super::{
+                extract_effective_reauth_reason, extract_reauth_at, extract_reauth_reason,
+                format_reauth_show_lines, humanize_reauth_reason, insert_reauth_json_fields,
+                reauth_reason_action_hint,
+            };
+
+            let cases = [
+                ("refresh_token_reused", "refresh token reused"),
+                ("refresh_token_invalidated", "refresh token invalidated"),
+                ("refresh_token_expired", "refresh token expired"),
+                ("token_revoked", "token revoked"),
+                ("oauth_token_revoked", "token revoked"),
+                ("invalid_grant", "invalid grant"),
+                ("agy_oauth_invalid_grant", "invalid grant"),
+                ("codex_invalid_grant", "invalid grant"),
+                (
+                    "oauth_not_allowed_for_organization",
+                    "org OAuth not allowed",
+                ),
+                ("oauth_org_not_allowed", "org OAuth not allowed"),
+                ("refresh_outcome_uncertain", "refresh outcome uncertain"),
+                ("oauth_unauthorized", "OAuth unauthorized"),
+                ("unknown", "unknown"),
+                ("future_policy_block", "future policy block"),
+            ];
+            for (raw, expected) in cases {
+                assert_eq!(humanize_reauth_reason(raw), expected, "{raw}");
+            }
+
+            assert_eq!(
+                reauth_reason_action_hint("refresh_token_reused", Some("codex")).as_deref(),
+                Some("Check for older pdd versions or stock codex logins on machines sharing this seat.")
+            );
+            for (prov, expected_prov) in [
+                (Some("codex"), "codex"),
+                (Some("claude"), "claude"),
+                (Some("agy"), "agy"),
+                (None, "codex"),
+            ] {
+                let hint = reauth_reason_action_hint("refresh_token_invalidated", prov)
+                    .expect("invalidated hint");
+                assert_eq!(
+                    hint,
+                    format!(
+                        "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {expected_prov} --label <label> --replace."
+                    )
+                );
+                assert!(!hint.contains("older pdd"));
+                assert!(!hint.contains("stock "));
+            }
+            assert_eq!(
+                reauth_reason_action_hint("oauth_not_allowed_for_organization", Some("codex"))
+                    .as_deref(),
+                Some("Check organization/workspace OAuth settings.")
+            );
+            assert_eq!(
+                reauth_reason_action_hint("token_revoked", Some("codex")),
+                None
+            );
+            assert_eq!(reauth_reason_action_hint("unknown", Some("codex")), None);
+
+            // ANSI CSI sequences, control chars, and bearer secrets are stripped/redacted.
+            let hostile = "\x1b[31mfuture_err\x1b[0m\nAuthorization: Bearer ghp_SYNTHETIC_FIXTURE";
+            let humanized = humanize_reauth_reason(hostile);
+            assert!(humanized.contains("future err"), "{humanized}");
+            assert!(!humanized.contains('\x1b'));
+            assert!(!humanized.contains('\n'));
+            assert!(!humanized.contains("SYNTHETIC_FIXTURE"));
+            assert!(humanized.chars().count() <= 80);
+
+            // Oversized reauth_reason is bounded to 256 chars and invalid reauth_at is dropped.
+            let huge = json!({
+                "state": "reauth_required",
+                "reauth_reason": "x".repeat(500),
+                "reauth_at": "not-a-timestamp",
+            });
+            assert_eq!(extract_reauth_reason(&huge).unwrap().chars().count(), 256);
+            assert_eq!(extract_reauth_at(&huge), None);
+
+            // Owner-only fallback to last_refresh_error when reauth_reason is null/absent.
+            let legacy = json!({
+                "state": "reauth_required",
+                "reauth_reason": null,
+                "reauth_at": null,
+                "last_refresh_error": "refresh_token_reused",
+                "provider": "codex"
+            });
+            assert_eq!(extract_reauth_reason(&legacy), None);
+            assert_eq!(extract_reauth_at(&legacy), None);
+            assert_eq!(
+                extract_effective_reauth_reason(&legacy, true).as_deref(),
+                Some("refresh_token_reused")
+            );
+            assert_eq!(extract_effective_reauth_reason(&legacy, false), None);
+
+            // insert_reauth_json_fields strips last_refresh_error for non-owners and clears fields on healthy seats.
+            let mut obj = legacy.as_object().unwrap().clone();
+            insert_reauth_json_fields(&mut obj, &legacy, "reauth_required", false);
+            assert_eq!(obj.get("reauth_reason"), Some(&Value::Null));
+            assert_eq!(obj.get("reauth_at"), Some(&Value::Null));
+            assert!(!obj.contains_key("last_refresh_error"));
+
+            let with_reason = json!({
+                "state": "reauth_required",
+                "provider": "codex",
+                "reauth_reason": "refresh_token_reused",
+                "reauth_at": "2026-12-14T10:30:00Z"
+            });
+            let show_lines = format_reauth_show_lines(&with_reason, "reauth_required", true);
+            assert!(
+                show_lines
+                    .contains("Re-auth:       refresh token reused (since 2026-12-14 10:30 UTC)"),
+                "{show_lines}"
+            );
+            assert!(show_lines.contains("Hint:          Check for older pdd versions or stock codex logins on machines sharing this seat."), "{show_lines}");
+            let with_inv = json!({
+                "state": "reauth_required",
+                "provider": "codex",
+                "reauth_reason": "refresh_token_invalidated",
+                "reauth_at": "2026-12-14T10:45:00Z"
+            });
+            let inv_lines = format_reauth_show_lines(&with_inv, "reauth_required", true);
+            assert!(
+                inv_lines.contains(
+                    "Re-auth:       refresh token invalidated (since 2026-12-14 10:45 UTC)"
+                ),
+                "{inv_lines}"
+            );
+            assert!(
+                inv_lines.contains("Hint:          The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+                "{inv_lines}"
+            );
+            assert!(!inv_lines.contains("older pdd"));
+            assert_eq!(format_reauth_show_lines(&with_reason, "ready", true), "");
+        }
+
+        #[test]
+        fn resolve_and_format_enrolled_email_sanitizes_and_dedupes() {
+            use super::super::{
+                extract_agy_email, format_enrolled_email_suffix, resolve_enrolled_email,
+            };
+            use base64::Engine;
+
+            // Local email takes precedence over server email and is normalized/sanitized.
+            let acc = json!({ "provider_email": "old@example.com" });
+            assert_eq!(
+                resolve_enrolled_email(Some("\x1b[31mMaya@Example.com\x1b[0m"), &acc),
+                Some("maya@example.com".to_string())
+            );
+
+            // Falls back to server acc fields when local email is missing or invalid.
+            for (field, val) in [
+                ("provider_email", "Maya@Example.com"),
+                ("email", "maya2@example.com"),
+                ("account_email", "maya3@example.com"),
+                ("id_token_email", "maya4@example.com"),
+            ] {
+                let server_acc = json!({ field: val });
+                assert_eq!(
+                    resolve_enrolled_email(None, &server_acc),
+                    Some(val.to_ascii_lowercase()),
+                    "fallback field {field}"
+                );
+            }
+
+            // Rejects non-email / secret-shaped values cleanly.
+            let secret_acc = json!({
+                "provider_email": "sk-ant-oat01-SYNTHETIC_SECRET_TOKEN_123456"
+            });
+            assert_eq!(resolve_enrolled_email(None, &secret_acc), None);
+            assert_eq!(
+                resolve_enrolled_email(Some("not-an-email"), &json!({})),
+                None
+            );
+
+            // Antigravity email extracts id_token_email and falls back to JWT /token/id_token.
+            assert_eq!(
+                extract_agy_email(&json!({ "id_token_email": "Maya@Example.com" })),
+                Some("maya@example.com".to_string())
+            );
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"email":"jwt-maya@example.com"}"#);
+            let fake_jwt = format!("eyJhbGciOiJub25lIn0.{payload}.sig");
+            assert_eq!(
+                extract_agy_email(&json!({ "token": { "id_token": fake_jwt } })),
+                Some("jwt-maya@example.com".to_string())
+            );
+
+            // Suffix formatting: includes email when distinct, omits when missing or equal to label.
+            assert_eq!(
+                format_enrolled_email_suffix("maya-work", Some("maya@example.com")),
+                " (maya@example.com)"
+            );
+            assert_eq!(format_enrolled_email_suffix("maya-work", None), "");
+            assert_eq!(format_enrolled_email_suffix("maya-work", Some("")), "");
+            assert_eq!(
+                format_enrolled_email_suffix("Maya@Example.com", Some("maya@example.com")),
+                ""
+            );
         }
     }
 }

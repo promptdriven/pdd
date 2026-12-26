@@ -182,9 +182,7 @@ const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123";
 
 #[cfg(unix)]
 fn write_executable(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_executable::write_executable(path, body, 0o755);
 }
 
 /// A shell `node` that logs every call. For a bridge run it prints a JSON echo of what it got.

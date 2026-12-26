@@ -1,0 +1,245 @@
+{
+  "entry_path": "prompts/cli/ui-screen-connectivity.prompt.md",
+  "simulation": {
+    "screen_files.read": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "prompts/v2/workspace/home.prompt.md"},
+          "result": {
+            "content": "# Workspace\n\n## Appearance\n\n![Workspace](views/home.ui.svg)\n\nStandalone workspace view.\n",
+            "text": "# Workspace\n\n## Appearance\n\n![Workspace](views/home.ui.svg)\n\nStandalone workspace view.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/v2/visitor/home.prompt.md"},
+          "result": {
+            "content": "# Visitor\n\n## Appearance\n\n![Visitor](views/home.ui.svg)\n\nStandalone visitor view.\n",
+            "text": "# Visitor\n\n## Appearance\n\n![Visitor](views/home.ui.svg)\n\nStandalone visitor view.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/v2/workspace/canvas.prompt.md"},
+          "result": {
+            "content": "# Canvas\n\n## Appearance\n\n![Canvas](views/canvas.ui.svg)\n\nOpen [Detail](detail.prompt.md).\n",
+            "text": "# Canvas\n\n## Appearance\n\n![Canvas](views/canvas.ui.svg)\n\nOpen [Detail](detail.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/v2/workspace/detail.prompt.md"},
+          "result": {
+            "content": "# Detail\n\n## Appearance\n\n![Detail](views/detail.ui.svg)\n\nBack to [Canvas](canvas.prompt.md).\n",
+            "text": "# Detail\n\n## Appearance\n\n![Detail](views/detail.ui.svg)\n\nBack to [Canvas](canvas.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/v2/workspace/orphan.prompt.md"},
+          "result": {
+            "content": "# Orphan\n\n## Appearance\n\n![Orphan](views/orphan.ui.svg)\n\nUnlinked screen.\n",
+            "text": "# Orphan\n\n## Appearance\n\n![Orphan](views/orphan.ui.svg)\n\nUnlinked screen.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/v2/visitor/lobby.prompt.md"},
+          "result": {
+            "content": "# Lobby\n\n## Appearance\n\n![Lobby](views/lobby.ui.svg)\n\nIndependent visitor entry.\n",
+            "text": "# Lobby\n\n## Appearance\n\n![Lobby](views/lobby.ui.svg)\n\nIndependent visitor entry.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/app/tabs/home.prompt.md"},
+          "result": {
+            "content": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\nOpen [List](list.prompt.md).\n",
+            "text": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\nOpen [List](list.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/app/tabs/list.prompt.md"},
+          "result": {
+            "content": "# List\n\n## Appearance\n\n![List](views/list.ui.svg)\n\nBack to [Home](home.prompt.md).\n",
+            "text": "# List\n\n## Appearance\n\n![List](views/list.ui.svg)\n\nBack to [Home](home.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/app/modals/confirm.prompt.md"},
+          "result": {
+            "content": "# Confirm\n\n## Appearance\n\n![Confirm](views/confirm.ui.svg)\n\nUnlinked modal.\n",
+            "text": "# Confirm\n\n## Appearance\n\n![Confirm](views/confirm.ui.svg)\n\nUnlinked modal.\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/flow/tabs/home.prompt.md"},
+          "result": {
+            "content": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\nOpen [Settings](../settings/index.prompt.md).\n",
+            "text": "# Home\n\n## Appearance\n\n![Home](views/home.ui.svg)\n\nOpen [Settings](../settings/index.prompt.md).\n"
+          }
+        },
+        {
+          "args": {"path": "prompts/flow/settings/index.prompt.md"},
+          "result": {
+            "content": "# Settings\n\n## Appearance\n\n![Settings](views/index.ui.svg)\n\nDead end settings screen.\n",
+            "text": "# Settings\n\n## Appearance\n\n![Settings](views/index.ui.svg)\n\nDead end settings screen.\n"
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "nested-home-surfaces",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/v2/workspace/home.prompt.md",
+          "prompts/v2/visitor/home.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/v2/workspace/home.prompt.md",
+          "prompts/v2/visitor/home.prompt.md"
+        ]
+      },
+      "checks": {
+        "nested-home-surfaces-pass": [
+          ["result", "/findings", "=", []],
+          ["result", "/surfaces", "count", 2],
+          ["result", "/surfaces/0/surface", "=", "prompts/v2/visitor"],
+          ["result", "/surfaces/0/entry_paths", "=", ["prompts/v2/visitor/home.prompt.md"]],
+          ["result", "/surfaces/0/screen_count", "=", 1],
+          ["result", "/surfaces/0/reachable_count", "=", 1],
+          ["result", "/surfaces/1/surface", "=", "prompts/v2/workspace"],
+          ["result", "/surfaces/1/entry_paths", "=", ["prompts/v2/workspace/home.prompt.md"]],
+          ["result", "/surfaces/1/screen_count", "=", 1],
+          ["result", "/surfaces/1/reachable_count", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "nested-multi-entry-orphan",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/v2/workspace/canvas.prompt.md",
+          "prompts/v2/workspace/detail.prompt.md",
+          "prompts/v2/workspace/orphan.prompt.md",
+          "prompts/v2/visitor/lobby.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/v2/workspace/canvas.prompt.md",
+          "prompts/v2/workspace/detail.prompt.md",
+          "prompts/v2/workspace/orphan.prompt.md",
+          "prompts/v2/visitor/lobby.prompt.md"
+        ],
+        "entry_paths": [
+          "prompts/v2/workspace/canvas.prompt.md",
+          "prompts/v2/visitor/lobby.prompt.md"
+        ]
+      },
+      "checks": {
+        "nested-multi-entry-isolates-and-catches-orphan": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-unreachable-screen"],
+          ["result", "/findings/0/path", "=", "prompts/v2/workspace/orphan.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 2],
+          ["result", "/surfaces/0/surface", "=", "prompts/v2/visitor"],
+          ["result", "/surfaces/0/screen_count", "=", 1],
+          ["result", "/surfaces/0/reachable_count", "=", 1],
+          ["result", "/surfaces/1/surface", "=", "prompts/v2/workspace"],
+          ["result", "/surfaces/1/entry_paths", "=", ["prompts/v2/workspace/canvas.prompt.md"]],
+          ["result", "/surfaces/1/screen_count", "=", 3],
+          ["result", "/surfaces/1/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "explicit-surface-roots",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/v2/workspace/canvas.prompt.md",
+          "prompts/v2/workspace/detail.prompt.md",
+          "prompts/v2/visitor/lobby.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/v2/workspace/canvas.prompt.md",
+          "prompts/v2/workspace/detail.prompt.md",
+          "prompts/v2/visitor/lobby.prompt.md"
+        ],
+        "surface_roots": [
+          "prompts/v2/workspace",
+          "prompts/v2/visitor"
+        ]
+      },
+      "checks": {
+        "explicit-surface-roots-isolate-surfaces": [
+          ["result", "/findings", "=", []],
+          ["result", "/surfaces", "count", 2],
+          ["result", "/surfaces/0/surface", "=", "prompts/v2/visitor"],
+          ["result", "/surfaces/0/screen_count", "=", 1],
+          ["result", "/surfaces/1/surface", "=", "prompts/v2/workspace"],
+          ["result", "/surfaces/1/screen_count", "=", 2],
+          ["result", "/surfaces/1/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "unlinked-subfolder-still-warns",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/app/tabs/home.prompt.md",
+          "prompts/app/tabs/list.prompt.md",
+          "prompts/app/modals/confirm.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/app/tabs/home.prompt.md",
+          "prompts/app/tabs/list.prompt.md",
+          "prompts/app/modals/confirm.prompt.md"
+        ]
+      },
+      "checks": {
+        "unlinked-and-cross-linked-subfolders-still-warn": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-unreachable-screen"],
+          ["result", "/findings/0/path", "=", "prompts/app/modals/confirm.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts/app"],
+          ["result", "/surfaces/0/screen_count", "=", 3],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "cross-linked-subfolders-still-warn",
+      "op": "check_ui_screen_connectivity",
+      "input": {
+        "root": "/work",
+        "files": [
+          "prompts/flow/tabs/home.prompt.md",
+          "prompts/flow/settings/index.prompt.md"
+        ],
+        "prompt_paths": [
+          "prompts/flow/tabs/home.prompt.md",
+          "prompts/flow/settings/index.prompt.md"
+        ]
+      },
+      "checks": {
+        "unlinked-and-cross-linked-subfolders-still-warn": [
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "ui-dead-end-screen"],
+          ["result", "/findings/0/path", "=", "prompts/flow/settings/index.prompt.md"],
+          ["result", "/findings/0/line", "=", 5],
+          ["result", "/surfaces", "count", 1],
+          ["result", "/surfaces/0/surface", "=", "prompts/flow"],
+          ["result", "/surfaces/0/screen_count", "=", 2],
+          ["result", "/surfaces/0/reachable_count", "=", 2]
+        ]
+      }
+    }
+  ]
+}

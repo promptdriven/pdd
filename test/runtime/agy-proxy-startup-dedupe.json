@@ -1,0 +1,343 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-dedupe.prompt.md",
+  "steps": [
+    {
+      "id": "classify-fetch-config-get",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": " ls-1 ",
+        "method": "get",
+        "host": "AICode.Googleapis.com.:443",
+        "path": "/v1alpha:fetchConfig",
+        "accept_encoding": "GZIP"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 60],
+          ["result", "/bypass_reason", "=", null],
+          ["result", "/purge_cache", "=", false],
+          ["result", "/cache_key/lease_id", "=", "ls-1"],
+          ["result", "/cache_key/host", "=", "aicode.googleapis.com"],
+          ["result", "/cache_key/path", "=", "/v1alpha:fetchConfig"],
+          ["result", "/cache_key/query", "=", ""],
+          ["result", "/cache_key/req_body_sha256", "=", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
+          ["result", "/cache_key/accept_encoding", "=", "gzip"]
+        ]
+      }
+    },
+    {
+      "id": "fetch-config-leader",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache_key": {"$step": "classify-fetch-config-get#/cache_key"},
+        "ttl_seconds": 60,
+        "now_ms": 1000000
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/generation", "=", 0],
+          ["result", "/cached_response", "=", null],
+          ["result", "/cache/in_flight/0/waiter_count", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "fetch-config-singleflight-3ms",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-leader#/cache"},
+        "cache_key": {"$step": "classify-fetch-config-get#/cache_key"},
+        "ttl_seconds": 60,
+        "now_ms": 1000003
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/decision", "=", "join_singleflight"],
+          ["result", "/generation", "=", 0],
+          ["result", "/cached_response", "=", null],
+          ["result", "/cache/in_flight/0/waiter_count", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "fetch-config-store-200",
+      "op": "complete_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-singleflight-3ms#/cache"},
+        "cache_key": {"$step": "classify-fetch-config-get#/cache_key"},
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 1000150,
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json",
+          "Content-Encoding": "gzip",
+          "Content-Length": "15683",
+          "Transfer-Encoding": "chunked",
+          "Connection": "keep-alive, x-hop-custom",
+          "X-Hop-Custom": "drop-me",
+          "Authorization": "Bearer leak",
+          "Set-Cookie": "sid=secret",
+          "Alt-Svc": "h3=\":443\"",
+          "WWW-Authenticate": "Bearer"
+        },
+        "body": "gz-config-bytes",
+        "response_bytes": 15683
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/stored", "=", true],
+          ["result", "/purged", "=", false],
+          ["result", "/evicted_count", "=", 0],
+          ["result", "/store_reason", "=", null],
+          ["result", "/cache/entry_count", "=", 1],
+          ["result", "/cache/total_bytes", "=", 15683],
+          ["result", "/cache/in_flight", "=", []]
+        ]
+      }
+    },
+    {
+      "id": "fetch-config-cache-hit",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-store-200#/cache"},
+        "cache_key": {"$step": "classify-fetch-config-get#/cache_key"},
+        "ttl_seconds": 60,
+        "now_ms": 1030000
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/decision", "=", "cache_hit"],
+          ["result", "/cached_response/status", "=", 200],
+          ["result", "/cached_response/headers", "=", {"content-type": "application/json", "content-encoding": "gzip"}],
+          ["result", "/cached_response/body", "=", "gz-config-bytes"],
+          ["result", "/cached_response/response_bytes", "=", 15683]
+        ]
+      }
+    },
+    {
+      "id": "isolate-other-lease",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-cache-hit#/cache"},
+        "cache_key": {
+          "lease_id": "ls-2",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchConfig",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "ttl_seconds": 60,
+        "now_ms": 1030005
+      },
+      "checks": {
+        "isolate-cache-per-lease-and-request-variant": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/cached_response", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "isolate-identity-encoding",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-cache-hit#/cache"},
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchConfig",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "identity"
+        },
+        "ttl_seconds": 60,
+        "now_ms": 1030010
+      },
+      "checks": {
+        "isolate-cache-per-lease-and-request-variant": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/cached_response", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "isolate-query-only",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-cache-hit#/cache"},
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchConfig",
+          "query": "v=2",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "ttl_seconds": 60,
+        "now_ms": 1030015
+      },
+      "checks": {
+        "isolate-cache-per-lease-and-request-variant": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/cached_response", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "isolate-post-body-hash-only",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "daily-cloudcode-pa.googleapis.com",
+                "path": "/v1internal:loadCodeAssist",
+                "query": "",
+                "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {"content-type": "application/json"},
+              "body": "{\"tier\":\"pro\"}",
+              "response_bytes": 1202,
+              "stored_at_ms": 1000000,
+              "last_accessed_ms": 1000000,
+              "expires_at_ms": 1015000
+            }
+          ],
+          "in_flight": [],
+          "entry_count": 1,
+          "total_bytes": 1202
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "daily-cloudcode-pa.googleapis.com",
+          "path": "/v1internal:loadCodeAssist",
+          "query": "",
+          "req_body_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "accept_encoding": "gzip"
+        },
+        "ttl_seconds": 15,
+        "now_ms": 1002000
+      },
+      "checks": {
+        "isolate-cache-per-lease-and-request-variant": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/cached_response", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "fetch-config-expires-at-ttl",
+      "op": "lookup_or_begin_flight",
+      "input": {
+        "cache": {"$step": "fetch-config-cache-hit#/cache"},
+        "cache_key": {"$step": "classify-fetch-config-get#/cache_key"},
+        "ttl_seconds": 60,
+        "now_ms": 1060150
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/decision", "=", "fetch_leader"],
+          ["result", "/cached_response", "=", null],
+          ["result", "/cache/entry_count", "=", 0],
+          ["result", "/cache/total_bytes", "=", 0]
+        ]
+      }
+    },
+    {
+      "id": "classify-userinfo-get",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "GET",
+        "host": "www.googleapis.com",
+        "path": "/oauth2/v2/userinfo",
+        "query": "?alt=json",
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 60],
+          ["result", "/purge_cache", "=", false],
+          ["result", "/cache_key/host", "=", "www.googleapis.com"],
+          ["result", "/cache_key/path", "=", "/oauth2/v2/userinfo"],
+          ["result", "/cache_key/query", "=", "alt=json"]
+        ]
+      }
+    },
+    {
+      "id": "classify-load-code-assist-post",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:loadCodeAssist",
+        "req_body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "req_body_bytes": 38,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 15],
+          ["result", "/purge_cache", "=", false],
+          ["result", "/cache_key/req_body_sha256", "=", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        ]
+      }
+    },
+    {
+      "id": "classify-fetch-available-models-post",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchAvailableModels",
+        "req_body_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "req_body_bytes": 64,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 30],
+          ["result", "/cache_key/host", "=", "cloudcode-pa.googleapis.com"]
+        ]
+      }
+    },
+    {
+      "id": "classify-fetch-admin-controls-post",
+      "op": "classify_dedupe_request",
+      "input": {
+        "is_gateway_route": true,
+        "lease_id": "ls-1",
+        "method": "POST",
+        "host": "daily-cloudcode-pa.googleapis.com",
+        "path": "/v1internal:fetchAdminControls",
+        "req_body_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "req_body_bytes": 16,
+        "accept_encoding": "gzip"
+      },
+      "checks": {
+        "coalesce-and-cache-read-only-startup-rpcs": [
+          ["result", "/eligible", "=", true],
+          ["result", "/ttl_seconds", "=", 30],
+          ["result", "/cache_key/path", "=", "/v1internal:fetchAdminControls"]
+        ]
+      }
+    }
+  ]
+}

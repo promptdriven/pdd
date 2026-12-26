@@ -10,10 +10,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::thread;
 use tempfile::tempdir;
+
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
 
 fn start_401_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,8 +53,11 @@ fn http_401_with_gh_auth_token_reports_source_and_refresh_hint() {
     fs::create_dir_all(&bin_dir).unwrap();
     let gh_shim = bin_dir.join("gh");
     let fake_token = "gho_fake_gh_shim_token_98765";
-    fs::write(&gh_shim, format!("#!/bin/sh\necho \"{fake_token}\"\n")).unwrap();
-    fs::set_permissions(&gh_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(
+        &gh_shim,
+        format!("#!/bin/sh\necho \"{fake_token}\"\n"),
+        0o755,
+    );
 
     let env = BTreeMap::from([
         ("HOME".to_string(), temp.path().display().to_string()),

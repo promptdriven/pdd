@@ -33,6 +33,8 @@
         "pddg_grant": "pddg_fixture_grant_1",
         "gateway_origin": "https://claude-gateway.promptdriven.ai/",
         "rate_limit_tier": "default_claude_max_20x",
+        "seat_label": "glt-claude2",
+        "owner_login": "alice",
         "has_bare_flag": false,
         "has_print_flag": false,
         "output_format": null,
@@ -80,14 +82,26 @@
           [
             "result",
             "/gateway_env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
-            "=",
-            "1"
+            "exists",
+            false
           ],
           [
             "result",
             "/gateway_env/CLAUDE_CODE_RATE_LIMIT_TIER",
             "=",
             "default_claude_max_20x"
+          ],
+          [
+            "result",
+            "/gateway_env/PDD_ACTIVE_SEAT",
+            "=",
+            "glt-claude2"
+          ],
+          [
+            "result",
+            "/gateway_env/PDD_ACTIVE_ACCOUNT_OWNER",
+            "=",
+            "alice"
           ],
           [
             "result",
@@ -203,6 +217,18 @@
           [
             "result",
             "/gateway_env/CLAUDE_CODE_OAUTH_TOKEN",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/gateway_env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+            "exists",
+            false
+          ],
+          [
+            "result",
+            "/gateway_env/PDD_ACTIVE_ACCOUNT_OWNER",
             "exists",
             false
           ],

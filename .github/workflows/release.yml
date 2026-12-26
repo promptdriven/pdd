@@ -704,23 +704,46 @@ jobs:
           EXPECTED_PY_VERSION: ${{ needs.build.outputs.py_version }}
         run: |
           set -euo pipefail
-          # The 5 platform wheels and the py3-none-any fallback must all be live in JSON and /simple/.
+          # The 5 platform wheels and the py3-none-any fallback must all be live in
+          # PyPI JSON, HTML /simple/, and PEP 691 JSON /simple/ (which modern pip queries).
+          test -n "$EXPECTED_PY_VERSION"
           expected=$(node --input-type=module -e '
             import { NATIVE_PLATFORMS } from "./scripts/stage-native-packages.mjs";
             for (const tag of [...NATIVE_PLATFORMS.map(p => p.pypiTag), "any"]) console.log(`pdd_cli-${process.argv[1]}-py3-none-${tag}.whl`);
           ' -- "$EXPECTED_PY_VERSION")
+          test -n "$expected"
+          wheel_count=$(wc -w <<<"$expected" | tr -d '[:space:]')
           for attempt in $(seq 1 96); do
-            json=$(curl -fsSL "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" 2>/dev/null || true)
-            simple=$(curl -fsSL "https://pypi.org/simple/pdd-cli/" 2>/dev/null || true)
+            json=$(curl -fsSL --connect-timeout 15 --max-time 30 "https://pypi.org/pypi/pdd-cli/${EXPECTED_PY_VERSION}/json" 2>/dev/null || true)
+            simple=$(curl -fsSL --connect-timeout 15 --max-time 30 "https://pypi.org/simple/pdd-cli/" 2>/dev/null || true)
+            simple_json=$(curl -fsSL --connect-timeout 15 --max-time 30 -H 'Accept: application/vnd.pypi.simple.v1+json' "https://pypi.org/simple/pdd-cli/" 2>/dev/null || true)
+            simple_json_files=$(node --input-type=module -e '
+              import { readFileSync } from "node:fs";
+              try {
+                const data = JSON.parse(readFileSync(0, "utf8"));
+                for (const item of Array.isArray(data?.files) ? data.files : []) {
+                  if (typeof item?.filename === "string" && !item.yanked) console.log(item.filename);
+                }
+              } catch {}
+            ' <<<"$simple_json")
             missing=""
             for file in $expected; do
-              if ! grep -Fq "\"$file\"" <<<"$json" || ! grep -Fq "$file" <<<"$simple"; then missing="$missing $file"; fi
+              missing_in=""
+              if ! grep -Fq -- "\"$file\"" <<<"$json"; then missing_in="${missing_in:+$missing_in,}json"; fi
+              if ! grep -Fq -- "$file" <<<"$simple"; then missing_in="${missing_in:+$missing_in,}simple-html"; fi
+              if ! grep -Fxq -- "$file" <<<"$simple_json_files"; then missing_in="${missing_in:+$missing_in,}simple-json"; fi
+              if [ -n "$missing_in" ]; then
+                missing="$missing ${file}(${missing_in})"
+              fi
             done
             if [ -z "$missing" ]; then
-              echo "PyPI serves all $(wc -w <<<"$expected") pdd-cli==$EXPECTED_PY_VERSION wheels in JSON and /simple/ (attempt $attempt)."
+              echo "PyPI serves all $wheel_count pdd-cli==$EXPECTED_PY_VERSION wheels in JSON, /simple/ HTML, and PEP 691 /simple/ JSON (attempt $attempt)."
               exit 0
             fi
-            sleep 5
+            echo "Attempt $attempt/96: waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION; missing:$missing"
+            if [ "$attempt" -lt 96 ]; then
+              sleep 5
+            fi
           done
           echo "Timed out waiting for PyPI to serve pdd-cli==$EXPECTED_PY_VERSION; missing:$missing" >&2
           exit 1
@@ -733,8 +756,27 @@ jobs:
           set -euo pipefail
           smoke_dir=$(mktemp -d)
           trap 'rm -rf "$smoke_dir"' EXIT
-          python -m venv "$smoke_dir/venv"
-          "$smoke_dir/venv/bin/pip" install --no-cache-dir --pre "pdd-cli==$EXPECTED_PY_VERSION"
+          install_ok=0
+          max_install_attempts=6
+          for attempt in $(seq 1 "$max_install_attempts"); do
+            echo "Attempt $attempt/$max_install_attempts: installing pdd-cli==$EXPECTED_PY_VERSION from PyPI..."
+            rm -rf "$smoke_dir/venv"
+            python -m venv "$smoke_dir/venv"
+            if "$smoke_dir/venv/bin/pip" install --no-cache-dir --pre "pdd-cli==$EXPECTED_PY_VERSION"; then
+              echo "Installed pdd-cli==$EXPECTED_PY_VERSION from PyPI (attempt $attempt/$max_install_attempts)."
+              install_ok=1
+              break
+            fi
+            if [ "$attempt" -lt "$max_install_attempts" ]; then
+              sleep_secs=$((attempt * 5))
+              echo "pip install pdd-cli==$EXPECTED_PY_VERSION failed on attempt $attempt/$max_install_attempts; retrying in ${sleep_secs}s..." >&2
+              sleep "$sleep_secs"
+            fi
+          done
+          if [ "$install_ok" -ne 1 ]; then
+            echo "Failed to install pdd-cli==$EXPECTED_PY_VERSION from PyPI after $max_install_attempts attempts." >&2
+            exit 1
+          fi
           export HOME="$smoke_dir/home" PDD_STATE_DIR="$smoke_dir/state"
           export PDD_NO_UPDATE_CHECK=1 PDD_RUNTIME_URL=http://127.0.0.1:1 PYTHONDONTWRITEBYTECODE=1
           mkdir -p "$HOME/.gemini/config" "$PDD_STATE_DIR"

@@ -9,9 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::{tempdir, TempDir};
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 struct Sandbox {
     _dir: TempDir,
     home: PathBuf,
@@ -28,12 +25,11 @@ fn sandbox() -> Sandbox {
     #[cfg(unix)]
     {
         let gh = bin.join("gh");
-        fs::write(
+        crate::test_executable::write_executable(
             &gh,
             "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_token_123456; exit 0; fi\nif [ \"$1\" = api ]; then echo '{\"login\":\"octo\",\"id\":4242}'; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
     }
     Sandbox {
         home,

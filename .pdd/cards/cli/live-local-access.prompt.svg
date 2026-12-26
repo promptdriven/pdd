@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1034" height="597" viewBox="0 0 1034 597" role="img"><title>Inputs, outputs and dependencies of cli/live-local-access</title><style>.f0{fill:#0D9488}.f1{fill:#0F766E}.f2{fill:#F0FDFA}.f4{fill:#FFFFFF}.f5{fill:#115E59}.f6{fill:#7C3AED}.f7{fill:#7C3AED}.f8{fill:#F5F3FF}.fa{fill:#FFFFFF}.fb{fill:#5B21B6}.f10{fill:#0F172A}.f11{fill:#FFFFFF}.f12{fill:#A5B4C8}.f14{fill:#F8FAFC}.f15{fill:#64748B}.f18{fill:#4338CA}.f19{fill:#0F172A}.f1c{fill:#475569}.f1d{fill:#475569}.f1f{fill:#334155}.f1g{fill:#FFFFFF}.f1h{fill:#F8FAFC}.f1i{fill:#F1F5F9}.f1j{fill:#E8EEF5}.f1l{fill:#F8FAFC}.f1m{fill:#F1F5F9}.s0{stroke:#0D9488}.s3{stroke:#99F6E4}.s6{stroke:#7C3AED}.s9{stroke:#DDD6FE}.s1a{stroke:#E2E8F0}.s1b{stroke:#CBD5E1}.s1d{stroke:#475569}@media (prefers-color-scheme:dark){.f0{fill:#2DD4BF}.f1{fill:#2DD4BF}.f2{fill:#0C2726}.f4{fill:#042F2E}.f5{fill:#5EEAD4}.f6{fill:#A78BFA}.f7{fill:#A78BFA}.f8{fill:#1F1638}.fa{fill:#1E1040}.fb{fill:#C4B5FD}.f10{fill:#262C36}.f11{fill:#F0F6FC}.f12{fill:#9DA7B3}.f14{fill:#0D1117}.f15{fill:#8B949E}.f18{fill:#A5B4FC}.f19{fill:#F0F6FC}.f1c{fill:#9DA7B3}.f1d{fill:#9DA7B3}.f1f{fill:#C9D1D9}.f1g{fill:#161B22}.f1h{fill:#161B22}.f1i{fill:#1C2128}.f1j{fill:#212832}.f1l{fill:#1B212A}.f1m{fill:#1F2630}.s0{stroke:#2DD4BF}.s3{stroke:#115E59}.s6{stroke:#A78BFA}.s9{stroke:#4C1D95}.s1a{stroke:#30363D}.s1b{stroke:#3D444D}.s1d{stroke:#9DA7B3}}</style>
+<rect x="0.5" y="0.5" width="1033" height="596" rx="12" class="f14 s1a"/>
+<rect x="486.68" y="23" width="308" height="429" rx="10" class="f10" opacity="0.07"/>
+<rect x="485.68" y="20" width="310" height="429" rx="10" class="f1g s1b"/>
+<path d="M485.68 72V30A10 10 0 0 1 495.68 20H785.68A10 10 0 0 1 795.68 30V72Z" class="f10"/>
+<line x1="485.68" y1="185" x2="795.68" y2="185" class="s1a"/>
+<rect x="32.32" y="108" width="415.36" height="41" rx="13" class="f2 s3"/>
+<circle cx="46.32" cy="121" r="8" class="f1"/>
+<rect x="32.32" y="195" width="415.36" height="244" rx="7" class="f1h"/>
+<path d="M32.32 219V202A7 7 0 0 1 39.32 195H440.68A7 7 0 0 1 447.68 202V219Z" class="f1j"/>
+<line x1="32.32" y1="219" x2="447.68" y2="219" class="s1b"/>
+<rect x="32.32" y="219" width="415.36" height="22" class="f1h"/>
+<rect x="32.32" y="241" width="415.36" height="22" class="f1i"/>
+<rect x="32.32" y="263" width="415.36" height="22" class="f1h"/>
+<rect x="32.32" y="285" width="415.36" height="22" class="f1i"/>
+<rect x="32.32" y="307" width="415.36" height="22" class="f1h"/>
+<rect x="32.32" y="329" width="415.36" height="22" class="f1i"/>
+<rect x="32.32" y="351" width="415.36" height="19" class="f1j"/>
+<line x1="32.32" y1="351" x2="447.68" y2="351" class="s1b"/>
+<line x1="32.32" y1="370" x2="447.68" y2="370" class="s1a"/>
+<rect x="32.32" y="370" width="415.36" height="22" class="f1h"/>
+<rect x="32.32" y="392" width="415.36" height="22" class="f1i"/>
+<path d="M32.32 414H447.68V432A7 7 0 0 1 440.68 439H39.32A7 7 0 0 1 32.32 432Z" class="f1h"/>
+<rect x="32.32" y="195" width="415.36" height="244" rx="7" fill="none" class="s1b"/>
+<rect x="833.68" y="82" width="168" height="93" rx="7" class="f1g"/>
+<path d="M833.68 106V89A7 7 0 0 1 840.68 82H994.68A7 7 0 0 1 1001.68 89V106Z" class="f1m"/>
+<line x1="833.68" y1="106" x2="1001.68" y2="106" class="s1b"/>
+<rect x="833.68" y="106" width="168" height="22" class="f1g"/>
+<rect x="833.68" y="128" width="168" height="22" class="f1l"/>
+<path d="M833.68 150H1001.68V168A7 7 0 0 1 994.68 175H840.68A7 7 0 0 1 833.68 168Z" class="f1g"/>
+<rect x="833.68" y="82" width="168" height="93" rx="7" fill="none" class="s1b"/>
+<rect x="833.68" y="304" width="168" height="26" rx="13" class="f2 s3"/>
+<circle cx="847.68" cy="317" r="8" class="f1"/>
+<rect x="20" y="479" width="511.44" height="98" rx="10" class="f1g s1b"/>
+<rect x="36" y="523" width="203.2" height="26" rx="13" class="f2 s3"/>
+<circle cx="50" cy="536" r="8" class="f1"/>
+<rect x="547.44" y="479" width="466.56" height="98" rx="10" class="f1g s1b"/>
+<rect x="563.44" y="507" width="213.28" height="26" rx="13" class="f8 s9"/>
+<circle cx="577.44" cy="520" r="8" class="f7"/>
+<rect x="784.72" y="507" width="213.28" height="26" rx="13" class="f8 s9"/>
+<circle cx="798.72" cy="520" r="8" class="f7"/>
+<rect x="563.44" y="539" width="213.28" height="26" rx="13" class="f8 s9"/>
+<circle cx="577.44" cy="552" r="8" class="f7"/>
+<rect x="784.72" y="539" width="213.28" height="26" rx="13" class="f8 s9"/>
+<circle cx="798.72" cy="552" r="8" class="f7"/>
+<g fill="none" stroke-width="1.5">
+<path d="M447.68 128.5H477.68M795.68 317H825.68" class="s0"/>
+<path d="M671.56 449V471" class="s6"/>
+<path d="M447.68 317H477.68M795.68 128.5H825.68M508.56 449V471" class="s1d"/>
+</g>
+<path d="M484.68 128.5l-8 -5v10zM832.68 317l-8 -5v10z" class="f0"/>
+<path d="M671.56 478l-5 -8h10z" class="f6"/>
+<path d="M484.68 317l-8 -5v10zM508.56 478l-5 -8h10zM832.68 128.5l-8 -5v10z" class="f1d"/>
+<circle cx="447.68" cy="128.5" r="3" class="f0"/>
+<circle cx="447.68" cy="317" r="3" class="f1d"/>
+<circle cx="795.68" cy="128.5" r="3" class="f1d"/>
+<circle cx="795.68" cy="317" r="3" class="f0"/>
+<circle cx="508.56" cy="449" r="3" class="f1d"/>
+<circle cx="671.56" cy="449" r="3" class="f6"/>
+<g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+<g font-size="11" font-weight="700" class="f15"><text x="499.68" y="133">1</text><text x="499.68" y="321.5">2</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f18"><text x="32.32" y="43">INPUTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f1f"><text x="833.68" y="43">OUTPUTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="f4"><text x="46.32" y="124.5">C</text><text x="847.68" y="320.5">C</text><text x="50" y="539.5">C</text></g>
+<g font-size="9.2" font-weight="700" text-anchor="end" class="f1c"><text x="437.68" y="210.5">6 req · 3 opt</text><text x="991.68" y="97.5">3 req</text></g>
+<g font-size="8.6" font-weight="700" letter-spacing="0.9" class="f1c"><text x="43.32" y="363.8">OPTIONAL (3)</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="f5"><text x="36" y="514">CONTRACTS</text></g>
+<g font-size="10.5" font-weight="700" letter-spacing="1.1" class="fb"><text x="563.44" y="498">EXTERNAL PORTS</text></g>
+<g font-size="9.5" font-weight="700" text-anchor="middle" class="fa"><text x="577.44" y="523.5">E</text><text x="798.72" y="523.5">E</text><text x="577.44" y="555.5">E</text><text x="798.72" y="555.5">E</text></g>
+</g>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace">
+<g font-size="13.5" font-weight="700" class="f11"><text x="501.68" y="42">cli/live-local-access</text></g>
+<g font-size="11" class="f12"><text x="501.68" y="58">main({ argv, stdin? })</text></g>
+<g font-size="12" font-weight="700" class="f19"><text x="521.68" y="133">main</text><text x="521.68" y="321.5">authorize_proxy_call</text></g>
+<g font-size="11.5" class="f5"><text x="60.32" y="125">{ argv, stdin?, project?, host?, hidden_secret?,</text><text x="60.32" y="140">owner_pattern?, queue? }, Connections and approvals</text><text x="861.68" y="321">ProxyDecision</text><text x="64" y="540">Project declarations</text></g>
+<g font-size="10.5" font-weight="700" class="f19"><text x="43.32" y="234">approval</text><text x="43.32" y="256">request</text><text x="43.32" y="278">repo_limits</text><text x="43.32" y="300">pdd_limits</text><text x="43.32" y="322">used_run</text><text x="43.32" y="344">used_24h</text><text x="844.68" y="121">exit_code</text><text x="844.68" y="143">stdout</text><text x="844.68" y="165">stderr</text></g>
+<g font-size="10.3" class="f1c"><text x="43.32" y="385">profile_limits</text><text x="43.32" y="407">secret_value</text><text x="43.32" y="429">raw_log</text></g>
+<g font-size="11.5" class="fb"><text x="591.44" y="524">keychain.store</text><text x="812.72" y="524">passkey.verify</text><text x="591.44" y="556">approvals.save_policy</text><text x="812.72" y="556">approvals.approve_queue</text></g>
+</g>
+</svg>

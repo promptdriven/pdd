@@ -65,7 +65,11 @@ For example: parsing `{"balance": 9007199254740993}` keeps `9007199254740993` in
 
 Compiles a Short JSON scenario or an omitted-`criteria` `program-scenario.v1` document into a canonical [ScenarioSpec](../../contracts/lint-and-prove.md#scenariospec) and returns `{ doc, changed, prompt_only_steps, refusal?, warnings }` (with `prompt_only_steps: []`, `refusal: null`, and `warnings: []` on a clean compile).
 
-**Canonical `program-scenario.v1` documents that already declare explicit `criteria` pass through unchanged with `changed: false`.**
+**Valid canonical `program-scenario.v1` documents that already declare explicit `criteria` pass through unchanged with `changed: false`.**
+
+For a `fixture.lookup` binding in `simulation` or a step's `simulation_overrides`, `world_pointer` selects calls by number. Every case then needs its own explicit, unique `call_index` from `1` through `1024`. Preserve authored indices in any order. Without `world_pointer`, a case with just `args` and `result` can match repeatedly. Never infer a call number from array position.
+
+A missing index, even in a single case or a canonical document, stops `pdd lint`, `pdd test --files` and `pdd test` before upload. **For this omission compileScenario returns a normal result containing the original `doc`, `changed: false`, and a `refusal` object with `code: "invalid-simulation-binding"`, `section` and `message`. Never raise an operation error for this case.** Set `refusal.section` to the first missing field, for example `simulation.clock.now_ms.cases[0].call_index`. In `refusal.message`, tell the author to add an explicit `call_index` per call or remove `world_pointer` and all indices for repeatable matches with distinct arguments. For a step override, use a path such as `steps[0].simulation_overrides[0].binding.cases[0].call_index`.
 
 A document triggers Short JSON compilation when it sets `schema_version` to `pdd.scenario.short.v1`, omits `schema_version`, omits `criteria`, uses top-level `seeds` or singular `entry_path`, uses `$use`, `$from`, `$json`, or `$step` macros, uses shorthand `id`, `op`, `error`, `from`, `patch`, or `set`, sets step-level `target`, writes `checks` as a map or tuple, or uses operator aliases.
 

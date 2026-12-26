@@ -5,6 +5,8 @@
 
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
+#[path = "../../../test-support/executable.rs"]
+mod test_executable;
 
 use pdd_cli::parse_argv;
 use std::io::ErrorKind;
@@ -199,9 +201,6 @@ mod diagnostic_step_3278 {
     use std::time::Duration;
     use tempfile::{tempdir, TempDir};
 
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     struct Sandbox {
         _dir: TempDir,
         home: PathBuf,
@@ -218,12 +217,11 @@ mod diagnostic_step_3278 {
         #[cfg(unix)]
         {
             let gh = bin.join("gh");
-            fs::write(
-            &gh,
-            "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_token_123456; exit 0; fi\nif [ \"$1\" = api ]; then echo '{\"login\":\"octo\",\"id\":4242}'; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_executable::write_executable(
+                &gh,
+                "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = token ]; then echo ghp_fake_token_123456; exit 0; fi\nif [ \"$1\" = api ]; then echo '{\"login\":\"octo\",\"id\":4242}'; exit 0; fi\nexit 0\n",
+                0o755,
+            );
         }
         Sandbox {
             home,

@@ -7,8 +7,8 @@
 
 use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
-use pdd_core::graph::derive_arch_graph;
 use pdd_core::graph::product::{MAP_PATH, PLAN_PATH, WORLD_PATH};
+use pdd_core::graph::{derive_arch_graph, ArchGraph};
 use pdd_core::markdown::{find_section_lines, is_separator_row, table_cells, SHARED_SURFACE_COLS};
 use pdd_infra::path::{join_posix, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
@@ -95,7 +95,158 @@ fn pair(a: &str, b: &str) -> (String, String) {
     }
 }
 
-/// `product-boundary-violation`. `files` is the full lookup
+pub const BOUNDARY_UNLINKED_PROMPTS: &str = "boundary-unlinked-prompts";
+
+fn inferred_prompts_part(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("prompts/")?;
+    let (part, tail) = rest.split_once('/')?;
+    (!part.is_empty() && !tail.is_empty()).then_some(part)
+}
+
+fn collect_boundary_unlinked_prompt_findings(graph: &ArchGraph) -> Vec<BoundaryFinding> {
+    if graph.boundaries.is_empty() {
+        return Vec::new();
+    }
+
+    let mut known_parts: BTreeSet<String> = BTreeSet::new();
+    let mut folder_by_part: HashMap<String, String> = HashMap::new();
+    let mut part_of_prompt: HashMap<&str, String> = HashMap::new();
+    let mut runnable_by_part: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    if !graph.parts.is_empty() {
+        for part in &graph.parts {
+            known_parts.insert(part.id.clone());
+            if let Some(ref folder) = part.folder {
+                folder_by_part.insert(part.id.clone(), folder.clone());
+            }
+        }
+        for node in graph.nodes.iter().filter(|n| n.kind == "prompt") {
+            let Some(ref part) = node.part else {
+                continue;
+            };
+            if !known_parts.contains(part) {
+                continue;
+            }
+            part_of_prompt.insert(node.id.as_str(), part.clone());
+            if node.native_only != Some(true) {
+                runnable_by_part
+                    .entry(part.clone())
+                    .or_default()
+                    .insert(node.id.clone());
+            }
+        }
+    } else {
+        for node in graph.nodes.iter().filter(|n| n.kind == "prompt") {
+            let Some(part) = inferred_prompts_part(&node.id) else {
+                continue;
+            };
+            known_parts.insert(part.to_string());
+            folder_by_part
+                .entry(part.to_string())
+                .or_insert_with(|| format!("prompts/{part}"));
+            part_of_prompt.insert(node.id.as_str(), part.to_string());
+            if node.native_only != Some(true) {
+                runnable_by_part
+                    .entry(part.to_string())
+                    .or_default()
+                    .insert(node.id.clone());
+            }
+        }
+    }
+
+    if runnable_by_part.len() < 2 {
+        return Vec::new();
+    }
+
+    let boundary_parts = Parts { known: known_parts };
+    let mut declared_pairs: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for row in &graph.boundaries {
+        let (from_set, from_wildcard) = boundary_parts.expand(&row.from);
+        let (to_set, to_wildcard) = boundary_parts.expand(&row.to);
+        if from_wildcard || to_wildcard {
+            continue;
+        }
+        for from in &from_set {
+            for to in to_set.iter().filter(|t| *t != from) {
+                declared_pairs
+                    .entry((from.clone(), to.clone()))
+                    .and_modify(|line| *line = (*line).min(row.line))
+                    .or_insert(row.line);
+            }
+        }
+    }
+
+    let mut linked_pairs: HashSet<(String, String)> = HashSet::new();
+    for edge in &graph.edges {
+        if edge.kind != "depends_prompt" {
+            continue;
+        }
+        let (Some(from_part), Some(to_part)) = (
+            part_of_prompt.get(edge.from.as_str()),
+            part_of_prompt.get(edge.to.as_str()),
+        ) else {
+            continue;
+        };
+        if from_part == to_part {
+            continue;
+        }
+        let from_runnable = runnable_by_part
+            .get(from_part)
+            .is_some_and(|set| set.contains(&edge.from));
+        let to_runnable = runnable_by_part
+            .get(to_part)
+            .is_some_and(|set| set.contains(&edge.to));
+        if from_runnable && to_runnable {
+            linked_pairs.insert((from_part.clone(), to_part.clone()));
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((from_part, to_part), line) in declared_pairs {
+        let (Some(from_prompts), Some(to_prompts)) = (
+            runnable_by_part.get(&from_part),
+            runnable_by_part.get(&to_part),
+        ) else {
+            continue;
+        };
+        if from_prompts.is_empty() || to_prompts.is_empty() {
+            continue;
+        }
+        if linked_pairs.contains(&(from_part.clone(), to_part.clone())) {
+            continue;
+        }
+        let default_folder = format!("prompts/{to_part}");
+        let to_folder = folder_by_part
+            .get(&to_part)
+            .map(String::as_str)
+            .unwrap_or(&default_folder);
+        let related_prompts: Vec<String> = from_prompts.union(to_prompts).cloned().collect();
+        out.push(BoundaryFinding {
+            raw: RawFinding::new(
+                PLAN_PATH,
+                line,
+                5,
+                BOUNDARY_UNLINKED_PROMPTS,
+                "product boundary",
+                "warn",
+                format_teaching_detail(
+                    &format!(
+                        "Boundary \"{from_part}\" -> \"{to_part}\" in {PLAN_PATH} has runnable prompts on both sides, but no prompt in \"{from_part}\" links any prompt in \"{to_part}\" under ## Dependencies"
+                    ),
+                    &format!(
+                        "Link the real {to_folder}/...prompt.md under ## Dependencies in the calling {from_part} prompt(s) instead of mocking it via External ports"
+                    ),
+                    "pdd lint",
+                ),
+                None,
+            ),
+            related_prompts,
+        });
+    }
+    out
+}
+
+/// `product-boundary-violation` and `boundary-unlinked-prompts`. `files` is the full lookup
 /// list; `read` returns a file's text.
 pub fn collect_product_boundary_findings(
     files: &[String],
@@ -107,11 +258,16 @@ pub fn collect_product_boundary_findings(
         .cloned()
         .collect();
     let graph = derive_arch_graph(&inputs, read, &|_| None);
+    if graph.boundaries.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = collect_boundary_unlinked_prompt_findings(&graph);
+
     let parts = Parts {
         known: graph.parts.iter().map(|p| p.id.clone()).collect(),
     };
-    if parts.known.len() < 2 || graph.boundaries.is_empty() {
-        return Vec::new();
+    if parts.known.len() < 2 {
+        return findings;
     }
     let part_of: HashMap<&str, &str> = graph
         .nodes
@@ -217,22 +373,24 @@ pub fn collect_product_boundary_findings(
             *entry = (line, detail);
         }
     }
-    violations
-        .into_iter()
-        .map(|((from, _), (line, detail))| BoundaryFinding {
-            raw: RawFinding::new(
-                &from,
-                line,
-                4,
-                "product-boundary-violation",
-                "product boundary",
-                "warn",
-                detail,
-                None,
-            ),
-            related_prompts: vec![from],
-        })
-        .collect()
+    findings.extend(
+        violations
+            .into_iter()
+            .map(|((from, _), (line, detail))| BoundaryFinding {
+                raw: RawFinding::new(
+                    &from,
+                    line,
+                    4,
+                    "product-boundary-violation",
+                    "product boundary",
+                    "warn",
+                    detail,
+                    None,
+                ),
+                related_prompts: vec![from],
+            }),
+    );
+    findings
 }
 
 pub fn collect_plan_missing_prompt_findings(
