@@ -79,6 +79,10 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const appPath = join(cwd, 'app.mjs');
   writeFileSync(appPath, `
+    import { writeFileSync } from 'node:fs';
+    const loadedAt = Date.now();
+    const dateFnType = typeof Date();
+    if (process.env.TOUCH_MARKER) writeFileSync(process.env.TOUCH_MARKER, 'executed');
     export async function inspect(_input, ports) {
       let caught = null;
       try {
@@ -90,6 +94,8 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
         file: ports.setup?.file,
         exportName: ports.setup?.export,
         params: ports.setup?.params,
+        loadedAt,
+        dateFnType,
         nowIso: new Date().toISOString(),
         nowMs: Date.now(),
         otherIso: new Date('2025-05-01T00:00:00Z').toISOString(),
@@ -137,6 +143,8 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
       file: 'app.mjs',
       exportName: 'inspect',
       params: ['cart', 'coupon'],
+      loadedAt: Date.parse('2026-01-15T12:00:00Z'),
+      dateFnType: 'string',
       nowIso: '2026-01-15T12:00:00.000Z',
       nowMs: Date.parse('2026-01-15T12:00:00Z'),
       otherIso: '2025-05-01T00:00:00.000Z',
@@ -148,17 +156,23 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
     error: { code: 'OUT_OF_STOCK', message: 'No stock left', details: { sku: 'a' } },
   });
 
-  // Bad file hash returns door-hash-mismatch cleanly and stops before calls
+  // Bad file hash returns door-hash-mismatch BEFORE importing/executing any module top-level code
+  const markerPath = join(cwd, 'executed.marker');
   const badHashFrames = [
     { v: 'pdd.door.v2', setup: { file: 'app.mjs', file_hashes: { 'app.mjs': '0'.repeat(64) } } },
     { v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'inspect', input: {} } },
   ];
   const badRes = spawnSync(process.execPath, [host, appPath], {
-    cwd, encoding: 'utf8', timeout: 5000, input: badHashFrames.map(x => JSON.stringify(x) + '\n').join(''),
+    cwd,
+    env: { ...process.env, TOUCH_MARKER: markerPath },
+    encoding: 'utf8',
+    timeout: 5000,
+    input: badHashFrames.map(x => JSON.stringify(x) + '\n').join(''),
   });
   assert.ifError(badRes.error);
   assert.equal(badRes.status, 0);
   assert.deepEqual(JSON.parse(badRes.stdout.trim()), { v: 'pdd.door.v2', error: { code: 'door-hash-mismatch' } });
+  assert.equal(existsSync(markerPath), false, 'module must not execute before file_hashes verification');
 
   // Duplicate setup or setup after call terminates the wire with door-invalid-frame
   const plainSetup = { v: 'pdd.door.v2', setup: { file: 'app.mjs' } };

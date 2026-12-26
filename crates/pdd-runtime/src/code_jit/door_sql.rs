@@ -12,8 +12,17 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
 };
 use tempfile::TempDir;
+
+const MAX_SQL_ROWS: usize = 10_000;
+const MAX_SQL_RESULT_BYTES: usize = 240 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,9 +123,19 @@ impl DbPool {
     }
 
     pub fn savepoint_begin(&self, name: &str) -> io::Result<()> {
-        let sql = format!("SAVEPOINT {name}");
-        for mounted in self.dbs.values() {
-            mounted.conn.execute_batch(&sql).map_err(io::Error::other)?;
+        let begin_sql = format!("SAVEPOINT {name}");
+        let rollback_sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
+        let mut started = Vec::with_capacity(self.dbs.len());
+        for (res_name, mounted) in &self.dbs {
+            if let Err(err) = mounted.conn.execute_batch(&begin_sql) {
+                for prev in started {
+                    if let Some(m) = self.dbs.get(prev) {
+                        let _ = m.conn.execute_batch(&rollback_sql);
+                    }
+                }
+                return Err(io::Error::other(err));
+            }
+            started.push(res_name.as_str());
         }
         Ok(())
     }
@@ -156,6 +175,9 @@ impl DbPool {
 
 pub(super) fn parse_fixed_time(raw: &str) -> io::Result<DateTime<Utc>> {
     let dt = DateTime::parse_from_rfc3339(raw).map_err(|_| error("door-invalid-setup"))?;
+    if dt.offset().local_minus_utc() != 0 {
+        return Err(error("door-invalid-setup"));
+    }
     Ok(dt.with_timezone(&Utc))
 }
 
@@ -536,20 +558,41 @@ pub(super) fn rewrite_sql_clock(sql: &str, dt: DateTime<Utc>, raw_iso: &str) -> 
     out
 }
 
+pub(super) struct SqlExecOptions<'a> {
+    pub fixed_time: Option<&'a (DateTime<Utc>, String)>,
+    pub grants: DbGrants,
+    pub enforce_single_stmt: bool,
+    pub local_query: bool,
+    pub timeout: Duration,
+}
+
 pub(super) fn execute_sql(
     db: &Connection,
     sql: &str,
     params: &Value,
-    fixed_time: Option<&(DateTime<Utc>, String)>,
-    grants: DbGrants,
-    enforce_single_stmt: bool,
-    local_query: bool,
+    opts: SqlExecOptions<'_>,
 ) -> io::Result<SqlExecution> {
+    let SqlExecOptions {
+        fixed_time,
+        grants,
+        enforce_single_stmt,
+        local_query,
+        timeout,
+    } = opts;
     if !params.is_array() && !params.is_object() {
         return Err(invalid_action());
     }
+    if !grants.read && !grants.write {
+        return Err(error("door-sql-grant-denied"));
+    }
     let provisional_kind = if enforce_single_stmt {
-        Some(classify_single_sql(sql)?)
+        let kind = classify_single_sql(sql)?;
+        match kind {
+            SqlKind::Read if !grants.read => return Err(error("door-sql-grant-denied")),
+            SqlKind::Write if !grants.write => return Err(error("door-sql-grant-denied")),
+            _ => {}
+        }
+        Some(kind)
     } else {
         None
     };
@@ -557,8 +600,64 @@ pub(super) fn execute_sql(
         Some((dt, raw)) => rewrite_sql_clock(sql, *dt, raw),
         None => sql.to_owned(),
     };
-    let fail = |_: rusqlite::Error| error("door-db-operation-failed");
-    let mut stmt = db.prepare(&effective_sql).map_err(fail)?;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let handle = db.get_interrupt_handle();
+    let timer_done = Arc::clone(&done);
+    let timer_timed_out = Arc::clone(&timed_out);
+    let watchdog = thread::spawn(move || {
+        let step = Duration::from_millis(10);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < timeout {
+            if timer_done.load(Ordering::Acquire) {
+                return;
+            }
+            let sleep_for = step.min(timeout.saturating_sub(elapsed));
+            thread::sleep(sleep_for);
+            elapsed += sleep_for;
+        }
+        if !timer_done.load(Ordering::Acquire) {
+            timer_timed_out.store(true, Ordering::Release);
+            handle.interrupt();
+        }
+    });
+    struct WatchdogGuard {
+        done: Arc<AtomicBool>,
+        watchdog: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for WatchdogGuard {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            if let Some(h) = self.watchdog.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _guard = WatchdogGuard {
+        done,
+        watchdog: Some(watchdog),
+    };
+
+    let map_sql_err = |err: rusqlite::Error| {
+        if timed_out.load(Ordering::Acquire)
+            || matches!(
+                err,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::OperationInterrupted,
+                        ..
+                    },
+                    _
+                )
+            )
+        {
+            error("door-timeout")
+        } else {
+            error("door-db-operation-failed")
+        }
+    };
+
+    let mut stmt = db.prepare(&effective_sql).map_err(&map_sql_err)?;
     let kind = if !stmt.readonly() {
         SqlKind::Write
     } else {
@@ -595,11 +694,11 @@ pub(super) fn execute_sql(
             Value::Number(n) if n.is_f64() => Sql::Real(n.as_f64().unwrap()),
             _ => return Err(invalid_action()),
         };
-        stmt.raw_bind_parameter(i, value).map_err(fail)?;
+        stmt.raw_bind_parameter(i, value).map_err(&map_sql_err)?;
     }
 
     if stmt.column_count() == 0 {
-        let affected = stmt.raw_execute().map_err(fail)?;
+        let affected = stmt.raw_execute().map_err(&map_sql_err)?;
         let wire_value = if local_query {
             json!({"rows": [], "rowCount": 0, "affectedRows": affected})
         } else {
@@ -615,17 +714,25 @@ pub(super) fn execute_sql(
     let names: Vec<_> = stmt.column_names().into_iter().map(String::from).collect();
     let mut rows = stmt.raw_query();
     let mut result = vec![];
-    while let Some(row) = rows.next().map_err(fail)? {
+    let mut approx_bytes: usize = 64;
+    while let Some(row) = rows.next().map_err(&map_sql_err)? {
+        if result.len() >= MAX_SQL_ROWS {
+            return Err(error("door-result-limit"));
+        }
         let mut item = serde_json::Map::new();
         for (i, name) in names.iter().enumerate() {
-            let val = match row.get_ref(i).map_err(fail)? {
+            let val = match row.get_ref(i).map_err(&map_sql_err)? {
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(n) => json!(n),
                 ValueRef::Real(n) => json!(n),
                 ValueRef::Text(s) => json!(std::str::from_utf8(s).map_err(|_| invalid_action())?),
                 ValueRef::Blob(b) => json!(b),
             };
+            approx_bytes += name.len() + 6 + serde_json::to_vec(&val).map_or(0, |b| b.len());
             item.insert(name.clone(), val);
+        }
+        if approx_bytes > MAX_SQL_RESULT_BYTES {
+            return Err(error("door-result-limit"));
         }
         result.push(Value::Object(item));
     }

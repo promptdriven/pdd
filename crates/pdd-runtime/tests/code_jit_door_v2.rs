@@ -470,6 +470,16 @@ export async function buy(input, ports) {
             json!({"resource": "orders", "sql": "ATTACH DATABASE ':memory:' AS x", "params": []}),
             "door-invalid-action",
         ),
+        (
+            "sql.local_query",
+            json!({"resource": "inventory", "sql": "UPDATE nonexistent_table SET x = ?", "params": [1]}),
+            "door-sql-grant-denied",
+        ),
+        (
+            "sql.local_query",
+            json!({"resource": "orders", "sql": "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT x FROM t", "params": []}),
+            "door-result-limit",
+        ),
     ] {
         let mut p = DoorPool::new(make_config(true), "").unwrap();
         p.bind("store".into(), proj.exec()).unwrap();
@@ -955,5 +965,34 @@ time.sleep(5)
             .unwrap_err()
             .to_string(),
         "door-timeout"
+    );
+
+    // Non-UTC fixed_time or mismatched setup.fixed_time is rejected with door-invalid-setup.
+    let bad_tz_cfg = DoorConfig {
+        fixed_time: Some("2026-01-15T12:00:00+05:00".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        DoorPool::new(bad_tz_cfg, "").err().unwrap().to_string(),
+        "door-invalid-setup"
+    );
+    let mut mismatch_pool = DoorPool::new(
+        DoorConfig {
+            fixed_time: Some("2026-01-15T12:00:00Z".into()),
+            ..Default::default()
+        },
+        "",
+    )
+    .unwrap();
+    let mismatch_setup = DoorSetup {
+        fixed_time: Some("2026-01-15T13:00:00Z".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        mismatch_pool
+            .bind_with_setup("app".into(), proj.exec(), mismatch_setup)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup"
     );
 }

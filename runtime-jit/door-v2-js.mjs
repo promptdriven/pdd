@@ -33,18 +33,13 @@ function installFixedClock(isoString) {
   const fixedMs = Date.parse(isoString);
   requireFrame(Number.isFinite(fixedMs));
   const RealDate = globalThis.Date;
-  class FixedDate extends RealDate {
-    constructor(...args) {
-      if (args.length === 0) {
-        super(fixedMs);
-      } else {
-        super(...args);
-      }
-    }
-    static now() {
-      return fixedMs;
-    }
+  function FixedDate(...args) {
+    if (!new.target) return new RealDate(fixedMs).toString();
+    return args.length === 0 ? new RealDate(fixedMs) : new RealDate(...args);
   }
+  FixedDate.prototype = RealDate.prototype;
+  Object.setPrototypeOf(FixedDate, RealDate);
+  FixedDate.now = () => fixedMs;
   FixedDate.parse = RealDate.parse.bind(RealDate);
   FixedDate.UTC = RealDate.UTC.bind(RealDate);
   globalThis.Date = FixedDate;
@@ -109,13 +104,21 @@ function deriveBaseDir(setup, defaultBaseDir, modulePath) {
 }
 
 /** Named operations take (input, ports). A dispatch export receives (prompt, op, input, ports). */
-export async function serveDoor(module, input, write, options = {}) {
+export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   const defaultBaseDir = options.baseDir ?? (options.modulePath ? dirname(resolve(options.modulePath)) : process.cwd());
   const stream = frames(input);
   let previous = 0;
   let seenCall = false;
   let seenSetup = false;
   let activeSetup = null;
+  let loadedModule = typeof moduleOrLoader === 'function' ? null : moduleOrLoader;
+
+  async function ensureModule() {
+    if (!loadedModule) {
+      loadedModule = await moduleOrLoader();
+    }
+    return loadedModule;
+  }
 
   async function send(frame) {
     const line = JSON.stringify(frame, (_, value) => {
@@ -142,12 +145,14 @@ export async function serveDoor(module, input, write, options = {}) {
         installFixedClock(setup.fixed_time);
       }
       activeSetup = setup;
+      await ensureModule();
       await send({ v: version, setup_ok: true });
       continue;
     }
 
     requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
     seenCall = true;
+    const module = await ensureModule();
     const { id, call } = frame;
     requireFrame(Number.isSafeInteger(id) && id > previous);
     previous = id;
@@ -218,10 +223,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.stdout.write = process.stderr.write.bind(process.stderr);
   try {
     const modulePath = resolve(process.argv[2]);
-    const module = await import(pathToFileURL(modulePath).href);
-    await serveDoor(module, process.stdin, async line => {
-      if (!wire(line)) await once(process.stdout, 'drain');
-    }, { modulePath });
+    await serveDoor(
+      () => import(pathToFileURL(modulePath).href),
+      process.stdin,
+      async line => {
+        if (!wire(line)) await once(process.stdout, 'drain');
+      },
+      { modulePath },
+    );
   } catch {
     process.stderr.write('door-invalid-frame\n');
     process.exitCode = 1;

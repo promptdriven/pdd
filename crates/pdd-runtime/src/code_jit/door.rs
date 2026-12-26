@@ -3,7 +3,7 @@
 use super::{
     door_sql::{
         execute_sql, identifier, invalid_action, parse_fixed_time, DatabaseResource, DbGrants,
-        DbPool, TableSnapshots,
+        DbPool, SqlExecOptions, TableSnapshots,
     },
     executor::{error, Executor, Wire},
 };
@@ -170,7 +170,7 @@ impl DoorPool {
             None => None,
         };
         for setup in config.setups.values() {
-            validate_setup(setup)?;
+            validate_setup(setup, config.fixed_time.as_deref())?;
         }
         let dbs = DbPool::open(
             &config.databases,
@@ -201,7 +201,7 @@ impl DoorPool {
         executor: Executor,
         setup: DoorSetup,
     ) -> io::Result<()> {
-        validate_setup(&setup)?;
+        validate_setup(&setup, self.config.fixed_time.as_deref())?;
         self.setups.insert(name.clone(), setup);
         self.bind(name, executor)
     }
@@ -267,7 +267,13 @@ impl DoorPool {
         }
 
         if let Some(rec) = recording.as_mut() {
-            rec.after_tables = self.dbs.snapshot_tables()?;
+            rec.after_tables = match self.dbs.snapshot_tables() {
+                Ok(tables) => tables,
+                Err(err) => {
+                    let _ = self.dbs.savepoint_rollback("pdd_turn");
+                    return Err(err);
+                }
+            };
         }
         report.result = value;
         report.recording = recording;
@@ -352,7 +358,7 @@ impl Turn<'_> {
         if !setup.record {
             setup.record = self.config.record;
         }
-        validate_setup(&setup)?;
+        validate_setup(&setup, self.config.fixed_time.as_deref())?;
         wire.send(json!({"v": "pdd.door.v2", "setup": setup}))?;
         let ack = wire.read()?;
         validate_setup_ack(&ack)?;
@@ -447,7 +453,7 @@ impl Turn<'_> {
                         wire.send(json!({"id": id, "invoke_result": result}))?;
                     }
                     Ok(Err(door_err)) => {
-                        let _ = self.dbs.savepoint_rollback(&sp);
+                        self.dbs.savepoint_rollback(&sp)?;
                         *self.state = saved_state;
                         if let Some(rec) = self.recording.as_mut() {
                             rec.calls.push(RecordedCall {
@@ -469,7 +475,7 @@ impl Turn<'_> {
                         }
                     }
                     Err(err) => {
-                        let _ = self.dbs.savepoint_rollback(&sp);
+                        self.dbs.savepoint_rollback(&sp)?;
                         *self.state = saved_state;
                         return Err(err);
                     }
@@ -628,14 +634,18 @@ impl Turn<'_> {
                     .statements
                     .get(name)
                     .ok_or_else(|| error("door-statement-denied"))?;
+                let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
                 let exec = execute_sql(
                     conn,
                     sql,
                     params,
-                    self.dbs.fixed_time.as_ref(),
-                    grants,
-                    false,
-                    false,
+                    SqlExecOptions {
+                        fixed_time: self.dbs.fixed_time.as_ref(),
+                        grants,
+                        enforce_single_stmt: false,
+                        local_query: false,
+                        timeout,
+                    },
                 )?;
                 if let Some(rec) = self.recording.as_mut() {
                     rec.db_calls.push(RecordedDbCall {
@@ -662,14 +672,18 @@ impl Turn<'_> {
                     return Err(invalid_action());
                 }
                 let (conn, grants) = self.resolve_db(route, resource)?;
+                let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
                 let exec = execute_sql(
                     conn,
                     sql,
                     params,
-                    self.dbs.fixed_time.as_ref(),
-                    grants,
-                    true,
-                    true,
+                    SqlExecOptions {
+                        fixed_time: self.dbs.fixed_time.as_ref(),
+                        grants,
+                        enforce_single_stmt: true,
+                        local_query: true,
+                        timeout,
+                    },
                 )?;
                 if let Some(rec) = self.recording.as_mut() {
                     rec.db_calls.push(RecordedDbCall {
@@ -751,9 +765,12 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
     }
 }
 
-fn validate_setup(setup: &DoorSetup) -> io::Result<()> {
+fn validate_setup(setup: &DoorSetup, config_fixed_time: Option<&str>) -> io::Result<()> {
     if let Some(ts) = setup.fixed_time.as_deref() {
         parse_fixed_time(ts)?;
+        if config_fixed_time != Some(ts) {
+            return Err(error("door-invalid-setup"));
+        }
     }
     for (path, hash) in &setup.file_hashes {
         if path.is_empty()
