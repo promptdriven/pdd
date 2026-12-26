@@ -794,20 +794,21 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
     Arc::new(move |failed_lease_id: &str| {
+        let failed_id = failed_lease_id.trim();
         let _ = locked(&root, || {
             let membership = read_json::<Membership>(&session.join("membership.json"));
-            if !failed_lease_id.is_empty()
+            if !failed_id.is_empty()
                 && membership
                     .as_ref()
-                    .is_some_and(|m| m.lease_id != failed_lease_id)
+                    .is_some_and(|m| m.lease_id.trim() != failed_id)
             {
                 // Membership already rotated to a newer lease; never invalidate it.
                 return Ok(());
             }
             let group = membership.map(|m| m.group).unwrap_or(initial_group);
             let lease_path = group_dir(&root, group).join("lease.json");
-            if !failed_lease_id.is_empty()
-                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id != failed_lease_id)
+            if !failed_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
             {
                 return Ok(());
             }
@@ -823,19 +824,20 @@ fn pinned_ended_lease_invalidator(
     initial_group: Uuid,
 ) -> LeaseInvalidator {
     Arc::new(move |failed_lease_id: &str| {
+        let failed_id = failed_lease_id.trim();
         let _ = locked(&root, || {
             let membership = read_json::<Membership>(&session.join("membership.json"));
-            if !failed_lease_id.is_empty()
+            if !failed_id.is_empty()
                 && membership
                     .as_ref()
-                    .is_some_and(|m| m.lease_id != failed_lease_id)
+                    .is_some_and(|m| m.lease_id.trim() != failed_id)
             {
                 return Ok(());
             }
             let group = membership.map(|m| m.group).unwrap_or(initial_group);
             let lease_path = group_dir(&root, group).join("lease.json");
-            if !failed_lease_id.is_empty()
-                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id != failed_lease_id)
+            if !failed_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
             {
                 return Ok(());
             }
@@ -862,7 +864,7 @@ impl ActiveHeartbeat {
     fn new(lease_id: String, initial: HeartbeatHandle) -> Self {
         Self {
             slot: Arc::new(std::sync::Mutex::new(ActiveHeartbeatState {
-                current: Some((lease_id, initial)),
+                current: Some((lease_id.trim().to_string(), initial)),
                 retired: Vec::new(),
                 stopped: false,
             })),
@@ -876,11 +878,12 @@ impl ActiveHeartbeat {
     fn stopper(&self) -> HeartbeatStopper {
         let slot = Arc::clone(&self.slot);
         Arc::new(move |ended_lease_id: &str| {
+            let ended_id = ended_lease_id.trim();
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .current
                 .as_ref()
-                .is_some_and(|(active_id, _)| active_id == ended_lease_id)
+                .is_some_and(|(active_id, _)| active_id.trim() == ended_id)
             {
                 if let Some((_, hb)) = guard.current.take() {
                     hb.signal_stop();
@@ -920,7 +923,10 @@ fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, lease_id: String, next: 
         if guard.stopped {
             Some(next)
         } else {
-            guard.current.replace((lease_id, next)).map(|(_, old)| old)
+            guard
+                .current
+                .replace((lease_id.trim().to_string(), next))
+                .map(|(_, old)| old)
         }
     };
     if let Some(mut hb) = to_stop {
@@ -2027,3 +2033,125 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
 
 #[cfg(all(test, unix))]
 mod startup_gc_tests;
+
+#[cfg(test)]
+mod session_end_callback_tests {
+    use super::*;
+
+    fn sample_lease(id: &str) -> Lease {
+        Lease {
+            id: id.to_string(),
+            route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/lse_pad").unwrap(),
+            grant: "pddg_pad".to_string(),
+            email: "pad@example.invalid".to_string(),
+            account_id: "acc_pad".to_string(),
+            label: "pool-pad".to_string(),
+            is_owner: Some(true),
+            owner_login: None,
+            invalidated: false,
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            last_heartbeat_at: "2026-12-26T00:00:00Z".to_string(),
+            cached_pool_state: None,
+        }
+    }
+
+    #[test]
+    fn production_invalidators_and_heartbeat_stopper_normalize_padded_lease_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rt");
+        let session = tmp.path().join("sess");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+
+        // 1. Unpinned lease_invalidator matches trimmed proxy ID against padded stored IDs.
+        let group = Uuid::new_v4();
+        let gdir = group_dir(&root, group);
+        fs::create_dir_all(&gdir).unwrap();
+        let lease_path = gdir.join("lease.json");
+        write_json(&lease_path, &sample_lease("  lse_pad_1  ")).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "  lse_pad_1  ".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
+
+        let inv = lease_invalidator(root.clone(), session.clone(), group);
+        inv("lse_pad_1");
+        assert!(
+            !root.join("shared.json").exists(),
+            "shared.json must be cleared when trimmed ID matches padded stored ID"
+        );
+        assert!(
+            read_json::<Lease>(&lease_path).unwrap().invalidated,
+            "lease.json must be invalidated when trimmed ID matches padded stored ID"
+        );
+
+        // 2. Pinned invalidator invalidates private lease.json while leaving shared.json untouched.
+        let other_group = Uuid::new_v4();
+        write_json(
+            &root.join("shared.json"),
+            &SharedGroup { group: other_group },
+        )
+        .unwrap();
+        let pinned_group = Uuid::new_v4();
+        let pdir = group_dir(&root, pinned_group);
+        fs::create_dir_all(&pdir).unwrap();
+        let pinned_lease_path = pdir.join("lease.json");
+        write_json(&pinned_lease_path, &sample_lease("  lse_pad_2  ")).unwrap();
+        let pinned_session = tmp.path().join("pinned-sess");
+        fs::create_dir_all(&pinned_session).unwrap();
+        write_json(
+            &pinned_session.join("membership.json"),
+            &Membership {
+                group: pinned_group,
+                lease_id: "  lse_pad_2  ".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+
+        let pin_inv = pinned_ended_lease_invalidator(root.clone(), pinned_session, pinned_group);
+        pin_inv("lse_pad_2");
+        assert!(
+            read_json::<Lease>(&pinned_lease_path).unwrap().invalidated,
+            "pinned private lease.json must be invalidated on trimmed match"
+        );
+        assert_eq!(
+            read_json::<SharedGroup>(&root.join("shared.json"))
+                .unwrap()
+                .group,
+            other_group,
+            "pinned invalidator must leave unrelated shared.json untouched"
+        );
+
+        // 3. ActiveHeartbeat::stopper stops a heartbeat registered with a whitespace-padded lease_id.
+        let hb_member = Membership {
+            group: pinned_group,
+            lease_id: "  lse_pad_hb  ".to_string(),
+            pid: std::process::id(),
+        };
+        let mut env = BTreeMap::new();
+        env.insert("PDD_AGY_HEARTBEAT_INTERVAL_MS".into(), "60000".into());
+        let hb = heartbeat(
+            &root,
+            &hb_member,
+            tmp.path(),
+            &env,
+            Arc::new(DedupeCache::new()),
+        );
+        let active = ActiveHeartbeat::new("  lse_pad_hb  ".to_string(), hb);
+        let stopper = active.stopper();
+        assert!(active.slot.lock().unwrap().current.is_some());
+        stopper("lse_pad_hb");
+        assert!(
+            active.slot.lock().unwrap().current.is_none(),
+            "heartbeat stopper must match trimmed proxy ID against padded stored active_id"
+        );
+        assert_eq!(active.slot.lock().unwrap().retired.len(), 1);
+    }
+}
