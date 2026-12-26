@@ -1,0 +1,79 @@
+name: Request a feature or enhancement
+description: Propose a new capability, CLI improvement, workflow enhancement, or doc improvement for pdd.
+title: "[Enhancement] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to propose an enhancement to `pdd`. [docs/ISSUES.md](https://github.com/promptdriven/pdd/blob/main/docs/ISSUES.md) explains each field — both people and coding agents follow the same guide.
+
+        - **Check alignment first:** Review [product/plan.md (`## Product Decisions`)](https://github.com/promptdriven/pdd/blob/main/product/plan.md#product-decisions) (and `PRD.md` when present). Prefer extending an existing command or flag over adding a new top-level verb, flag, or file format, and confirm the work belongs in `promptdriven/pdd`.
+        - **Search open issues first:** Check [open issues](https://github.com/promptdriven/pdd/issues) to avoid duplicates; add your use case as a comment if an open issue already covers it.
+        - **Define "done":** Include crisp acceptance criteria and how to verify the change so maintainers or `/autopilot` can act on it without extra back-and-forth.
+        - **Self-claiming?** Include a target date below and post a short claim comment after submitting so your claim is visible in the thread for maintainer assignment (see [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
+        - **Never paste secrets or PII:** Remove tokens, API keys, Prompt Interpreter session links (`.../s/...`), private repo names/links, and personal data. For suspected security issues, use the [GitHub private advisory form](https://github.com/promptdriven/pdd/security/advisories/new) instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: What user or agent workflow is blocked or painful today, and why it matters. Ground with real command output if applicable.
+      placeholder: |
+        Describe the concrete workflow that is blocked or slowed down today, and paste real command output if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: alignment
+    attributes:
+      label: PRD & scope alignment
+      description: How this fits `product/plan.md` (`## Product Decisions`) — and `PRD.md` when present. State clearly whether it fits an existing command/flag or proposes a new public contract, flag, default, or approval/privacy change (which needs a maintainer decision).
+      placeholder: |
+        Explain how this fits product/plan.md (and PRD.md when present), and whether it extends an existing command/flag or introduces a new flag, contract, or default.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior & how to verify
+      description: Concrete acceptance criteria (what "done" looks like) and exact commands, Stories, or tests that prove the change works.
+      placeholder: |
+        Acceptance criteria:
+        - ...
+        How to verify:
+        - ...
+    validations:
+      required: true
+  - type: textarea
+    id: direction
+    attributes:
+      label: Proposed direction / scope (optional)
+      description: Optional suggested UX/CLI shape, affected prompts or crates (if known), alternatives considered, and explicit non-goals.
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: pdd version
+      description: Output of `pdd --version` if relevant.
+      placeholder: "0.2.11"
+    validations:
+      required: false
+  - type: input
+    id: target_date
+    attributes:
+      label: Target date (optional — only if claiming)
+      description: Leave blank if you are only proposing the issue. If you plan to open a PR yourself, include your target date (`YYYY-MM-DD`) and brief plan here and post a short claim comment after submitting so your claim is visible in the thread for maintainer assignment (per [CONTRIBUTING.md](https://github.com/promptdriven/pdd/blob/main/CONTRIBUTING.md#claiming-an-issue-target-date-required)).
+      placeholder: "YYYY-MM-DD — brief plan (leave blank if not claiming)"
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the open issues and checked `product/plan.md` (and `PRD.md` when present) alignment.
+          required: true
+        - label: I included clear acceptance criteria and how to verify the change.
+          required: true
+        - label: The text has no tokens, Prompt Interpreter session links (`.../s/...`), private repo links, or personal data.
+          required: true
