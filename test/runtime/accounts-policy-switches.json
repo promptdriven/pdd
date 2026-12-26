@@ -79,6 +79,14 @@
         {
           "args": {"method": "PATCH", "path": "/v1/accounts/acc_work/policy", "body": {"paid_credits_policy": {"free_until": "2027-01-01T12:00:00.000Z"}}, "env": {"PDD_STATE_DIR": "/state/older-cloud"}},
           "result": {"status": 200, "data": {"account": {"account_id": "acc_work", "label": "maya-work", "provider": "codex", "reset_credits_mode": "manual", "paid_credits_policy": {"enabled": false, "allow_shared_overage": false, "min_balance_floor": 0, "max_daily_spend_delta": 25}}}}
+        },
+        {
+          "args": {"method": "GET", "path": "/v1/accounts", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
+          "result": {"status": 200, "data": {"accounts": [
+            {"account_id": "acc_default", "label": "maya-default", "provider": "codex", "state": "ready", "is_owner": true},
+            {"account_id": "acc_manual", "label": "maya-manual", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "manual"},
+            {"account_id": "acc_expiring", "label": "maya-expiring", "provider": "codex", "state": "ready", "is_owner": true, "reset_credits_mode": "expiring_only"}
+          ], "pending_invites": []}}
         }
       ]
     }
@@ -198,6 +206,59 @@
           ["result", "/exit_code", "=", 1],
           ["result", "/message", "contains", "This PDD Cloud does not support --free-credits-until yet. The free credits end was not saved."],
           ["calls", "http.accounts_request", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "policy-default-text",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-default"], "options": {}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message", "contains", "Reset credits mode:"],
+          ["result", "/message", "contains", "auto"],
+          ["result", "/message", "not_contains", "manual"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "policy-default-json",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-default"], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/reset_credits_mode", "=", "auto"],
+          ["result", "/message#json:/policy/reset_credits_mode", "=", "auto"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "policy-explicit-manual",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-manual"], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/reset_credits_mode", "=", "manual"],
+          ["result", "/message#json:/policy/reset_credits_mode", "=", "manual"],
+          ["calls", "http.accounts_request", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "policy-explicit-expiring",
+      "op": "run_accounts_cli",
+      "input": {"command_id": "accounts.policy", "operands": ["maya-expiring"], "options": {"--json": true}, "cwd": "/work", "env": {"PDD_STATE_DIR": "/state/default-mode"}},
+      "checks": {
+        "one-switch": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/message#json:/reset_credits_mode", "=", "expiring_only"],
+          ["result", "/message#json:/policy/reset_credits_mode", "=", "expiring_only"],
+          ["calls", "http.accounts_request", "=", 1]
         ]
       }
     }

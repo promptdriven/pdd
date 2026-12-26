@@ -6,7 +6,7 @@
 
 ## 1. Vision and North Star
 
-PDD runs *inside* **Claude Code, Codex, Antigravity, and Gemini CLI** — it does not compete with editors or coding agents. Our real competitors are **programming languages: Python, TypeScript, and Rust**.
+PDD runs *inside* **Claude Code, Codex, and Antigravity** — it does not compete with editors or coding agents. Our real competitors are **programming languages: Python, TypeScript, and Rust**.
 
 Our North Star is **equivalency to Python** as a universal developer toolchain: a complete Prompt Space ecosystem — growing toward reusable prompt libraries — built on one rock-solid core for **any project in any language**: a 3-file Python script, SaaS web app, Unity or Godot game, native SwiftUI or Compose app, C++ or Arduino firmware, Solidity contract, ML notebook, Terraform or Kubernetes stack, plugin, or 50-service monorepo — even **without Git** or an automated test runner.
 
