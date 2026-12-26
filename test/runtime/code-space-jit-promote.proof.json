@@ -66,6 +66,18 @@
       "op": "admit_promoted_code",
       "input": {"revision":"u","stories":5,"passed":5,"parity":true,"new_files":[],"existing_files":{"$step":"mixed-files#/saved"},"accepted":true},
       "checks": {"review-diff":[["result","/action","=","publish"],["result","/written","=",["billing/tax.ts","pdd.json"]],["result","/saved","=",[]],["result","/receipt","=","local"]]}
+    },
+    {
+      "id": "foreign-owner-rejected",
+      "op": "admit_promoted_code",
+      "input": {"revision":"v","stories":5,"passed":5,"parity":true,"new_files":["src/add.rs"],"existing_files":["src/other.rs"],"foreign_owner":true},
+      "checks": {"stop-safely":[["result","/action","=","failed"],["result","/reason","=","foreign-owner"],["result","/failed_revision","=","v"],["result","/written","=",[]],["result","/saved","=",[]],["result","/receipt","=","none"],["result","/cleanup","=",true]]}
+    },
+    {
+      "id": "shared-rust-lib-review",
+      "op": "admit_promoted_code",
+      "input": {"revision":"w","stories":5,"passed":5,"parity":true,"new_files":["src/add.rs"],"existing_files":["src/lib.rs","pdd.json"]},
+      "checks": {"review-diff":[["result","/action","=","review"],["result","/written","=",["src/add.rs"]],["result","/saved","=",["src/lib.rs","pdd.json"]],["result","/receipt","=","candidate"],["result","/cleanup","=",true]]}
     }
   ]
 }

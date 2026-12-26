@@ -4,8 +4,20 @@
     {
       "id": "new-module",
       "op": "plan_code_promotion_target",
-      "input": {"state":"prompt-only","path":"billing/tax.ts","prompt_path":"prompts/tax.prompt.md","boundary":"door"},
-      "checks": {"edit-copy":[["result","/workspace","=","live-copy"],["result","/directory","=","~/.local/state/pdd/jit-work/"],["result","/path","=","billing/tax.ts"],["result","/header","=","// Prompt: prompts/tax.prompt.md"],["result","/strategy","=","fresh"],["result","/boundary","=","door"],["result","/action","=","verify"]]}
+      "input": {"state":"prompt-only","path":"billing/tax.ts","prompt_path":"prompts/tax.prompt.md","boundary":"door","project_languages":["javascript"],"candidate_language":"javascript"},
+      "checks": {"edit-copy":[["result","/workspace","=","live-copy"],["result","/directory","=","~/.local/state/pdd/jit-work/"],["result","/read_scope","=","live-copy"],["result","/config_key","=","prompts/tax.prompt.md"],["result","/path","=","billing/tax.ts"],["result","/header","=","// Prompt: prompts/tax.prompt.md"],["result","/strategy","=","fresh"],["result","/boundary","=","door"],["result","/action","=","verify"]]}
+    },
+    {
+      "id": "reject-foreign-language",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"prompt-only","path":"billing/tax.py","prompt_path":"prompts/tax.prompt.md","boundary":"cli","project_languages":["rust"],"candidate_language":"python"},
+      "checks": {"edit-copy":[["result","/action","=","reject"],["result","/reason","=","foreign-language"],["result","/install","=",false],["result","/read_scope","=","live-copy"]]}
+    },
+    {
+      "id": "shared-file-no-header",
+      "op": "plan_code_promotion_target",
+      "input": {"state":"prompt-only","path":"src/lib.rs","prompt_path":"prompts/tax.prompt.md","boundary":"cli","project_languages":["rust"],"candidate_language":"rust","shared_file":true},
+      "checks": {"edit-copy":[["result","/path","=","src/lib.rs"],["result","/header","=",null],["result","/read_scope","=","live-copy"],["result","/config_key","=","prompts/tax.prompt.md"],["result","/action","=","verify"]]}
     },
     {
       "id": "change-existing",
