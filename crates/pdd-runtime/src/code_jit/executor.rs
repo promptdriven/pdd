@@ -478,19 +478,51 @@ impl Http {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum DoorFrame {
-    Result { id: u64, result: Value },
-    Error { id: u64, error: Value },
-    Invoke { id: u64, invoke: Value },
-    Port { id: u64, port: Value },
+    SetupOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<String>,
+        setup_ok: bool,
+    },
+    Ready {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<String>,
+        ready: bool,
+    },
+    SetupError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<String>,
+        error: Value,
+    },
+    Result {
+        id: u64,
+        result: Value,
+    },
+    Error {
+        id: u64,
+        error: Value,
+    },
+    Invoke {
+        id: u64,
+        invoke: Value,
+    },
+    Port {
+        id: u64,
+        port: Value,
+    },
 }
 
 pub(super) struct Wire {
     process: Process,
     host: Executor,
     lines: mpsc::Receiver<io::Result<Value>>,
+    timeout: Duration,
+    setup_done: bool,
 }
 impl Wire {
     pub fn new(host: Executor, kind: &str) -> io::Result<Self> {
+        Self::with_timeout(host, kind, Duration::from_secs(5))
+    }
+    pub fn with_timeout(host: Executor, kind: &str, timeout: Duration) -> io::Result<Self> {
         let mut child = host
             .start(kind)?
             .stdin(Stdio::piped())
@@ -525,7 +557,18 @@ impl Wire {
             process: Process(child),
             host,
             lines,
+            timeout,
+            setup_done: false,
         })
+    }
+    pub fn pid(&self) -> u32 {
+        self.process.0.id()
+    }
+    pub fn is_setup_done(&self) -> bool {
+        self.setup_done
+    }
+    pub fn mark_setup_done(&mut self) {
+        self.setup_done = true;
     }
     pub fn send(&mut self, frame: Value) -> io::Result<()> {
         self.host.check()?;
@@ -537,9 +580,11 @@ impl Wire {
         self.process.0.stdin.as_mut().unwrap().write_all(&bytes)
     }
     pub fn read(&self) -> io::Result<Value> {
-        self.lines
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| error("door-invalid-frame"))?
+        match self.lines.recv_timeout(self.timeout) {
+            Ok(frame) => frame,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(error("door-timeout")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(error("door-invalid-frame")),
+        }
     }
 }
 pub struct Mcp {

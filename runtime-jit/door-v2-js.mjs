@@ -1,5 +1,8 @@
 // Prompt: prompts/cli/code-space-jit.prompt.md
 
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve, isAbsolute, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 
@@ -12,6 +15,65 @@ function requireFrame(condition) {
 function shape(value, ...keys) {
   return value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k));
+}
+
+function isSafeErrorObject(err) {
+  if (!err || typeof err !== 'object' || Array.isArray(err)) return false;
+  const allowed = new Set(['code', 'declared', 'message', 'details']);
+  for (const key of Object.keys(err)) {
+    if (!allowed.has(key)) return false;
+  }
+  if (typeof err.code !== 'string' || !/^[\w.-]{1,128}$/.test(err.code)) return false;
+  if (err.declared !== undefined && typeof err.declared !== 'boolean') return false;
+  if (err.message !== undefined && typeof err.message !== 'string') return false;
+  return true;
+}
+
+function installFixedClock(isoString) {
+  const fixedMs = Date.parse(isoString);
+  requireFrame(Number.isFinite(fixedMs));
+  const RealDate = globalThis.Date;
+  class FixedDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(fixedMs);
+      } else {
+        super(...args);
+      }
+    }
+    static now() {
+      return fixedMs;
+    }
+  }
+  FixedDate.parse = RealDate.parse.bind(RealDate);
+  FixedDate.UTC = RealDate.UTC.bind(RealDate);
+  globalThis.Date = FixedDate;
+}
+
+function verifyFileHashes(fileHashes, baseDir) {
+  if (!fileHashes || typeof fileHashes !== 'object' || Array.isArray(fileHashes)) {
+    requireFrame(fileHashes === undefined);
+    return true;
+  }
+  const root = resolve(baseDir);
+  for (const [relPath, expected] of Object.entries(fileHashes)) {
+    requireFrame(typeof relPath === 'string' && relPath.length > 0 && !relPath.includes('\0'));
+    requireFrame(typeof expected === 'string' && /^[0-9a-fA-F]{64}$/.test(expected));
+    const target = isAbsolute(relPath) ? resolve(relPath) : resolve(root, relPath);
+    if (!isAbsolute(relPath)) {
+      const rel = relative(root, target);
+      if (rel.startsWith('..') || isAbsolute(rel)) return false;
+    }
+    let bytes;
+    try {
+      bytes = readFileSync(target);
+    } catch {
+      return false;
+    }
+    const actual = createHash('sha256').update(bytes).digest('hex');
+    if (actual.toLowerCase() !== expected.toLowerCase()) return false;
+  }
+  return true;
 }
 
 async function* frames(input) {
@@ -35,10 +97,26 @@ async function* frames(input) {
   requireFrame(!pending.length);
 }
 
+function deriveBaseDir(setup, defaultBaseDir, modulePath) {
+  if (modulePath && typeof setup.file === 'string' && setup.file.length > 0 && !isAbsolute(setup.file)) {
+    const normModule = resolve(modulePath).split(sep).join('/');
+    const normRel = setup.file.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (normModule.endsWith('/' + normRel)) {
+      return normModule.slice(0, normModule.length - normRel.length - 1) || '/';
+    }
+  }
+  return defaultBaseDir;
+}
+
 /** Named operations take (input, ports). A dispatch export receives (prompt, op, input, ports). */
-export async function serveDoor(module, input, write) {
+export async function serveDoor(module, input, write, options = {}) {
+  const defaultBaseDir = options.baseDir ?? (options.modulePath ? dirname(resolve(options.modulePath)) : process.cwd());
   const stream = frames(input);
   let previous = 0;
+  let seenCall = false;
+  let seenSetup = false;
+  let activeSetup = null;
+
   async function send(frame) {
     const line = JSON.stringify(frame, (_, value) => {
       requireFrame(value !== undefined && (typeof value !== 'number' || Number.isFinite(value)));
@@ -47,8 +125,29 @@ export async function serveDoor(module, input, write) {
     requireFrame(Buffer.byteLength(line) <= limit);
     await write(line);
   }
+
   for await (const frame of stream) {
+    if (shape(frame, 'v', 'setup')) {
+      requireFrame(frame.v === version && !seenSetup && !seenCall);
+      const setup = frame.setup;
+      requireFrame(setup && typeof setup === 'object' && !Array.isArray(setup));
+      seenSetup = true;
+      const hashBase = deriveBaseDir(setup, defaultBaseDir, options.modulePath);
+      if (setup.file_hashes !== undefined && !verifyFileHashes(setup.file_hashes, hashBase)) {
+        await send({ v: version, error: { code: 'door-hash-mismatch' } });
+        return;
+      }
+      if (setup.fixed_time !== undefined && setup.fixed_time !== null) {
+        requireFrame(typeof setup.fixed_time === 'string');
+        installFixedClock(setup.fixed_time);
+      }
+      activeSetup = setup;
+      await send({ v: version, setup_ok: true });
+      continue;
+    }
+
     requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
+    seenCall = true;
     const { id, call } = frame;
     requireFrame(Number.isSafeInteger(id) && id > previous);
     previous = id;
@@ -66,8 +165,12 @@ export async function serveDoor(module, input, write) {
         const { value } = await stream.next();
         const key = kind === 'invoke' ? 'invoke_result' : 'reply';
         requireFrame(value?.id === id);
-        if (shape(value, 'id', 'error') && shape(value.error, 'code') && typeof value.error.code === 'string') {
-          throw Object.assign(new Error(value.error.code), { code: value.error.code });
+        if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
+          const err = new Error(value.error.message ?? value.error.code);
+          err.code = value.error.code;
+          err.declared = Boolean(value.error.declared);
+          if (value.error.details !== undefined) err.details = value.error.details;
+          throw err;
         }
         requireFrame(shape(value, 'id', key));
         return value[key];
@@ -76,6 +179,7 @@ export async function serveDoor(module, input, write) {
       return work;
     }
     const ports = {
+      setup: activeSetup,
       call: (op, args) => exchange('port', { op, args }),
       invoke: (prompt, op, input) => exchange('invoke', { prompt, op, input }),
     };
@@ -88,9 +192,18 @@ export async function serveDoor(module, input, write) {
       reply = { result };
     } catch (error) {
       if (error instanceof ProtocolError) throw error;
-      const code = typeof error?.code === 'string' && /^[\w.-]{1,128}$/.test(error.code)
-        ? error.code : 'door-application-error';
-      reply = { error: { code } };
+      if (typeof error?.code === 'string' && /^[\w.-]{1,128}$/.test(error.code)) {
+        const errPayload = { code: error.code };
+        if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
+          errPayload.message = error.message.slice(0, 1024);
+        }
+        if (error.details !== undefined) {
+          errPayload.details = error.details;
+        }
+        reply = { error: errPayload };
+      } else {
+        reply = { error: { code: 'door-application-error' } };
+      }
     } finally {
       active = false;
       await tail;
@@ -104,10 +217,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const wire = process.stdout.write.bind(process.stdout);
   process.stdout.write = process.stderr.write.bind(process.stderr);
   try {
-    const module = await import(pathToFileURL(process.argv[2]).href);
+    const modulePath = resolve(process.argv[2]);
+    const module = await import(pathToFileURL(modulePath).href);
     await serveDoor(module, process.stdin, async line => {
       if (!wire(line)) await once(process.stdout, 'drain');
-    });
+    }, { modulePath });
   } catch {
     process.stderr.write('door-invalid-frame\n');
     process.exitCode = 1;
