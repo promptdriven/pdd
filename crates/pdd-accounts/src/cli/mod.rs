@@ -27,8 +27,8 @@ use enroll::{
 use format::{
     account_display_state, account_display_state_with_saved_marks, account_email_metadata,
     account_provider_email, format_account_quota_summary, format_agy_select_hint,
-    quote_shell_arg_portable, sanitize_label, sanitize_status_text, with_left_percent_active_map,
-    with_left_percent_fields, SeatCheckAges,
+    format_reauth_show_lines, insert_reauth_json_fields, quote_shell_arg_portable, sanitize_label,
+    sanitize_status_text, with_left_percent_active_map, with_left_percent_fields, SeatCheckAges,
 };
 use listing::render_accounts_table_with_usage;
 use listing::sessions::{
@@ -1084,9 +1084,17 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
         .unwrap_or(false);
     account["interpreter_enabled"] = Value::Bool(interpreter_enabled);
     let checked = SeatCheckAges::of(account, now_epoch_ms());
+    let disp_state = account_display_state(account, None, None);
+    let email = account_provider_email(account);
+    let owned = email.is_some()
+        || account["is_owner"]
+            .as_bool()
+            .unwrap_or_else(|| is_owned_account(resolved.account()));
     if opt_flag(input.options, "--json") {
+        let source = account.clone();
         if let Some(obj) = account.as_object_mut() {
             checked.insert_json_fields(obj);
+            insert_reauth_json_fields(obj, &source, &disp_state, owned);
         }
         let payload = serde_json::to_string_pretty(&redact_json_value(&details, &[]))
             .unwrap_or_else(|_| "{}".to_string());
@@ -1095,12 +1103,7 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
 
     let label = sanitize_status_text(account["label"].as_str().or(Some(account_id)));
     let provider = sanitize_status_text(account["provider"].as_str());
-    let status = sanitize_status_text(Some(&account_display_state(account, None, None)));
-    let email = account_provider_email(account);
-    let owned = email.is_some()
-        || account["is_owner"]
-            .as_bool()
-            .unwrap_or_else(|| is_owned_account(resolved.account()));
+    let status = sanitize_status_text(Some(&disp_state));
     let owner = if owned {
         "you".to_string()
     } else {
@@ -1116,7 +1119,8 @@ fn show_account(input: &AccountsCliInput<'_>) -> Result<AccountsCliResult, Cloud
             .as_deref()
             .unwrap_or(if owned { "unavailable" } else { "owner only" });
     let mut message = format!(
-        "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}\nSign-in email: {display_email}"
+        "Label:         {label}\nProvider:      {provider}\nOwner:         {owner}\nStatus:        {status}{}\nSign-in email: {display_email}",
+        format_reauth_show_lines(account, &disp_state, owned)
     );
     if account["provider"].as_str() == Some("codex") {
         let interpreter_state = if interpreter_enabled { "on" } else { "off" };
@@ -1237,6 +1241,8 @@ fn dispatch_accounts_inner(
                     );
                     let mut obj = acc.as_object().cloned().unwrap_or_default();
                     obj.insert("state".to_string(), Value::String(disp_state.clone()));
+                    let owned = account_provider_email(acc).is_some() || is_owned_account(acc);
+                    insert_reauth_json_fields(&mut obj, acc, &disp_state, owned);
                     if let Some(email) = account_email_metadata(acc) {
                         obj.insert("provider_email".to_string(), email);
                     }
