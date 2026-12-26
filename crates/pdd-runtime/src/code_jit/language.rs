@@ -4,7 +4,8 @@ use super::patch_store::{safe, Files};
 use pdd_core::code_jit::Binding;
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -149,7 +150,14 @@ pub fn detect_project_languages(
     while let Some(dir) = dirs.pop() {
         let entries = match fs::read_dir(copy.join(&dir)) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue
+            }
             Err(e) => return Err(e),
         };
         for entry in entries {
@@ -177,20 +185,7 @@ pub fn detect_project_languages(
                 }
                 if let Some(lang) = extension_language(&rel_slash) {
                     let newly_owned_by_target = owner.is_some_and(|o| {
-                        !known_owned.contains(&rel_slash)
-                            && fs::read(entry.path()).is_ok_and(|bytes| {
-                                let head = &bytes[..bytes.len().min(4096)];
-                                std::str::from_utf8(head).is_ok_and(|s| {
-                                    let needle = format!("Prompt: {o}");
-                                    s.lines().any(|line| {
-                                        let trimmed = line.trim();
-                                        trimmed
-                                            .strip_prefix("//")
-                                            .or_else(|| trimmed.strip_prefix('#'))
-                                            .is_some_and(|rest| rest.trim() == needle)
-                                    })
-                                })
-                            })
+                        !known_owned.contains(&rel_slash) && has_owner_header(&entry.path(), o)
                     });
                     if !newly_owned_by_target {
                         languages.insert(lang);
@@ -218,6 +213,27 @@ pub fn detect_project_languages(
         }
     }
     Ok(languages)
+}
+
+fn has_owner_header(path: &Path, owner: &str) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&buf[..n]) else {
+        return false;
+    };
+    let needle = format!("Prompt: {owner}");
+    head.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix("//")
+            .or_else(|| trimmed.strip_prefix('#'))
+            .is_some_and(|rest| rest.trim() == needle)
+    })
 }
 
 fn format_languages(languages: &BTreeSet<Language>) -> String {

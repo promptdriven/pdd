@@ -485,6 +485,9 @@ fn build(
                 if !pdd_core::ownership::header_prompts(&existing_text).is_empty() {
                     return Err(err("owned by another prompt"));
                 }
+                if !content_owners.is_empty() {
+                    return Err(err("shared file must not include ownership header"));
+                }
                 // Existing shared/unowned file (for example src/lib.rs): no Prompt header required;
                 // track it as a scoped input so its diff is saved as a verified review patch.
                 unit.add_input(path.clone());
