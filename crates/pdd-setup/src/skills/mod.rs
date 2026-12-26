@@ -1861,11 +1861,13 @@ mod tests {
 
         // Cross-platform PATH splitting with std::env::join_paths (handles spaces and OS separator).
         let tool_path = dir_b.join("mytool");
+        #[cfg(unix)]
+        crate::test_executable::write_executable(&tool_path, "#!/bin/sh\nexit 0\n", 0o755);
+        #[cfg(not(unix))]
         fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
             // Non-executable file in earlier PATH dir must be skipped on Unix.
             let non_exec = dir_a.join("mytool");
             fs::write(&non_exec, "not executable\n").unwrap();

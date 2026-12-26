@@ -1,0 +1,222 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "human_auth": {
+      "verified": false
+    },
+    "prepare": {
+      "state": "ready"
+    },
+    "run": {
+      "evidence": []
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "stage-one-stale-story-hash-shows-hint",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "sync": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "tools": {
+            "git": "ready"
+          },
+          "proof_hashes": {
+            "recorded": {
+              "prompt": "aaaa1111",
+              "story": "bbbb2222",
+              "fixtures": "cccc3333",
+              "engine": "dddd4444",
+              "os": "linux-x86_64-6.8"
+            },
+            "current": {
+              "prompt": "aaaa1111",
+              "story": "9999ffff",
+              "fixtures": "cccc3333",
+              "engine": "dddd4444",
+              "os": "linux-x86_64-6.8"
+            }
+          }
+        },
+        "simulation": {
+          "evidence": [
+            {
+              "clause": "sync",
+              "part": "app",
+              "status": "passed"
+            }
+          ]
+        }
+      },
+      "checks": {
+        "stale-hash-invalidates": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/hint",
+            "=",
+            "Run pdd test --live-local."
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/stale_hashes",
+            "=",
+            [
+              "story"
+            ]
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "stage-one-matching-hashes-omit-hint",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "sync": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "tools": {
+            "git": "ready"
+          },
+          "proof_hashes": {
+            "recorded": {
+              "prompt": "aaaa1111",
+              "story": "bbbb2222",
+              "fixtures": "cccc3333",
+              "engine": "dddd4444",
+              "os": "linux-x86_64-6.8"
+            },
+            "current": {
+              "prompt": "aaaa1111",
+              "story": "bbbb2222",
+              "fixtures": "cccc3333",
+              "engine": "dddd4444",
+              "os": "linux-x86_64-6.8"
+            }
+          }
+        },
+        "simulation": {
+          "evidence": [
+            {
+              "clause": "sync",
+              "part": "app",
+              "status": "passed"
+            }
+          ]
+        }
+      },
+      "checks": {
+        "fresh-proof-hashes": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/hint",
+            "=",
+            null
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

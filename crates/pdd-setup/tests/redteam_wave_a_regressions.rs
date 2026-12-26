@@ -17,19 +17,17 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn write_fake_native_binary(path: &Path, magic: &[u8]) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
     let mut bytes = magic.to_vec();
     bytes.extend_from_slice(&[0u8; 64]);
-    fs::write(path, bytes).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, bytes, 0o755);
 }
 
 #[test]
@@ -422,8 +420,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     // 2. Real `node` on PATH (mock script printing v23.4.5): probes actual version and passes!
     //    Keep PATH isolated to `bin_dir` so a global `/usr/bin/pdd` on the host does not leak in.
     let fake_node = bin_dir.join("node");
-    fs::write(&fake_node, "#!/bin/sh\necho v23.4.5\n").unwrap();
-    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&fake_node, "#!/bin/sh\necho v23.4.5\n", 0o755);
     let env_with_node = env_no_node.clone();
     let report_with_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
@@ -450,7 +447,7 @@ fn p1_9_doctor_probes_real_node_and_reports_null_without_fabricating_22_16_0() {
     assert!(text_with_node.contains("Node v23.4.5"));
 
     // 3. Old `node` v18.19.0 on PATH reports clearly as node-too-old (not silent pass).
-    fs::write(&fake_node, "#!/bin/sh\necho v18.19.0\n").unwrap();
+    test_executable::write_executable(&fake_node, "#!/bin/sh\necho v18.19.0\n", 0o755);
     let report_old_node = collect_doctor_report(&DoctorOptions {
         package_root: None,
         current_bin: Some(&pdd_bin),
@@ -521,12 +518,11 @@ fn doctor_on_npm_install_enforces_node_22_16_floor() {
         r#"{"name":"@promptdriven/pdd","version":"0.1.68","bin":{"pdd":"bin/pdd.mjs"}}"#,
     )
     .unwrap();
-    fs::write(pkg_root.join("bin/pdd.mjs"), "#!/usr/bin/env node\n").unwrap();
-    fs::set_permissions(
-        pkg_root.join("bin/pdd.mjs"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    test_executable::write_executable(
+        &pkg_root.join("bin/pdd.mjs"),
+        "#!/usr/bin/env node\n",
+        0o755,
+    );
     let current_bin = bin_dir.join("pdd");
     std::os::unix::fs::symlink(pkg_root.join("bin/pdd.mjs"), &current_bin).unwrap();
     let mut env = BTreeMap::new();
@@ -723,8 +719,7 @@ fn npm_native_launcher_skips_git_checkout_update_while_standalone_stays_native_b
     )
     .unwrap();
     let native_bin = tmp.path().join("pdd");
-    fs::write(&native_bin, b"\x7fELFmocknative").unwrap();
-    fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&native_bin, b"\x7fELFmocknative", 0o755);
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let fetch_same = |_url: &str| {
@@ -902,8 +897,7 @@ fn npm_release_update_waits_for_publication_without_installing_source() {
         };
         write_native_version(current);
         let write_bin = |file: &[u8]| {
-            fs::write(&native_bin, file).unwrap();
-            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            test_executable::write_executable(&native_bin, file, 0o755);
         };
         if repair {
             write_bin(b"\x7fELF");
@@ -1223,8 +1217,7 @@ fn npm_update_requires_the_platform_package_after_install() {
                 json!({"version": version}).to_string(),
             )
             .unwrap();
-            fs::write(&native_bin, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&native_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            test_executable::write_executable(&native_bin, "#!/bin/sh\nexit 0\n", 0o755);
         };
         write_native("0.1.64");
 

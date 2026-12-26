@@ -1,6 +1,6 @@
 // Prompt: prompts/cli/test-selection.prompt.md
 
-pub use super::operations::parse_plain_markdown_operations;
+pub use crate::discovery::operations::parse_plain_markdown_operations;
 use crate::discovery::preflight::schema::show_str;
 use crate::prompt_meta::interface_blocks;
 use regex::Regex;
@@ -492,7 +492,9 @@ pub fn parse_plain_markdown_calls(text: &str) -> Vec<PlainMarkdownCall> {
                                     let operation = call.raw.trim_matches('`');
                                     if local_operations
                                         .get_or_init(|| {
-                                            super::operations::extract_prose_operations(text)
+                                            crate::discovery::operations::extract_prose_operations(
+                                                text,
+                                            )
                                         })
                                         .contains(operation)
                                     {

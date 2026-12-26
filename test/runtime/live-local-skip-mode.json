@@ -1,0 +1,444 @@
+{
+  "entry_path": "prompts/cli/live-local-access.prompt.md",
+  "initial_world": {
+    "keychain": [],
+    "passkeys": [],
+    "policies": [],
+    "approved_batches": []
+  },
+  "simulation": {
+    "keychain.store": {
+      "action": "port.write",
+      "world_pointer": "/keychain",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "passkey.verify": {
+      "action": "port.write",
+      "world_pointer": "/passkeys",
+      "result_template": {
+        "verified": true,
+        "server_signed": true,
+        "token_id": "tok-srv-1"
+      }
+    },
+    "approvals.save_policy": {
+      "action": "port.write",
+      "world_pointer": "/policies",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.approve_queue": {
+      "action": "port.write",
+      "world_pointer": "/approved_batches",
+      "result_template": {
+        "ok": true,
+        "approved_count": 2
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "enable-auto-approve-passkey",
+      "op": "main",
+      "input": {
+        "argv": [
+          "auto-approve",
+          "on",
+          "--owner",
+          "promptdriven"
+        ],
+        "host": {
+          "interactive": true
+        }
+      },
+      "checks": {
+        "passkey-enable-and-off": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "=",
+            "Auto-approve enabled for owner promptdriven (server-signed, path-independent).\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "approvals.save_policy",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/policies/0/enabled",
+            "=",
+            true
+          ],
+          [
+            "world",
+            "/policies/0/owner",
+            "=",
+            "promptdriven"
+          ],
+          [
+            "world",
+            "/policies/0/server_signed",
+            "=",
+            true
+          ],
+          [
+            "world",
+            "/policies/0/path_independent",
+            "=",
+            true
+          ]
+        ]
+      }
+    },
+    {
+      "id": "disable-auto-approve-no-touch",
+      "op": "main",
+      "input": {
+        "argv": [
+          "auto-approve",
+          "off"
+        ]
+      },
+      "checks": {
+        "passkey-enable-and-off": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "=",
+            "Auto-approve disabled.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "approvals.save_policy",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/policies/1/enabled",
+            "=",
+            false
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-unsigned-local-approval",
+      "op": "main",
+      "input": {
+        "argv": [
+          "auto-approve",
+          "on",
+          "--owner",
+          "promptdriven"
+        ],
+        "project": {
+          "auto_approve": true
+        },
+        "host": {
+          "interactive": true,
+          "env_auto_approve": true
+        }
+      },
+      "simulation_overrides": [
+        {
+          "operation": "passkey.verify",
+          "criterion_id": "reject-forged-or-unsafe",
+          "failure_quote": "rejects an unsigned local approval",
+          "reason": "A local unsigned approval cannot enable server-signed skip mode.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/passkeys",
+            "result_template": {
+              "verified": true,
+              "server_signed": false
+            }
+          }
+        }
+      ],
+      "checks": {
+        "reject-forged-or-unsafe": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Auto-approve requires a server-signed passkey verification.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "approvals.save_policy",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-unsafe-no-sandbox-flag",
+      "op": "main",
+      "input": {
+        "argv": [
+          "auto-approve",
+          "on",
+          "--owner",
+          "promptdriven",
+          "--unsafe-no-sandbox"
+        ]
+      },
+      "checks": {
+        "reject-forged-or-unsafe": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Auto-approve forbids --unsafe-no-sandbox.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "approvals.save_policy",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "list-queued-approvals-readonly",
+      "op": "main",
+      "input": {
+        "argv": [
+          "approvals",
+          "--json"
+        ],
+        "queue": [
+          {
+            "id": "q1",
+            "kind": "host",
+            "need": "stripe",
+            "detail": "hooks.new.example"
+          },
+          {
+            "id": "q2",
+            "kind": "owner",
+            "owner": "other-org",
+            "detail": "approve owner other-org"
+          }
+        ]
+      },
+      "checks": {
+        "approvals-one-touch": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/count",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "approvals.approve_queue",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "approve-entire-queue-one-touch",
+      "op": "main",
+      "input": {
+        "argv": [
+          "approvals",
+          "--approve",
+          "--json"
+        ],
+        "queue": [
+          {
+            "id": "q1",
+            "kind": "host",
+            "need": "stripe",
+            "detail": "hooks.new.example"
+          },
+          {
+            "id": "q2",
+            "kind": "owner",
+            "owner": "other-org",
+            "detail": "approve owner other-org"
+          }
+        ]
+      },
+      "checks": {
+        "approvals-one-touch": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/approved",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stdout#json:/ids",
+            "=",
+            [
+              "q1",
+              "q2"
+            ]
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "approvals.approve_queue",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/approved_batches/0/ids",
+            "=",
+            [
+              "q1",
+              "q2"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "approve-queue-fails-when-passkey-fails",
+      "op": "main",
+      "input": {
+        "argv": [
+          "approvals",
+          "--approve"
+        ],
+        "queue": [
+          {
+            "id": "q1",
+            "kind": "host",
+            "need": "stripe",
+            "detail": "hooks.new.example"
+          }
+        ]
+      },
+      "simulation_overrides": [
+        {
+          "operation": "passkey.verify",
+          "criterion_id": "approvals-one-touch",
+          "failure_quote": "passkey verification fails",
+          "reason": "Failed passkey verification leaves the pending queue untouched.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/passkeys",
+            "result_template": {
+              "verified": false,
+              "server_signed": false
+            }
+          }
+        }
+      ],
+      "checks": {
+        "approvals-one-touch": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Approval requires a server-signed passkey verification.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "approvals.approve_queue",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

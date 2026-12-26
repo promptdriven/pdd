@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 const NOW: i64 = 1_800_000_000_000; // 2027-01-15
 const FUTURE: &str = "2027-02-01T00:00:00Z";
 const PAST: &str = "2026-01-01T00:00:00Z";

@@ -1,0 +1,404 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "steps": [
+    {
+      "id": "models-cold-miss",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "Pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai/",
+        "client_version": "0.179.0",
+        "openai_beta": null,
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000000,
+        "cached_entry": null
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/action", "=", "fetch_origin"],
+          ["result", "/canonical_path", "=", "/codex/models"],
+          ["result", "/cache_eligible", "=", true],
+          ["result", "/cache_key", "=", "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|"],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "models-store-safe-200",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 200,
+        "cache_eligible": true,
+        "has_cached_entry": false,
+        "is_streaming": false,
+        "is_json_content_type": true,
+        "body_bytes": 900437,
+        "has_error_field": false,
+        "has_valid_shape": true,
+        "has_signed_download_urls": false,
+        "has_secret_content": false,
+        "upstream_x_models_etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+        "cached_models_etag": "W/\"older-catalog-v0\""
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/client_status", "=", 200],
+          ["result", "/store_cache", "=", true],
+          ["result", "/purge_account_cache", "=", false],
+          ["result", "/mark_models_stale", "=", false],
+          ["result", "/reject_reason", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "models-in-run-singleflight",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "in_flight_match": true,
+        "now_unix_s": 1700000000,
+        "cached_entry": null
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/action", "=", "coalesce_in_flight"],
+          ["result", "/canonical_path", "=", "/codex/models"],
+          ["result", "/cache_eligible", "=", true],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "models-run2-fresh-hit",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": {"$step": "models-cold-miss#/cache_key"},
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/action", "=", "serve_fresh_cache"],
+          ["result", "/http_status", "=", 200],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "models-run3-stale-revalidate",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000360,
+        "cached_entry": {
+          "cache_key": {"$step": "models-cold-miss#/cache_key"},
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/action", "=", "revalidate_if_none_match"],
+          ["result", "/http_status", "=", null],
+          ["result", "/upstream_if_none_match", "=", "W/\"69d3bfa268e5fd0b7eeb40e46920485b\""]
+        ]
+      }
+    },
+    {
+      "id": "models-304-refresh-to-200",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 304,
+        "cache_eligible": true,
+        "has_cached_entry": true,
+        "client_sent_if_none_match": false,
+        "client_if_none_match_matches_cached": false
+      },
+      "checks": {
+        "dedupe-and-reuse-models-catalog": [
+          ["result", "/client_status", "=", 200],
+          ["result", "/serve_cached_body", "=", true],
+          ["result", "/store_cache", "=", false],
+          ["result", "/refresh_cached_at", "=", true],
+          ["result", "/purge_account_cache", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "cross-account-same-plan-isolated",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_beta",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": {"$step": "models-cold-miss#/cache_key"},
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "isolate-cache-across-accounts-and-changes": [
+          ["result", "/action", "=", "fetch_origin"],
+          ["result", "/cache_key", "=", "acc_beta|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|"],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "x-models-etag-change-marks-stale",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 200,
+        "cache_eligible": false,
+        "has_cached_entry": false,
+        "upstream_x_models_etag": "W/\"new-catalog-v2\"",
+        "cached_models_etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\""
+      },
+      "checks": {
+        "isolate-cache-across-accounts-and-changes": [
+          ["result", "/client_status", "=", 200],
+          ["result", "/store_cache", "=", false],
+          ["result", "/mark_models_stale", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "upstream-401-purges-account-cache",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 401,
+        "cache_eligible": true,
+        "has_cached_entry": true
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/client_status", "=", 401],
+          ["result", "/serve_cached_body", "=", false],
+          ["result", "/store_cache", "=", false],
+          ["result", "/refresh_cached_at", "=", false],
+          ["result", "/purge_account_cache", "=", true],
+          ["result", "/reject_reason", "=", "auth_invalidated"]
+        ]
+      }
+    },
+    {
+      "id": "reject-spoofed-loopback-caller",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": false,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": {"$step": "models-cold-miss#/cache_key"},
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/action", "=", "reject_unauthenticated"],
+          ["result", "/http_status", "=", 403],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "plugins-safe-fresh-hit",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/ps/plugins/installed",
+        "query": "limit=200",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000030,
+        "cached_entry": {
+          "cache_key": "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/ps/plugins/installed|limit=200||",
+          "etag": "W/\"plug-v1\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/action", "=", "serve_fresh_cache"],
+          ["result", "/http_status", "=", 200],
+          ["result", "/canonical_path", "=", "/ps/plugins/installed"],
+          ["result", "/cache_eligible", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "plugins-signed-url-query-bypass",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/ps/plugins/installed",
+        "query": "includeDownloadUrls=true&limit=200",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000030,
+        "cached_entry": null
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "plugins-signed-url-response-rejected",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 200,
+        "cache_eligible": true,
+        "has_cached_entry": false,
+        "is_streaming": false,
+        "is_json_content_type": true,
+        "body_bytes": 48800,
+        "has_error_field": false,
+        "has_valid_shape": true,
+        "has_signed_download_urls": true,
+        "has_secret_content": false
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/client_status", "=", 200],
+          ["result", "/store_cache", "=", false],
+          ["result", "/reject_reason", "=", "signed_download_urls"]
+        ]
+      }
+    },
+    {
+      "id": "plugins-mutation-purges-cache",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "POST",
+        "path": "/backend-api/ps/plugins/install",
+        "query": null,
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "has_request_body": true,
+        "now_unix_s": 1700000040,
+        "cached_entry": null
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/purge_plugins_cache", "=", true]
+        ]
+      }
+    }
+  ]
+}

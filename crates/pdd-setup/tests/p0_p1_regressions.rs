@@ -11,15 +11,14 @@ use std::path::Path;
 use tempfile::tempdir;
 
 #[cfg(unix)]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
+#[cfg(unix)]
 fn write_fake_native_binary(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
     let mut bytes = b"\x7fELF".to_vec();
     bytes.extend_from_slice(&[0u8; 64]);
-    fs::write(path, bytes).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, bytes, 0o755);
 }
 
 #[cfg(not(unix))]

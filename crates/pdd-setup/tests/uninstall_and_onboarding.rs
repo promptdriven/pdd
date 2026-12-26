@@ -14,11 +14,12 @@ use std::io::Cursor;
 use tempfile::tempdir;
 
 #[cfg(unix)]
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
+#[cfg(unix)]
 fn write_exec(path: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, body).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 
 #[cfg(unix)]
@@ -1699,14 +1700,13 @@ fn p0_3_uninstall_dry_run_summarizes_runner_caches_by_default_and_expands_with_v
 #[test]
 fn p0_3_path_diagnostic_deduplicates_usr_merged_symlinks_and_emits_single_version_line() {
     use pdd_setup::install::path_diag::path_diagnostic;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     let tmp = tempdir().unwrap();
     let usr_bin = tmp.path().join("usr/bin");
     fs::create_dir_all(&usr_bin).unwrap();
     let real_bin = usr_bin.join("pdd");
-    fs::write(&real_bin, "#!/bin/sh\necho 0.2.4\n").unwrap();
-    fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&real_bin, "#!/bin/sh\necho 0.2.4\n");
     let merged_bin = tmp.path().join("bin");
     symlink(&usr_bin, &merged_bin).unwrap();
 
@@ -1731,8 +1731,7 @@ fn p0_3_path_diagnostic_deduplicates_usr_merged_symlinks_and_emits_single_versio
     let other_dir = tmp.path().join("other/bin");
     fs::create_dir_all(&other_dir).unwrap();
     let other_bin = other_dir.join("pdd");
-    fs::write(&other_bin, "#!/bin/sh\necho 0.2.1\n").unwrap();
-    fs::set_permissions(&other_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&other_bin, "#!/bin/sh\necho 0.2.1\n");
     env.insert(
         "PATH".to_string(),
         format!(

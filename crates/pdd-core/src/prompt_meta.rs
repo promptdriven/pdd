@@ -89,11 +89,16 @@ impl MarkdownFence {
 
 #[derive(Debug, Clone)]
 pub struct MarkdownScan {
+    terminal_screen: bool,
     fences: Vec<MarkdownFence>,
     prose_lines: Vec<NumberedLine>,
 }
 
 impl MarkdownScan {
+    pub fn terminal_screen(&self) -> bool {
+        self.terminal_screen
+    }
+
     pub fn fences(&self) -> &[MarkdownFence] {
         &self.fences
     }
@@ -734,6 +739,7 @@ pub fn scan_markdown_lines_and_fences(cleaned_text: &str) -> MarkdownScan {
     let open_re =
         OPEN_RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").expect("valid regex"));
 
+    let mut terminal_screen = false;
     let mut fences = Vec::new();
     let mut prose_lines = Vec::new();
     let mut in_comment = false;
@@ -774,6 +780,7 @@ pub fn scan_markdown_lines_and_fences(cleaned_text: &str) -> MarkdownScan {
         while let Some(open_idx) = line.find("<!--") {
             if let Some(rel_close) = line[open_idx + 4..].find("-->") {
                 let close_idx = open_idx + 4 + rel_close;
+                terminal_screen |= line[open_idx + 4..close_idx].trim() == "pdd:terminal-screen";
                 let mut next = String::with_capacity(line.len());
                 next.push_str(&line[..open_idx]);
                 next.push_str(&" ".repeat(close_idx + 3 - open_idx));
@@ -822,6 +829,7 @@ pub fn scan_markdown_lines_and_fences(cleaned_text: &str) -> MarkdownScan {
         fences.push(fence);
     }
     MarkdownScan {
+        terminal_screen,
         fences,
         prose_lines,
     }
@@ -1044,6 +1052,23 @@ pub fn strip_inline_code_spans_preserving_lines(prose_lines: &[NumberedLine]) ->
 }
 
 pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<RelativeMarkdownLink> {
+    extract_local_markdown_links(text, prompt_path, false)
+}
+
+pub fn extract_screen_navigation_links(text: &str, prompt_path: &str) -> Vec<RelativeMarkdownLink> {
+    extract_local_markdown_links(text, prompt_path, true)
+        .into_iter()
+        .filter(|link| {
+            !link.is_image() && link.is_canonical() && link.target().ends_with(".prompt.md")
+        })
+        .collect()
+}
+
+fn extract_local_markdown_links(
+    text: &str,
+    prompt_path: &str,
+    allow_repo_root: bool,
+) -> Vec<RelativeMarkdownLink> {
     static H2_RE: OnceLock<Regex> = OnceLock::new();
     static DEPS_RE: OnceLock<Regex> = OnceLock::new();
     static CALLER_NAV_RE: OnceLock<Regex> = OnceLock::new();
@@ -1064,14 +1089,14 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
     });
     let inline_re = INLINE_RE.get_or_init(|| {
         Regex::new(
-            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)"#,
+            r#"!?\[[^\[\]\r\n]*\]\(\s*(?:<([^>#\r\n]+)(#[^>\r\n]*)?>|([^()\s<>#\r\n]+)(#[^()\s<>#\r\n]*)?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?\s*\)"#,
         )
         .expect("re")
     });
     let ref_use_re = REF_USE_RE
         .get_or_init(|| Regex::new(r"!?\[([^\[\]\r\n]*)\]\[([^\[\]\r\n]*)\]").expect("re"));
     let non_rel_re =
-        NON_REL_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//|#|/)").expect("re"));
+        NON_REL_RE.get_or_init(|| Regex::new(r"(?i)^(?:[a-z][a-z0-9+.-]*:|//|#)").expect("re"));
 
     let cleaned = strip_prompt_metadata_preserving_lines(text);
     let scan = scan_markdown_lines_and_fences(&cleaned);
@@ -1114,11 +1139,17 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                 .split('#')
                 .next()
                 .unwrap_or("");
-            if trimmed.is_empty() || non_rel_re.is_match(trimmed) {
+            if trimmed.is_empty()
+                || non_rel_re.is_match(trimmed)
+                || (!allow_repo_root && trimmed.starts_with('/'))
+            {
                 return;
             }
             let decoded = decode_uri_component_lossy(trimmed);
-            let resolved = join_posix(base_dir, &decoded);
+            let resolved = match decoded.strip_prefix('/').filter(|_| allow_repo_root) {
+                Some(path) => join_posix("", path),
+                None => join_posix(base_dir, &decoded),
+            };
             if resolved == prompt_path {
                 return;
             }
@@ -1165,12 +1196,30 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
             let title = cap[1].trim();
             in_deps = deps_re.is_match(title);
             in_caller_nav = caller_nav_re.is_match(title);
-            continue;
+            if !allow_repo_root {
+                continue;
+            }
         }
         if ref_def_re.is_match(&item.text) {
             continue;
         }
+        let is_escaped = |offset| {
+            item.text.as_bytes()[..offset]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count()
+                % 2
+                == 1
+        };
+        let is_image = |matched: regex::Match| {
+            matched.as_str().starts_with('!') && !is_escaped(matched.start())
+        };
         for cap in inline_re.captures_iter(&item.text) {
+            let matched = cap.get(0).expect("inline link");
+            if is_escaped(matched.start() + usize::from(matched.as_str().starts_with('!'))) {
+                continue;
+            }
             let target = cap
                 .get(1)
                 .or_else(|| cap.get(3))
@@ -1187,10 +1236,14 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                 item.line_no,
                 in_deps,
                 in_caller_nav,
-                cap[0].starts_with('!'),
+                is_image(matched),
             );
         }
         for cap in ref_use_re.captures_iter(&item.text) {
+            let matched = cap.get(0).expect("reference link");
+            if is_escaped(matched.start() + usize::from(matched.as_str().starts_with('!'))) {
+                continue;
+            }
             let raw_lbl = if !cap[2].is_empty() { &cap[2] } else { &cap[1] };
             let label = normalize_ref_label(raw_lbl);
             if !label.is_empty() {
@@ -1201,7 +1254,7 @@ pub fn extract_relative_markdown_links(text: &str, prompt_path: &str) -> Vec<Rel
                         item.line_no,
                         in_deps,
                         in_caller_nav,
-                        cap[0].starts_with('!'),
+                        is_image(matched),
                     );
                 }
             }

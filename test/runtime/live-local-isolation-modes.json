@@ -1,0 +1,498 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "human_auth": {
+      "verified": false
+    },
+    "prepare": {
+      "state": "ready",
+      "mode": "os"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "check",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "native-windows-sandbox-pass",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "platform": "windows",
+          "windows_sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "native-windows-sandbox": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/sandbox_mode",
+            "=",
+            "os"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "whole-agent-sandbox-pass",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--agent-sandbox",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "whole-agent-sandbox": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/agent_sandbox",
+            "=",
+            true
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-sandbox-os-on-untrusted-repo",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--sandbox",
+          "os",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "trust": "untrusted",
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "vm-fails-closed-no-downgrade": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Untrusted repos require VM isolation; --sandbox os is forbidden.\n"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-vm-silent-downgrade-to-os",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--sandbox",
+          "vm",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "vm-fails-closed-no-downgrade": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Blocked by VM sandbox. Run pdd doctor.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/sandbox_mode",
+            "=",
+            "vm"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-agent-sandbox-with-unsafe",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--agent-sandbox",
+          "--unsafe-no-sandbox",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "agent-sandbox-forbids-unsafe": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-invalid-sandbox-mode",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--sandbox",
+          "docker",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "check": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "agent-sandbox-forbids-unsafe": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

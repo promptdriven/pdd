@@ -60,7 +60,7 @@ if (args.includes('--fixture-wait')) setInterval(() => {}, 1000);
 `, { mode: 0o700 });
   const env = {
     PATH: process.env.PATH, HOME: home, PDD_STATE_DIR: join(cwd, 'state'),
-    PDD_CODEX_BIN: fake, PDD_CLAUDE_BIN: fake, PDD_AGY_BIN: fake, PDD_NO_UPDATE_CHECK: '1',
+    PDD_CODEX_BIN: fake, PDD_CODEX_WARM_LEASE_GRACE_SECONDS: '0', PDD_CLAUDE_BIN: fake, PDD_AGY_BIN: fake, PDD_NO_UPDATE_CHECK: '1',
     PDD_ACCOUNTS_URL: `http://127.0.0.1:${server.address().port}`, PDD_TOKEN: 'synthetic-fixture-auth',
   };
   function run(command, args, count = 0) {

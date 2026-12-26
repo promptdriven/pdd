@@ -63,6 +63,7 @@ pub struct LocalLintOptions {
     pub metrics: bool,
     pub max_warnings: Option<usize>,
     pub fix: bool,
+    pub contracts_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +180,7 @@ pub fn run_local_lint_with_warning_limit(
             metrics,
             max_warnings,
             fix: false,
+            contracts_only: false,
         },
     )
 }
@@ -272,6 +274,7 @@ fn run_lint(
         metrics,
         max_warnings,
         fix,
+        contracts_only,
     } = opts;
     let is_diff_requested = req.diff.is_some();
     if no_git && is_diff_requested {
@@ -552,20 +555,42 @@ fn run_lint(
         ));
     }
 
-    let effective_files = scope.effective_files().to_vec();
+    let effective_files: Vec<String> = if contracts_only {
+        scope
+            .effective_files()
+            .iter()
+            .filter(|p| {
+                (p.starts_with("contracts/") && p.ends_with(".md"))
+                    || matches!(
+                        p.as_str(),
+                        "product/map.md"
+                            | "product/plan.md"
+                            | "product/design.md"
+                            | "product/architecture.md"
+                    )
+            })
+            .cloned()
+            .collect()
+    } else {
+        scope.effective_files().to_vec()
+    };
     let project = lint_repo_project_with_svg(
         ProjectLintRequest {
             root: &root,
             files: Some(&effective_files),
             prompt_paths: None,
             test_paths: None,
-            scope: Some(&mut scope),
+            scope: if contracts_only {
+                None
+            } else {
+                Some(&mut scope)
+            },
             config: None,
             workspace_policy: None,
             trust_base_ref: resolved_diff_base,
             enforce_base_trust: false,
         },
-        req.include_svg,
+        req.include_svg && !contracts_only,
     );
 
     let disabled = project.effective_disabled();
@@ -663,13 +688,21 @@ fn run_lint(
     let mut warnings = Vec::new();
     let mut seen_warn = HashSet::new();
     for w in project.warnings().iter().cloned().chain(diff_warnings) {
+        if contracts_only && w.contains("[product-prompt-inventory-drift]") {
+            continue;
+        }
         if seen_warn.insert(w.clone()) {
             warnings.push(w);
         }
     }
 
-    let mut findings = project.findings().to_vec();
-    findings.extend(diff_findings);
+    let mut findings: Vec<LintFinding> = project
+        .findings()
+        .iter()
+        .cloned()
+        .chain(diff_findings)
+        .filter(|f| !(contracts_only && f.code() == "product-prompt-inventory-drift"))
+        .collect();
 
     let mut notes = project.notes().to_vec();
     let selected_scope = match scope.mode() {
@@ -691,23 +724,25 @@ fn run_lint(
     let single_scenario_target = !is_diff_requested
         && matches!(req.words, [word] if word.ends_with(".json"))
         && scope.direct_files().len() == 1;
-    if let Err(error) = apply_runtime_findings(
-        &root,
-        &effective_files,
-        &scope,
-        &project,
-        single_scenario_target,
-        &mut problems,
-        &mut warnings,
-        &mut findings,
-    ) {
-        return write_lint_failure(
-            req.json,
-            metrics,
-            &format!("Local lint failed. Reason: {}", error.message()),
-            stdout_buf,
-            stderr_buf,
-        );
+    if !contracts_only {
+        if let Err(error) = apply_runtime_findings(
+            &root,
+            &effective_files,
+            &scope,
+            &project,
+            single_scenario_target,
+            &mut problems,
+            &mut warnings,
+            &mut findings,
+        ) {
+            return write_lint_failure(
+                req.json,
+                metrics,
+                &format!("Local lint failed. Reason: {}", error.message()),
+                stdout_buf,
+                stderr_buf,
+            );
+        }
     }
 
     let counted_warnings = findings

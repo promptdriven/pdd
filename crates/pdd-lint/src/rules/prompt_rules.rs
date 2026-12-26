@@ -5,18 +5,46 @@ use crate::rules::scope::is_contract_doc_path;
 use crate::rules::RawFinding;
 use crate::story::is_lintable_story_path;
 use pdd_core::discovery::contract_sections::MarkdownSections;
-use pdd_core::discovery::markdown_refs::{markdown_context_raw, resolve_context_path};
+use pdd_core::discovery::markdown_refs::{
+    is_navigation_screen, markdown_context_raw, resolve_context_path,
+};
 use pdd_core::discovery::sparse_uses_targets;
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, is_native_only_prompt, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
 };
 use pdd_infra::git::SPARSE_PATH_GUIDANCE;
-use pdd_infra::path::{decode_uri_component_lossy, is_secret_path};
+use pdd_infra::path::{decode_uri_component_lossy, is_secret_path, posix_dirname};
 use pdd_infra::redact::format_teaching_detail;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub(crate) fn relative_posix_path(from_file: &str, to_file: &str) -> String {
+    let from_dir = posix_dirname(from_file);
+    let from_parts: Vec<&str> = if from_dir == "." || from_dir.is_empty() {
+        Vec::new()
+    } else {
+        from_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    let to_parts: Vec<&str> = to_file.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = vec![".."; from_parts.len() - common];
+    for part in &to_parts[common..] {
+        out.push(part);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
 
 fn is_markdown_doc_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -745,6 +773,13 @@ where
     let targets: HashSet<_> = target_prompts.iter().collect();
     for mut group in components.groups {
         group.sort();
+        let screens: HashSet<_> = group
+            .iter()
+            .filter(|path| get_prompt_text(path).is_some_and(|text| is_navigation_screen(&text)))
+            .collect();
+        if screens.len() == group.len() {
+            continue;
+        }
         let Some(from) = group.iter().find(|member| targets.contains(member)) else {
             continue;
         };
@@ -754,6 +789,23 @@ where
         else {
             continue;
         };
+        let (repair_from, repair_to) = if screens.contains(from) && screens.contains(to) {
+            // A mixed cycle needs a repair on an edge involving a non-screen prompt.
+            group
+                .iter()
+                .find_map(|source| {
+                    adj[source]
+                        .iter()
+                        .find(|target| {
+                            group.binary_search(target).is_ok()
+                                && !(screens.contains(source) && screens.contains(target))
+                        })
+                        .map(|target| (source, target))
+                })
+                .unwrap_or((from, to))
+        } else {
+            (from, to)
+        };
         findings.push(RawFinding::with_fix(
             from,
             edge_line[&(from.clone(), to.clone())],
@@ -762,7 +814,7 @@ where
             "prompt dependency",
             "warn",
             format!("Prompt dependency cycle among {} prompts ({}).", group.len(), group.join(", ")),
-            format!("Break the cycle starting at \"{from} -> {to}\" by extracting a shared contract or injecting a <port>.<op> interface"),
+            format!("Break the cycle starting at \"{repair_from} -> {repair_to}\" by extracting a shared contract or injecting a <port>.<op> interface"),
         ));
     }
 

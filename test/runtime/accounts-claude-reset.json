@@ -1,0 +1,747 @@
+{
+  "entry_path": "prompts/cli/accounts-cli.prompt.md",
+  "initial_world": {
+    "clock_reads": [],
+    "local_calls": [],
+    "side_effects": [],
+    "state": {
+      "version": 1,
+      "enrolled": true,
+      "providers": [
+        "codex",
+        "claude",
+        "agy"
+      ],
+      "active": {
+        "claude": {
+          "account_id": "acc_claude_1",
+          "label": "claude-max",
+          "provider": "claude",
+          "state": "cooling",
+          "five_hour_used_percent": 100,
+          "weekly_used_percent": 100
+        }
+      },
+      "cooling": {
+        "claude": {
+          "wake_at": "2026-12-28T00:00:00Z"
+        }
+      },
+      "reauth": {}
+    }
+  },
+  "simulation": {
+    "clock.now": {
+      "action": "port.write",
+      "world_pointer": "/clock_reads",
+      "result_template": {
+        "now_ms": 1798027200000
+      }
+    },
+    "credentials.read_bundle": "port.write(/side_effects)",
+    "agy.sign_in": "port.write(/side_effects)",
+    "accounts_cloud.upload": "port.write(/side_effects)",
+    "accounts_cloud.list": "port.write(/side_effects)",
+    "process.spawn": "port.write(/side_effects)",
+    "fs.read": "port.write(/local_calls)",
+    "fs.write": "port.write(/local_calls)",
+    "fs.lock": "port.write(/local_calls)",
+    "fs.unlink_shared_lease": {
+      "action": "port.write",
+      "world_pointer": "/local_calls",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "fs.clear_reauth": {
+      "action": "port.write",
+      "world_pointer": "/local_calls",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "accounts_state.read": "world.read(/state, result=/state)",
+    "accounts_state.write": "world.write(/state, value=/state, result=/state)",
+    "http.accounts_request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts",
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-ok"
+            }
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc_claude_1",
+                  "label": "claude-max",
+                  "provider": "claude",
+                  "plan": "max",
+                  "state": "cooling",
+                  "is_owner": true,
+                  "five_hour_used_percent": 100,
+                  "weekly_used_percent": 100,
+                  "reset_credits_mode": "manual",
+                  "reset_credits_available": 1,
+                  "next_reset_credit_expires_at": "2026-12-31T23:59:59Z"
+                },
+                {
+                  "account_id": "acc_codex_1",
+                  "label": "codex-work",
+                  "provider": "codex",
+                  "state": "cooling",
+                  "is_owner": true
+                },
+                {
+                  "account_id": "acc_agy_1",
+                  "label": "agy-work",
+                  "provider": "agy",
+                  "state": "ready",
+                  "is_owner": true
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_claude_1/reset",
+            "body": {
+              "dry_run": true
+            },
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-ok"
+            }
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "dry_run": true,
+              "provider": "claude",
+              "reset_type": null,
+              "programmatic_redemption_enabled": true,
+              "available_count": 1,
+              "by_type": {
+                "general": {
+                  "available_count": 1,
+                  "earliest_expires_at": "2026-12-31T23:59:59Z"
+                },
+                "fable_opus": {
+                  "available_count": 0,
+                  "earliest_expires_at": null
+                }
+              },
+              "selected_credit": {
+                "id": "full-reset-2612",
+                "reset_type": "general",
+                "status": "available",
+                "title": "Full limit reset",
+                "expires_at": "2026-12-31T23:59:59Z",
+                "resets_left": 1,
+                "usable_now": true,
+                "gives_back_weekly": true,
+                "clears": [
+                  "five_hour",
+                  "seven_day"
+                ]
+              },
+              "credits": [
+                {
+                  "id": "full-reset-2612",
+                  "reset_type": "general",
+                  "status": "available",
+                  "title": "Full limit reset",
+                  "expires_at": "2026-12-31T23:59:59Z",
+                  "resets_left": 1,
+                  "usable_now": true,
+                  "gives_back_weekly": true,
+                  "clears": [
+                    "five_hour",
+                    "seven_day"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_claude_1/reset",
+            "body": {
+              "dry_run": false,
+              "reset_type": "general"
+            },
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-ok"
+            }
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "reset": true,
+              "outcome": "reset",
+              "provider": "claude",
+              "reset_type": "general",
+              "credit_id": "full-reset-2612",
+              "remaining_credits": 0,
+              "account": {
+                "account_id": "acc_claude_1",
+                "label": "claude-max",
+                "provider": "claude",
+                "state": "ready",
+                "five_hour_used_percent": 0,
+                "five_hour_reset_at": null,
+                "weekly_used_percent": 0,
+                "weekly_reset_at": null,
+                "reset_credits_available": 0
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "PATCH",
+            "path": "/v1/accounts/acc_claude_1/policy",
+            "body": {
+              "reset_credits_mode": "expiring_only"
+            },
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-ok"
+            }
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "account": {
+                "account_id": "acc_claude_1",
+                "label": "claude-max",
+                "provider": "claude",
+                "reset_credits_mode": "expiring_only"
+              }
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "GET",
+            "path": "/v1/accounts",
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-manual-only"
+            }
+          },
+          "result": {
+            "status": 200,
+            "data": {
+              "accounts": [
+                {
+                  "account_id": "acc_claude_1",
+                  "label": "claude-max",
+                  "provider": "claude",
+                  "state": "cooling",
+                  "is_owner": true
+                }
+              ],
+              "pending_invites": []
+            }
+          }
+        },
+        {
+          "args": {
+            "method": "POST",
+            "path": "/v1/accounts/acc_claude_1/reset",
+            "body": {
+              "dry_run": false
+            },
+            "env": {
+              "PDD_STATE_DIR": "/state/claude-manual-only"
+            }
+          },
+          "result": {
+            "status": 409,
+            "data": {
+              "error": "claude_reset_manual_only",
+              "code": "claude_reset_manual_only",
+              "message": "Programmatic Claude reset redemption is disabled for 'claude-max'; redeem manually in Claude Settings > Usage -> Reset for free."
+            }
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "claude-dry-run",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "claude-max"
+        ],
+        "options": {
+          "--dry-run": true
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        }
+      },
+      "checks": {
+        "claude-dry-run": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "1 reset credit available"
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Full limit reset"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "fs.unlink_shared_lease",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "claude-redeem-disabled",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "claude-max"
+        ],
+        "options": {
+          "--yes": true
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-manual-only"
+        }
+      },
+      "checks": {
+        "claude-redeem-disabled": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Claude Settings > Usage -> Reset for free"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "fs.unlink_shared_lease",
+            "=",
+            0
+          ],
+          [
+            "world",
+            "/state/active/claude/state",
+            "=",
+            "cooling"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "agy-rejected",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "agy-work"
+        ],
+        "options": {
+          "--yes": true
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        }
+      },
+      "checks": {
+        "agy-rejected": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Usage limit resets are only supported for Codex and Claude accounts"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "fs.unlink_shared_lease",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "codex-reset-type-rejected",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "codex-work"
+        ],
+        "options": {
+          "--reset-type": "general",
+          "--yes": true
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        }
+      },
+      "checks": {
+        "agy-rejected": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "--reset-type is only supported for Claude accounts."
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "fs.unlink_shared_lease",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "claude-no-yes-noninteractive",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "claude-max"
+        ],
+        "options": {},
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        },
+        "stdin_is_tty": false
+      },
+      "checks": {
+        "claude-dry-run": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Confirmation required"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "claude-reset-yes",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.reset",
+        "operands": [
+          "claude-max"
+        ],
+        "options": {
+          "--reset-type": "general",
+          "--yes": true
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        }
+      },
+      "checks": {
+        "claude-reset-yes": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "Reset usage limits for \"claude-max\""
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "0 reset credits remaining"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "accounts_state.write",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "fs.unlink_shared_lease",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/state/active/claude/state",
+            "=",
+            "ready"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "claude-policy-expiring-only",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.policy",
+        "operands": [
+          "claude-max"
+        ],
+        "options": {
+          "--reset-credits": "expiring_only"
+        },
+        "cwd": "/work",
+        "env": {
+          "PDD_STATE_DIR": "/state/claude-ok"
+        }
+      },
+      "checks": {
+        "claude-policy-and-advisory": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/message",
+            "contains",
+            "expiring_only"
+          ],
+          [
+            "calls",
+            "http.accounts_request",
+            "=",
+            2
+          ]
+        ]
+      }
+    },
+    {
+      "id": "advisory-claude-resets-left-and-unusable",
+      "op": "summarize_accounts_reset_status",
+      "input": {
+        "now_ms": 1798027200000,
+        "accounts": [
+          {
+            "account_id": "acc_claude_usable",
+            "label": "claude-usable",
+            "provider": "claude",
+            "state": "cooling",
+            "five_hour_used_percent": 100,
+            "weekly_used_percent": 100,
+            "weekly_reset_at": "2026-12-28T00:00:00Z",
+            "reset_credits": {
+              "credits": [
+                {
+                  "id": "full-reset-2612",
+                  "reset_type": "general",
+                  "status": "available",
+                  "title": "Full limit reset",
+                  "expires_at": "2026-12-23T14:00:00Z",
+                  "resets_left": 2,
+                  "paused": false,
+                  "usable_now": true,
+                  "gives_back_weekly": true,
+                  "clears": [
+                    "five_hour",
+                    "seven_day"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "account_id": "acc_claude_gated",
+            "label": "claude-gated",
+            "provider": "claude",
+            "state": "cooling",
+            "five_hour_used_percent": 100,
+            "weekly_used_percent": 100,
+            "reset_credits": {
+              "credits": [
+                {
+                  "id": "gated-reset",
+                  "reset_type": "general",
+                  "status": "available",
+                  "title": "Cooldown gated reset",
+                  "expires_at": "2026-12-23T12:30:00Z",
+                  "resets_left": 1,
+                  "paused": false,
+                  "usable_now": false
+                }
+              ]
+            }
+          },
+          {
+            "account_id": "acc_agy_ignored",
+            "label": "agy-seat",
+            "provider": "agy",
+            "state": "cooling",
+            "weekly_used_percent": 100,
+            "reset_credits_available": 3,
+            "next_reset_credit_expires_at": "2026-12-23T12:20:00Z"
+          }
+        ]
+      },
+      "checks": {
+        "claude-policy-and-advisory": [
+          [
+            "result",
+            "/reset_credits/total_available",
+            "=",
+            6
+          ],
+          [
+            "result",
+            "/recommended_next_reset/label",
+            "=",
+            "claude-usable"
+          ],
+          [
+            "result",
+            "/recommended_next_reset/provider",
+            "=",
+            "claude"
+          ],
+          [
+            "result",
+            "/recommended_next_reset/available_count",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/recommended_next_reset/command",
+            "=",
+            "pdd accounts reset claude-usable"
+          ]
+        ]
+      }
+    }
+  ]
+}

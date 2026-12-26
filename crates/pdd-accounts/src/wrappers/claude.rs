@@ -50,6 +50,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) const SHARED_CLAUDE_RUNTIME_VERSION: &str = "v2";
+pub const CLAUDE_PRINT_IDLE_LEASE_GRACE_MS: i64 = 120_000;
 
 const STRIPPED_CLAUDE_ENV_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -247,6 +248,95 @@ fn sweep_stale_session_files(sessions_dir: &Path, holders: &BTreeMap<u32, Map<St
         {
             unlink_quiet(&entry.path());
         }
+    }
+}
+
+fn has_active_idle_grace(meta: &Map<String, Value>, now_ms: i64) -> bool {
+    meta.get("idle_grace_until")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_to_epoch_ms)
+        .is_some_and(|until| until > now_ms)
+}
+
+/// Sweeps dead legacy v1 files under `pdd-claude-<uid>/{pids,sessions,lease.json}` alongside `v2/`,
+/// while preserving any live legacy holder still running across an upgrade.
+fn sweep_legacy_claude_runtime_root(shared: &Path) {
+    let uid = Some(current_uid());
+    let legacy_pids_dir = shared.join("pids");
+    let legacy_sessions_dir = shared.join("sessions");
+    let legacy_lease_path = shared.join("lease.json");
+
+    let mut live_legacy_pids: BTreeSet<u32> = BTreeSet::new();
+    let mut live_legacy_settings: BTreeSet<String> = BTreeSet::new();
+    let mut dead_legacy_settings: BTreeSet<String> = BTreeSet::new();
+
+    if is_safe_readable_dir(&legacy_pids_dir, uid) {
+        if let Ok(entries) = fs::read_dir(&legacy_pids_dir) {
+            let pids: BTreeSet<u32> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    let number = name.strip_suffix(".lock").unwrap_or(name);
+                    let pid = number.parse::<u32>().ok()?;
+                    (pid > 0 && pid.to_string() == number).then_some(pid)
+                })
+                .collect();
+            for pid in pids {
+                let record = legacy_pids_dir.join(pid.to_string());
+                let lock = record.with_extension("lock");
+                let lock_exists = fs::symlink_metadata(&lock).is_ok();
+                let alive = if lock_exists {
+                    holder_lock_is_held(&lock)
+                } else {
+                    super::session::default_is_pid_alive(pid)
+                };
+                if alive {
+                    live_legacy_pids.insert(pid);
+                    if let Some(meta) = read_safe_json_regular_file(&record, uid) {
+                        if let Some(sf) = meta.get("settings_file").and_then(Value::as_str) {
+                            live_legacy_settings.insert(sf.to_string());
+                        }
+                    }
+                } else {
+                    if let Some(meta) = read_safe_json_regular_file(&record, uid) {
+                        if let Some(sf) = meta.get("settings_file").and_then(Value::as_str) {
+                            dead_legacy_settings.insert(sf.to_string());
+                        }
+                    }
+                    unlink_quiet(&record);
+                    unlink_quiet(&lock);
+                }
+            }
+        }
+    }
+
+    if is_safe_readable_dir(&legacy_sessions_dir, uid) {
+        if let Ok(entries) = fs::read_dir(&legacy_sessions_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if live_legacy_settings.contains(&name) {
+                    continue;
+                }
+                let referenced_dead = dead_legacy_settings.contains(&name);
+                let parsed_dead_pid = name
+                    .strip_prefix("settings-")
+                    .and_then(|rest| rest.split('-').next())
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .is_some_and(|pid| {
+                        pid > 0
+                            && !live_legacy_pids.contains(&pid)
+                            && !super::session::default_is_pid_alive(pid)
+                    });
+                if referenced_dead || parsed_dead_pid {
+                    unlink_quiet(&entry.path());
+                }
+            }
+        }
+    }
+
+    if live_legacy_pids.is_empty() {
+        let _ = unlink_shared_lease(&legacy_lease_path);
     }
 }
 
@@ -491,6 +581,7 @@ fn acquire_shared_claude_session_with_options(
         assert_safe_runtime_dir(&runtime_dir, false, None, "pdd-claude runtime")?;
         assert_safe_runtime_dir(&pids_dir, false, None, "pdd-claude pids")?;
         assert_safe_runtime_dir(&sessions_dir, false, None, "pdd-claude sessions")?;
+        sweep_legacy_claude_runtime_root(&shared);
         let holders = live_claude_holders(&pids_dir, true);
         sweep_stale_session_files(&sessions_dir, &holders);
 
@@ -526,7 +617,8 @@ fn acquire_shared_claude_session_with_options(
             selection_changed
                 || selected_seat_unusable
                 || is_local_reauth_unresolved(Some(account_id), refreshed_at, Some(saved.reauth()))
-                || !has_live_claude_holder(&holders, lease_id)
+                || !(has_live_claude_holder(&holders, lease_id)
+                    || has_active_idle_grace(meta, now_ms))
         });
         if exists && stale {
             unlink_shared_lease(&lease_path)?;
@@ -545,7 +637,21 @@ fn acquire_shared_claude_session_with_options(
                 if let Some(t) = meta.get("gateway_bearer_token").and_then(Value::as_str) {
                     remember_secret(t);
                 }
-                (Value::Object(meta.clone()), true, None)
+                let mut reused_meta = meta.clone();
+                if reused_meta
+                    .get("idle_grace_until")
+                    .is_some_and(|v| !v.is_null())
+                {
+                    // Clear idle grace while held so an abrupt crash cannot reuse as clean grace.
+                    reused_meta.insert("idle_grace_until".to_string(), Value::Null);
+                    let meta_text = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&Value::Object(reused_meta.clone()))
+                            .unwrap_or_else(|_| "{}".to_string())
+                    );
+                    let _ = write_atomic_private(&lease_path, meta_text.as_bytes(), 0o700, 0o600);
+                }
+                (Value::Object(reused_meta), true, None)
             }
             _ => {
                 let mut req = LeaseRequest::for_provider("claude");
@@ -617,15 +723,20 @@ fn acquire_shared_claude_session_with_options(
         )?;
         let pid_path = pids_dir.join(pid.to_string());
         let lock_path = pid_path.with_extension("lock");
-        let pid_text = format!(
-            "{}\n",
-            json!({
-                "pid": pid,
-                "startedAt": now_ms,
-                "lease_id": lease_val["lease_id"],
-                "settings_file": settings_path.file_name().and_then(|name| name.to_str()),
-            })
-        );
+        let herdr_pane = env
+            .get("HERDR_PANE_ID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let mut pid_rec = json!({
+            "pid": pid,
+            "startedAt": now_ms,
+            "lease_id": lease_val["lease_id"],
+            "settings_file": settings_path.file_name().and_then(|name| name.to_str()),
+        });
+        if let Some(pane_id) = herdr_pane {
+            pid_rec["herdr_pane_id"] = Value::String(pane_id.to_string());
+        }
+        let pid_text = format!("{pid_rec}\n");
         let holder_lock = (|| {
             write_atomic_private(&lock_path, b"", 0o700, 0o600)
                 .map_err(|err| CloudAccountsError::new(err, "io_error"))?;
@@ -674,6 +785,15 @@ pub fn release_shared_claude_session(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<Option<String>, CloudAccountsError> {
+    release_shared_claude_session_with_options(session, cwd, env, false)
+}
+
+pub fn release_shared_claude_session_with_options(
+    session: &ClaudeRuntimeSession,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    keep_idle_grace: bool,
+) -> Result<Option<String>, CloudAccountsError> {
     // SEC-7: Always unlink the 0600 session settings token file FIRST before any directory check
     // or lock acquisition so a failed safety check can never leave token material on disk.
     unlink_quiet(&session.settings_path);
@@ -713,7 +833,28 @@ pub fn release_shared_claude_session(
         if has_live_claude_holder(&remaining, lease_id) {
             return Ok(None);
         }
-        if read_safe_json_regular_file(lease_path, Some(current_uid()))
+        let now_ms = now_epoch_ms();
+        let current_meta = read_safe_json_regular_file(lease_path, Some(current_uid()));
+        if keep_idle_grace {
+            if let Some(mut meta) = current_meta.clone().filter(|meta| {
+                meta.get("lease_id").and_then(Value::as_str) == Some(lease_id)
+                    && is_reusable_claude_lease(meta, now_ms)
+            }) {
+                meta.insert(
+                    "idle_grace_until".to_string(),
+                    Value::String(iso_from_epoch_ms(now_ms + CLAUDE_PRINT_IDLE_LEASE_GRACE_MS)),
+                );
+                let text = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&Value::Object(meta))
+                        .unwrap_or_else(|_| "{}".to_string())
+                );
+                write_atomic_private(lease_path, text.as_bytes(), 0o700, 0o600)
+                    .map_err(|e| CloudAccountsError::new(e, "io_error"))?;
+                return Ok(None);
+            }
+        }
+        if current_meta
             .is_some_and(|meta| meta.get("lease_id").and_then(Value::as_str) == Some(lease_id))
         {
             unlink_shared_lease(lease_path)?;
@@ -802,8 +943,18 @@ fn acquire_pinned_claude_session_with_options(
         let mut lease_meta = normalize_claude_lease_record(&reply, now_ms)?;
         if let Some(obj) = lease_meta.as_object_mut() {
             obj.insert("auto_rotate".to_string(), Value::Bool(false));
-            // `pdd accounts` shows `*` only while this process is alive.
+            // `pdd accounts` shows active status only while this process is alive.
             obj.insert("pid".to_string(), Value::from(pid));
+            if let Some(pane_id) = env
+                .get("HERDR_PANE_ID")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert(
+                    "herdr_pane_id".to_string(),
+                    Value::String(pane_id.to_string()),
+                );
+            }
         }
         let (settings_path, bare_env) = write_session_settings_file(
             &runtime_dir.join("sessions"),
@@ -1188,6 +1339,8 @@ fn run_claude(
         gateway_origin: String::new(),
         pddg_grant: String::new(),
         rate_limit_tier: None,
+        seat_label: None,
+        owner_login: None,
         is_window_1_with_replaced_cache: false,
         is_owner: false,
         auto_rotate: true,
@@ -1440,7 +1593,9 @@ fn run_claude(
     if session.pinned {
         let _ = release_pinned_claude_session(&session, cwd, env);
     } else {
-        let _ = release_shared_claude_session(&session, cwd, env);
+        let keep_idle_grace =
+            inspection.has_print_flag() && sig_guard.received_signal_name().is_none();
+        let _ = release_shared_claude_session_with_options(&session, cwd, env, keep_idle_grace);
     }
     result.finish(stdout, stderr)
 }

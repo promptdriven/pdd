@@ -1,0 +1,293 @@
+{
+  "entry_path": "prompts/cli/pdd-codex.prompt.md",
+  "steps": [
+    {
+      "id": "reject-bad-nonce-alone",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": false,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": null
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/action", "=", "reject_unauthenticated"],
+          ["result", "/http_status", "=", 403],
+          ["result", "/cache_eligible", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-non-loopback-host-alone",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": false,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": null
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/action", "=", "reject_unauthenticated"],
+          ["result", "/http_status", "=", 403],
+          ["result", "/cache_eligible", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "reject-browser-origin-alone",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": true,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": null
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/action", "=", "reject_unauthenticated"],
+          ["result", "/http_status", "=", 403],
+          ["result", "/cache_eligible", "=", false]
+        ]
+      }
+    },
+    {
+      "id": "upstream-403-purges-cache",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 403,
+        "cache_eligible": true,
+        "has_cached_entry": true,
+        "upstream_x_models_etag": "W/\"new-v2\"",
+        "cached_models_etag": "W/\"old-v1\""
+      },
+      "checks": {
+        "purge-cache-on-auth-failure-and-reject-local-spoofing": [
+          ["result", "/client_status", "=", 403],
+          ["result", "/serve_cached_body", "=", false],
+          ["result", "/store_cache", "=", false],
+          ["result", "/purge_account_cache", "=", true],
+          ["result", "/mark_models_stale", "=", false],
+          ["result", "/reject_reason", "=", "auth_invalidated"]
+        ]
+      }
+    },
+    {
+      "id": "reject-secret-content-response",
+      "op": "apply_codex_catalog_response",
+      "input": {
+        "upstream_status": 200,
+        "cache_eligible": true,
+        "has_cached_entry": false,
+        "is_streaming": false,
+        "is_json_content_type": true,
+        "body_bytes": 12000,
+        "has_error_field": false,
+        "has_valid_shape": true,
+        "has_signed_download_urls": false,
+        "has_secret_content": true
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/client_status", "=", 200],
+          ["result", "/store_cache", "=", false],
+          ["result", "/reject_reason", "=", "secret_content_detected"]
+        ]
+      }
+    },
+    {
+      "id": "plugins-encoded-signed-url-bypass",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/ps/plugins/installed",
+        "query": "?include%44ownloadUrls=true&limit=200",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000030,
+        "cached_entry": null
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "plugins-delete-legacy-lease-path-purges",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "DELETE",
+        "path": "/v1/codex-gateway/lse_99/backend-api/ps/plugins/demo",
+        "query": null,
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000040,
+        "cached_entry": null
+      },
+      "checks": {
+        "safe-plugins-installed-cache-and-signed-url-bypass": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/purge_plugins_cache", "=", true]
+        ]
+      }
+    },
+    {
+      "id": "isolate-plan-solo-and-version",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.180.0",
+        "account_id": "acc_alpha",
+        "plan_type": "team",
+        "owner_solo_mode": true,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.180.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|",
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "isolate-cache-across-accounts-and-changes": [
+          ["result", "/action", "=", "fetch_origin"],
+          ["result", "/cache_key", "=", "acc_alpha|team|solo|https://accounts.promptdriven.ai|/codex/models|client_version=0.180.0|0.180.0|"],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "negative-clock-skew-fetches-origin",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": true,
+        "now_unix_s": 1699999900,
+        "cached_entry": {
+          "cache_key": "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|",
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "isolate-cache-across-accounts-and-changes": [
+          ["result", "/action", "=", "fetch_origin"],
+          ["result", "/upstream_if_none_match", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "cache-disabled-env-bypasses-cache",
+      "op": "plan_codex_catalog_request",
+      "input": {
+        "method": "GET",
+        "path": "/backend-api/codex/models",
+        "query": "client_version=0.179.0",
+        "account_id": "acc_alpha",
+        "plan_type": "pro",
+        "owner_solo_mode": false,
+        "gateway_origin": "https://accounts.promptdriven.ai",
+        "client_version": "0.179.0",
+        "proxy_nonce_valid": true,
+        "bearer_grant_valid": true,
+        "host_is_loopback": true,
+        "has_origin_header": false,
+        "lease_valid": true,
+        "cache_enabled": false,
+        "now_unix_s": 1700000017,
+        "cached_entry": {
+          "cache_key": "acc_alpha|pro|shared|https://accounts.promptdriven.ai|/codex/models|client_version=0.179.0|0.179.0|",
+          "etag": "W/\"69d3bfa268e5fd0b7eeb40e46920485b\"",
+          "fetched_at_unix_s": 1700000000,
+          "stale": false
+        }
+      },
+      "checks": {
+        "never-cache-or-fake-telemetry-and-inference": [
+          ["result", "/action", "=", "passthrough"],
+          ["result", "/cache_eligible", "=", false],
+          ["result", "/cache_key", "=", null]
+        ]
+      }
+    }
+  ]
+}

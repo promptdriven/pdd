@@ -1,0 +1,236 @@
+{
+  "entry_path": "prompts/cli/repo-hygiene-lint.prompt.md",
+  "initial_world": {
+    "files": {
+      "/valid/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-catalog | web | 1 | S01 | plan PR | prompts/web/catalog* |\n| R2-checkout | api | 1 | S02 | plan PR | prompts/api/checkout* |\n"
+      },
+      "/legacy/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| R1-web | web | 1 | S01 | plan PR |\n| R2-api | api | 1 | S02 | plan PR |\n"
+      },
+      "/overlap/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-api | api | 1 | S01 | plan PR | prompts/api/order* |\n| R2-orders | api | 1 | S02 | plan PR | prompts/api/orders.prompt.md |\n"
+      },
+      "/overlap/prompts/ok.prompt.md": {
+        "kind": "file",
+        "content": "# OK helper\n\nReturns OK.\n"
+      },
+      "/frozen/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-bad | api | 1 | S01 | plan PR | contracts/orders.md |\n"
+      },
+      "/cycle/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-a | api | 1 | S01 | R2-b | prompts/api/a.prompt.md |\n| R2-b | web | 1 | S02 | R1-a | prompts/web/b.prompt.md |\n"
+      },
+      "/bad-dag/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| R1-a | api | 1 | S01 | plan PR |\n| R1-a | api | 1 | S02 | plan PR |\n| R2-b | web | 2 | S03 | R9-missing |\n"
+      },
+      "/bad-owns/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-empty | api | 1 | S01 | plan PR | - |\n| R2-bad | web | 1 | S02 | plan PR | ../escape.prompt.md |\n"
+      }
+    },
+    "peer_calls": []
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "lint_files.walk": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {"path": "/valid"},
+          "result": {"paths": ["/valid/product/plan.md"]}
+        },
+        {
+          "args": {"path": "/legacy"},
+          "result": {"paths": ["/legacy/product/plan.md"]}
+        },
+        {
+          "args": {"path": "/overlap"},
+          "result": {"paths": ["/overlap/product/plan.md", "/overlap/prompts/ok.prompt.md"]}
+        },
+        {
+          "args": {"path": "/frozen"},
+          "result": {"paths": ["/frozen/product/plan.md"]}
+        },
+        {
+          "args": {"path": "/cycle"},
+          "result": {"paths": ["/cycle/product/plan.md"]}
+        },
+        {
+          "args": {"path": "/bad-dag"},
+          "result": {"paths": ["/bad-dag/product/plan.md"]}
+        },
+        {
+          "args": {"path": "/bad-owns"},
+          "result": {"paths": ["/bad-owns/product/plan.md"]}
+        }
+      ]
+    },
+    "git.exec": "port.write(/peer_calls)"
+  },
+  "steps": [
+    {
+      "id": "lint-valid-owns",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/valid",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "lint-legacy-no-owns",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/legacy",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "backward-compatible-without-owns": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "lint-concurrent-overlap",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/overlap",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-owns-overlap"],
+          ["result", "/findings/0/path", "=", "product/plan.md"],
+          ["result", "/findings/0/line", "=", 8]
+        ]
+      }
+    },
+    {
+      "id": "lint-frozen-stage0",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/frozen",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-claims-frozen-stage0"],
+          ["result", "/findings/0/path", "=", "product/plan.md"],
+          ["result", "/findings/0/line", "=", 7]
+        ]
+      }
+    },
+    {
+      "id": "lint-dag-cycle",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/cycle",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "reject-dag-cycles-and-unknown-needs": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 1],
+          ["result", "/findings/0/code", "=", "slice-dependency-cycle"],
+          ["result", "/findings/0/path", "=", "product/plan.md"],
+          ["result", "/findings/0/line", "=", 7]
+        ]
+      }
+    },
+    {
+      "id": "lint-duplicate-and-unknown-need",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/bad-dag",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "reject-dag-cycles-and-unknown-needs": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-duplicate-run"],
+          ["result", "/findings/1/code", "=", "slice-unknown-need"]
+        ]
+      }
+    },
+    {
+      "id": "lint-empty-and-invalid-owns",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/bad-owns",
+        "targets": [],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "reject-frozen-stage0-and-empty-owns": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/findings", "count", 2],
+          ["result", "/findings/0/code", "=", "slice-empty-owns"],
+          ["result", "/findings/1/code", "=", "slice-invalid-owns-path"]
+        ]
+      }
+    },
+    {
+      "id": "lint-unrelated-target-skips-plan",
+      "op": "run_offline_lint",
+      "input": {
+        "cwd": "/overlap",
+        "targets": ["prompts/ok.prompt.md"],
+        "no_git": true,
+        "json": true,
+        "metrics": false
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/ok", "=", true],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/findings", "count", 0]
+        ]
+      }
+    }
+  ]
+}

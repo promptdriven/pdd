@@ -33,6 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 use tempfile::tempdir;
 
 #[derive(Default)]
@@ -281,8 +284,7 @@ fn handle_pool_http(mut stream: TcpStream, state: &Arc<Mutex<PoolServerState>>, 
 
 fn write_exec_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     let p = dir.join(name);
-    fs::write(&p, content).unwrap();
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&p, content, 0o755);
     p
 }
 
@@ -1012,6 +1014,7 @@ fn accounts_status_0154_schema_layout_read_only_offline_symlinks_sanitization_an
             "cooling",
             "enrolled",
             "expiry_alerts",
+            "live_sessions",
             "pending_invites",
             "providers",
             "reauth_required",

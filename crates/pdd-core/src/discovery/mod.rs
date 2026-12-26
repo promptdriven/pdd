@@ -4,8 +4,10 @@ pub mod affected_ci;
 mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
+mod operations;
 pub mod preflight;
 pub mod scenario_cmds;
+pub mod slice_plan;
 pub mod story_migrate;
 pub mod story_plan;
 
@@ -1182,7 +1184,7 @@ fn extract_story_title(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn count_text_lines(text: &str) -> usize {
+pub fn count_text_lines(text: &str) -> usize {
     let trimmed = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
@@ -1343,9 +1345,23 @@ pub fn discover_project_with_runtime_policy(
     exclude_fixture_projects: bool,
     runtime_policy: &RuntimeUploadPolicy,
 ) -> Result<DiscoveredProject, WorkspaceError> {
-    discover_project_with_mode_and_policy(
+    discover_project_with_files_and_runtime_policy(
         root,
         None,
+        exclude_fixture_projects,
+        runtime_policy,
+    )
+}
+
+pub fn discover_project_with_files_and_runtime_policy(
+    root: &Path,
+    files: Option<&[String]>,
+    exclude_fixture_projects: bool,
+    runtime_policy: &RuntimeUploadPolicy,
+) -> Result<DiscoveredProject, WorkspaceError> {
+    discover_project_with_mode_and_policy(
+        root,
+        files,
         exclude_fixture_projects,
         false,
         Some(runtime_policy),
@@ -1510,7 +1526,7 @@ pub fn read_prompt(
 
     let has_interface_frontmatter = frontmatter.has_frontmatter
         && (frontmatter.error.is_some()
-            || frontmatter.kind.is_some()
+            || frontmatter.kind.as_deref() == Some("native-only")
             || frontmatter.reason.is_some()
             || !frontmatter.owns.is_empty());
     if has_interface_frontmatter {
@@ -1548,7 +1564,7 @@ pub fn read_prompt(
             let msg = if err_code == "native-reason-missing" {
                 format!("{path} /reason must state in plain words why the effect cannot be faked.")
             } else {
-                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, and optional prompt_svg: true|false.")
+                format!("{path} frontmatter must declare only kind: native-only, reason, optional owns, or kind: screen with optional terminal: true|false. Card preferences use prompt_svg: true|false.")
             };
             let refusal = PreflightProblem::new(path, err_code, "interface", msg);
             return Ok(PromptRead {

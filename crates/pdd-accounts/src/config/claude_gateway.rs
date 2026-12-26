@@ -246,6 +246,36 @@ pub fn build_claude_gateway_settings_overlay_with_options(
     } else {
         merged_env.remove("CLAUDE_CODE_RATE_LIMIT_TIER");
     }
+    if let Some(seat_label) = lease
+        .get("label")
+        .or_else(|| lease.pointer("/account/label"))
+        .or_else(|| lease.get("account_id"))
+        .or_else(|| lease.pointer("/account/account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        merged_env.insert(
+            "PDD_ACTIVE_SEAT".to_string(),
+            Value::String(seat_label.to_string()),
+        );
+    } else {
+        merged_env.remove("PDD_ACTIVE_SEAT");
+    }
+    if let Some(owner_login) = lease
+        .get("owner_login")
+        .or_else(|| lease.pointer("/account/owner_login"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        merged_env.insert(
+            "PDD_ACTIVE_ACCOUNT_OWNER".to_string(),
+            Value::String(owner_login.to_string()),
+        );
+    } else {
+        merged_env.remove("PDD_ACTIVE_ACCOUNT_OWNER");
+    }
 
     let managed_base_url =
         if lease.get("delivery_mode").and_then(Value::as_str) == Some("gateway_grant") {
@@ -288,10 +318,9 @@ pub fn build_claude_gateway_settings_overlay_with_options(
                 "CLAUDE_CODE_ENDPOINT_SERVES_WEB_SEARCH".to_string(),
                 Value::String("1".to_string()),
             );
-            merged_env.insert(
-                "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".to_string(),
-                Value::String("1".to_string()),
-            );
+            // Do not force CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY on OAuth sessions;
+            // Claude Code 2.1.354 skips it for OAuth and uses its native catalog.
+            merged_env.remove("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY");
             true
         } else {
             merged_env.remove("ANTHROPIC_BASE_URL");

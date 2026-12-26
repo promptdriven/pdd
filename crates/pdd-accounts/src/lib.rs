@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod cloud;
+pub mod codex_proxy;
 pub mod config;
 pub mod core;
 pub mod leases;

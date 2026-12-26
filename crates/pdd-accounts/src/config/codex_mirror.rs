@@ -58,9 +58,7 @@ const ISOLATED_CODEX_HOME_EXACT: &[&str] = &[
     "models_cache.json",
     "shell_snapshots",
     ".sqlite-maintenance.lock",
-    "installation_id",
     ".codex-global-state.json",
-    "version.json",
     "vendor_imports",
 ];
 
@@ -606,6 +604,42 @@ fn collect_runtime_writeback_prefixes(
     (resolved_rt, real_rt, prefixes)
 }
 
+/// Private marker recording the `SessionStart` group index of the Herdr hook
+/// injected into the stable shared runtime `hooks.json` overlay.
+pub(crate) const STABLE_HERDR_HOOK_MARKER_FILE: &str = ".pdd-herdr-hook";
+
+/// Approval keys for the injected Herdr hook in either a legacy `pane-*` home
+/// or the stable shared runtime overlay. Personal hook approvals never match.
+fn managed_runtime_hook_keys(runtime_codex_home: &Path) -> Option<[String; 2]> {
+    managed_pane_hook_keys(runtime_codex_home)
+        .or_else(|| stable_herdr_hook_keys(runtime_codex_home))
+}
+
+fn stable_herdr_hook_keys(runtime_codex_home: &Path) -> Option<[String; 2]> {
+    let marker = runtime_codex_home.join(STABLE_HERDR_HOOK_MARKER_FILE);
+    let meta = fs::symlink_metadata(&marker).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 {
+        return None;
+    }
+    let index: usize = fs::read_to_string(&marker).ok()?.trim().parse().ok()?;
+    let hook_file = runtime_codex_home.join("hooks.json");
+    let hook_meta = fs::symlink_metadata(&hook_file).ok()?;
+    if hook_meta.file_type().is_symlink() || !hook_meta.is_file() {
+        return None;
+    }
+    // Canonicalize the folder, never the hooks file, so a restored link to
+    // personal hooks can never be mistaken for the injected overlay.
+    let canonical = fs::canonicalize(runtime_codex_home)
+        .ok()?
+        .join("hooks.json");
+    Some([hook_file, canonical].map(|path| {
+        format!(
+            "{}:session_start:{index}:0",
+            path.to_string_lossy().replace('\\', "/")
+        )
+    }))
+}
+
 fn edit_pane_approvals(
     content: &str,
     managed_keys: &[String; 2],
@@ -657,7 +691,7 @@ pub fn needs_codex_config_writeback_normalization(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
-    if managed_pane_hook_keys(runtime_codex_home)
+    if managed_runtime_hook_keys(runtime_codex_home)
         .is_some_and(|keys| edit_pane_approvals(&after_content, &keys, |_| None).is_some())
     {
         return true;
@@ -690,7 +724,7 @@ pub fn normalize_codex_config_writeback(
     let Ok(after_content) = fs::read_to_string(read_path) else {
         return false;
     };
-    let managed_keys = managed_pane_hook_keys(runtime_codex_home);
+    let managed_keys = managed_runtime_hook_keys(runtime_codex_home);
     let changed_during_run = !before_content.is_some_and(|before| before == after_content);
     let before = parse_codex_toml_quiet(before_content);
     let existing_approvals = before

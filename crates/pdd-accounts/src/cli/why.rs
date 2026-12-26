@@ -108,6 +108,7 @@ struct RankedSeat {
     drain_first_reason: Option<String>,
     safe_to_reset: bool,
     safe_to_reset_reason: Option<String>,
+    safe_to_reset_type: Option<String>,
     funding_mode: Option<String>,
     reset_credits_mode: Option<String>,
     reasons: Vec<String>,
@@ -142,6 +143,10 @@ fn humanize_reason_code(code: &str) -> String {
         "wait_for_free_weekly_reset" => "free weekly reset soon".to_string(),
         "five_hour_burst_hold" => "5h burst cooldown only".to_string(),
         "weekly_quota_remaining" => "weekly quota remaining".to_string(),
+        "fable_opus_reset_scope_mismatch" => {
+            "fable/opus reset cannot clear all-model weekly cap".to_string()
+        }
+        "reset_not_usable_now" => "reset credit not currently usable".to_string(),
         other => sanitize_status_text(Some(other)).replace('_', " "),
     }
 }
@@ -221,6 +226,12 @@ fn build_ranked_seat(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let safe_to_reset_type = advisory
+        .and_then(|a| a.get("safe_to_reset_type"))
+        .or_else(|| account.get("safe_to_reset_type"))
+        .and_then(Value::as_str)
+        .map(|s| sanitize_status_text(Some(s)))
+        .filter(|s| !s.is_empty());
     let funding_mode = account
         .get("funding_mode")
         .and_then(Value::as_str)
@@ -274,10 +285,17 @@ fn build_ranked_seat(
         }
     }
     if safe_to_reset {
+        let type_tag = safe_to_reset_type
+            .as_deref()
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
         if let Some(ref r) = safe_to_reset_reason {
-            reasons.push(format!("safe to reset ({})", humanize_reason_code(r)));
+            reasons.push(format!(
+                "safe to reset{type_tag} ({})",
+                humanize_reason_code(r)
+            ));
         } else {
-            reasons.push("safe to reset".to_string());
+            reasons.push(format!("safe to reset{type_tag}"));
         }
     }
     match extra_credits.as_ref().map(|ec| ec.indicator) {
@@ -319,6 +337,7 @@ fn build_ranked_seat(
         drain_first_reason,
         safe_to_reset,
         safe_to_reset_reason,
+        safe_to_reset_type,
         funding_mode,
         reset_credits_mode,
         reasons,
@@ -430,6 +449,7 @@ pub fn render_accounts_why(
                     "drain_first_reason": seat.drain_first_reason,
                     "safe_to_reset": seat.safe_to_reset,
                     "safe_to_reset_reason": seat.safe_to_reset_reason,
+                    "safe_to_reset_type": seat.safe_to_reset_type,
                     "funding_mode": seat.funding_mode,
                     "reset_credits_mode": seat.reset_credits_mode,
                     "locally_pinned": seat.locally_pinned,

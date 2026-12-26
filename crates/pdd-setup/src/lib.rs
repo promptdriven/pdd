@@ -36,6 +36,11 @@ use mcp::{setup_agent_mcp, SetupMcpOptions};
 use pdd_infra::fs_safe::read_json_object_quiet;
 use pdd_infra::path::display_path;
 use pdd_infra::subprocess::{lookup_env_ci, run_direct_command};
+use pdd_runtime::client::auth::read_gh_token;
+use pdd_runtime::telemetry::{
+    apply_telemetry_preference_with_options, resolve_telemetry_setting_in_home, TelemetrySetting,
+    TelemetrySource,
+};
 use project::{apply_global_prompt_space_default, refresh_existing_global_pdd_blocks};
 use skills::{
     canonical_path, executable_on_path, find_skills, format_cli_skill_skew_warnings,
@@ -1096,6 +1101,17 @@ where
                 }
             }
         }
+        if !handle_setup_telemetry(
+            guided_interactive,
+            gh_connected,
+            &setup_home,
+            &effective_env,
+            &mut stdin,
+            stdout,
+            stderr,
+        ) {
+            code = 1;
+        }
     }
     // Auto-refresh any remaining already-existing global instruction files whose
     // `<!-- pdd:start -->`...`<!-- pdd:end -->` block is stale, without creating new files
@@ -1243,6 +1259,116 @@ where
         }
     }
     code
+}
+
+const TELEMETRY_SETUP_PROMPT: &str =
+    "  Share active coding-agent timing stats (never code, prompt text, or file names; recommended: on)? [Y/n] ";
+
+fn format_telemetry_status_line(resolved: &TelemetrySetting) -> String {
+    let state = if resolved.enabled { "on" } else { "off" };
+    match resolved.source {
+        TelemetrySource::Env => format!(
+            "  • Coding-agent timing telemetry: {state} (from PDD_TELEMETRY; change anytime with `pdd telemetry on` / `pdd telemetry off`)."
+        ),
+        TelemetrySource::File => {
+            let toggle = if resolved.enabled {
+                "`pdd telemetry off`"
+            } else {
+                "`pdd telemetry on`"
+            };
+            format!(
+                "  • Coding-agent timing telemetry: {state} (from ~/.pdd/telemetry.json; change anytime with {toggle})."
+            )
+        }
+        TelemetrySource::Default => {
+            "  • Coding-agent timing telemetry: on (default; active coding-agent timing stats only — change anytime with `pdd telemetry off`)."
+                .to_string()
+        }
+    }
+}
+
+fn handle_setup_telemetry<R: BufRead, WOut: Write, WErr: Write>(
+    guided_interactive: bool,
+    gh_connected: bool,
+    home: &Path,
+    env: &BTreeMap<String, String>,
+    stdin: &mut R,
+    stdout: &mut WOut,
+    stderr: &mut WErr,
+) -> bool {
+    if home.as_os_str().is_empty() {
+        return true;
+    }
+    let existing = resolve_telemetry_setting_in_home(env, home);
+    let env_disabled = existing.env_override && !existing.enabled;
+    if !guided_interactive || existing.file_enabled.is_some() || env_disabled {
+        let _ = writeln!(stdout, "{}", format_telemetry_status_line(&existing));
+        return true;
+    }
+    match ask_line(stdin, stdout, TELEMETRY_SETUP_PROMPT) {
+        None => {
+            let _ = writeln!(stdout);
+            let _ = writeln!(stdout, "{}", format_telemetry_status_line(&existing));
+            true
+        }
+        Some(raw) => {
+            let enabled = matches!(raw.to_ascii_lowercase().as_str(), "" | "y" | "yes");
+            // On Enter/`y`, save local preference only (`sync_cloud = false`) so pressing Enter
+            // on a second machine never undoes an account-wide PDD Cloud opt-out.
+            // Opting out (`n`) is protective and syncs `agent_timing_opt_out: true` when signed in.
+            let sync_cloud = !enabled;
+            let token = if sync_cloud && gh_connected {
+                read_gh_token(env)
+            } else {
+                None
+            };
+            match apply_telemetry_preference_with_options(
+                enabled,
+                env,
+                home,
+                token.as_deref(),
+                true,
+                sync_cloud,
+            ) {
+                Ok(applied) => {
+                    if applied.preserved_existing {
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            format_telemetry_status_line(&applied.resolved)
+                        );
+                        return true;
+                    }
+                    let cloud_note = if applied.cloud.status == "synced" {
+                        ", synced to PDD Cloud"
+                    } else {
+                        ""
+                    };
+                    let (state, toggle) = if enabled {
+                        ("on", "`pdd telemetry off`")
+                    } else {
+                        ("off", "`pdd telemetry on`")
+                    };
+                    let _ = writeln!(
+                        stdout,
+                        "  ✓ Coding-agent timing telemetry: {state} (saved in ~/.pdd/telemetry.json{cloud_note}; change anytime with {toggle})."
+                    );
+                    if applied.resolved.env_override && applied.resolved.enabled != enabled {
+                        let _ = writeln!(
+                            stdout,
+                            "  • Note: PDD_TELEMETRY env var currently overrides this setting to {} for this shell.",
+                            if applied.resolved.enabled { "on" } else { "off" }
+                        );
+                    }
+                    true
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "pdd setup: {err}");
+                    false
+                }
+            }
+        }
+    }
 }
 
 /// Steps a person still needs, collected while the wizard runs (Step 6 adds the rest).
