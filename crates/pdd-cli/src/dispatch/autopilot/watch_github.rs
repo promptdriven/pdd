@@ -6,8 +6,10 @@
 use super::*;
 
 pub(super) fn build_gh_command(opts: &RunCliOptions<'_>) -> Command {
+    let mut gh_env = opts.env.clone();
+    pdd_accounts::wrappers::session::remove_herdr_pane_env(&mut gh_env);
     let mut cmd = Command::new("gh");
-    cmd.envs(opts.env);
+    cmd.env_clear().envs(&gh_env);
     cmd
 }
 

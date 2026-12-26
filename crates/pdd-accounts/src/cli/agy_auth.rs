@@ -104,15 +104,19 @@ pub(super) fn import_agy_bundle(
         Ok(bytes) => decode_agy_bundle(&bytes),
         #[cfg(target_os = "macos")]
         Err(error) if error.kind() == io::ErrorKind::NotFound && from.is_none() => {
-            let output = std::process::Command::new("/usr/bin/security")
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    "gemini",
-                    "-a",
-                    "antigravity",
-                    "-w",
-                ])
+            let mut sec_cmd = std::process::Command::new("/usr/bin/security");
+            sec_cmd.args([
+                "find-generic-password",
+                "-s",
+                "gemini",
+                "-a",
+                "antigravity",
+                "-w",
+            ]);
+            for key in crate::core::types::HERDR_PANE_ENV_KEYS {
+                sec_cmd.env_remove(key);
+            }
+            let output = sec_cmd
                 .output()
                 .ok()
                 .filter(|result| result.status.success())
@@ -215,7 +219,8 @@ fn sign_in(
     env: &BTreeMap<String, String>,
     home: &Path,
 ) -> Result<Result<Value, i32>, CloudAccountsError> {
-    let child_env = isolated_agy_env(env, home, true);
+    let mut child_env = isolated_agy_env(env, home, true);
+    crate::wrappers::session::remove_herdr_pane_env(&mut child_env);
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
