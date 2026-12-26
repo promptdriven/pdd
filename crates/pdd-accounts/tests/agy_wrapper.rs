@@ -2051,6 +2051,14 @@ fn session_ended_e2e_child() {
 
     match mode.as_str() {
         "revoked_burst" => {
+            // Optional barrier so the test harness can observe >= 1 live heartbeat BEFORE latch.
+            if let Ok(ready_file) = std::env::var("AGY_TEST_ALLOW_REVOKE_FILE") {
+                let path = PathBuf::from(ready_file);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !path.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             // 1. Trigger definitive revocation on the first gateway poll.
             let first = client
                 .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
@@ -2202,11 +2210,13 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
     );
     let marker = tmp.path().join("latched-marker");
+    let allow_revoke = tmp.path().join("allow-revoke");
     let started_at = Instant::now();
     let child = run_wrapper(&env, &fixture)
         .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
         .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
         .env("AGY_TEST_LATCHED_MARKER", &marker)
+        .env("AGY_TEST_ALLOW_REVOKE_FILE", &allow_revoke)
         .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "50")
         .env(
             "PDD_AGY_DIRECT_UPSTREAM_URL",
@@ -2214,6 +2224,14 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         )
         .spawn()
         .unwrap();
+    // Prove the background heartbeat loop is genuinely firing BEFORE revocation occurs!
+    wait_for(|| !cloud.captured.lock().unwrap().heartbeat_instants.is_empty());
+    let heartbeats_before = cloud.captured.lock().unwrap().heartbeat_instants.len();
+    assert!(
+        heartbeats_before >= 1,
+        "at least one heartbeat must fire before revocation to make stop check non-vacuous"
+    );
+    fs::write(&allow_revoke, "go").unwrap();
     wait_for(|| marker.exists());
     let latched_at = Instant::now();
     let output = child.wait_with_output().unwrap();
@@ -2316,6 +2334,58 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         "policy denial + bare 403 + healthy 200 must all reach upstream"
     );
     assert_eq!(transient_stderr.matches(NOTICE).count(), 0);
+
+    // Case 4 (Pinned session isolation): with an unrelated active shared session in shared.json,
+    // a pinned --account session ending on 403 gateway_grant_revoked latches itself, stops its own
+    // heartbeats, emits 1 stderr notice, blocks all 20 follow-up polls locally, and leaves the
+    // unrelated shared.json completely untouched!
+    let tmp3 = tempdir().unwrap();
+    let cloud3 = FakeCloud::start(None);
+    let env3 = cloud3.env(tmp3.path());
+    cloud3.captured.lock().unwrap().pool = Some(vec![
+        pool_account("acc_a", "pool-a"),
+        pool_account("acc_b", "pool-b"),
+    ]);
+    let shared_holder = RunningAgy::start(tmp3.path(), &env3, "shared-holder", None, None);
+    let shared_pointer = read_record(&shared_path(&env3));
+    {
+        let mut state = cloud3.captured.lock().unwrap();
+        state.requests.clear();
+        state.direct_requests.clear();
+        state.gateway_status = Some(403);
+        state.gateway_lease_invalid = true;
+        state.gateway_no_retry = true;
+        state.gateway_error_code = Some("gateway_grant_revoked".into());
+    }
+    let fixture3 = fake_script(
+        tmp3.path(),
+        r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
+    );
+    let pinned_out = run_wrapper(&env3, &fixture3)
+        .args(["--account", "pool-a"])
+        .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
+        .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
+        .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "50")
+        .env(
+            "PDD_AGY_DIRECT_UPSTREAM_URL",
+            format!("{}/direct", cloud3.origin),
+        )
+        .output()
+        .unwrap();
+    let pinned_stderr = String::from_utf8_lossy(&pinned_out.stderr);
+    assert!(
+        pinned_out.status.success(),
+        "pinned revoked_burst failed: {pinned_stderr}"
+    );
+    assert_eq!(cloud3.captured.lock().unwrap().requests.len(), 1);
+    assert_eq!(cloud3.captured.lock().unwrap().direct_requests.len(), 1);
+    assert_eq!(pinned_stderr.matches(NOTICE).count(), 1);
+    assert_eq!(
+        read_record(&shared_path(&env3)),
+        shared_pointer,
+        "pinned session ending must NEVER modify or delete unrelated shared.json"
+    );
+    shared_holder.stop();
 }
 
 #[path = "support/agy_native_parity_tests.rs"]

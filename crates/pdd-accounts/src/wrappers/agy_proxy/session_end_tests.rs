@@ -367,7 +367,17 @@ fn story_ac2_ac3_ac6_full_lifecycle_latch_local_403_and_new_lease_recovery() {
 
 #[test]
 fn all_seven_definitive_codes_latch_and_non_allowlisted_reason_falls_back_safely() {
-    for &code in &DEFINITIVE_SESSION_ENDED_CODES {
+    const EXPECTED_SEVEN_CODES: [&str; 7] = [
+        "gateway_grant_revoked",
+        "gateway_grant_expired",
+        "lease_expired",
+        "lease_revoked",
+        "lease_not_found",
+        "invalid_lease",
+        "share_revoked",
+    ];
+    assert_eq!(DEFINITIVE_SESSION_ENDED_CODES, EXPECTED_SEVEN_CODES);
+    for &code in &EXPECTED_SEVEN_CODES {
         assert_eq!(
             canonical_definitive_code(Some(&format!("  {}  ", code.to_ascii_uppercase()))),
             Some(code)
@@ -843,15 +853,17 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
     let gateway_hits = Arc::new(Mutex::new(Vec::<String>::new()));
     let direct_hits = Arc::new(AtomicUsize::new(0));
     let leader_entered = Arc::new(Notify::new());
-    let release_leader = Arc::new(Notify::new());
+    let stream_entered = Arc::new(Notify::new());
+    let release_both = Arc::new(Notify::new());
 
     let gateway_addr = rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let gw_hits = Arc::clone(&gateway_hits);
         let d_hits = Arc::clone(&direct_hits);
-        let entered = Arc::clone(&leader_entered);
-        let release = Arc::clone(&release_leader);
+        let l_entered = Arc::clone(&leader_entered);
+        let s_entered = Arc::clone(&stream_entered);
+        let release = Arc::clone(&release_both);
 
         tokio::spawn(async move {
             loop {
@@ -860,14 +872,16 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
                 };
                 let gw_hits = Arc::clone(&gw_hits);
                 let d_hits = Arc::clone(&d_hits);
-                let entered = Arc::clone(&entered);
+                let l_entered = Arc::clone(&l_entered);
+                let s_entered = Arc::clone(&s_entered);
                 let release = Arc::clone(&release);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                         let gw_hits = Arc::clone(&gw_hits);
                         let d_hits = Arc::clone(&d_hits);
-                        let entered = Arc::clone(&entered);
+                        let l_entered = Arc::clone(&l_entered);
+                        let s_entered = Arc::clone(&s_entered);
                         let release = Arc::clone(&release);
                         async move {
                             let path = req.uri().path().to_string();
@@ -876,7 +890,15 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
                             if path.starts_with("/direct/") {
                                 d_hits.fetch_add(1, Ordering::SeqCst);
                                 return Ok::<_, Infallible>(Response::new(
-                                    Full::new(Bytes::from_static(b"{\"direct\":true}"))
+                                    Full::new(Bytes::from_static(br#"{"direct":true}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync(),
+                                ));
+                            }
+
+                            if path.ends_with("/v1alpha:fetchConfig") {
+                                return Ok::<_, Infallible>(Response::new(
+                                    Full::new(Bytes::from_static(br#"{"cfg":true}"#))
                                         .map_err(|never| match never {})
                                         .boxed_unsync(),
                                 ));
@@ -884,7 +906,10 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
 
                             gw_hits.lock().unwrap().push(path.clone());
                             if path.ends_with("/v1internal:loadCodeAssist") {
-                                entered.notify_one();
+                                l_entered.notify_one();
+                                release.notified().await;
+                            } else if path.ends_with("/v1internal:listExperiments") {
+                                s_entered.notify_one();
                                 release.notified().await;
                             }
 
@@ -917,11 +942,11 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
 
     let dir = tempfile::tempdir().unwrap();
     let dedupe = Arc::new(DedupeCache::new());
-    let invalidations = Arc::new(AtomicUsize::new(0));
+    let invalidated_leases = Arc::new(Mutex::new(Vec::<String>::new()));
     let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
     let notices = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let inv_cb = Arc::clone(&invalidations);
+    let inv_cb = Arc::clone(&invalidated_leases);
     let hb_cb = Arc::clone(&hb_stops);
     let notice_cb = Arc::clone(&notices);
 
@@ -933,8 +958,8 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
             grant: "pddg_live_secret".into(),
         },
         SessionProxyHooks {
-            invalidate_lease: Some(Arc::new(move || {
-                inv_cb.fetch_add(1, Ordering::SeqCst);
+            invalidate_lease: Some(Arc::new(move |lid: &str| {
+                inv_cb.lock().unwrap().push(lid.to_string());
             })),
             invalidate_ended_lease: None,
             reacquire_lease: None,
@@ -966,7 +991,23 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
         .unwrap();
 
     rt.block_on(async {
-        // Launch buffered dedupe leader + singleflight waiter on loadCodeAssist AND streaming listExperiments concurrently!
+        // Prepopulate dedupe cache so purging to 0 is non-vacuous!
+        let cfg = client
+            .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg.status(), StatusCode::OK);
+        let _ = cfg.bytes().await.unwrap();
+        assert_eq!(
+            dedupe.entry_count(),
+            1,
+            "cache must be populated before latch"
+        );
+
+        // Launch buffered dedupe leader + singleflight waiter on loadCodeAssist AND streaming
+        // listExperiments concurrently, barriered so BOTH reach upstream before either finishes!
         let c1 = client.clone();
         let c2 = client.clone();
         let c3 = client.clone();
@@ -989,9 +1030,8 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
                 .await
                 .unwrap()
         });
-        // Give waiter time to coalesce into singleflight before releasing leader.
+        // Give waiter time to coalesce into singleflight before releasing upstream barriers.
         tokio::time::sleep(Duration::from_millis(30)).await;
-        // Also fire streaming listExperiments concurrently!
         let f_stream = tokio::spawn(async move {
             c3.post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
                 .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
@@ -1000,15 +1040,18 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
                 .await
                 .unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        release_leader.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), stream_entered.notified())
+            .await
+            .expect("listExperiments stream must reach upstream concurrently");
+        release_both.notify_waiters();
 
         let (r_leader, r_waiter, r_stream) = tokio::join!(f_leader, f_waiter, f_stream);
         assert_eq!(r_leader.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(r_waiter.unwrap().status(), StatusCode::FORBIDDEN);
         assert_eq!(r_stream.unwrap().status(), StatusCode::FORBIDDEN);
 
-        // Singleflight waiter must NOT have dialed upstream after leader latched!
+        // Both buffered leader and streaming path raced on upstream (exact count == 2),
+        // while the coalesced singleflight waiter stayed strictly local (loadCodeAssist hits == 1).
         let lca_hits = gateway_hits
             .lock()
             .unwrap()
@@ -1019,13 +1062,13 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
             lca_hits, 1,
             "singleflight waiter must be answered locally after leader latches"
         );
-        let hits_after_initial = gateway_hits.lock().unwrap().len();
-        assert!(
-            hits_after_initial <= 2,
-            "at most the initial leader + concurrent stream hit upstream, got {hits_after_initial}"
+        assert_eq!(
+            gateway_hits.lock().unwrap().len(),
+            2,
+            "both concurrent buffered and streaming requests must have raced on upstream"
         );
 
-        // Exact-once stderr notice, heartbeat stop, and dedupe purge.
+        // Exact-once stderr notice, heartbeat stop, invalidation callback, and dedupe purge!
         assert_eq!(
             notices.lock().unwrap().as_slice(),
             &[SESSION_ENDED_STDERR_NOTICE.to_string()]
@@ -1034,8 +1077,12 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
             hb_stops.lock().unwrap().as_slice(),
             &["ls-live-1".to_string()]
         );
+        assert_eq!(
+            invalidated_leases.lock().unwrap().as_slice(),
+            &["ls-live-1".to_string()],
+            "duplicate concurrent terminal 403 must NOT invoke invalidation twice"
+        );
         assert_eq!(dedupe.entry_count(), 0);
-        assert!(invalidations.load(Ordering::SeqCst) >= 1);
 
         // Fire 12 follow-up background polls + USER_INFO_OVERRIDE_URL -> ZERO additional upstream hits!
         for _ in 0..3 {
@@ -1091,10 +1138,11 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
         assert_eq!(uinfo.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             gateway_hits.lock().unwrap().len(),
-            hits_after_initial,
+            2,
             "ZERO follow-up gateway polls or userinfo calls may reach upstream after latch"
         );
         assert_eq!(notices.lock().unwrap().len(), 1);
+        assert_eq!(invalidated_leases.lock().unwrap().len(), 1);
 
         // Telemetry 204 and direct passthrough MUST stay completely unblocked after latch!
         let tel = client
@@ -1584,5 +1632,572 @@ fn live_proxy_rotation_ignores_stale_retired_lease_403_and_latches_new_lease_cle
         assert_eq!(r_blocked.status(), StatusCode::FORBIDDEN);
         let body: Value = serde_json::from_str(&r_blocked.text().await.unwrap()).unwrap();
         assert_eq!(body["code"], "share_revoked");
+    });
+}
+
+#[test]
+fn live_proxy_late_rotatable_403_cannot_resurrect_already_ended_session() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let rotatable_entered = Arc::new(Notify::new());
+    let release_rotatable = Arc::new(Notify::new());
+
+    let gw_addr = rt.block_on({
+        let rotatable_entered = Arc::clone(&rotatable_entered);
+        let release_rotatable = Arc::clone(&release_rotatable);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rotatable_entered = Arc::clone(&rotatable_entered);
+                    let release_rotatable = Arc::clone(&release_rotatable);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let rotatable_entered = Arc::clone(&rotatable_entered);
+                            let release_rotatable = Arc::clone(&release_rotatable);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                if path.ends_with("/v1internal:slowRotatable") {
+                                    rotatable_entered.notify_one();
+                                    release_rotatable.notified().await;
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(b"{}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(LEASE_INVALID_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                let mut resp = Response::new(
+                                    Full::new(Bytes::from_static(
+                                        br#"{"code":"gateway_grant_revoked"}"#,
+                                    ))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                                );
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(NO_RETRY_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let reacquire_calls = Arc::new(AtomicUsize::new(0));
+    let invalidations = Arc::new(AtomicUsize::new(0));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r_cb = Arc::clone(&reacquire_calls);
+    let i_cb = Arc::clone(&invalidations);
+    let n_cb = Arc::clone(&notices);
+    let route2 = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-resurrected")).unwrap();
+
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-ended".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-ended")).unwrap(),
+            grant: "pddg_ended".into(),
+        },
+        SessionProxyHooks {
+            invalidate_lease: Some(Arc::new(move |_| {
+                i_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+            invalidate_ended_lease: None,
+            reacquire_lease: Some(Arc::new(move || {
+                r_cb.fetch_add(1, Ordering::SeqCst);
+                Some(LeaseRoute {
+                    lease_id: "ls-resurrected".into(),
+                    route: route2.clone(),
+                    grant: "pddg_resurrected".into(),
+                })
+            })),
+            stop_heartbeat: None,
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Start in-flight rotatable 403 on ls-ended.
+        let c1 = client.clone();
+        let f_rot = tokio::spawn(async move {
+            c1.post("https://daily-cloudcode-pa.googleapis.com/v1internal:slowRotatable")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), rotatable_entered.notified())
+            .await
+            .expect("slowRotatable must reach upstream");
+
+        // 2. Terminal 403 arrives and latches ls-ended first.
+        let r_term = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:revokeNow")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_term.status(), StatusCode::FORBIDDEN);
+        assert_eq!(notices.lock().unwrap().len(), 1);
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // 3. Release late rotatable 403 -> MUST NOT re-acquire or resurrect ended session!
+        release_rotatable.notify_one();
+        assert_eq!(f_rot.await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            reacquire_calls.load(Ordering::SeqCst),
+            0,
+            "late rotatable 403 must never restart an already-ended session"
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // 4. Subsequent poll stays blocked locally!
+        let r_after = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_after.status(), StatusCode::FORBIDDEN);
+        let body: Value = serde_json::from_str(&r_after.text().await.unwrap()).unwrap();
+        assert_eq!(body["message"], LOCAL_ENDED_MESSAGE);
+    });
+}
+
+#[test]
+fn live_proxy_rotation_in_progress_evicts_cache_immediately_and_serializes_terminal_403() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let terminal_entered = Arc::new(Notify::new());
+    let release_terminal = Arc::new(Notify::new());
+
+    let gw_addr = rt.block_on({
+        let terminal_entered = Arc::clone(&terminal_entered);
+        let release_terminal = Arc::clone(&release_terminal);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let terminal_entered = Arc::clone(&terminal_entered);
+                    let release_terminal = Arc::clone(&release_terminal);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let terminal_entered = Arc::clone(&terminal_entered);
+                            let release_terminal = Arc::clone(&release_terminal);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                if path.ends_with("/v1alpha:fetchConfig") {
+                                    return Ok::<_, Infallible>(Response::new(
+                                        Full::new(Bytes::from_static(br#"{"cfg":1}"#))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    ));
+                                }
+                                if path.ends_with("/v1internal:startRotate") {
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(b"{}"))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(LEASE_INVALID_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                if path.ends_with("/v1internal:racingTerminal") {
+                                    terminal_entered.notify_one();
+                                    release_terminal.notified().await;
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(
+                                            br#"{"code":"gateway_grant_revoked"}"#,
+                                        ))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(LEASE_INVALID_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(NO_RETRY_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                Ok::<_, Infallible>(Response::new(
+                                    Full::new(Bytes::from(format!(r#"{{"path":"{path}"}}"#)))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync(),
+                                ))
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dedupe = Arc::new(DedupeCache::new());
+    let (reacq_started_tx, reacq_started_rx) = std::sync::mpsc::channel::<()>();
+    let (reacq_release_tx, reacq_release_rx) = std::sync::mpsc::channel::<()>();
+    let reacq_started_tx = Arc::new(Mutex::new(Some(reacq_started_tx)));
+    let reacq_release_rx = Arc::new(Mutex::new(reacq_release_rx));
+    let invalidated = Arc::new(Mutex::new(Vec::<String>::new()));
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let inv_cb = Arc::clone(&invalidated);
+    let n_cb = Arc::clone(&notices);
+    let hb_cb = Arc::clone(&hb_stops);
+    let route2 = Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-rot-new")).unwrap();
+
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-rot-old".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-rot-old")).unwrap(),
+            grant: "pddg_old".into(),
+        },
+        SessionProxyHooks {
+            invalidate_lease: Some(Arc::new(move |lid: &str| {
+                inv_cb.lock().unwrap().push(lid.to_string());
+            })),
+            invalidate_ended_lease: None,
+            reacquire_lease: Some(Arc::new(move || {
+                if let Some(tx) = reacq_started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = reacq_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Some(LeaseRoute {
+                    lease_id: "ls-rot-new".into(),
+                    route: route2.clone(),
+                    grant: "pddg_new".into(),
+                })
+            })),
+            stop_heartbeat: Some(Arc::new(move |lid| {
+                hb_cb.lock().unwrap().push(lid.to_string());
+            })),
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::clone(&dedupe),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        // 1. Prepopulate cache under ls-rot-old.
+        let cfg = client
+            .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg.status(), StatusCode::OK);
+        let _ = cfg.bytes().await.unwrap();
+        assert_eq!(dedupe.entry_count(), 1);
+
+        // 2. Start in-flight terminal 403 on ls-rot-old and hold it at the gateway.
+        let c_term = client.clone();
+        let f_term = tokio::spawn(async move {
+            c_term
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:racingTerminal")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(3), terminal_entered.notified())
+            .await
+            .expect("racingTerminal must enter under ls-rot-old");
+
+        // 3. Trigger rotatable 403 -> pauses INSIDE reacquire_lease!
+        let c_rot = client.clone();
+        let f_rot = tokio::spawn(async move {
+            c_rot
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:startRotate")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::task::spawn_blocking(move || {
+            reacq_started_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("reacquire must start");
+        })
+        .await
+        .unwrap();
+
+        // Cache must ALREADY be evicted while reacquire is still running (zero stale cache window)!
+        assert_eq!(
+            dedupe.entry_count(),
+            0,
+            "rotatable 403 must evict cached entries before awaiting reacquire"
+        );
+
+        // 4. Release the racing terminal 403 WHILE reacquire is still in progress!
+        // Serialization under reacquire_lock must force it to wait for ls-rot-new to publish.
+        release_terminal.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            notices.lock().unwrap().is_empty(),
+            "terminal 403 must not emit a misleading notice while rotation is in progress"
+        );
+
+        // 5. Complete reacquire -> ls-rot-new becomes active; stale ls-rot-old 403 is ignored!
+        let _ = reacq_release_tx.send(());
+        let (r_rot, r_term) = tokio::join!(f_rot, f_term);
+        assert_eq!(r_rot.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(r_term.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(notices.lock().unwrap().is_empty());
+        assert!(hb_stops.lock().unwrap().is_empty());
+        assert_eq!(
+            invalidated.lock().unwrap().as_slice(),
+            &["ls-rot-old".to_string()],
+            "only the failed old lease may be passed to the invalidator"
+        );
+
+        // 6. Follow-up request runs cleanly on ls-rot-new!
+        let r_ok = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:checkNew")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        assert!(r_ok
+            .text()
+            .await
+            .unwrap()
+            .contains("/v1/agy-gateway/ls-rot-new/"));
+    });
+}
+
+#[test]
+fn live_proxy_slow_chunked_403_body_times_out_peek_latches_and_streams_without_stalling() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let release_tail = Arc::new(Notify::new());
+    let gw_hits = Arc::new(AtomicUsize::new(0));
+
+    let gw_addr = rt.block_on({
+        let release_tail = Arc::clone(&release_tail);
+        let gw_hits = Arc::clone(&gw_hits);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let release_tail = Arc::clone(&release_tail);
+                    let gw_hits = Arc::clone(&gw_hits);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let release_tail = Arc::clone(&release_tail);
+                            let gw_hits = Arc::clone(&gw_hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                gw_hits.fetch_add(1, Ordering::SeqCst);
+                                let tail_notify = Arc::clone(&release_tail);
+                                let body_stream = futures_util::stream::unfold(0u8, move |step| {
+                                    let tail_notify = Arc::clone(&tail_notify);
+                                    async move {
+                                        match step {
+                                            0 => Some((
+                                                Ok::<Frame<Bytes>, Infallible>(Frame::data(
+                                                    Bytes::from_static(br#"{"partial":"#),
+                                                )),
+                                                1,
+                                            )),
+                                            1 => {
+                                                tail_notify.notified().await;
+                                                Some((
+                                                    Ok::<Frame<Bytes>, Infallible>(Frame::data(
+                                                        Bytes::from_static(b"true}"),
+                                                    )),
+                                                    2,
+                                                ))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                });
+                                let mut resp =
+                                    Response::new(StreamBody::new(body_stream).boxed_unsync());
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(LEASE_INVALID_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(NO_RETRY_HEADER),
+                                    HeaderValue::from_static("1"),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hb_stops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n_cb = Arc::clone(&notices);
+    let hb_cb = Arc::clone(&hb_stops);
+
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-slow".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-slow")).unwrap(),
+            grant: "pddg_slow".into(),
+        },
+        SessionProxyHooks {
+            stop_heartbeat: Some(Arc::new(move |lid| {
+                hb_cb.lock().unwrap().push(lid.to_string());
+            })),
+            notice_sink: Some(Arc::new(move |m| n_cb.lock().unwrap().push(m.to_string()))),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::new(DedupeCache::new()),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let start = std::time::Instant::now();
+        // Headers MUST return promptly after the bounded peek timeout (~500ms) even while tail stays open!
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:slowChunked")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send(),
+        )
+        .await
+        .expect("slow chunked 403 must not stall forwarding")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // Terminal headers must ALREADY have latched and stopped heartbeats!
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            &[SESSION_ENDED_STDERR_NOTICE.to_string()]
+        );
+        assert_eq!(
+            hb_stops.lock().unwrap().as_slice(),
+            &["ls-slow".to_string()]
+        );
+
+        // Follow-up poll is ALREADY answered locally with zero extra upstream hit!
+        let follow = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow.status(), StatusCode::FORBIDDEN);
+        assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
+
+        // Release tail chunk -> client still receives the complete untouched original body!
+        release_tail.notify_one();
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, r#"{"partial":true}"#);
     });
 }

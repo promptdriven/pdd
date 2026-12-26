@@ -793,13 +793,26 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
 }
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let _ = locked(&root, || {
-            let group = read_json::<Membership>(&session.join("membership.json"))
-                .map(|m| m.group)
-                .unwrap_or(initial_group);
+            let membership = read_json::<Membership>(&session.join("membership.json"));
+            if !failed_lease_id.is_empty()
+                && membership
+                    .as_ref()
+                    .is_some_and(|m| m.lease_id != failed_lease_id)
+            {
+                // Membership already rotated to a newer lease; never invalidate it.
+                return Ok(());
+            }
+            let group = membership.map(|m| m.group).unwrap_or(initial_group);
+            let lease_path = group_dir(&root, group).join("lease.json");
+            if !failed_lease_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id != failed_lease_id)
+            {
+                return Ok(());
+            }
             clear_shared_group(&root, group);
-            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+            Lease::invalidate_file(&lease_path)
         });
     })
 }
@@ -809,13 +822,25 @@ fn pinned_ended_lease_invalidator(
     session: PathBuf,
     initial_group: Uuid,
 ) -> LeaseInvalidator {
-    Arc::new(move || {
+    Arc::new(move |failed_lease_id: &str| {
         let _ = locked(&root, || {
-            let group = read_json::<Membership>(&session.join("membership.json"))
-                .map(|m| m.group)
-                .unwrap_or(initial_group);
+            let membership = read_json::<Membership>(&session.join("membership.json"));
+            if !failed_lease_id.is_empty()
+                && membership
+                    .as_ref()
+                    .is_some_and(|m| m.lease_id != failed_lease_id)
+            {
+                return Ok(());
+            }
+            let group = membership.map(|m| m.group).unwrap_or(initial_group);
+            let lease_path = group_dir(&root, group).join("lease.json");
+            if !failed_lease_id.is_empty()
+                && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id != failed_lease_id)
+            {
+                return Ok(());
+            }
             // Pinned sessions never own shared.json; invalidate only their private lease record.
-            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+            Lease::invalidate_file(&lease_path)
         });
     })
 }
