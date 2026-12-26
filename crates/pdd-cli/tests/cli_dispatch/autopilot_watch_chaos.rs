@@ -79,177 +79,211 @@ pub(super) fn setup_bare_and_clone(tmp: &Path) -> (PathBuf, PathBuf) {
     (bare, work)
 }
 
+pub(super) const PYTHON_LOCKED_STORE_HELPER: &str = r#"
+import contextlib, fcntl, os, tempfile
+
+
+@contextlib.contextmanager
+def locked_store(store_path):
+    lock_path = Path(f"{store_path}.lock")
+    with open(lock_path, "a+b") as lock_fd:
+        ready_dir = os.environ.get("PDD_TEST_LOCK_READY_DIR")
+        if ready_dir:
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                Path(ready_dir, f"{os.getpid()}.ready").write_text("1", encoding="utf-8")
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        else:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        try:
+            data = json.loads(store_path.read_text(encoding="utf-8"))
+            yield data
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(store_path.parent),
+                    prefix=f".{store_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_fd:
+                    tmp_path = Path(tmp_fd.name)
+                    json.dump(data, tmp_fd, indent=2)
+                    tmp_fd.flush()
+                    os.fsync(tmp_fd.fileno())
+                os.replace(tmp_path, store_path)
+            except BaseException:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+"#;
+
 pub(super) fn write_fake_gh(bin_dir: &Path, store_path: &Path) {
+    let store_json = serde_json::to_string(&store_path.to_string_lossy().as_ref()).unwrap();
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+{locked_store_helper}
 
-store = Path("{store}")
-data = json.loads(store.read_text())
+store = Path({store})
 args = sys.argv[1:]
 
-# Log every call for assertions
-data.setdefault("calls", []).append(args)
 
-if len(args) >= 2 and args[0] == "api":
-    include_headers = "-i" in args
-    headers_in = {{}}
-    endpoint = None
-    i = 1
-    while i < len(args):
-        if args[i] == "-i":
-            i += 1
-        elif args[i] == "-H" and i + 1 < len(args):
-            k, _, v = args[i+1].partition(":")
-            headers_in[k.strip().lower()] = v.strip()
-            i += 2
-        else:
-            endpoint = args[i]
-            i += 1
-    assert endpoint is not None
-    parsed = urlparse(endpoint)
-    path = parsed.path.lstrip("/")
-    qs = parse_qs(parsed.query)
+def handle_request(data):
+    # Log every call for assertions
+    data.setdefault("calls", []).append(args)
 
-    if path.endswith("/issues"):
-        etag = data.get("etag", '"v1"')
-        page = int(qs.get("page", ["1"])[0])
-        if page == 1 and headers_in.get("if-none-match") == etag:
-            store.write_text(json.dumps(data, indent=2))
+    if len(args) >= 2 and args[0] == "api":
+        include_headers = "-i" in args
+        headers_in = {{}}
+        endpoint = None
+        i = 1
+        while i < len(args):
+            if args[i] == "-i":
+                i += 1
+            elif args[i] == "-H" and i + 1 < len(args):
+                k, _, v = args[i + 1].partition(":")
+                headers_in[k.strip().lower()] = v.strip()
+                i += 2
+            else:
+                endpoint = args[i]
+                i += 1
+        assert endpoint is not None
+        parsed = urlparse(endpoint)
+        path = parsed.path.lstrip("/")
+        qs = parse_qs(parsed.query)
+
+        if path.endswith("/issues"):
+            etag = data.get("etag", '"v1"')
+            page = int(qs.get("page", ["1"])[0])
+            if page == 1 and headers_in.get("if-none-match") == etag:
+                if include_headers:
+                    return f"HTTP/1.1 304 Not Modified\r\nETag: {{etag}}\r\n\r\n"
+                return None
+            issues = data.get("issues", [])
+            page_size = int(data.get("page_size", 5))
+            start = (page - 1) * page_size
+            chunk = issues[start:start + page_size]
+            link_hdr = ""
+            if start + page_size < len(issues):
+                next_url = f"https://api.github.com/{{path}}?state=open&per_page={{page_size}}&page={{page+1}}"
+                link_hdr = f'Link: <{{next_url}}>; rel="next"\r\n'
             if include_headers:
-                print(f"HTTP/1.1 304 Not Modified\r\nETag: {{etag}}\r\n\r\n")
-            sys.exit(0)
-        issues = data.get("issues", [])
-        page_size = int(data.get("page_size", 5))
-        start = (page - 1) * page_size
-        chunk = issues[start:start + page_size]
-        link_hdr = ""
-        if start + page_size < len(issues):
-            next_url = f"https://api.github.com/{{path}}?state=open&per_page={{page_size}}&page={{page+1}}"
-            link_hdr = f'Link: <{{next_url}}>; rel="next"\r\n'
-        store.write_text(json.dumps(data, indent=2))
+                return f"HTTP/1.1 200 OK\r\nETag: {{etag}}\r\n{{link_hdr}}\r\n" + json.dumps(chunk)
+            return json.dumps(chunk)
+
+        if path.endswith("/pulls"):
+            st = qs.get("state", ["open"])[0]
+            prs = data.get("closed_pulls", []) if st == "closed" else data.get("pulls", [])
+            if include_headers:
+                return "HTTP/1.1 200 OK\r\n\r\n" + json.dumps(prs)
+            return json.dumps(prs)
+
+        if "/check-runs" in path:
+            runs = data.get("check_runs", [{{"status": "completed", "conclusion": "success"}}])
+            body = json.dumps({{"check_runs": runs}})
+            if include_headers:
+                return "HTTP/1.1 200 OK\r\n\r\n" + body
+            return body
+
+        if path.endswith("/status"):
+            body = json.dumps(data.get("commit_status", {{"state": "pending", "total_count": 0}}))
+            if include_headers:
+                return "HTTP/1.1 200 OK\r\n\r\n" + body
+            return body
+
+        if "/pulls/" in path:
+            pr_num = int(path.rsplit("/", 1)[-1])
+            pr = next((p for p in data.get("pulls", []) if p.get("number") == pr_num), {{"mergeable": True}})
+            body = json.dumps(pr)
+            if include_headers:
+                return "HTTP/1.1 200 OK\r\n\r\n" + body
+            return body
+
+        if "/comments" in path:
+            body = json.dumps(data.get("comments", []))
+            if include_headers:
+                return "HTTP/1.1 200 OK\r\n\r\n" + body
+            return body
+
+        # Repo metadata
+        body = json.dumps({{"private": False}})
         if include_headers:
-            print(f"HTTP/1.1 200 OK\r\nETag: {{etag}}\r\n{{link_hdr}}\r\n" + json.dumps(chunk))
-        else:
-            print(json.dumps(chunk))
-        sys.exit(0)
+            return "HTTP/1.1 200 OK\r\n\r\n" + body
+        return body
 
-    if path.endswith("/pulls"):
-        st = qs.get("state", ["open"])[0]
-        prs = data.get("closed_pulls", []) if st == "closed" else data.get("pulls", [])
-        store.write_text(json.dumps(data, indent=2))
-        if include_headers:
-            print("HTTP/1.1 200 OK\r\n\r\n" + json.dumps(prs))
-        else:
-            print(json.dumps(prs))
-        sys.exit(0)
+    if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
+        branch = ""
+        title = "Draft PR"
+        head_sha = "abc1234567890abcdef1234567890abcdef12345"
+        is_draft = "--draft" in args
+        for idx, tok in enumerate(args):
+            if tok == "--head" and idx + 1 < len(args):
+                branch = args[idx + 1]
+            if tok == "--title" and idx + 1 < len(args):
+                title = args[idx + 1]
+            if tok == "--head-sha" and idx + 1 < len(args):
+                head_sha = args[idx + 1]
+        prs = data.setdefault("pulls", [])
+        # Idempotent lookup by head branch
+        existing = [p for p in prs if p.get("head", {{}}).get("ref") == branch]
+        if not existing:
+            pr_num = 900 + len(prs) + 1
+            prs.append({{
+                "number": pr_num,
+                "title": title,
+                "body": f"Refs #{{branch.split('-')[-1] if 'issue-' in branch else '0'}}",
+                "draft": is_draft,
+                "mergeable": True,
+                "head": {{"ref": branch, "sha": head_sha}},
+            }})
+        return "https://github.com/promptdriven/chaos/pull/901"
 
-    if "/check-runs" in path:
-        store.write_text(json.dumps(data, indent=2))
-        runs = data.get("check_runs", [{{"status": "completed", "conclusion": "success"}}])
-        body = json.dumps({{"check_runs": runs}})
-        if include_headers:
-            print("HTTP/1.1 200 OK\r\n\r\n" + body)
-        else:
-            print(body)
-        sys.exit(0)
+    if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
+        data.setdefault("merges", []).append(args)
+        return None
 
-    if path.endswith("/status"):
-        store.write_text(json.dumps(data, indent=2))
-        body = json.dumps(data.get("commit_status", {{"state": "pending", "total_count": 0}}))
-        if include_headers:
-            print("HTTP/1.1 200 OK\r\n\r\n" + body)
-        else:
-            print(body)
-        sys.exit(0)
+    if len(args) >= 2 and args[0] == "pr" and args[1] == "ready":
+        data.setdefault("readied", []).append(args)
+        return None
 
-    if "/pulls/" in path:
-        pr_num = int(path.rsplit("/", 1)[-1])
-        pr = next((p for p in data.get("pulls", []) if p.get("number") == pr_num), {{"mergeable": True}})
-        store.write_text(json.dumps(data, indent=2))
-        body = json.dumps(pr)
-        if include_headers:
-            print("HTTP/1.1 200 OK\r\n\r\n" + body)
-        else:
-            print(body)
-        sys.exit(0)
+    return None
 
-    if "/comments" in path:
-        store.write_text(json.dumps(data, indent=2))
-        body = json.dumps(data.get("comments", []))
-        if include_headers:
-            print("HTTP/1.1 200 OK\r\n\r\n" + body)
-        else:
-            print(body)
-        sys.exit(0)
 
-    # Repo metadata
-    store.write_text(json.dumps(data, indent=2))
-    body = json.dumps({{"private": False}})
-    if include_headers:
-        print("HTTP/1.1 200 OK\r\n\r\n" + body)
-    else:
-        print(body)
-    sys.exit(0)
+with locked_store(store) as data:
+    output = handle_request(data)
 
-if len(args) >= 2 and args[0] == "pr" and args[1] == "create":
-    branch = ""
-    title = "Draft PR"
-    head_sha = "abc1234567890abcdef1234567890abcdef12345"
-    is_draft = "--draft" in args
-    for idx, tok in enumerate(args):
-        if tok == "--head" and idx + 1 < len(args):
-            branch = args[idx + 1]
-        if tok == "--title" and idx + 1 < len(args):
-            title = args[idx + 1]
-        if tok == "--head-sha" and idx + 1 < len(args):
-            head_sha = args[idx + 1]
-    prs = data.setdefault("pulls", [])
-    # Idempotent lookup by head branch
-    existing = [p for p in prs if p.get("head", {{}}).get("ref") == branch]
-    if not existing:
-        pr_num = 900 + len(prs) + 1
-        prs.append({{
-            "number": pr_num,
-            "title": title,
-            "body": f"Refs #{{branch.split('-')[-1] if 'issue-' in branch else '0'}}",
-            "draft": is_draft,
-            "mergeable": True,
-            "head": {{"ref": branch, "sha": head_sha}},
-        }})
-    store.write_text(json.dumps(data, indent=2))
-    print("https://github.com/promptdriven/chaos/pull/901")
-    sys.exit(0)
-
-if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
-    data.setdefault("merges", []).append(args)
-    store.write_text(json.dumps(data, indent=2))
-    sys.exit(0)
-
-if len(args) >= 2 and args[0] == "pr" and args[1] == "ready":
-    data.setdefault("readied", []).append(args)
-    store.write_text(json.dumps(data, indent=2))
-    sys.exit(0)
-
-store.write_text(json.dumps(data, indent=2))
+if output is not None:
+    print(output)
 sys.exit(0)
 "#,
-        store = store_path.display()
+        locked_store_helper = PYTHON_LOCKED_STORE_HELPER,
+        store = store_json
     );
     let gh_path = bin_dir.join("gh");
     crate::test_executable::write_executable(&gh_path, script, 0o755);
 }
 
 fn write_mock_agent(bin_dir: &Path, store_path: &Path, fault_file: &Path) -> PathBuf {
+    let store_json = serde_json::to_string(&store_path.to_string_lossy().as_ref()).unwrap();
+    let fault_json = serde_json::to_string(&fault_file.to_string_lossy().as_ref()).unwrap();
     let script = format!(
         r##"#!/usr/bin/env python3
 import json, os, signal, subprocess, sys
 from pathlib import Path
+{locked_store_helper}
 
-store = Path("{store}")
-faults = Path("{faults}")
+store = Path({store})
+faults = Path({faults})
 action = os.environ.get("PDD_WATCH_ACTION", "")
 issue = int(os.environ.get("PDD_WATCH_ISSUE", "0") or "0")
 attempt = int(os.environ.get("PDD_WATCH_ATTEMPT", "1") or "1")
@@ -259,10 +293,9 @@ draft_only = os.environ.get("PDD_WATCH_DRAFT_ONLY", "1") == "1"
 
 fault_cfg = json.loads(faults.read_text()) if faults.exists() else {{}}
 
-# Record every agent invocation
-data = json.loads(store.read_text())
-data.setdefault("agent_calls", []).append({{"action": action, "issue": issue, "attempt": attempt}})
-store.write_text(json.dumps(data, indent=2))
+# Record every agent invocation under the shared advisory lock + atomic replace
+with locked_store(store) as data:
+    data.setdefault("agent_calls", []).append({{"action": action, "issue": issue, "attempt": attempt}})
 
 if fault_cfg.get("exit4_issue") == issue and action in ("decide", "build"):
     sys.exit(4)
@@ -372,8 +405,9 @@ if action == "review":
 
 sys.exit(0)
 "##,
-        store = store_path.display(),
-        faults = fault_file.display()
+        locked_store_helper = PYTHON_LOCKED_STORE_HELPER,
+        store = store_json,
+        faults = fault_json
     );
     let agent_path = bin_dir.join("mock-agent.py");
     crate::test_executable::write_executable(&agent_path, script, 0o755);
@@ -505,11 +539,26 @@ fn chaos_full_pagination_etag_304_sigkill_recovery_wipe_and_main_advance() {
         "Expected issue #1 to resume at attempt 2 after SIGKILL: {calls:?}"
     );
 
-    // Drain any remaining ship inbox cards for the 7 Draft PRs
-    for _ in 0..3 {
-        let (c, _, _) = run_watch_once(&work, &home, &bin_dir, &agent, &["--draft-only"]);
-        assert_eq!(c, 0);
+    // Drain any remaining ship inbox cards for the 7 Draft PRs until truly idle
+    // (empty plan/dispatched AND zero remaining acting or running units).
+    let mut drained = false;
+    for _ in 0..15 {
+        let (c, rep, _) = run_watch_once(&work, &home, &bin_dir, &agent, &["--draft-only"]);
+        assert_eq!(c, 0, "{rep}");
+        let idle = rep["dispatched"].as_array().is_some_and(Vec::is_empty)
+            && rep["plan"]["actions"].as_array().is_some_and(Vec::is_empty)
+            && rep["plan"]["summary"]["running"].as_u64() == Some(0)
+            && rep["final_summary"]["acting"].as_u64() == Some(0)
+            && rep["final_summary"]["running"].as_u64() == Some(0);
+        if idle {
+            drained = true;
+            break;
+        }
     }
+    assert!(
+        drained,
+        "Expected all 7 Draft PRs to settle to idle before main-advance check"
+    );
     let store_settled: Value =
         serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
     let calls = store_settled["agent_calls"].as_array().unwrap();
@@ -1031,5 +1080,180 @@ sys.exit(0)
     assert!(
         rp["final_summary"]["parked"].as_u64().unwrap_or(0) >= 1,
         "Issue #80 exiting 0 without opening a PR must park after 3 attempts: {rp}"
+    );
+}
+
+#[test]
+fn chaos_store_json_concurrent_writes_never_lose_entries() {
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let store_path = tmp.path().join("gh-store.json");
+    let fault_path = tmp.path().join("faults.json");
+    let initial_store = serde_json::to_string_pretty(&json!({
+        "etag": "\"v-race\"",
+        "page_size": 10,
+        "issues": [],
+        "pulls": []
+    }))
+    .unwrap();
+    fs::write(&store_path, &initial_store).unwrap();
+    fs::write(&fault_path, "{}").unwrap();
+
+    write_fake_gh(&bin_dir, &store_path);
+    let agent = write_mock_agent(&bin_dir, &store_path, &fault_path);
+    let gh = bin_dir.join("gh");
+
+    // Hold the shared advisory sidecar lock from Rust while spawning 8 concurrent
+    // writers and wait until every child reaches the lock site before releasing it.
+    let lock_path = PathBuf::from(format!("{}.lock", store_path.display()));
+    let ready_dir = tmp.path().join("lock-ready");
+    fs::create_dir_all(&ready_dir).unwrap();
+    let lock_file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let mut children = Vec::new();
+    for issue in 1..=4u32 {
+        children.push((
+            format!("mock-agent issue #{issue}"),
+            Command::new(&agent)
+                .env("PDD_WATCH_ACTION", "decide")
+                .env("PDD_WATCH_ISSUE", issue.to_string())
+                .env("PDD_WATCH_ATTEMPT", "1")
+                .env("PDD_WATCH_DECISION_KEY", format!("dk-{issue}"))
+                .env("PDD_TEST_LOCK_READY_DIR", &ready_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn mock-agent"),
+        ));
+    }
+    for i in 1..=2u32 {
+        children.push((
+            format!("gh api issues #{i}"),
+            Command::new(&gh)
+                .args(["api", "repos/promptdriven/chaos/issues"])
+                .env("PDD_TEST_LOCK_READY_DIR", &ready_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn fake gh api"),
+        ));
+        children.push((
+            format!("gh pr create #{i}"),
+            Command::new(&gh)
+                .args([
+                    "pr",
+                    "create",
+                    "--head",
+                    &format!("pdd/issue-{i}"),
+                    "--title",
+                    &format!("fix: issue #{i}"),
+                    "--draft",
+                ])
+                .env("PDD_TEST_LOCK_READY_DIR", &ready_dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn fake gh pr create"),
+        ));
+    }
+
+    // Confirm all 8 children actually observed BlockingIOError on LOCK_EX | LOCK_NB
+    // and are blocked waiting on the held advisory lock.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let ready_count = fs::read_dir(&ready_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".ready"))
+            .count();
+        if ready_count == children.len() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Timed out waiting for all {} concurrent writers to contend on lock (only {} contended)",
+            children.len(),
+            ready_count
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    for (label, child) in &mut children {
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "{label} exited while advisory lock was still held"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&store_path).unwrap(),
+        initial_store,
+        "store.json must remain untouched while all writers are blocked on the advisory lock"
+    );
+    drop(lock_file);
+
+    for (label, child) in children {
+        let out = child.wait_with_output().expect("wait child");
+        assert!(
+            out.status.success(),
+            "{label} failed ({:?}):\nstdout={}\nstderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let store: Value = serde_json::from_str(&fs::read_to_string(&store_path).unwrap()).unwrap();
+    let agent_calls = store["agent_calls"].as_array().unwrap();
+    assert_eq!(
+        agent_calls.len(),
+        4,
+        "Expected all 4 concurrent agent_calls entries, got: {agent_calls:?}"
+    );
+    for issue in 1..=4u64 {
+        assert!(
+            agent_calls
+                .iter()
+                .any(|c| c["issue"] == issue && c["action"] == "decide" && c["attempt"] == 1),
+            "Missing concurrent agent_calls entry for issue #{issue}: {agent_calls:?}"
+        );
+    }
+
+    let gh_calls = store["calls"].as_array().unwrap();
+    assert_eq!(
+        gh_calls.len(),
+        4,
+        "Expected all 4 concurrent fake gh calls entries, got: {gh_calls:?}"
+    );
+
+    let pulls = store["pulls"].as_array().unwrap();
+    assert_eq!(
+        pulls.len(),
+        2,
+        "Expected all 2 concurrent PRs created without loss, got: {pulls:?}"
+    );
+    let mut pr_nums: Vec<u64> = pulls
+        .iter()
+        .map(|p| p["number"].as_u64().unwrap())
+        .collect();
+    pr_nums.sort_unstable();
+    pr_nums.dedup();
+    assert_eq!(pr_nums.len(), 2, "PR numbers must be unique: {pulls:?}");
+
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "Atomic replace must leave zero .tmp files: {leftovers:?}"
     );
 }
