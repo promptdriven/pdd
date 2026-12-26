@@ -84,6 +84,30 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
 const ERROR_BODY_PEEK_TIMEOUT: Duration = Duration::from_millis(500);
 const DETACHED_INSPECTION_TIMEOUT: Duration = Duration::from_secs(15);
+const NOTICE_WRITE_WAIT_CAP: Duration = Duration::from_millis(50);
+
+/// Emits the redacted session-ended notice on a detached OS thread so a blocked stderr pipe or
+/// stalled sink can never block `reacquire_lock`, lease invalidation, response completion, or
+/// proxy shutdown. Waits briefly (<= 50 ms) after critical locks are dropped so healthy unblocked
+/// stderr/test sinks still flush before response completion.
+async fn emit_notice_decoupled(notice_sink: Option<NoticeSink>, notice: &'static str) {
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let spawned = thread::Builder::new()
+        .name("pdd-agy-notice".into())
+        .spawn(move || {
+            if let Some(sink) = notice_sink {
+                sink(notice);
+            } else {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{notice}");
+                let _ = err.flush();
+            }
+            let _ = done_tx.send(());
+        });
+    if spawned.is_ok() {
+        let _ = tokio::time::timeout(NOTICE_WRITE_WAIT_CAP, done_rx).await;
+    }
+}
 
 type ProxyBody = UnsyncBoxBody<Bytes, reqwest::Error>;
 pub(super) type LeaseInvalidator = Arc<dyn Fn(&str) + Send + Sync>;
@@ -451,11 +475,13 @@ impl SessionProxy {
                             Err(error) => {
                                 if Instant::now() >= next_accept_warning {
                                     let msg = format!("pdd-agy: proxy accept failed: {error}");
-                                    tokio::task::spawn_blocking(move || {
-                                        let mut err = io::stderr().lock();
-                                        let _ = writeln!(err, "{msg}");
-                                        let _ = err.flush();
-                                    });
+                                    let _ = thread::Builder::new()
+                                        .name("pdd-agy-accept-warn".into())
+                                        .spawn(move || {
+                                            let mut err = io::stderr().lock();
+                                            let _ = writeln!(err, "{msg}");
+                                            let _ = err.flush();
+                                        });
                                     next_accept_warning = Instant::now() + ACCEPT_WARNING_INTERVAL;
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1109,32 +1135,16 @@ impl Router {
             LiveLookup::CacheHit(cached) => cached_response_to_http(cached),
             LiveLookup::JoinSingleflight(waiter) => {
                 let awaited = waiter.wait(SINGLEFLIGHT_WAIT_TIMEOUT).await;
-                // Revalidate active lease identity, cache generation, and session-ended gate
-                // before either replaying a stored response or dialing upstream so a waiter can
-                // never replay a cached 200 across an intervening terminal latch or lease rotation.
-                let (latest, latest_url, latest_gen, local_ended) = match self
-                    .snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path)
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(status) => return respond(status),
-                };
-                if let Some(local) = local_ended {
-                    return local_ended_response_to_http(&local);
-                }
-                if let Some(cached) = awaited {
-                    if latest.lease_id.trim() == current.lease_id.trim()
-                        && latest_gen == start_generation
-                    {
-                        return cached_response_to_http(cached);
-                    }
-                }
-                self.forward_gateway_streaming(
-                    &latest,
-                    latest_gen,
-                    latest_url,
+                self.resolve_singleflight_waiter(
+                    awaited,
+                    &current,
+                    start_generation,
+                    host,
+                    suffix,
                     parts.method,
+                    path,
                     headers,
-                    GatewayRequestBody::Buffered(req_body),
+                    req_body,
                 )
                 .await
             }
@@ -1161,6 +1171,46 @@ impl Router {
                 .await
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_singleflight_waiter(
+        &self,
+        awaited: Option<CachedResponse>,
+        current: &LeaseRoute,
+        start_generation: u64,
+        host: &str,
+        suffix: &str,
+        method: Method,
+        path: &str,
+        headers: HeaderMap,
+        req_body: Bytes,
+    ) -> Response<ProxyBody> {
+        // Revalidate active lease identity, cache generation, and session-ended gate before
+        // either replaying a stored response or dialing upstream so a waiter can never replay
+        // a cached 200 across an intervening terminal latch or lease rotation.
+        let (latest, latest_url, latest_gen, local_ended) =
+            match self.snapshot_lease_and_check_gate(host, suffix, method.as_str(), path) {
+                Ok(snapshot) => snapshot,
+                Err(status) => return respond(status),
+            };
+        if let Some(local) = local_ended {
+            return local_ended_response_to_http(&local);
+        }
+        if let Some(cached) = awaited {
+            if latest.lease_id.trim() == current.lease_id.trim() && latest_gen == start_generation {
+                return cached_response_to_http(cached);
+            }
+        }
+        self.forward_gateway_streaming(
+            &latest,
+            latest_gen,
+            latest_url,
+            method,
+            headers,
+            GatewayRequestBody::Buffered(req_body),
+        )
+        .await
     }
 
     async fn forward_gateway_as_leader(
@@ -1518,7 +1568,10 @@ impl Router {
         // Fast path for declared oversized 403 bodies (> 16 KiB): skip body-code inspection,
         // commit any header-driven transition inside a detached runtime task, and stream directly.
         if declared_content_length.is_some_and(|cl| cl > MAX_ERROR_BODY_BYTES) {
-            let error_code = extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1));
+            let shared_error_code = Arc::new(Mutex::new(extract_gateway_error_code(
+                None,
+                Some(MAX_ERROR_BODY_BYTES + 1),
+            )));
             let commit_ctx = self.transition_commit_context();
             let current_owned = current.clone();
             let commit_handle = tokio::spawn(async move {
@@ -1528,7 +1581,7 @@ impl Router {
                         response_decision,
                         lease_invalid_header,
                         no_retry_header,
-                        error_code,
+                        shared_error_code,
                         recovery_purge_guard,
                     )
                     .await
@@ -2074,6 +2127,12 @@ where
                 StreamScanMode::PassthroughOnly
             );
 
+        // Share extracted error code with `commit_403_initial` via a leaf mutex so any bounded
+        // <=16 KiB body that completes while recovery/re-acquisition runs commits its definitive
+        // latch BEFORE releasing `reacquire_lock` and singleflight waiters (preventing a queued
+        // rotation from initiating a redundant recovery).
+        let shared_error_code = Arc::new(Mutex::new(error_code));
+
         // Spawn the initial transition commit onto its own runtime task so timing out or
         // dropping an abandoned upstream drain can never cancel rotation, latch, invalidation,
         // or dedupe purge.
@@ -2082,7 +2141,7 @@ where
             response_decision,
             lease_invalid_header,
             no_retry_header,
-            error_code,
+            Arc::clone(&shared_error_code),
             recovery_purge_guard,
         ));
 
@@ -2090,19 +2149,27 @@ where
         let mut drained_during_commit_eof = false;
 
         let commit_result = loop {
+            if can_defer_error_inspection
+                && !drained_during_commit_eof
+                && overflow.is_none()
+                && stream_err.is_none()
+                && upstream_stream.is_some()
+                && declared_content_length.is_some_and(|len| buf.len() >= len)
+            {
+                let extracted =
+                    extract_gateway_error_code_from_wire(&buf, content_encoding.as_deref());
+                *shared_error_code
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = extracted;
+                drained_during_commit_eof = true;
+                upstream_stream = None;
+            }
+
             if downstream_closed {
-                if !can_defer_error_inspection {
+                if !can_defer_error_inspection || overflow.is_some() || stream_err.is_some() {
                     // Downstream disconnected and no deferred error-body inspection is possible:
                     // drop `upstream_stream` immediately while `commit_handle` finishes detached.
                     return;
-                }
-                if upstream_stream.is_some()
-                    && declared_content_length.is_some_and(|len| buf.len() >= len)
-                {
-                    // All declared bytes already arrived before EOF: release the upstream socket
-                    // immediately, keep the <=16 KiB body in memory, and await `commit_handle`.
-                    drained_during_commit_eof = true;
-                    upstream_stream = None;
                 }
                 if let Some(stream) = upstream_stream.as_mut() {
                     let deadline = detached_deadline
@@ -2121,6 +2188,13 @@ where
                                     }
                                     buf.extend_from_slice(&chunk);
                                     if declared_content_length.is_some_and(|len| buf.len() >= len) {
+                                        let extracted = extract_gateway_error_code_from_wire(
+                                            &buf,
+                                            content_encoding.as_deref(),
+                                        );
+                                        *shared_error_code
+                                            .lock()
+                                            .unwrap_or_else(|err| err.into_inner()) = extracted;
                                         drained_during_commit_eof = true;
                                         upstream_stream = None;
                                     }
@@ -2132,9 +2206,16 @@ where
                                 }
                                 Ok(None) => {
                                     // Complete <=16 KiB body finished within the detached window:
-                                    // drop the upstream socket immediately, retain `buf`, and wait
-                                    // for `commit_handle` so a slow failed recovery cannot drop a
-                                    // definitive body revocation.
+                                    // publish extracted code to `shared_error_code`, drop the
+                                    // upstream socket immediately, and wait for `commit_handle`
+                                    // so recovery commits it before unlocking (and survives caps).
+                                    let extracted = extract_gateway_error_code_from_wire(
+                                        &buf,
+                                        content_encoding.as_deref(),
+                                    );
+                                    *shared_error_code
+                                        .lock()
+                                        .unwrap_or_else(|err| err.into_inner()) = extracted;
                                     drained_during_commit_eof = true;
                                     upstream_stream = None;
                                 }
@@ -2150,6 +2231,72 @@ where
                     // `upstream_stream` already completed within the detached window and has been
                     // dropped; await `commit_handle` purely in memory with zero open sockets.
                     break commit_handle.await;
+                }
+            } else if can_defer_error_inspection
+                && !drained_during_commit_eof
+                && overflow.is_none()
+                && stream_err.is_none()
+            {
+                if let Some(stream) = upstream_stream.as_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = initial_tx.closed() => {
+                            downstream_closed = true;
+                            detached_deadline = Some(
+                                tokio::time::Instant::now() + detached_inspection_timeout,
+                            );
+                            continue;
+                        }
+                        res = &mut commit_handle => break res,
+                        item = stream.next() => {
+                            match item {
+                                Some(Ok(chunk)) => {
+                                    if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+                                        overflow = Some(chunk);
+                                    } else {
+                                        buf.extend_from_slice(&chunk);
+                                        if declared_content_length.is_some_and(|len| buf.len() >= len) {
+                                            let extracted = extract_gateway_error_code_from_wire(
+                                                &buf,
+                                                content_encoding.as_deref(),
+                                            );
+                                            *shared_error_code
+                                                .lock()
+                                                .unwrap_or_else(|err| err.into_inner()) = extracted;
+                                            drained_during_commit_eof = true;
+                                            upstream_stream = None;
+                                        }
+                                    }
+                                }
+                                Some(Err(err)) => {
+                                    stream_err = Some(err);
+                                }
+                                None => {
+                                    let extracted = extract_gateway_error_code_from_wire(
+                                        &buf,
+                                        content_encoding.as_deref(),
+                                    );
+                                    *shared_error_code
+                                        .lock()
+                                        .unwrap_or_else(|err| err.into_inner()) = extracted;
+                                    drained_during_commit_eof = true;
+                                    upstream_stream = None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = initial_tx.closed() => {
+                            downstream_closed = true;
+                            detached_deadline = Some(
+                                tokio::time::Instant::now() + detached_inspection_timeout,
+                            );
+                            continue;
+                        }
+                        res = &mut commit_handle => break res,
+                    }
                 }
             } else {
                 tokio::select! {
@@ -2186,7 +2333,36 @@ where
             return;
         }
 
-        if overflow.is_none() && !timed_out {
+        if overflow.is_none() && (!timed_out || drained_during_commit_eof) {
+            // Belt-and-suspenders fallback: if EOF arrived right after `commit_handle` read
+            // `shared_error_code == None` and before returning, finalize before sending Complete.
+            if drained_during_commit_eof
+                && can_defer_error_inspection
+                && !reacquire_succeeded
+                && !end_outcome.session_ended
+            {
+                let insp = Deferred403Inspector::new(
+                    deferred_ctx,
+                    current,
+                    content_encoding,
+                    declared_content_length,
+                    lease_invalid_header,
+                    no_retry_header,
+                    ran_invalidation_cb,
+                    &buf,
+                );
+                let mut fin_handle = tokio::spawn(insp.finalize_eof());
+                if downstream_closed {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = initial_tx.closed() => {
+                        return;
+                    }
+                    _ = &mut fin_handle => {}
+                }
+            }
             if !downstream_closed {
                 let _ = initial_tx.send(Initial403Outcome {
                     body: Initial403Body::Complete(Bytes::from(buf)),
@@ -2216,10 +2392,9 @@ where
                 None
             };
 
-        if drained_during_commit_eof
-            || inspector
-                .as_ref()
-                .is_some_and(Deferred403Inspector::reached_declared_length)
+        if inspector
+            .as_ref()
+            .is_some_and(Deferred403Inspector::reached_declared_length)
         {
             if let Some(insp) = inspector.take() {
                 let mut fin_handle = tokio::spawn(insp.finalize_eof());
@@ -2361,7 +2536,7 @@ where
 struct Rotation403Finalize {
     lease_invalid_header: bool,
     no_retry_header: bool,
-    error_code: Option<String>,
+    shared_error_code: Arc<Mutex<Option<String>>>,
 }
 
 struct ReacquireTaskResult {
@@ -2386,19 +2561,6 @@ struct TransitionCommitContext {
 }
 
 impl TransitionCommitContext {
-    async fn emit_notice(&self, notice: &'static str) {
-        if let Some(sink) = &self.notice_sink {
-            sink(notice);
-        } else {
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut err = io::stderr().lock();
-                let _ = writeln!(err, "{notice}");
-                let _ = err.flush();
-            })
-            .await;
-        }
-    }
-
     fn is_current_active_lease(&self, candidate: &LeaseRoute) -> bool {
         let cur = self
             .lease_route
@@ -2413,7 +2575,7 @@ impl TransitionCommitContext {
         response_decision: self::stream::GatewayResponseDecision,
         lease_invalid_header: bool,
         no_retry_header: bool,
-        error_code: Option<String>,
+        shared_error_code: Arc<Mutex<Option<String>>>,
         mut recovery_purge_guard: RecoveryPurgeGuard,
     ) -> (
         self::session_end::RecordGatewayResponseOutput,
@@ -2421,7 +2583,11 @@ impl TransitionCommitContext {
         bool,
         bool,
     ) {
-        let is_latch_candidate = canonical_definitive_code(error_code.as_deref()).is_some()
+        let initial_error_code = shared_error_code
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let is_latch_candidate = canonical_definitive_code(initial_error_code.as_deref()).is_some()
             || (lease_invalid_header && no_retry_header);
         if response_decision.reacquire_lease || is_latch_candidate {
             return self
@@ -2430,7 +2596,7 @@ impl TransitionCommitContext {
                     response_decision,
                     lease_invalid_header,
                     no_retry_header,
-                    error_code,
+                    shared_error_code,
                     recovery_purge_guard,
                 )
                 .await;
@@ -2454,7 +2620,7 @@ impl TransitionCommitContext {
                     network_error: false,
                     lease_invalid_header,
                     no_retry_header,
-                    error_code: error_code.as_deref(),
+                    error_code: initial_error_code.as_deref(),
                     reacquire_succeeded: false,
                 },
             )
@@ -2471,7 +2637,7 @@ impl TransitionCommitContext {
         response_decision: self::stream::GatewayResponseDecision,
         lease_invalid_header: bool,
         no_retry_header: bool,
-        error_code: Option<String>,
+        shared_error_code: Arc<Mutex<Option<String>>>,
         mut recovery_purge_guard: RecoveryPurgeGuard,
     ) -> (
         self::session_end::RecordGatewayResponseOutput,
@@ -2495,7 +2661,7 @@ impl TransitionCommitContext {
                         Some(Rotation403Finalize {
                             lease_invalid_header,
                             no_retry_header,
-                            error_code: error_code.clone(),
+                            shared_error_code: Arc::clone(&shared_error_code),
                         }),
                     )
                     .await;
@@ -2516,10 +2682,16 @@ impl TransitionCommitContext {
 
         let outcome = if let Some(outcome) = precomputed_outcome {
             // `run_cancellation_safe_rotation` already evaluated `record_gateway_response` and
-            // committed all latch/purge/heartbeat/notice/invalidation side effects inside the
+            // committed all latch/purge/heartbeat/invalidation side effects inside the
             // un-cancellable blocking task while holding `transition_guard`.
             outcome
         } else {
+            // Re-read `shared_error_code` while holding `transition_guard` so any body drained
+            // concurrently while waiting on `reacquire_lock` commits before unlocking.
+            let latest_error_code = shared_error_code
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
             let outcome = {
                 let route_guard = self
                     .lease_route
@@ -2539,7 +2711,7 @@ impl TransitionCommitContext {
                         network_error: false,
                         lease_invalid_header,
                         no_retry_header,
-                        error_code: error_code.as_deref(),
+                        error_code: latest_error_code.as_deref(),
                         reacquire_succeeded,
                     },
                 );
@@ -2569,11 +2741,6 @@ impl TransitionCommitContext {
                     stopper(&current.lease_id);
                 }
             }
-            if outcome.emit_stderr_notice {
-                if let Some(notice) = outcome.stderr_notice {
-                    self.emit_notice(notice).await;
-                }
-            }
             if outcome.invalidate_lease {
                 if !ran_invalidation_cb {
                     ran_invalidation_cb = Router::run_invalidation_callback(
@@ -2600,7 +2767,15 @@ impl TransitionCommitContext {
             outcome
         };
 
+        // Release `reacquire_lock` and complete disk invalidation BEFORE emitting the stderr
+        // notice on a decoupled writer thread so a blocked stderr pipe can never stall
+        // invalidation, concurrent transitions, response completion, or proxy shutdown.
         drop(transition_guard);
+        if outcome.emit_stderr_notice {
+            if let Some(notice) = outcome.stderr_notice {
+                emit_notice_decoupled(self.notice_sink.clone(), notice).await;
+            }
+        }
         (
             outcome,
             ran_invalidation_cb,
@@ -2687,7 +2862,6 @@ impl TransitionCommitContext {
         let session_end = Arc::clone(&self.session_end);
         let dedupe = Arc::clone(&self.dedupe);
         let stop_heartbeat = self.stop_heartbeat.clone();
-        let notice_sink = self.notice_sink.clone();
         let failed_lease_id = failed_id_trimmed.to_string();
 
         let join = tokio::task::spawn_blocking(move || {
@@ -2737,6 +2911,14 @@ impl TransitionCommitContext {
             };
 
             let outcome_403 = if let Some(finalize) = on_403 {
+                // Re-read `shared_error_code` after `reacquire_fn()` resolves (still holding
+                // `transition_guard`) so any definitive body drained concurrently during recovery
+                // commits immediately before unlocking and before any queued rotation can run.
+                let latest_error_code = finalize
+                    .shared_error_code
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .clone();
                 let outcome = {
                     let route_guard = lease_route.read().unwrap_or_else(|err| err.into_inner());
                     let mut end_guard = session_end.lock().unwrap_or_else(|err| err.into_inner());
@@ -2750,7 +2932,7 @@ impl TransitionCommitContext {
                             network_error: false,
                             lease_invalid_header: finalize.lease_invalid_header,
                             no_retry_header: finalize.no_retry_header,
-                            error_code: finalize.error_code.as_deref(),
+                            error_code: latest_error_code.as_deref(),
                             reacquire_succeeded,
                         },
                     );
@@ -2777,23 +2959,15 @@ impl TransitionCommitContext {
                         stopper(&failed_lease_id);
                     }
                 }
-                if outcome.emit_stderr_notice {
-                    if let Some(notice) = outcome.stderr_notice {
-                        if let Some(sink) = &notice_sink {
-                            sink(notice);
-                        } else {
-                            let mut err = io::stderr().lock();
-                            let _ = writeln!(err, "{notice}");
-                            let _ = err.flush();
-                        }
-                    }
-                }
                 if outcome.invalidate_lease && !ran_invalidation_cb {
                     if let Some(inv_ended) = invalidate_ended {
                         inv_ended(&failed_lease_id);
                         ran_invalidation_cb = true;
                     }
                 }
+                // Stderr notice emission is deferred until after `transition_guard` drops in
+                // `commit_403_transition` so a blocked stderr pipe can never stall invalidation
+                // or hold `reacquire_lock` / the Tokio blocking thread.
                 Some(outcome)
             } else {
                 None
@@ -2915,7 +3089,7 @@ impl Deferred403Inspector {
             return;
         }
         // Runs inside the detached 403 pump task so downstream cancellation cannot interrupt it.
-        let _transition_guard = self.router.reacquire_lock.lock().await;
+        let transition_guard = self.router.reacquire_lock.lock().await;
         let outcome = {
             let route_guard = self
                 .router
@@ -2955,26 +3129,18 @@ impl Deferred403Inspector {
                 stopper(&self.current.lease_id);
             }
         }
-        if outcome.emit_stderr_notice {
-            if let Some(notice) = outcome.stderr_notice {
-                if let Some(sink) = &self.router.notice_sink {
-                    sink(notice);
-                } else {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let mut err = io::stderr().lock();
-                        let _ = writeln!(err, "{notice}");
-                        let _ = err.flush();
-                    })
-                    .await;
-                }
-            }
-        }
         if outcome.invalidate_lease && !self.ran_invalidation_cb {
             Router::run_invalidation_callback(
                 self.router.invalidate_ended_lease.clone(),
                 &self.current.lease_id,
             )
             .await;
+        }
+        drop(transition_guard);
+        if outcome.emit_stderr_notice {
+            if let Some(notice) = outcome.stderr_notice {
+                emit_notice_decoupled(self.router.notice_sink.clone(), notice).await;
+            }
         }
     }
 }

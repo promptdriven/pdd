@@ -46,6 +46,7 @@ struct Captured {
     heartbeat_status: Option<u16>,
     heartbeats: Vec<String>,
     heartbeat_instants: Vec<(String, Instant)>,
+    first_gateway_403_at: Option<Instant>,
     list_calls: usize,
     list_status: Option<u16>,
     accepts: usize,
@@ -147,6 +148,9 @@ fn handle_http(
         let req_path = path.clone();
         let (status, lease_invalid, no_retry, error_code, policy_mode, stream_body) = {
             let mut cloud = captured.lock().unwrap();
+            if cloud.gateway_status == Some(403) {
+                cloud.first_gateway_403_at.get_or_insert_with(Instant::now);
+            }
             cloud.requests.push(CapturedRequest {
                 path,
                 headers,
@@ -2282,7 +2286,6 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
 
     fs::write(&allow_revoke, "go").unwrap();
     wait_for(|| marker.exists());
-    let latched_at = Instant::now();
     wait_for(|| done_burst.exists());
 
     // Assert live invalidation, shared.json removal, and heartbeat shutdown WHILE CHILD IS STILL ALIVE!
@@ -2299,7 +2302,7 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         true,
         "lease.json must be marked invalidated immediately on session end while child is still alive"
     );
-    {
+    let hb_count_after_burst = {
         let state = cloud.captured.lock().unwrap();
         assert_eq!(
             state.requests.len(),
@@ -2311,18 +2314,55 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
             1,
             "direct passthrough must stay unblocked even after gateway latch"
         );
-        // Grace window (20ms) is strictly below the 50ms heartbeat interval so no extra post-latch
-        // tick can slip through while still tolerating in-flight HTTP completion jitter.
-        let heartbeats_after = state
+        let first_403_at = state
+            .first_gateway_403_at
+            .expect("server must record exact first 403 timestamp");
+        assert!(
+            state
+                .heartbeat_instants
+                .iter()
+                .any(|(id, t)| id == LEASE_A && *t <= first_403_at),
+            "at least one heartbeat must have run before the 403 revocation"
+        );
+        let after_403 = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_A && *t > latched_at + Duration::from_millis(20))
+            .filter(|(id, t)| id == LEASE_A && *t > first_403_at)
+            .count();
+        assert!(
+            after_403 <= 1,
+            "at most 1 already-in-flight heartbeat may land right after server sent 403; got {after_403}"
+        );
+        let after_settle = state
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, t)| id == LEASE_A && *t > first_403_at + Duration::from_millis(80))
             .count();
         assert_eq!(
-            heartbeats_after, 0,
-            "heartbeat loop must stop immediately after session-ended latch while child is still alive"
+            after_settle, 0,
+            "heartbeat loop must stop completely after latch (zero ticks across remaining 270ms+)"
         );
-    }
+        state
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, _)| id == LEASE_A)
+            .count()
+    };
+    // Confirm stability across >2 additional 50ms heartbeat intervals while child stays alive.
+    thread::sleep(Duration::from_millis(120));
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(
+        cloud
+            .captured
+            .lock()
+            .unwrap()
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, _)| id == LEASE_A)
+            .count(),
+        hb_count_after_burst,
+        "heartbeat count must remain flat across two full extra intervals while child stays alive"
+    );
 
     fs::write(&allow_exit, "exit").unwrap();
     let output = child.wait_with_output().unwrap();
@@ -2471,7 +2511,6 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
 
     fs::write(&pinned_allow_revoke, "go").unwrap();
     wait_for(|| pinned_marker.exists());
-    let pinned_latched_at = Instant::now();
     wait_for(|| pinned_done_burst.exists());
 
     // Verify private lease.json invalidation, pinned heartbeat shutdown, and shared.json isolation
@@ -2490,18 +2529,56 @@ fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_he
         shared_pointer,
         "pinned session ending must NEVER modify or delete unrelated shared.json while alive"
     );
-    {
+    let pinned_hb_after_burst = {
         let state = cloud3.captured.lock().unwrap();
+        let first_403_at = state
+            .first_gateway_403_at
+            .expect("server must record exact pinned 403 timestamp");
+        assert!(
+            state
+                .heartbeat_instants
+                .iter()
+                .any(|(id, t)| id == LEASE_B && *t <= first_403_at),
+            "pinned heartbeat must have run before 403 revocation"
+        );
+        let after_403 = state
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, t)| id == LEASE_B && *t > first_403_at)
+            .count();
+        assert!(
+            after_403 <= 1,
+            "at most 1 already-in-flight pinned heartbeat may land right after server sent 403; got {after_403}"
+        );
         let pinned_hb_after = state
             .heartbeat_instants
             .iter()
-            .filter(|(id, t)| id == LEASE_B && *t > pinned_latched_at + Duration::from_millis(20))
+            .filter(|(id, t)| id == LEASE_B && *t > first_403_at + Duration::from_millis(80))
             .count();
         assert_eq!(
             pinned_hb_after, 0,
-            "pinned session heartbeat loop must stop immediately after latch while child is still alive"
+            "pinned session heartbeat loop must stop completely after latch while child is still alive"
         );
-    }
+        state
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, _)| id == LEASE_B)
+            .count()
+    };
+    thread::sleep(Duration::from_millis(120));
+    assert!(pinned_child.try_wait().unwrap().is_none());
+    assert_eq!(
+        cloud3
+            .captured
+            .lock()
+            .unwrap()
+            .heartbeat_instants
+            .iter()
+            .filter(|(id, _)| id == LEASE_B)
+            .count(),
+        pinned_hb_after_burst,
+        "pinned heartbeat count must remain flat across two extra intervals while child stays alive"
+    );
 
     fs::write(&pinned_allow_exit, "exit").unwrap();
     let pinned_out = pinned_child.wait_with_output().unwrap();
