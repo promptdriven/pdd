@@ -12,6 +12,7 @@ const MAX_BRANCH_UNBOUNDED_QUANTIFIERS: usize = 3;
 pub struct GlobMatcher {
     raw: String,
     segments: Vec<String>,
+    ascii_case_pairs: bool,
 }
 
 impl GlobMatcher {
@@ -28,7 +29,7 @@ impl GlobMatcher {
             return false;
         }
         let path_segs: Vec<&str> = norm.split('/').collect();
-        match_glob_segments(&self.segments, &path_segs)
+        match_glob_segments(&self.segments, &path_segs, self.ascii_case_pairs)
     }
 }
 
@@ -51,17 +52,23 @@ fn normalize_slashes(input: &str) -> String {
     out.trim_matches('/').to_string()
 }
 
-fn match_segment_linear(pattern: &str, text: &str) -> bool {
+fn match_segment_linear(pattern: &str, text: &str, ascii_case_pairs: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
+        let matched_width = match p.get(pi) {
+            Some('[') if ascii_case_pairs && p[pi + 1].eq_ignore_ascii_case(&t[ti]) => Some(4),
+            Some('[') if ascii_case_pairs => None,
+            Some(&ch) if ch == '?' || (ch != '*' && ch == t[ti]) => Some(1),
+            _ => None,
+        };
+        if let Some(width) = matched_width {
+            pi += width;
             ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        } else if p.get(pi) == Some(&'*') {
             star_idx = Some(pi);
             pi += 1;
             match_idx = ti;
@@ -79,7 +86,7 @@ fn match_segment_linear(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn match_glob_segments(glob_segs: &[String], path_segs: &[&str]) -> bool {
+fn match_glob_segments(glob_segs: &[String], path_segs: &[&str], ascii_case_pairs: bool) -> bool {
     let m = glob_segs.len();
     let n = path_segs.len();
     let mut prev = vec![false; n + 1];
@@ -94,7 +101,7 @@ fn match_glob_segments(glob_segs: &[String], path_segs: &[&str]) -> bool {
             }
         } else {
             for j in 1..=n {
-                if prev[j - 1] && match_segment_linear(g, path_segs[j - 1]) {
+                if prev[j - 1] && match_segment_linear(g, path_segs[j - 1], ascii_case_pairs) {
                     curr[j] = true;
                 }
             }
@@ -105,8 +112,43 @@ fn match_glob_segments(glob_segs: &[String], path_segs: &[&str]) -> bool {
 }
 
 pub fn compile_glob_matcher(glob: &str) -> Option<GlobMatcher> {
+    compile_glob(glob, false)
+}
+
+pub fn compile_glob_matcher_with_ascii_case_pairs(glob: &str) -> Option<GlobMatcher> {
+    compile_glob(glob, true)
+}
+
+fn valid_ascii_case_pairs(glob: &str) -> bool {
+    let mut bytes = glob.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'[' => {
+                let (Some(first), Some(second), Some(b']')) =
+                    (bytes.next(), bytes.next(), bytes.next())
+                else {
+                    return false;
+                };
+                if !first.is_ascii_alphabetic()
+                    || first == second
+                    || !first.eq_ignore_ascii_case(&second)
+                {
+                    return false;
+                }
+            }
+            b']' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn compile_glob(glob: &str, ascii_case_pairs: bool) -> Option<GlobMatcher> {
     let clean = normalize_slashes(glob);
-    if clean.is_empty() || clean.len() > 256 {
+    if clean.is_empty()
+        || clean.len() > 256
+        || (ascii_case_pairs && !valid_ascii_case_pairs(&clean))
+    {
         return None;
     }
     let mut segments: Vec<String> = Vec::new();
@@ -152,6 +194,7 @@ pub fn compile_glob_matcher(glob: &str) -> Option<GlobMatcher> {
     Some(GlobMatcher {
         raw: clean,
         segments,
+        ascii_case_pairs,
     })
 }
 

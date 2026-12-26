@@ -202,6 +202,9 @@ fn validate_fixture_cases_offline(
                 step,
             ));
         };
+        if indexed && !fields.contains_key("call_index") {
+            return Err(super::missing_call_index(section, idx, step));
+        }
         let mut extra: Vec<&str> = fields
             .keys()
             .map(String::as_str)

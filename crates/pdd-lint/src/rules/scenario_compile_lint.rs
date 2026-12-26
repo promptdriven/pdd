@@ -3,6 +3,7 @@
 pub use crate::rules::negative_probes::{
     check_negative_probe_retention, DROPPED_NEGATIVE_PROBES_CODE,
 };
+use crate::rules::scenario_parity::collect_scenario_parity_findings;
 use crate::rules::scope::is_fixture_dir;
 use crate::rules::RawFinding;
 use pdd_core::discovery::markdown_refs::markdown_context_paths;
@@ -110,6 +111,7 @@ where
 
 fn push_simulation_findings<F>(
     doc: &Value,
+    authored_doc: Option<&Value>,
     rel_path: &str,
     visible_set: &HashSet<String>,
     read_file: &mut F,
@@ -193,6 +195,34 @@ fn push_simulation_findings<F>(
             .with_rerun("pdd lint"),
         );
     }
+    let parity_doc;
+    let doc_for_parity = if let Some(auth) = authored_doc {
+        let mut merged = doc.clone();
+        if let (Some(mo), Some(ao)) = (merged.as_object_mut(), auth.as_object()) {
+            for k in ["lint_suppress", "pdd_lint_suppress"] {
+                if let Some(v) = ao.get(k) {
+                    mo.insert(k.to_string(), v.clone());
+                }
+            }
+            if !mo.contains_key("entry_path") {
+                if let Some(ep) = ao.get("entry_path") {
+                    mo.insert("entry_path".to_string(), ep.clone());
+                }
+            }
+        }
+        parity_doc = merged;
+        &parity_doc
+    } else {
+        doc
+    };
+    collect_scenario_parity_findings(
+        doc_for_parity,
+        rel_path,
+        visible_set,
+        declared_deps.as_ref(),
+        read_file,
+        findings,
+    );
 }
 
 fn read_seed_repo_file<F>(
@@ -478,6 +508,43 @@ fn push_compiled_html_selector_findings(
     }
 }
 
+pub(crate) const ADVISORY_STORY_STEP_LIMIT: usize = 15;
+pub(crate) const ADVISORY_STORY_LINE_LIMIT: usize = 1000;
+
+pub(crate) fn check_scenario_size(
+    path: &str,
+    step_count: usize,
+    authored_lines: usize,
+) -> Option<RawFinding> {
+    let mut reasons = Vec::new();
+    if step_count > ADVISORY_STORY_STEP_LIMIT {
+        reasons.push(format!(
+            "{step_count} steps (advisory limit: {ADVISORY_STORY_STEP_LIMIT})"
+        ));
+    }
+    if authored_lines > ADVISORY_STORY_LINE_LIMIT {
+        reasons.push(format!(
+            "{authored_lines} lines (advisory limit: {ADVISORY_STORY_LINE_LIMIT})"
+        ));
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    Some(
+        RawFinding::with_fix(
+            path,
+            1,
+            12,
+            "scenario-oversized",
+            "scenario",
+            "warn",
+            format!("Scenario {path} has {}.", reasons.join(" and ")),
+            "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
+        )
+        .with_rerun("pdd lint"),
+    )
+}
+
 pub(crate) fn collect_planned_scenario_findings(
     file: &PlannedFile<'_>,
     visible: &HashSet<String>,
@@ -498,11 +565,11 @@ pub(crate) fn collect_planned_scenario_findings(
             None,
         ));
     }
-    if let Some(doc) = file
+    let authored_doc = file
         .authored
         .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-    {
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    if let Some(ref doc) = authored_doc {
         if doc["schema_version"] == V1_SCENARIO_SCHEMA && doc.get("entry_path").is_some() {
             findings.push(RawFinding::with_fix(
                 path, 1, 10, "invalid-document", "scenario", "error",
@@ -532,27 +599,26 @@ pub(crate) fn collect_planned_scenario_findings(
             );
         }
         push_file_seed_findings(&doc, path, visible, &mut read_file, &mut findings);
-        push_simulation_findings(&doc, path, visible, &mut read_file, &mut findings);
+        push_simulation_findings(
+            &doc,
+            authored_doc.as_ref(),
+            path,
+            visible,
+            &mut read_file,
+            &mut findings,
+        );
         push_compiled_html_selector_findings(&doc, path, &mut findings);
-        if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
-            if steps.len() > 15 {
-                findings.push(
-                    RawFinding::with_fix(
-                        path,
-                        1,
-                        12,
-                        "scenario-oversized",
-                        "scenario",
-                        "warn",
-                        format!(
-                            "Scenario {path} has {} steps (advisory limit: 15).",
-                            steps.len()
-                        ),
-                        "Split genuinely large multi-flow scenarios into <slug>.<variant>.json sibling files rather than dropping Prompt-Space assertions or negative probes to Code Space (never create .delta.json Prompt-PR forks).",
-                    )
-                    .with_rerun("pdd lint"),
-                );
-            }
+        let step_count = doc
+            .get("steps")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let authored_lines = file
+            .authored
+            .as_deref()
+            .map(pdd_core::discovery::count_text_lines)
+            .unwrap_or_else(|| file.test.raw_line_count());
+        if let Some(finding) = check_scenario_size(path, step_count, authored_lines) {
+            findings.push(finding);
         }
     }
     findings

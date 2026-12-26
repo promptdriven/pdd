@@ -18,14 +18,19 @@ const URI_COMPONENT_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
+use flate2::read::MultiGzDecoder;
+use reqwest::header::CONTENT_ENCODING;
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
 
 pub const DEFAULT_CLOUD_URL: &str = "https://accounts.promptdriven.ai";
+pub const MAX_CLOUD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(in crate::cloud) fn resolve_cloud_accounts_endpoint(
     env: &BTreeMap<String, String>,
@@ -151,6 +156,64 @@ pub(in crate::cloud) enum CloudTokenSource {
 pub(in crate::cloud) struct ResolvedCloudToken {
     pub token: String,
     pub source: CloudTokenSource,
+    pub from_cache: bool,
+}
+
+type GhTokenCacheKey = (String, String, String, String, String);
+
+fn gh_token_cache() -> &'static Mutex<BTreeMap<GhTokenCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<GhTokenCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn gh_token_cache_key(env: &BTreeMap<String, String>) -> GhTokenCacheKey {
+    let get = |k: &str| env.get(k).cloned().unwrap_or_default();
+    (
+        get("PATH"),
+        get("HOME"),
+        get("XDG_CONFIG_HOME"),
+        get("GH_CONFIG_DIR"),
+        get("GH_HOST"),
+    )
+}
+
+fn read_cached_gh_auth_token(env: &BTreeMap<String, String>) -> Option<String> {
+    let key = gh_token_cache_key(env);
+    gh_token_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+}
+
+fn store_cached_gh_auth_token(env: &BTreeMap<String, String>, token: &str) {
+    let key = gh_token_cache_key(env);
+    if let Ok(mut guard) = gh_token_cache().lock() {
+        guard.insert(key, token.to_string());
+    }
+}
+
+pub(in crate::cloud) fn invalidate_cached_gh_auth_token(env: &BTreeMap<String, String>) {
+    let key = gh_token_cache_key(env);
+    if let Ok(mut guard) = gh_token_cache().lock() {
+        guard.remove(&key);
+    }
+}
+
+fn fetch_fresh_gh_auth_token(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: u64,
+) -> Option<String> {
+    let args = vec!["auth".to_string(), "token".to_string()];
+    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
+    if res.spawn_error().is_none() && res.exit_code() == Some(0) {
+        let tok = res.stdout().trim();
+        if !tok.is_empty() {
+            remember_secret(tok);
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
 fn format_unauthorized_hint(source: CloudTokenSource) -> String {
@@ -186,6 +249,7 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
             return Ok(ResolvedCloudToken {
                 token: val.to_string(),
                 source: CloudTokenSource::EnvVar(key),
+                from_cache: false,
             });
         }
     }
@@ -194,19 +258,24 @@ pub(in crate::cloud) fn resolve_cloud_accounts_token(
         return Ok(ResolvedCloudToken {
             token: tok.to_string(),
             source: CloudTokenSource::Override,
+            from_cache: false,
         });
     }
-    let args = vec!["auth".to_string(), "token".to_string()];
-    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
-    if res.spawn_error().is_none() && res.exit_code() == Some(0) {
-        let tok = res.stdout().trim();
-        if !tok.is_empty() {
-            remember_secret(tok);
-            return Ok(ResolvedCloudToken {
-                token: tok.to_string(),
-                source: CloudTokenSource::GhAuth,
-            });
-        }
+    if let Some(cached) = read_cached_gh_auth_token(env) {
+        remember_secret(&cached);
+        return Ok(ResolvedCloudToken {
+            token: cached,
+            source: CloudTokenSource::GhAuth,
+            from_cache: true,
+        });
+    }
+    if let Some(tok) = fetch_fresh_gh_auth_token(cwd, env, timeout_ms) {
+        store_cached_gh_auth_token(env, &tok);
+        return Ok(ResolvedCloudToken {
+            token: tok,
+            source: CloudTokenSource::GhAuth,
+            from_cache: false,
+        });
     }
     Err(CloudAccountsError::new(
         "Sign in with gh auth login or set PDD_TOKEN before using Cloud Accounts.",
@@ -421,6 +490,141 @@ pub fn cloud_accounts_request(
     cloud_accounts_request_with_status(method, path, opts).map(|(_, body)| body)
 }
 
+enum BoundedReadError {
+    TooLarge,
+    Io(io::Error),
+}
+
+enum CloudBodyReadError {
+    TooLarge,
+    Decode(String),
+    Timeout,
+    Network(String),
+}
+
+fn read_bounded_bytes<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let limit = max_bytes.saturating_add(1);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            return Err(BoundedReadError::TooLarge);
+        }
+        let to_read = chunk.len().min(remaining);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                if out.len() > max_bytes {
+                    return Err(BoundedReadError::TooLarge);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(BoundedReadError::Io(err)),
+        }
+    }
+}
+
+fn is_timeout_io_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::TimedOut {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                return true;
+            }
+        }
+        if let Some(io_e) = e.downcast_ref::<io::Error>() {
+            if io_e.kind() == io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn is_decode_io_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
+            if req_err.is_decode() {
+                return true;
+            }
+        }
+        if let Some(io_e) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) {
+                return true;
+            }
+        }
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("gzip")
+            || lower.contains("deflate")
+            || lower.contains("corrupt")
+            || lower.contains("invalid header")
+            || lower.contains("decompress")
+            || lower.contains("unexpected end of file")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn read_bounded_cloud_response_text(
+    resp: &mut reqwest::blocking::Response,
+) -> Result<String, CloudBodyReadError> {
+    let manual_gzip = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|enc| enc == "gzip" || enc == "x-gzip");
+
+    let raw_bytes = if manual_gzip {
+        let mut decoder = MultiGzDecoder::new(resp);
+        read_bounded_bytes(&mut decoder, MAX_CLOUD_RESPONSE_BYTES)
+    } else {
+        read_bounded_bytes(resp, MAX_CLOUD_RESPONSE_BYTES)
+    };
+
+    let bytes = match raw_bytes {
+        Ok(b) => b,
+        Err(BoundedReadError::TooLarge) => return Err(CloudBodyReadError::TooLarge),
+        Err(BoundedReadError::Io(err)) => {
+            if is_timeout_io_error(&err) {
+                return Err(CloudBodyReadError::Timeout);
+            }
+            if manual_gzip || is_decode_io_error(&err) {
+                return Err(CloudBodyReadError::Decode(err.to_string()));
+            }
+            return Err(CloudBodyReadError::Network(err.to_string()));
+        }
+    };
+
+    String::from_utf8(bytes).map_err(|err| CloudBodyReadError::Decode(err.to_string()))
+}
+
 pub(crate) fn cloud_accounts_request_with_status(
     method: &str,
     path: &str,
@@ -459,8 +663,9 @@ pub(crate) fn cloud_accounts_request_with_status(
             "timeout",
         ));
     }
-    let resolved_token =
+    let mut resolved_token =
         resolve_cloud_accounts_token(opts.cwd, opts.env, (token_budget as u64).min(10_000), None)?;
+    let mut refreshed_gh_token_once = false;
     let identity = resolve_machine_identity(opts.env, None);
 
     if let Some(body) = opts.body {
@@ -484,10 +689,14 @@ pub(crate) fn cloud_accounts_request_with_status(
         )
     })?;
     let full_url = format!("{base_url}{normalized_path}");
+    let client = pdd_infra::http::shared_cloud_client().map_err(|e| {
+        CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
+    })?;
 
     let timeout_retryable =
         should_retry_cloud_failure(&upper_method, &normalized_path, None, None, Some("timeout"));
-    for attempt in 0..=retries {
+    let mut attempt = 0usize;
+    while attempt <= retries {
         let remaining_ms = effective_deadline - now_epoch_ms();
         if remaining_ms <= 0 {
             return Err(CloudAccountsError::new(
@@ -502,16 +711,9 @@ pub(crate) fn cloud_accounts_request_with_status(
             remaining_ms.max(1) as u64
         };
 
-        let client = pdd_infra::http::no_redirect_client_builder()
-            .timeout(Duration::from_millis(attempt_limit))
-            .no_proxy()
-            .build()
-            .map_err(|e| {
-                CloudAccountsError::new(format!("HTTP client error: {e}"), "fetch_unavailable")
-            })?;
-
         let mut req = client
             .request(req_method.clone(), &full_url)
+            .timeout(Duration::from_millis(attempt_limit))
             .header("Authorization", format!("Bearer {}", resolved_token.token))
             .header("X-PDD-Machine-Id", identity.machine_id())
             .header("Accept", "application/json");
@@ -522,7 +724,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         }
 
         let (status, body, retry_after, failure, error) = match req.send() {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if resp.status().is_redirection() {
                     return Err(CloudAccountsError::new(
@@ -537,49 +739,103 @@ pub(crate) fn cloud_accounts_request_with_status(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                let raw_text = resp.text().unwrap_or_default();
-                let detail = raw_text.trim();
-                let credentials_route_404 = status == 404
-                    && upper_method == "POST"
-                    && pathname_only.ends_with("/credentials");
-                let parsed: Option<Value> = if detail.is_empty() {
-                    None
-                } else {
-                    serde_json::from_str(&raw_text).ok().or_else(|| {
-                        // Older gateways may return a plain-text 404 for the credentials route.
-                        (credentials_route_404
-                            && detail.len() <= 256
-                            && !detail.chars().any(char::is_control))
-                        .then(|| json!({"detail": detail}))
-                    })
-                };
-                if let Some(ref p) = parsed {
-                    remember_lease_secrets(p);
+                match read_bounded_cloud_response_text(&mut resp) {
+                    Err(CloudBodyReadError::TooLarge) => {
+                        return Err(CloudAccountsError::new(
+                            "Cloud Accounts response exceeded 4 MiB decoded limit.",
+                            "response_too_large",
+                        ));
+                    }
+                    Err(CloudBodyReadError::Decode(detail)) => {
+                        return Err(CloudAccountsError::new(
+                            format!("Cloud Accounts gzip response could not be decoded: {detail}"),
+                            "decode_error",
+                        ));
+                    }
+                    Err(CloudBodyReadError::Timeout) => {
+                        let error =
+                            CloudAccountsError::new("Cloud Accounts request timed out.", "timeout");
+                        (None, None, None, Some("timeout"), error)
+                    }
+                    Err(CloudBodyReadError::Network(detail)) => {
+                        let error = CloudAccountsError::new(
+                            format!("Cloud Accounts unreachable: {detail}"),
+                            "network_error",
+                        );
+                        (None, None, None, Some("network"), error)
+                    }
+                    Ok(raw_text) => {
+                        let detail = raw_text.trim();
+                        let credentials_route_404 = status == 404
+                            && upper_method == "POST"
+                            && pathname_only.ends_with("/credentials");
+                        let parsed: Option<Value> = if detail.is_empty() {
+                            None
+                        } else {
+                            serde_json::from_str(&raw_text).ok().or_else(|| {
+                                // Older gateways may return a plain-text 404 for the credentials route.
+                                (credentials_route_404
+                                    && detail.len() <= 256
+                                    && !detail.chars().any(char::is_control))
+                                .then(|| json!({"detail": detail}))
+                            })
+                        };
+                        if let Some(ref p) = parsed {
+                            remember_lease_secrets(p);
+                        }
+                        if ok {
+                            return Ok((status, parsed.unwrap_or_else(|| json!({}))));
+                        }
+                        if status == 401 && resolved_token.source == CloudTokenSource::GhAuth {
+                            invalidate_cached_gh_auth_token(opts.env);
+                            if resolved_token.from_cache && !refreshed_gh_token_once {
+                                refreshed_gh_token_once = true;
+                                let refresh_budget =
+                                    (effective_deadline - now_epoch_ms()).max(0) as u64;
+                                if refresh_budget > 0 {
+                                    if let Some(fresh) = fetch_fresh_gh_auth_token(
+                                        opts.cwd,
+                                        opts.env,
+                                        refresh_budget.min(10_000),
+                                    ) {
+                                        if fresh != resolved_token.token {
+                                            store_cached_gh_auth_token(opts.env, &fresh);
+                                            resolved_token = ResolvedCloudToken {
+                                                token: fresh,
+                                                source: CloudTokenSource::GhAuth,
+                                                from_cache: false,
+                                            };
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (code, message, payload) =
+                            extract_cloud_error_info(parsed.as_ref(), status);
+                        let base_message = format!(
+                            "Cloud Accounts {upper_method} {path} failed ({status}): {message}"
+                        );
+                        let full_message = if status == 401 {
+                            format!(
+                                "{}\n{}",
+                                redact_secrets(&base_message, &[]),
+                                format_unauthorized_hint(resolved_token.source)
+                            )
+                        } else {
+                            base_message
+                        };
+                        let error = CloudAccountsError::new(full_message, code)
+                            .with_status(status)
+                            // Flattening detail can hide conflicting top-level error fields.
+                            .with_payload(if credentials_route_404 {
+                                parsed.clone()
+                            } else {
+                                payload
+                            });
+                        (Some(status), parsed, retry_after, None, error)
+                    }
                 }
-                if ok {
-                    return Ok((status, parsed.unwrap_or_else(|| json!({}))));
-                }
-                let (code, message, payload) = extract_cloud_error_info(parsed.as_ref(), status);
-                let base_message =
-                    format!("Cloud Accounts {upper_method} {path} failed ({status}): {message}");
-                let full_message = if status == 401 {
-                    format!(
-                        "{}\n{}",
-                        redact_secrets(&base_message, &[]),
-                        format_unauthorized_hint(resolved_token.source)
-                    )
-                } else {
-                    base_message
-                };
-                let error = CloudAccountsError::new(full_message, code)
-                    .with_status(status)
-                    // Flattening detail can hide conflicting top-level error fields.
-                    .with_payload(if credentials_route_404 {
-                        parsed.clone()
-                    } else {
-                        payload
-                    });
-                (Some(status), parsed, retry_after, None, error)
             }
             Err(err) => {
                 let timed_out = err.is_timeout();
@@ -619,6 +875,7 @@ pub(crate) fn cloud_accounts_request_with_status(
         if wait_ms > 0 {
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
+        attempt += 1;
     }
     Err(CloudAccountsError::new(
         "Cloud Accounts request timed out.",
@@ -798,6 +1055,29 @@ pub fn reset_cloud_account_usage(
     env: &BTreeMap<String, String>,
     timeout_ms: i64,
 ) -> Result<Value, CloudAccountsError> {
+    reset_cloud_account_usage_with_type(
+        account_id,
+        credit_id,
+        None,
+        idempotency_key,
+        dry_run,
+        cwd,
+        env,
+        timeout_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn reset_cloud_account_usage_with_type(
+    account_id: &str,
+    credit_id: Option<&str>,
+    reset_type: Option<&str>,
+    idempotency_key: Option<&str>,
+    dry_run: bool,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout_ms: i64,
+) -> Result<Value, CloudAccountsError> {
     let trimmed = account_id.trim();
     if trimmed.is_empty() {
         return Err(CloudAccountsError::new(
@@ -809,6 +1089,9 @@ pub fn reset_cloud_account_usage(
     body_map.insert("dry_run".to_string(), Value::Bool(dry_run));
     if let Some(cid) = credit_id.map(str::trim).filter(|s| !s.is_empty()) {
         body_map.insert("credit_id".to_string(), Value::String(cid.to_string()));
+    }
+    if let Some(rt) = reset_type.map(str::trim).filter(|s| !s.is_empty()) {
+        body_map.insert("reset_type".to_string(), Value::String(rt.to_string()));
     }
     if let Some(ikey) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) {
         body_map.insert(

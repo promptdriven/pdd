@@ -369,14 +369,19 @@ fn detect_host_capabilities_probes_bare_cli_tools_on_path_case_insensitively() {
 
     let make_bin = |name: &str, executable: bool| {
         let p = bin.join(name);
-        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
-        {
+        if executable {
+            crate::test_executable::write_executable(&p, "#!/bin/sh\nexit 0\n", 0o755);
+        } else {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         }
-        let _ = executable;
+        #[cfg(not(unix))]
+        {
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            let _ = executable;
+        }
     };
     make_bin("cargo", true);
     make_bin("node", true);

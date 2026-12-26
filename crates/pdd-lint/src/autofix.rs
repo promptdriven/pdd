@@ -10,7 +10,7 @@
 
 use crate::rules::config::LintPolicy;
 use crate::rules::diff_spotlight::find_conflict_markers;
-use crate::rules::prompt_rules::find_exact_case_on_disk;
+use crate::rules::prompt_rules::{find_exact_case_on_disk, relative_posix_path};
 use pdd_core::prompt_meta::{
     extract_relative_markdown_links, scan_markdown_lines_and_fences,
     strip_frontmatter_preserving_lines,
@@ -408,32 +408,6 @@ fn atomic_write_regular_file(root: &Path, rel: &str, content: &str) -> Result<()
 fn repo_rel_posix(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
-}
-
-pub(crate) fn relative_posix_path(from_file: &str, to_file: &str) -> String {
-    let from_dir = posix_dirname(from_file);
-    let from_parts: Vec<&str> = if from_dir == "." || from_dir.is_empty() {
-        Vec::new()
-    } else {
-        from_dir.split('/').filter(|s| !s.is_empty()).collect()
-    };
-    let to_parts: Vec<&str> = to_file.split('/').filter(|s| !s.is_empty()).collect();
-    let mut common = 0usize;
-    while common < from_parts.len()
-        && common < to_parts.len()
-        && from_parts[common] == to_parts[common]
-    {
-        common += 1;
-    }
-    let mut out = vec![".."; from_parts.len() - common];
-    for part in &to_parts[common..] {
-        out.push(part);
-    }
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out.join("/")
-    }
 }
 
 /// Split text into `(line_without_ending, line_ending)` pairs preserving exact CRLF/LF/EOF.

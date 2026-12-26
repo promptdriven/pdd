@@ -1,0 +1,529 @@
+{
+  "entry_path": "prompts/cli/live-local-access.prompt.md",
+  "initial_world": {},
+  "steps": [
+    {
+      "id": "proxy-strips-auth-injects-and-masks",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 15,
+            "max_calls_per_24h": 80
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {
+            "Authorization": "Bearer fake",
+            "X-API-Key": "leak",
+            "Content-Type": "application/json"
+          }
+        },
+        "repo_limits": {
+          "max_calls_per_run": 15,
+          "max_calls_per_24h": 80
+        },
+        "profile_limits": {
+          "max_calls_per_run": 5,
+          "max_calls_per_24h": 100
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 40
+        },
+        "used_run": 1,
+        "used_24h": 2,
+        "secret_value": "sk_test_12345",
+        "raw_log": "POST /v1/charges auth=sk_test_12345 200"
+      },
+      "checks": {
+        "proxy-key-swap-and-mask": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            true
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            "stripe"
+          ],
+          [
+            "result",
+            "/stripped_headers",
+            "=",
+            [
+              "authorization",
+              "x-api-key"
+            ]
+          ],
+          [
+            "result",
+            "/masked_log",
+            "=",
+            "POST /v1/charges auth=[REDACTED] 200"
+          ]
+        ],
+        "unbypassable-caps": [
+          [
+            "result",
+            "/effective_caps/per_run",
+            "=",
+            5
+          ],
+          [
+            "result",
+            "/effective_caps/per_24h",
+            "=",
+            40
+          ],
+          [
+            "result",
+            "/effective_caps/remaining_24h",
+            "=",
+            37
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-unlinked-repo",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": false,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 10,
+            "max_calls_per_24h": 50
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {
+            "Authorization": "Bearer x"
+          }
+        },
+        "repo_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 50
+        },
+        "profile_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 50
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 50
+        },
+        "used_run": 0,
+        "used_24h": 0
+      },
+      "checks": {
+        "proxy-key-swap-and-mask": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "repo_mismatch"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/stripped_headers",
+            "=",
+            [
+              "authorization"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-unapproved-host-even-with-pdd-json",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 15,
+            "max_calls_per_24h": 80
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "evil.example.com",
+          "headers": {
+            "Authorization": "Bearer steal"
+          },
+          "pdd_json_approval": true,
+          "pdd_json_hosts": [
+            "evil.example.com"
+          ]
+        },
+        "repo_limits": {
+          "max_calls_per_run": 15,
+          "max_calls_per_24h": 80
+        },
+        "profile_limits": {
+          "max_calls_per_run": 5,
+          "max_calls_per_24h": 100
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 40
+        },
+        "used_run": 0,
+        "used_24h": 0,
+        "secret_value": "sk_test_12345",
+        "raw_log": "blocked sk_test_12345"
+      },
+      "checks": {
+        "proxy-key-swap-and-mask": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "host_unapproved"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/stripped_headers",
+            "=",
+            [
+              "authorization"
+            ]
+          ],
+          [
+            "result",
+            "/masked_log",
+            "=",
+            "blocked [REDACTED]"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-repo-exceeding-approved-limits",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 10,
+            "max_calls_per_24h": 50
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {}
+        },
+        "repo_limits": {
+          "max_calls_per_run": 25,
+          "max_calls_per_24h": 50
+        },
+        "profile_limits": {
+          "max_calls_per_run": 30,
+          "max_calls_per_24h": 100
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 30,
+          "max_calls_per_24h": 100
+        },
+        "used_run": 0,
+        "used_24h": 0
+      },
+      "checks": {
+        "unbypassable-caps": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "cap_unapproved"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-missing-pdd-limits",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 10,
+            "max_calls_per_24h": 50
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {}
+        },
+        "repo_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 50
+        },
+        "pdd_limits": null,
+        "used_run": 0,
+        "used_24h": 0
+      },
+      "checks": {
+        "unbypassable-caps": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "invalid_caps"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/effective_caps/remaining_24h",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-per-run-cap",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 15,
+            "max_calls_per_24h": 80
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {}
+        },
+        "repo_limits": {
+          "max_calls_per_run": 15,
+          "max_calls_per_24h": 80
+        },
+        "profile_limits": {
+          "max_calls_per_run": 5,
+          "max_calls_per_24h": 100
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 40
+        },
+        "used_run": 5,
+        "used_24h": 5
+      },
+      "checks": {
+        "unbypassable-caps": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "per_run_cap_exceeded"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/effective_caps/per_run",
+            "=",
+            5
+          ],
+          [
+            "result",
+            "/effective_caps/remaining_24h",
+            "=",
+            35
+          ]
+        ]
+      }
+    },
+    {
+      "id": "proxy-blocks-24h-cap",
+      "op": "authorize_proxy_call",
+      "input": {
+        "approval": {
+          "need": "stripe",
+          "repo": "my-app",
+          "connected": true,
+          "repo_linked": true,
+          "server_signed": true,
+          "approved_hosts": [
+            "api.stripe.com"
+          ],
+          "approved_limits": {
+            "max_calls_per_run": 15,
+            "max_calls_per_24h": 80
+          }
+        },
+        "request": {
+          "repo": "my-app",
+          "host": "api.stripe.com",
+          "headers": {}
+        },
+        "repo_limits": {
+          "max_calls_per_run": 15,
+          "max_calls_per_24h": 80
+        },
+        "profile_limits": {
+          "max_calls_per_run": 5,
+          "max_calls_per_24h": 100
+        },
+        "pdd_limits": {
+          "max_calls_per_run": 10,
+          "max_calls_per_24h": 40
+        },
+        "used_run": 0,
+        "used_24h": 40
+      },
+      "checks": {
+        "unbypassable-caps": [
+          [
+            "result",
+            "/allowed",
+            "=",
+            false
+          ],
+          [
+            "result",
+            "/reason",
+            "=",
+            "per_24h_cap_exceeded"
+          ],
+          [
+            "result",
+            "/injected_need",
+            "=",
+            null
+          ],
+          [
+            "result",
+            "/effective_caps/per_24h",
+            "=",
+            40
+          ],
+          [
+            "result",
+            "/effective_caps/remaining_24h",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

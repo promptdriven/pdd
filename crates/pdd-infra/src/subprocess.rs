@@ -525,12 +525,10 @@ mod path_probe_tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let tool = bin.join("sample-tool");
-        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_executable::write_executable(&tool, "#!/bin/sh\nexit 0\n", 0o755);
+        #[cfg(not(unix))]
+        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
         let mut env = BTreeMap::new();
         env.insert("Path".to_string(), bin.to_string_lossy().into_owned());
         assert_eq!(find_executable_on_path("sample-tool", &env), Some(tool));

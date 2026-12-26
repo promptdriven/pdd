@@ -1,0 +1,153 @@
+{
+  "entry_path": "prompts/cli/agy-launch-policy.prompt.md",
+  "steps": [
+    {
+      "id": "offline-conversations-list-passes",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["conversations", "list"]
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", true],
+          ["result", "/matched_token", "=", "conversations"],
+          ["result", "/reason", "=", null]
+        ]
+      }
+    },
+    {
+      "id": "offline-blocked-by-short-p-prompt",
+      "op": "classify_agy_offline_passthrough",
+      "input": {
+        "rest_args": ["-p", "hello"]
+      },
+      "checks": {
+        "offline-commands-bypass-wrapper-setup": [
+          ["result", "/offline_passthrough", "=", false],
+          ["result", "/matched_token", "=", null],
+          ["result", "/reason", "=", "inference_flag_present"]
+        ]
+      }
+    },
+    {
+      "id": "resume-stat-absent-skips-read",
+      "op": "should_read_resume_index",
+      "input": {
+        "previous_fingerprint": null,
+        "current_fingerprint": null,
+        "force_final_check": true
+      },
+      "checks": {
+        "stat-fingerprint-skips-idle-resume-reads": [
+          ["result", "/should_read", "=", false],
+          ["result", "/reason", "=", "file_absent"]
+        ]
+      }
+    },
+    {
+      "id": "pinned-default-mismatch-probes-cloud",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": false,
+        "account_id": "acc_a",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 5000,
+        "warm_window_ms": 60000,
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false,
+        "pinned_default_id": "acc_b"
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "probe_cloud"],
+          ["result", "/reason", "=", "pinned_default_mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "labelless-lease-probes-cloud",
+      "op": "decide_shared_lease_fast_path",
+      "input": {
+        "invalidated": false,
+        "account_id": "",
+        "has_live_pids": true,
+        "remaining_ms": 1800000,
+        "min_remaining_ms": 60000,
+        "heartbeat_age_ms": 5000,
+        "warm_window_ms": 60000,
+        "cached_pool": "gemini",
+        "cached_gemini_depleted": false
+      },
+      "checks": {
+        "warm-shared-lease-reuses-without-cloud-probes": [
+          ["result", "/decision", "=", "probe_cloud"],
+          ["result", "/reason", "=", "missing_account_id"]
+        ]
+      }
+    },
+    {
+      "id": "unsafe-symlink-dir-never-swept",
+      "op": "should_sweep_session_dir",
+      "input": {
+        "valid_session_name": true,
+        "is_current_session": false,
+        "is_safe_dir": false,
+        "recorded_pids_count": 0,
+        "any_pid_alive": false,
+        "dir_age_ms": 9999999,
+        "grace_window_ms": 600000
+      },
+      "checks": {
+        "sweep-metadata-less-orphans-past-grace-window": [
+          ["result", "/sweep", "=", false],
+          ["result", "/reason", "=", "unsafe_dir"]
+        ]
+      }
+    },
+    {
+      "id": "dead-recorded-pid-sweeps-immediately",
+      "op": "should_sweep_session_dir",
+      "input": {
+        "valid_session_name": true,
+        "is_current_session": false,
+        "is_safe_dir": true,
+        "recorded_pids_count": 1,
+        "any_pid_alive": false,
+        "dir_age_ms": 100,
+        "grace_window_ms": 600000
+      },
+      "checks": {
+        "sweep-metadata-less-orphans-past-grace-window": [
+          ["result", "/sweep", "=", true],
+          ["result", "/reason", "=", "dead_recorded_pids"]
+        ]
+      }
+    },
+    {
+      "id": "capture-resume-equals-form",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": ["--resume=conv-8"]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          ["result", "/conversation_id", "=", "conv-8"]
+        ]
+      }
+    },
+    {
+      "id": "capture-conversation-space-form",
+      "op": "extract_agy_conversation_id",
+      "input": {
+        "rest_args": ["--conversation", "conv-9"]
+      },
+      "checks": {
+        "capture-resume-and-short-r-flags": [
+          ["result", "/conversation_id", "=", "conv-9"]
+        ]
+      }
+    }
+  ]
+}

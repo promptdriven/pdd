@@ -1,0 +1,222 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "human_auth": {
+      "verified": false,
+      "reason": "cancelled"
+    },
+    "prepare": {
+      "state": "ready"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "xr-sync",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "stdin-yes-never-approves-real",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--real",
+          "android-xr",
+          "--json"
+        ],
+        "stdin": "yes\n",
+        "project": {
+          "needs": {
+            "android-xr": {
+              "kind": "real",
+              "target": "android-xr:adb-01",
+              "limits": {
+                "max_calls_per_run": 2,
+                "max_calls_per_24h": 10
+              }
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "xr-sync": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "android-xr"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "interactive": true,
+          "sandbox": "ready",
+          "real_needs": {
+            "android-xr": {
+              "ready": true
+            }
+          }
+        }
+      },
+      "checks": {
+        "stdin-yes-never-approves-real": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/reasons/xr-sync",
+            "=",
+            "real need android-xr was not approved by human verification."
+          ],
+          [
+            "calls",
+            "human_auth.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "unknown-need-with-stdin-yes-still-blocked",
+      "op": "main",
+      "input": {
+        "argv": [
+          "test",
+          "my-app",
+          "--live-local",
+          "--real",
+          "usb-sensor",
+          "--json"
+        ],
+        "stdin": "y\n",
+        "project": {
+          "needs": {
+            "usb-sensor": {
+              "kind": "usb-device",
+              "target": "usb:04e8"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "xr-sync": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "usb-sensor"
+              ]
+            }
+          }
+        },
+        "host": {
+          "approved": true,
+          "interactive": true,
+          "sandbox": "ready"
+        }
+      },
+      "checks": {
+        "unknown-need-fails-closed": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/reasons/xr-sync",
+            "=",
+            "real need usb-sensor was not approved by human verification."
+          ],
+          [
+            "calls",
+            "human_auth.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

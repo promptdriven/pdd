@@ -1,0 +1,295 @@
+{
+  "entry_path": "prompts/cli/status.prompt.md",
+  "initial_world": {
+    "files": {
+      "/valid/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-catalog | web | 1 | S01 | plan PR | prompts/web/catalog* |\n| R2-checkout | api | 1 | S02 | plan PR | prompts/api/checkout* |\n| R3-journeys | all | 2 | J1 | R1-catalog, R2-checkout | user_stories/journeys/, tests/J*.json |\n"
+      },
+      "/legacy/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs |\n|---|---|---|---|---|\n| R1-web | web | 1 | S01 | plan PR |\n| R2-api | api | 2 | S02 | R1-web |\n"
+      },
+      "/overlap/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-web | web | 1 | S01 | plan PR | prompts/web/ |\n| R2-cart | web | 1 | S02 | plan PR | prompts/web/cart.prompt.md |\n"
+      },
+      "/cycle/product/plan.md": {
+        "kind": "file",
+        "content": "# Shop: plan\n\n## Runs\n\n| Run | Part | Slice | Stories | Needs | Owns |\n|---|---|---|---|---|---|\n| R1-a | api | 1 | S01 | R2-b | prompts/api/a.prompt.md |\n| R2-b | web | 1 | S02 | R1-a | prompts/web/b.prompt.md |\n"
+      }
+    }
+  },
+  "simulation": {
+    "fs.read": "kv.get(/files, key=/path)",
+    "git.root": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"cwd": "/valid"}, "result": {"root": "/valid"}},
+        {"args": {"cwd": "/legacy"}, "result": {"root": "/legacy"}},
+        {"args": {"cwd": "/overlap"}, "result": {"root": "/overlap"}},
+        {"args": {"cwd": "/cycle"}, "result": {"root": "/cycle"}},
+        {"args": {"cwd": "/empty"}, "result": {"root": "/empty"}},
+        {"args": {"cwd": "/no-git"}, "result": null}
+      ]
+    },
+    "git_files.list": {
+      "action": "fixture.lookup",
+      "cases": [
+        {"args": {"root": "/valid"}, "result": {"files": ["product/plan.md"], "sparse_exclusions": []}},
+        {"args": {"root": "/legacy"}, "result": {"files": ["product/plan.md"], "sparse_exclusions": []}},
+        {"args": {"root": "/overlap"}, "result": {"files": ["product/plan.md"], "sparse_exclusions": []}},
+        {"args": {"root": "/cycle"}, "result": {"files": ["product/plan.md"], "sparse_exclusions": []}},
+        {"args": {"root": "/empty"}, "result": {"files": [], "sparse_exclusions": []}}
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "status-slices-valid-json",
+      "op": "run_status",
+      "input": {
+        "cwd": "/valid",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": true
+      },
+      "checks": {
+        "schedule-disjoint-waves": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/schema_version", "=", "pdd.status.v1"],
+          ["result", "/stdout#json:/slices/valid", "=", true],
+          ["result", "/stdout#json:/slices/has_owns", "=", true],
+          ["result", "/stdout#json:/slices/waves", "count", 2],
+          ["result", "/stdout#json:/slices/waves/0/runs", "count", 2],
+          ["result", "/stdout#json:/slices/rollup_commands", "=", ["pdd draw", "pdd lint", "pdd test --no-open", "pdd test --journeys --no-open"]]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-legacy-json",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/legacy",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "backward-compatible-without-owns": [
+          ["result", "/schema_version", "=", "pdd.status.v1"],
+          ["result", "/slices/present", "=", true],
+          ["result", "/slices/has_owns", "=", false],
+          ["result", "/slices/valid", "=", true],
+          ["result", "/slices/waves", "count", 2]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-overlap-fails-closed",
+      "op": "run_status",
+      "input": {
+        "cwd": "/overlap",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": true
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/slices/valid", "=", false],
+          ["result", "/stdout#json:/slices/waves", "count", 0],
+          ["result", "/stdout#json:/slices/findings/0/code", "=", "slice-owns-overlap"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-cycle-fails-closed",
+      "op": "run_status",
+      "input": {
+        "cwd": "/cycle",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": true
+      },
+      "checks": {
+        "reject-dag-cycles-and-unknown-needs": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stderr", "=", ""],
+          ["result", "/stdout#json:/slices/valid", "=", false],
+          ["result", "/stdout#json:/slices/waves", "count", 0],
+          ["result", "/stdout#json:/slices/findings/0/code", "=", "slice-dependency-cycle"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-no-plan-text",
+      "op": "run_status",
+      "input": {
+        "cwd": "/empty",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["result", "/exit_code", "=", 0],
+          ["result", "/stdout", "contains", "No parallel slice plan found in product/plan.md (## Runs)."]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-no-plan-json",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/empty",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["result", "/slices/present", "=", false],
+          ["result", "/slices/valid", "=", true],
+          ["result", "/slices/waves", "count", 0]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-conflict-files",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/valid",
+        "files": true,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["error", "/code", "=", "invalid_flags"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-overlap-text",
+      "op": "run_status",
+      "input": {
+        "cwd": "/overlap",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false,
+        "json": false
+      },
+      "checks": {
+        "reject-concurrent-owns-overlap": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stdout", "=", ""],
+          ["result", "/stderr", "contains", "slice-owns-overlap"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-conflict-changed",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/valid",
+        "files": false,
+        "changed": true,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["error", "/code", "=", "invalid_flags"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-conflict-paths",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/valid",
+        "paths": ["prompts"],
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["error", "/code", "=", "invalid_flags"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-outside-git",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/no-git",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": false,
+        "check": false
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["error", "/code", "=", "git_required"]
+        ]
+      }
+    },
+    {
+      "id": "status-slices-conflict-all-check",
+      "op": "inspect_status",
+      "input": {
+        "cwd": "/valid",
+        "files": false,
+        "changed": false,
+        "slices": true,
+        "branch": false,
+        "all": true,
+        "check": true
+      },
+      "checks": {
+        "status-slices-flags-and-absence": [
+          ["error", "/code", "=", "invalid_flags"]
+        ]
+      }
+    }
+  ]
+}

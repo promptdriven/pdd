@@ -40,13 +40,14 @@
           "crates/pdd-core/tests/code_jit.rs",
           "crates/pdd-runtime/src/code_jit/**",
           "crates/pdd-runtime/tests/code_jit.rs",
+          "crates/pdd-runtime/tests/code_jit_door_v2.rs",
           "runtime-jit/door-v2-js.mjs",
           "test/door-v2-js.test.mjs",
           "prompts/cli/code-space-jit.prompt.md",
           "test/runtime/code-space-jit-*.json"
         ],
         "needs": ["cargo", "node", "python3"],
-        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && node --test test/door-v2-js.test.mjs"
+        "run": "cargo test --locked -p pdd-core -p pdd-runtime --test code_jit && cargo test --locked -p pdd-runtime --test code_jit_door_v2 && node --test test/door-v2-js.test.mjs"
       },
       {
         "id": "sparse-checkout-cli",
@@ -209,6 +210,19 @@
         ],
         "needs": ["node", "npm"],
         "run": "npm run test:tooling"
+      },
+      {
+        "id": "ui-lint",
+        "name": "UI navigation, fresh-open and product boundary lint",
+        "when": [
+          "crates/pdd-lint/src/rules/**",
+          "crates/pdd-core/src/discovery/**",
+          "crates/pdd-cli/tests/js_port_lint_cli/ui_*.rs",
+          "prompts/cli/ui-screen-connectivity.prompt.md",
+          "prompts/cli/repo-hygiene-lint.prompt.md"
+        ],
+        "needs": ["cargo", "git"],
+        "run": "cargo test --locked -p pdd-cli --test js_port_lint_cli ui_"
       },
       {
         "id": "prompt-cards-and-lint",

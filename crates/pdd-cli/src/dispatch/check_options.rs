@@ -41,6 +41,7 @@ pub fn build_lint_remote_check_options(plan: &ParsedPlan) -> CheckOptions {
         scenario_only: has_flag(&plan.options, "--scenario-only"),
         local_only: false,
         remote: has_flag(&plan.options, "--remote"),
+        details: has_flag(&plan.options, "--details"),
         json: has_flag(&plan.options, "--json"),
         max_calls: opt_u64(&plan.options, "--max-calls"),
         timeout_secs: opt_minutes_to_secs(&plan.options, "--timeout"),

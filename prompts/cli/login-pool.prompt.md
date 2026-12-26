@@ -6,8 +6,8 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 **In short**
 - Starts when a CLI command or agent wrapper calls PDD Cloud, leases or materializes a seat, prepares a disposable step overlay, classifies a rate limit, or selects a local pool login.
-- Limits: at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
-- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
+- Limits: `4194304` bytes (`4 MiB`) max decoded Cloud response; `gh auth token` cached in process RAM only (cleared and re-fetched at most once on HTTP `401`); at most `1` retry with `250` ms base delay (`Retry-After` capped at `2000` ms, skipped with under `1000` ms left); `0700` managed dirs and `0600` credential files; automatic credit spend defaults to off.
+- When it says no: rejects unsafe endpoints (`invalid_endpoint`), missing auth (`missing_auth_token`), oversized or corrupt responses (`response_too_large`, `decode_error`), symlinks (`symlink_refused`), unusable seats (`invalid_lease`, `reauth_required`, `all_cooling`), and bad pool files (`invalid_pool`).
 
 ![Inputs, outputs and dependencies of cli/login-pool](../../.pdd/cards/cli/login-pool.prompt.svg)
 
@@ -18,7 +18,7 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 | Operation | Takes | Returns | Errors | Calls |
 |---|---|---|---|---|
-| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
+| `cloud_accounts_request` | `{ method, path, body?, timeout_ms?, max_retries?, env, cached_gh_token? }` | `{ status: int, data }` | `invalid_endpoint`, `missing_auth_token`, `http_error`, `timeout`, `response_too_large`, `decode_error` | `http.request`, `credentials.read_token`, `secret-redaction.rememberSecrets` |
 | `lease_cloud_account` | [LeaseRequest](../../contracts/accounts.md#leaserequest) | [LeaseResponse](../../contracts/accounts.md#leaseresponse) | `invalid_lease`, `reauth_required`, `all_cooling` | `http.request`, `secret-redaction.rememberSecrets` |
 | `materialize_local_codex_auth` | `{ lease, env }` | `{ codex_home, auth_path, config_path }` | `invalid_lease`, `symlink_refused` | `fs.write`, `process.spawn` |
 | `materialize_local_claude_auth` | `{ lease, env }` | `{ settings_path }` | `invalid_lease`, `symlink_refused` | `fs.write` |
@@ -35,8 +35,8 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 ## External ports
 
-- `http.request` takes the absolute request `url`, HTTP `method`, optional `body` and request headers. It returns the HTTP `status` and response `body`.
-- `credentials.read_token`
+- `http.request` takes the absolute request `url`, HTTP `method`, request `headers`, and optional `body`. It returns the HTTP `status` and response `body` (along with optional parsed `data`, `content_encoding`, `decoded_bytes`, `decode_error`, and `retry_after`).
+- `credentials.read_token` takes `{}` and returns `{ token: text? }`.
 - `fs.read`
 - `fs.write`
 - `process.spawn`
@@ -57,15 +57,50 @@ Writing pooled logins into `~/.codex` or `~/.claude` overwrites a person's own a
 
 ## One Cloud seat lease from start to end
 
-Sam runs `pdd codex` on her workstation. `cloud_accounts_request` resolves `https://accounts.promptdriven.ai`, reads her `gh` token, registers it with secret redaction, and requests a `codex` lease for `pdd-codex`. PDD Cloud returns a revocable `pddg_lse_*` grant for seat `cx4`. `materialize_local_codex_auth` writes `0600` files inside her `0700` managed `codex-home` while leaving `~/.codex/auth.json` untouched, mirrors her skills and sessions, and stops any stale `codex app-server`. Sam stays on `cx4` until either the 5-hour or 7-day window reaches `100%`.
+Sam runs `pdd codex` on her workstation. `cloud_accounts_request` resolves `https://accounts.promptdriven.ai`, reads her `gh` token, registers it with secret redaction, sends `Accept-Encoding: gzip`, and requests a `codex` lease for `pdd-codex`. PDD Cloud returns a gzipped revocable `pddg_lse_*` grant for seat `cx4`, which the client decodes cleanly within its `4 MiB` limit. `materialize_local_codex_auth` writes `0600` files inside her `0700` managed `codex-home` while leaving `~/.codex/auth.json` untouched, mirrors her skills and sessions, and stops any stale `codex app-server`. Sam stays on `cx4` until either the 5-hour or 7-day window reaches `100%`.
 
 ## Calling PDD Cloud and leasing seats
 
 ### `cloud_accounts_request`
 
-Sends one authenticated HTTP request to PDD Cloud and returns `{ status, data }`. **The endpoint uses `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai`, requires HTTPS outside loopback (`127.0.0.1`, `localhost`, `[::1]`), and never falls back to `PDD_RUNTIME_URL`.**
+Sends one authenticated, gzip-capable HTTP request to PDD Cloud and returns `{ status, data }`. **Every Cloud Accounts call resolves an HTTPS (or loopback HTTP) endpoint, sends `Accept-Encoding: gzip`, transparently decodes gzip or plain JSON replies within a `4194304`-byte (`4 MiB`) decoded cap, and never follows redirects or retries oversized or corrupt replies.**
 
-Authenticate using the first available token from `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`, send `X-PDD-Machine-Id`, and pass every read or leased credential to `rememberSecrets`.
+```mermaid
+flowchart TD
+  A["Cloud API call requested"] --> B{"Endpoint and token valid?"}
+  B -- No --> N1["Refuse before sending"]
+  B -- Yes --> C["Send gzip-capable request"]
+  C --> D{"Redirect or bad decoded body?"}
+  D -- Yes --> N2["Refuse immediately without retry"]
+  D -- No --> E{"HTTP success?"}
+  E -- Yes --> F["Register secrets and return JSON"]
+  E -- No --> G{"Retryable within budget?"}
+  G -- Yes --> C
+  G -- No --> N3["Return error"]
+```
+
+Resolve the base URL from `PDD_ACCOUNTS_URL`, else `PDD_CLOUD_URL`, else `https://accounts.promptdriven.ai` (trimmed, without trailing `/`), never falling back to `PDD_RUNTIME_URL`. Require `https://` outside loopback (`127.0.0.1`, `localhost`, `[::1]`) and reject embedded URL credentials. Normalize `path` with a leading `/` and uppercase `method`.
+
+Authenticate using the first non-blank trimmed token from `PDD_TOKEN`, `PDD_ACCOUNTS_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, else the process-memory cached `gh` token (`cached_gh_token` when supplied and non-blank), else `credentials.read_token` called with `{}` — and call `secret-redaction.rememberSecrets` with `{ values: [<token>] }` before sending the request. When the token comes from `credentials.read_token` (no explicit environment token was set), cache that resolved token strictly in process memory keyed by the ambient `gh` environment (`PATH`, `HOME`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GH_HOST`) so subsequent Cloud Accounts calls in the same process reuse it without invoking `credentials.read_token` again; never write the cached token to disk. If a request authenticated with a cached `gh` token receives HTTP `401`, clear that cached entry immediately, call `credentials.read_token` with `{}` once to fetch a refreshed token, register the refreshed token with `secret-redaction.rememberSecrets`, and retry the request once only if a different non-blank token is returned; if the refreshed token is blank, identical to the rejected token, or still receives HTTP `401`, stop with `http_error` without looping. Never re-fetch or retry on HTTP `401` when the token came from an explicit environment variable (and ignore `cached_gh_token` whenever an explicit environment token is set). Reuse a single process-wide pooled HTTP client (with HTTP/2 and TLS keep-alive, applying each attempt's timeout per request) across Cloud Accounts calls. Resolve `X-PDD-Machine-Id` from non-empty `PDD_MACHINE_ID` (else host name, else `local`).
+
+Send `http.request` with `{ url, method, headers }` (plus `body` only when supplied and non-null) using these exact request headers on every Cloud Accounts API call — including `GET /v1/accounts` (and `?refresh=true`), `POST /v1/accounts/lease`, lease heartbeat (`POST /v1/accounts/leases/{lease_id}/heartbeat`), lease release (`POST /v1/accounts/leases/{lease_id}/release`), and seat status or detail (`GET /v1/accounts/{account_id}`):
+
+- `Authorization`: `Bearer <token>`
+- `X-PDD-Machine-Id`: `<machine_id>`
+- `Accept`: `application/json`
+- `Accept-Encoding`: `gzip`
+- `Content-Type`: `application/json` (only when `body` is present)
+
+This automatic gzip advertising and bounded transparent decompression applies to the Cloud Accounts blocking HTTP client so large JSON replies such as `GET /v1/accounts` shrink on the wire without breaking servers that still reply uncompressed. Separate raw streaming proxy clients (such as the Antigravity loopback proxy) must opt out of automatic HTTP-client gzip injection and auto-decompression so explicit stream headers and raw compressed passthrough stay intact.
+
+Handle every reply in this exact order:
+
+1. If `status` is `3xx` (`300` to `399`), stop immediately with `http_error` without following the redirect, decoding the body, or retrying.
+2. If `content_encoding` (trimmed, case-insensitive) is `gzip` or `x-gzip` and decompression fails (`decode_error` is `true` or the stream is corrupt or truncated), stop immediately with `decode_error` without retrying, without registering response secrets, and without falling back to `{}`.
+3. Bound the decoded body size (both after gzip decompression and for plain `identity` or omitted `content_encoding` replies) to at most `4194304` bytes (`4 MiB`). Check `decoded_bytes` when reported, or the UTF-8 byte length of decoded `body` otherwise. If the decoded size exceeds `4194304` bytes (`>= 4194305`), stop reading immediately with `response_too_large` without unbounded allocation, without registering response secrets, and without retrying. Exactly `4194304` bytes is allowed.
+4. Transparently decode `gzip` or `x-gzip` responses (and accept plain responses with omitted, `null`, blank, or `identity` `content_encoding`) into JSON `data` (using `data` when the port supplies parsed JSON directly, else parsing decoded `body`, or `{}` only when a valid `2xx` body is genuinely blank). If the decoded JSON carries lease credentials (`claude_oauth_token`, `codex_gateway_token`, `agy_gateway_token`, `gateway_bearer_token`, or `codex_auth_json.tokens`), call `secret-redaction.rememberSecrets` with `{ values: [...] }` containing those credential strings.
+5. On HTTP `2xx`, return `{ status, data }`.
+6. On HTTP `4xx` or `5xx` or transport failure, apply the retry rule below before returning `http_error` or `timeout`.
 
 Make at most `1` retry (or `0` when `max_retries` is `0`), waiting `Retry-After` seconds (capped at `2000` ms, default `250` ms) plus `0` to `250` ms jitter, and skip retrying when less than `1000` ms of the overall deadline remains:
 
@@ -80,10 +115,12 @@ It says no when:
 - the configured URL is not valid HTTPS or loopback HTTP → `invalid_endpoint`
 - no auth token is available → `missing_auth_token`
 - the server returns a `3xx` redirect → `http_error`, with no request to the redirect destination and no retry
+- the decoded (or uncompressed) response exceeds `4194304` bytes (`4 MiB`) → `response_too_large`, with no retry
+- a `gzip` or `x-gzip` response fails decompression → `decode_error`, with no retry
 - the server returns a non-retryable or exhausted HTTP error → `http_error`
 - the request exceeds `timeout_ms` → `timeout`
 
-For example: `POST /v1/accounts/lease` times out after `15000` ms. Because lease creation is never retried on timeout, `cloud_accounts_request` stops immediately with `timeout`.
+For example: `GET /v1/accounts` sends `Accept-Encoding: gzip` and decodes a `43579`-byte gzipped JSON reply into `{ status: 200, data }`, while a gzipped reply expanding to `4194305` bytes stops immediately with `response_too_large` in `1` HTTP call; and `POST /v1/accounts/lease` timing out after `15000` ms stops immediately with `timeout` without retrying.
 
 ### `lease_cloud_account`
 

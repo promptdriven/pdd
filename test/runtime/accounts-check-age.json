@@ -64,7 +64,7 @@
         "2": [
           ["result", "/exit_code", "=", 0],
           ["result", "/message", "contains", "sign in"],
-          ["result", "/message", "not_contains", "* maya-agy"]
+          ["result", "/message", "not_contains", "◆ pinned"]
         ]
       }
     },
@@ -97,7 +97,8 @@
       "checks": {
         "3": [
           ["result", "/exit_code", "=", 0],
-          ["result", "/message", "contains", "* maya-agy"],
+          ["result", "/message", "contains", "maya-agy"],
+          ["result", "/message", "contains", "◆ pinned"],
           ["result", "/message", "contains", "cooling"],
           ["result", "/message", "not_contains", "sign in"]
         ]

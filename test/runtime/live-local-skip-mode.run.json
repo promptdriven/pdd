@@ -1,0 +1,996 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "queued": [],
+    "human_auth": {
+      "verified": false
+    },
+    "prepare": {
+      "state": "ready",
+      "mode": "os"
+    },
+    "run": {
+      "evidence": [
+        {
+          "clause": "e2e",
+          "part": "app",
+          "status": "passed"
+        }
+      ]
+    },
+    "release": {
+      "ok": true
+    }
+  },
+  "simulation": {
+    "approval.save": {
+      "action": "port.write",
+      "world_pointer": "/approvals",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.queue": {
+      "action": "port.write",
+      "world_pointer": "/queued",
+      "result_template": {
+        "ok": true,
+        "queued": true
+      }
+    },
+    "human_auth.verify": "world.read(/human_auth)",
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "skip-runs-all-approved-kinds",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "postgres": {
+              "kind": "spawn",
+              "image": "postgres"
+            },
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            },
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            },
+            "android-xr": {
+              "kind": "real",
+              "target": "android-xr:adb-01",
+              "limits": {
+                "max_calls_per_run": 2,
+                "max_calls_per_24h": 10
+              }
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "postgres",
+                "git",
+                "stripe",
+                "android-xr"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "spawns": {
+            "postgres": "ready"
+          },
+          "tools": {
+            "git": "ready"
+          },
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "repo_linked": true,
+              "server_signed": true,
+              "approved_hosts": [
+                "api.stripe.com"
+              ],
+              "approved_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "pdd_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 100
+              },
+              "used_24h": 3
+            }
+          },
+          "real_needs": {
+            "android-xr": {
+              "ready": true,
+              "used_24h": 1,
+              "approved_grant": {
+                "target": "android-xr:adb-01",
+                "max_calls_per_run": 2,
+                "max_calls_per_24h": 10,
+                "expired": false
+              }
+            }
+          }
+        }
+      },
+      "checks": {
+        "skip-runs-approved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Proved"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/coverage/e2e/status",
+            "=",
+            "Live-local"
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            ""
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "human_auth.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.release",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-blocks-real-24h-cap-even-when-repo-omits-24h",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "android-xr": {
+              "kind": "real",
+              "target": "android-xr:adb-01",
+              "limits": {
+                "max_calls_per_run": 2
+              }
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "android-xr"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "real_needs": {
+            "android-xr": {
+              "ready": true,
+              "used_24h": 10,
+              "approved_grant": {
+                "target": "android-xr:adb-01",
+                "max_calls_per_run": 2,
+                "max_calls_per_24h": 10,
+                "expired": false
+              }
+            }
+          }
+        }
+      },
+      "checks": {
+        "skip-runs-approved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "PDD blocked real android-xr: 24h cap reached.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-unsigned-tool-and-spawn",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "postgres": {
+              "kind": "spawn",
+              "image": "postgres"
+            },
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "postgres",
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": false,
+          "sandbox": "ready",
+          "spawns": {
+            "postgres": "ready"
+          },
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-omitted-owner-approved",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-unapproved-owner",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "stranger",
+          "owner_approved": false,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-new-host",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com",
+                "hooks.new.example"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "stripe"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "repo_linked": true,
+              "server_signed": true,
+              "approved_hosts": [
+                "api.stripe.com"
+              ],
+              "approved_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "pdd_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 100
+              },
+              "used_24h": 0
+            }
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-unpinned-image",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "postgres": {
+              "kind": "spawn",
+              "image": "postgres"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "postgres"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "spawns": {
+            "postgres": "ready"
+          },
+          "unpinned_spawns": [
+            "postgres"
+          ]
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-higher-cap",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 500
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "stripe"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "test_apis": {
+            "stripe": {
+              "connected": true,
+              "repo_linked": true,
+              "server_signed": true,
+              "approved_hosts": [
+                "api.stripe.com"
+              ],
+              "approved_limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "pdd_limits": {
+                "max_calls_per_run": 20,
+                "max_calls_per_24h": 100
+              },
+              "used_24h": 0
+            }
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-queues-unapproved-real",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "android-xr": {
+              "kind": "real",
+              "target": "android-xr:adb-01",
+              "limits": {
+                "max_calls_per_run": 2,
+                "max_calls_per_24h": 10
+              }
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "android-xr"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "sandbox": "ready",
+          "real_needs": {
+            "android-xr": {
+              "ready": true
+            }
+          }
+        }
+      },
+      "checks": {
+        "skip-queues-unapproved": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Queued for approval. Run pdd approvals.\n"
+          ],
+          [
+            "result",
+            "/stdout#json:/live_local/outcome",
+            "=",
+            "Not proved"
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "human_auth.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "skip-forbids-unsafe-no-sandbox",
+      "op": "main",
+      "input": {
+        "argv": [
+          "prove",
+          "--dangerously-skip-permissions",
+          "--unsafe-no-sandbox",
+          "--json"
+        ],
+        "project": {
+          "needs": {
+            "git": {
+              "kind": "tool",
+              "binary": "git"
+            }
+          },
+          "parts": [
+            "app"
+          ],
+          "clauses": {
+            "e2e": {
+              "parts": [
+                "app"
+              ],
+              "level": "Live-local",
+              "needs": [
+                "git"
+              ]
+            }
+          }
+        },
+        "host": {
+          "owner": "promptdriven",
+          "owner_approved": true,
+          "auto_approve": true,
+          "auto_approve_signed": true,
+          "tools": {
+            "git": "ready"
+          }
+        }
+      },
+      "checks": {
+        "skip-forbids-unsandboxed": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "calls",
+            "sandbox.prepare",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "sandbox.run",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "approvals.queue",
+            "=",
+            0
+          ]
+        ]
+      }
+    }
+  ]
+}

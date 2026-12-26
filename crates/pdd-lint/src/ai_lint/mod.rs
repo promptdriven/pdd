@@ -8,7 +8,7 @@ pub use checklists::{
     builtin_checklist_text, load_checklist_docs, pass1_json_schema, select_review_checklists,
     select_review_checklists_with_delta, verifier_json_schema, AiLintTarget, ChecklistDoc,
     DeclaredLink, GraphFacts, LinkedManifest, SelectedChecklists, AI_LINT_MODES,
-    CHECKLIST_ABUSE_MD, CHECKLIST_ARCHITECTURE_MD, DESIGN_HUGE_LINES, MAX_AI_LINT_FINDINGS,
+    CHECKLIST_CONTRACTS_MD, CHECKLIST_COVERAGE_MD, CHECKLIST_SECURITY_MD, MAX_AI_LINT_FINDINGS,
     REVIEW_CHECKLISTS,
 };
 pub use verify::{

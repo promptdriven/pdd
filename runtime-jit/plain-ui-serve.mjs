@@ -855,6 +855,9 @@ export async function maybeServePlainUiTry({ mod, located, payload = {}, ports, 
     operations = [renderEntry ? 'render' : null, eventEntry ? 'handle_event' : null].filter(Boolean);
   }
 
+  if (serveConfig.autoRollover && typeof mod.rolloverTrySession !== 'function') {
+    (ports.stderr ?? process.stderr).write('Note: --auto-rollover requires an updated @promptdriven/runtime-client with same-session rollover support.\n');
+  }
   const callOp = async (opName, input, { fresh = false } = {}) => {
     const effectiveFresh = fresh || freshDefault;
     if (session.kind === 'program') {

@@ -1,0 +1,35 @@
+{
+  "entry_path": "prompts/cli/scenario-compile.prompt.md",
+  "steps": [
+    {
+      "id": "single-case",
+      "op": "compileScenario",
+      "input": {"doc": {"entry_path": "prompts/worker.prompt.md", "initial_world": {"fixture_counters": {"clock": 0}}, "simulation": {"clock.now_ms": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"now_ms": 100}}], "world_pointer": "/fixture_counters/clock"}}, "steps": [{"id": "read", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]}, "storySource": "# Worker\n\n## Acceptance criteria\n\n1. Reads the clock."},
+      "checks": {"single-case": [["result", "/refusal/code", "=", "invalid-simulation-binding"], ["result", "/refusal/section", "=", "simulation.clock.now_ms.cases[0].call_index"], ["result", "/changed", "=", false], ["result", "/refusal/message", "contains", "call_index"], ["result", "/refusal/message", "contains", "world_pointer"], ["result", "/doc/simulation/clock.now_ms/cases", "=", [{"args": {}, "result": {"now_ms": 100}}]]]}
+    },
+    {
+      "id": "partial-list",
+      "op": "compileScenario",
+      "input": {"doc": {"entry_path": "prompts/worker.prompt.md", "initial_world": {"fixture_counters": {"clock": 0}}, "simulation": {"clock.now_ms": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"now_ms": 100}, "call_index": 1}, {"args": {}, "result": {"now_ms": 101}}], "world_pointer": "/fixture_counters/clock"}}, "steps": [{"id": "read", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]}, "storySource": "# Worker\n\n## Acceptance criteria\n\n1. Reads the clock."},
+      "checks": {"partial-list": [["result", "/refusal/code", "=", "invalid-simulation-binding"], ["result", "/refusal/section", "=", "simulation.clock.now_ms.cases[1].call_index"], ["result", "/changed", "=", false], ["result", "/refusal/message", "contains", "call_index"], ["result", "/refusal/message", "contains", "world_pointer"], ["result", "/doc/simulation/clock.now_ms/cases", "=", [{"args": {}, "result": {"now_ms": 100}, "call_index": 1}, {"args": {}, "result": {"now_ms": 101}}]]]}
+    },
+    {
+      "id": "explicit-calls",
+      "op": "compileScenario",
+      "input": {"doc": {"entry_path": "prompts/worker.prompt.md", "initial_world": {"fixture_counters": {"clock": 0}}, "simulation": {"clock.now_ms": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"now_ms": 100}, "call_index": 2}, {"args": {}, "result": {"now_ms": 101}, "call_index": 1}], "world_pointer": "/fixture_counters/clock"}}, "steps": [{"id": "read", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]}, "storySource": "# Worker\n\n## Acceptance criteria\n\n1. Reads the clock."},
+      "checks": {"explicit-calls": [["result", "/refusal", "=", null], ["result", "/doc/simulation/clock.now_ms/cases", "=", [{"args": {}, "result": {"now_ms": 100}, "call_index": 2}, {"args": {}, "result": {"now_ms": 101}, "call_index": 1}]]]}
+    },
+    {
+      "id": "repeatable",
+      "op": "compileScenario",
+      "input": {"doc": {"entry_path": "prompts/worker.prompt.md", "initial_world": {"fixture_counters": {"clock": 0}}, "simulation": {"clock.now_ms": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"now_ms": 100}}]}}, "steps": [{"id": "read", "op": "run", "input": {}, "checks": {"1": [["result", "/ok", "=", true]]}}]}, "storySource": "# Worker\n\n## Acceptance criteria\n\n1. Reads the clock."},
+      "checks": {"repeatable": [["result", "/refusal", "=", null], ["result", "/doc/simulation/clock.now_ms/cases", "=", [{"args": {}, "result": {"now_ms": 100}}]]]}
+    },
+    {
+      "id": "step-override",
+      "op": "compileScenario",
+      "input": {"doc": {"schema_version": "prompt-runtime.program-scenario.v1", "criteria": {"AC1": "Reads the clock."}, "initial_world": {"fixture_counters": {"clock": 0}}, "steps": [{"step_id": "read", "operation": "run", "entry_path": "prompts/worker.prompt.md", "input": {}, "simulation_overrides": [{"operation": "clock.now_ms", "criterion_id": "AC1", "failure_quote": "Reads the clock.", "reason": "simulate clock", "binding": {"action": "fixture.lookup", "cases": [{"args": {}, "result": {"now_ms": 100}}], "world_pointer": "/fixture_counters/clock", "result_template": null, "result_value_pointer": ""}}], "checks": []}]}},
+      "checks": {"step-override": [["result", "/refusal/code", "=", "invalid-simulation-binding"], ["result", "/refusal/section", "=", "steps[0].simulation_overrides[0].binding.cases[0].call_index"]]}
+    }
+  ]
+}

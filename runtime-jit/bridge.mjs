@@ -11,7 +11,8 @@ import { defaultStateDir, openArtifactCache } from './cache.mjs';
 import { createPddModuleHost, findExecutable, parseJson, PROVIDERS, stringifyJson } from './module-host.mjs';
 import { captureRepository, createOperationsPort, expandScenario } from './operations.mjs';
 import {
-  buildHostPorts, compareSemver, findManagedRuntimeClient, installCompiledScenarioOverlay,
+  buildHostPorts, compareSemver, createAuthoredLineCountPort, findManagedRuntimeClient,
+  installCompiledScenarioOverlay, measurePreOverlayAuthoredLineCounts,
 } from './runtime-runner.mjs';
 
 export { expandScenario };
@@ -433,7 +434,7 @@ export async function operationReport(host, root) {
 // A hosted Check through the Runtime Client's own Check path, with this host as its Client JIT config. Cold steps go
 // to the hosted interpreter; compile hints compile here; validated artifacts run on this machine. The token stays in
 // the gh port and request headers: it never reaches stdout, the agent or the sandbox.
-export async function hostedCheck(host, { root, stories = [], env, stateDir, origin, token, stderr }) {
+export async function hostedCheck(host, { root, stories = [], env, stateDir, origin, token, stderr, authoredLineCount = null }) {
   const seamPath = join(host.runtime.dir ?? '', 'src', 'runtime-seam.mjs');
   const pkgIndexPath = join(host.runtime.dir ?? '', 'src', 'runtime', 'index.mjs');
   let runHostedCheck = null;
@@ -443,15 +444,18 @@ export async function hostedCheck(host, { root, stories = [], env, stateDir, ori
     if (typeof seam.runCheck === 'function') {
       runHostedCheck = seam.runCheck;
       if (typeof seam.captureSource === 'function') {
-        const wrapped = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: seam, payloadCwd: root });
-        extraPorts = { captureSource: wrapped.captureSource, capture: wrapped.capture, fetch: wrapped.fetch };
+        const wrapped = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: seam, payloadCwd: root, authoredLineCount });
+        extraPorts = {
+          captureSource: wrapped.captureSource, capture: wrapped.capture, fetch: wrapped.fetch,
+          ...(wrapped.authoredLineCount ? { authoredLineCount: wrapped.authoredLineCount } : {}),
+        };
       }
     }
   } else if (host.runtime.dir && existsSync(pkgIndexPath)) {
     const pkg = await import(pathToFileURL(pkgIndexPath).href);
     if (typeof pkg.runCheck === 'function') {
       runHostedCheck = pkg.runCheck;
-      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: pkg, payloadCwd: root });
+      extraPorts = buildHostPorts({ env, activeVersion: host.runtime.version, runtimeMod: pkg, payloadCwd: root, authoredLineCount });
     }
   }
   if (!runHostedCheck) {
@@ -595,19 +599,22 @@ function loadCompiledScenarioOverlay(env) {
       compiled = JSON.parse(env.PDD_COMPILED_SCENARIOS);
     } catch { /* ignore invalid JSON */ }
   }
-  return installCompiledScenarioOverlay(compiled);
+  const preOverlayCounts = measurePreOverlayAuthoredLineCounts(compiled, readFileSync);
+  const { authoredLineCount } = createAuthoredLineCountPort({ preOverlayCounts });
+  const restoreOverlay = installCompiledScenarioOverlay(compiled);
+  return { restoreOverlay, authoredLineCount };
 }
 
 export async function runBridge(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
-  const restoreOverlay = loadCompiledScenarioOverlay(env);
+  const { restoreOverlay, authoredLineCount } = loadCompiledScenarioOverlay(env);
   try {
-    return await runBridgeInner(argv, { env, stdout, stderr });
+    return await runBridgeInner(argv, { env, stdout, stderr, authoredLineCount });
   } finally {
     restoreOverlay();
   }
 }
 
-async function runBridgeInner(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr } = {}) {
+async function runBridgeInner(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, authoredLineCount = null } = {}) {
   let options;
   try { options = parseArgs(argv); }
   catch (error) {
@@ -767,7 +774,7 @@ async function runBridgeInner(argv, { env = process.env, stdout = process.stdout
 
     const stories = [...operands, ...(options.story ? [options.story] : [])];
     if (mode === 'hosted') {
-      const report = await hostedCheck(host, { root, stories, env, stateDir, origin, token, stderr });
+      const report = await hostedCheck(host, { root, stories, env, stateDir, origin, token, stderr, authoredLineCount });
       if (report.error) return emit(EXIT.unavailable, { ok: false, mode, error: report.error }, report.error.message);
       const { rows } = report;
       const counts = { passed: 0, failed: 0, not_run: 0, other: 0 };

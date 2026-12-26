@@ -33,7 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -63,9 +63,11 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
 }
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn make_exec(path: &Path, body: &str) {
-    write(path, body);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(path, body, 0o755);
 }
 
 fn read(path: &Path) -> String {

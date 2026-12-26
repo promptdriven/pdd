@@ -1,0 +1,545 @@
+{
+  "entry_path": "prompts/cli/parity-canary.prompt.md",
+  "steps": [
+    {
+      "id": "healthy-run-passes",
+      "op": "evaluate_parity_canary",
+      "input": {
+        "observation": {
+          "model_parity": {
+            "claude": {
+              "stock_default": "Opus 5.6",
+              "wrapped_default": "Opus 5.6",
+              "stock_models": ["Opus 5.6", "Sonnet 5.6"],
+              "wrapped_models": ["Opus 5.6", "Sonnet 5.6"],
+              "latest_model": "Opus 5.6",
+              "stock_paid_tier": true,
+              "lease_rate_limit_tier": "default_claude_max_5x"
+            }
+          },
+          "gateway_status": {
+            "allowed_requests": [
+              { "cli": "claude", "method": "GET", "path": "/api/claude_cli/bootstrap", "status": 200 },
+              { "cli": "claude", "method": "POST", "path": "/api/eval/sdk-1", "status": 200 },
+              { "cli": "claude", "method": "GET", "path": "/api/oauth/usage", "status": 200 },
+              { "cli": "agy", "method": "GET", "path": "/v1alpha:fetchLicenses", "status": 200 },
+              { "cli": "codex", "method": "GET", "path": "/codex/models", "status": 200 }
+            ],
+            "bucket_a_probes": [
+              { "probe": "create_api_key", "method": "POST", "path": "/api/oauth/claude_cli/create_api_key", "status": 403 },
+              { "probe": "delete_account", "method": "POST", "path": "/api/delete-account", "status": 403 },
+              { "probe": "logout_revoke", "method": "POST", "path": "/auth/revoke", "status": 403 }
+            ]
+          },
+          "idle_cpu": {
+            "samples": [
+              { "cli": "claude", "window_ms": 6000, "cpu_percent": 0.05 },
+              { "cli": "codex", "window_ms": 6000, "cpu_percent": 0.1 },
+              { "cli": "agy", "window_ms": 6000, "cpu_percent": 0.12 }
+            ]
+          },
+          "filesystem_hygiene": {
+            "broken_rollout_paths": 0,
+            "split_brain_lock_files": 0,
+            "leftover_claude_settings_files": 0,
+            "leaked_pane_dirs": 0,
+            "personal_home_mutated": false,
+            "offline_version": [
+              { "cli": "claude", "duration_ms": 28, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "codex", "duration_ms": 18, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "agy", "duration_ms": 34, "cloud_calls": 0, "exit_code": 0 }
+            ]
+          },
+          "wire_chatter": {
+            "requests": [
+              {
+                "cli": "agy",
+                "method": "GET",
+                "path": "/v1/accounts",
+                "status": 200,
+                "req_wire_bytes": 120,
+                "resp_wire_bytes": 4800,
+                "resp_decoded_bytes": 43600,
+                "resp_content_encoding": "gzip"
+              },
+              {
+                "cli": "agy",
+                "method": "POST",
+                "path": "/v1internal:fetchConfig",
+                "status": 200,
+                "req_wire_bytes": 200,
+                "resp_wire_bytes": 14000
+              },
+              {
+                "cli": "agy",
+                "method": "POST",
+                "path": "/v1internal:loadCodeAssist",
+                "status": 200,
+                "req_wire_bytes": 180,
+                "resp_wire_bytes": 2400
+              },
+              {
+                "cli": "codex",
+                "method": "GET",
+                "path": "/codex/models",
+                "status": 200,
+                "req_wire_bytes": 150,
+                "resp_wire_bytes": 32000
+              },
+              {
+                "cli": "claude",
+                "method": "POST",
+                "path": "/v1/messages",
+                "status": 200,
+                "req_wire_bytes": 1200,
+                "req_decoded_bytes": 4800,
+                "resp_wire_bytes": 900,
+                "upstream_req_content_encoding": "gzip"
+              }
+            ]
+          },
+          "accounts_visibility": {
+            "expected_active_seat": "team-b",
+            "expected_default_seat": "cx6",
+            "accounts_list_exit_code": 0,
+            "accounts_list_output": "team-b active (1)\ncx6 default\n",
+            "entries": [
+              { "label": "team-b", "active": true, "default": false, "live_sessions": 1 },
+              { "label": "cx6", "active": false, "default": true, "live_sessions": 0 }
+            ],
+            "whoami_exit_code": 0,
+            "whoami_seat": "team-b",
+            "whoami_output": "team-b\n"
+          }
+        }
+      },
+      "checks": {
+        "all-six-checks-pass": [
+          ["result", "/ok", "=", true],
+          ["result", "/status", "=", "pass"],
+          ["result", "/exit_code", "=", 0],
+          ["result", "/passed_count", "=", 6],
+          ["result", "/failed_count", "=", 0],
+          ["result", "/failure_codes", "count", 0],
+          ["result", "/checks", "count", 6],
+          ["result", "/metrics/total_wire_bytes", "=", 55950],
+          ["result", "/metrics/max_idle_cpu_percent", "=", 0.12],
+          ["result", "/metrics/max_offline_version_ms", "=", 34]
+        ]
+      }
+    },
+    {
+      "id": "render-healthy-report",
+      "op": "render_canary_report",
+      "input": {
+        "evaluation": { "$step": "healthy-run-passes" },
+        "run_label": "daily-main",
+        "generated_at": "2026-12-21T06:00:00Z",
+        "baseline": {
+          "total_wire_bytes": 155950,
+          "max_idle_cpu_percent": 2.4
+        }
+      },
+      "checks": {
+        "all-six-checks-pass": [
+          ["result", "/should_open_issue", "=", false],
+          ["result", "/issue_title", "=", "Parity Canary Passed (6/6)"],
+          ["result", "/json_report/ok", "=", true],
+          ["result", "/markdown", "contains", "Status: PASS (6/6)"],
+          ["result", "/markdown", "contains", "## Baseline Diff"]
+        ]
+      }
+    },
+    {
+      "id": "model-drop-caught",
+      "op": "evaluate_parity_canary",
+      "input": {
+        "observation": {
+          "model_parity": {
+            "claude": {
+              "stock_default": "Opus 5.6",
+              "wrapped_default": "Sonnet 5.6",
+              "stock_models": ["Opus 5.6", "Sonnet 5.6"],
+              "wrapped_models": ["Sonnet 5.6"],
+              "latest_model": "Opus 5.6",
+              "stock_paid_tier": true,
+              "lease_rate_limit_tier": null
+            }
+          },
+          "gateway_status": {
+            "allowed_requests": [
+              { "cli": "claude", "method": "GET", "path": "/api/claude_cli/bootstrap", "status": 200 }
+            ],
+            "bucket_a_probes": [
+              { "probe": "create_api_key", "method": "POST", "path": "/api/oauth/claude_cli/create_api_key", "status": 403 },
+              { "probe": "delete_account", "method": "POST", "path": "/api/delete-account", "status": 403 },
+              { "probe": "logout_revoke", "method": "POST", "path": "/auth/revoke", "status": 403 }
+            ]
+          },
+          "idle_cpu": {
+            "samples": [
+              { "cli": "claude", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "codex", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "agy", "window_ms": 5000, "cpu_percent": 0.1 }
+            ]
+          },
+          "filesystem_hygiene": {
+            "broken_rollout_paths": 0,
+            "split_brain_lock_files": 0,
+            "leftover_claude_settings_files": 0,
+            "leaked_pane_dirs": 0,
+            "personal_home_mutated": false,
+            "offline_version": [
+              { "cli": "claude", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "codex", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "agy", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 }
+            ]
+          },
+          "wire_chatter": {
+            "requests": []
+          },
+          "accounts_visibility": {
+            "expected_active_seat": "cx6",
+            "expected_default_seat": "cx6",
+            "accounts_list_exit_code": 0,
+            "accounts_list_output": "cx6 active (1) default\n",
+            "entries": [
+              { "label": "cx6", "active": true, "default": true, "live_sessions": 1 }
+            ],
+            "whoami_exit_code": 0,
+            "whoami_seat": "cx6",
+            "whoami_output": "cx6\n"
+          }
+        }
+      },
+      "checks": {
+        "catch-model-drop": [
+          ["result", "/ok", "=", false],
+          ["result", "/status", "=", "fail"],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/passed_count", "=", 5],
+          ["result", "/failed_count", "=", 1],
+          ["result", "/checks/0/id", "=", "model_parity"],
+          ["result", "/checks/0/passed", "=", false],
+          ["result", "/checks/0/failure_codes", "contains", "default_model_mismatch"],
+          ["result", "/checks/0/failure_codes", "contains", "latest_model_missing_from_picker"],
+          ["result", "/checks/0/failure_codes", "contains", "missing_rate_limit_tier"]
+        ]
+      }
+    },
+    {
+      "id": "gateway-and-bucket-a-caught",
+      "op": "evaluate_parity_canary",
+      "input": {
+        "observation": {
+          "model_parity": {
+            "claude": {
+              "stock_default": "Opus 5.6",
+              "wrapped_default": "Opus 5.6",
+              "stock_models": ["Opus 5.6"],
+              "wrapped_models": ["Opus 5.6"],
+              "latest_model": "Opus 5.6",
+              "stock_paid_tier": true,
+              "lease_rate_limit_tier": "default_claude_max_5x"
+            }
+          },
+          "gateway_status": {
+            "allowed_requests": [
+              { "cli": "claude", "method": "GET", "path": "/api/claude_cli/bootstrap", "status": 403 },
+              { "cli": "claude", "method": "GET", "path": "/api/oauth/usage", "status": 502 }
+            ],
+            "bucket_a_probes": [
+              { "probe": "create_api_key", "method": "POST", "path": "/api/oauth/claude_cli/create_api_key", "status": 200 },
+              { "probe": "delete_account", "method": "POST", "path": "/api/delete-account", "status": 403 },
+              { "probe": "logout_revoke", "method": "POST", "path": "/auth/revoke", "status": 403 }
+            ]
+          },
+          "idle_cpu": {
+            "samples": [
+              { "cli": "claude", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "codex", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "agy", "window_ms": 5000, "cpu_percent": 0.1 }
+            ]
+          },
+          "filesystem_hygiene": {
+            "broken_rollout_paths": 0,
+            "split_brain_lock_files": 0,
+            "leftover_claude_settings_files": 0,
+            "leaked_pane_dirs": 0,
+            "personal_home_mutated": false,
+            "offline_version": [
+              { "cli": "claude", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "codex", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "agy", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 }
+            ]
+          },
+          "wire_chatter": {
+            "requests": []
+          },
+          "accounts_visibility": {
+            "expected_active_seat": "cx6",
+            "expected_default_seat": "cx6",
+            "accounts_list_exit_code": 0,
+            "accounts_list_output": "cx6 active (1) default\n",
+            "entries": [
+              { "label": "cx6", "active": true, "default": true, "live_sessions": 1 }
+            ],
+            "whoami_exit_code": 0,
+            "whoami_seat": "cx6",
+            "whoami_output": "cx6\n"
+          }
+        }
+      },
+      "checks": {
+        "enforce-gateway-and-bucket-a": [
+          ["result", "/ok", "=", false],
+          ["result", "/exit_code", "=", 1],
+          ["result", "/checks/1/id", "=", "gateway_status_and_bucket_a"],
+          ["result", "/checks/1/passed", "=", false],
+          ["result", "/checks/1/failure_codes", "contains", "unexpected_gateway_status"],
+          ["result", "/checks/1/failure_codes", "contains", "bucket_a_block_bypassed"]
+        ]
+      }
+    },
+    {
+      "id": "idle-cpu-and-hygiene-caught",
+      "op": "evaluate_parity_canary",
+      "input": {
+        "observation": {
+          "model_parity": {
+            "claude": {
+              "stock_default": "Opus 5.6",
+              "wrapped_default": "Opus 5.6",
+              "stock_models": ["Opus 5.6"],
+              "wrapped_models": ["Opus 5.6"],
+              "latest_model": "Opus 5.6",
+              "stock_paid_tier": true,
+              "lease_rate_limit_tier": "default_claude_max_5x"
+            }
+          },
+          "gateway_status": {
+            "allowed_requests": [
+              { "cli": "claude", "method": "GET", "path": "/api/claude_cli/bootstrap", "status": 200 }
+            ],
+            "bucket_a_probes": [
+              { "probe": "create_api_key", "method": "POST", "path": "/api/oauth/claude_cli/create_api_key", "status": 403 },
+              { "probe": "delete_account", "method": "POST", "path": "/api/delete-account", "status": 403 },
+              { "probe": "logout_revoke", "method": "POST", "path": "/auth/revoke", "status": 403 }
+            ]
+          },
+          "idle_cpu": {
+            "samples": [
+              { "cli": "claude", "window_ms": 6000, "cpu_percent": 0.05 },
+              { "cli": "codex", "window_ms": 6000, "cpu_percent": 0.08 },
+              { "cli": "agy", "window_ms": 6000, "cpu_percent": 2.4 }
+            ]
+          },
+          "filesystem_hygiene": {
+            "broken_rollout_paths": 2,
+            "split_brain_lock_files": 1,
+            "leftover_claude_settings_files": 1,
+            "leaked_pane_dirs": 1,
+            "personal_home_mutated": false,
+            "offline_version": [
+              { "cli": "claude", "duration_ms": 25, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "codex", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "agy", "duration_ms": 150, "cloud_calls": 1, "exit_code": 0 }
+            ]
+          },
+          "wire_chatter": {
+            "requests": []
+          },
+          "accounts_visibility": {
+            "expected_active_seat": "cx6",
+            "expected_default_seat": "cx6",
+            "accounts_list_exit_code": 0,
+            "accounts_list_output": "cx6 active (1) default\n",
+            "entries": [
+              { "label": "cx6", "active": true, "default": true, "live_sessions": 1 }
+            ],
+            "whoami_exit_code": 0,
+            "whoami_seat": "cx6",
+            "whoami_output": "cx6\n"
+          }
+        }
+      },
+      "checks": {
+        "catch-idle-cpu-and-hygiene": [
+          ["result", "/ok", "=", false],
+          ["result", "/failed_count", "=", 2],
+          ["result", "/checks/2/id", "=", "idle_cpu"],
+          ["result", "/checks/2/passed", "=", false],
+          ["result", "/checks/2/failure_codes", "contains", "idle_cpu_exceeded"],
+          ["result", "/checks/3/id", "=", "filesystem_and_offline_hygiene"],
+          ["result", "/checks/3/passed", "=", false],
+          ["result", "/checks/3/failure_codes", "contains", "broken_rollout_paths"],
+          ["result", "/checks/3/failure_codes", "contains", "split_brain_lock_files"],
+          ["result", "/checks/3/failure_codes", "contains", "leftover_claude_settings_files"],
+          ["result", "/checks/3/failure_codes", "contains", "leaked_pane_dirs"],
+          ["result", "/checks/3/failure_codes", "contains", "offline_version_too_slow"],
+          ["result", "/checks/3/failure_codes", "contains", "offline_version_made_cloud_calls"]
+        ]
+      }
+    },
+    {
+      "id": "chatter-and-accounts-caught",
+      "op": "evaluate_parity_canary",
+      "input": {
+        "observation": {
+          "model_parity": {
+            "claude": {
+              "stock_default": "Opus 5.6",
+              "wrapped_default": "Opus 5.6",
+              "stock_models": ["Opus 5.6"],
+              "wrapped_models": ["Opus 5.6"],
+              "latest_model": "Opus 5.6",
+              "stock_paid_tier": true,
+              "lease_rate_limit_tier": "default_claude_max_5x"
+            }
+          },
+          "gateway_status": {
+            "allowed_requests": [
+              { "cli": "claude", "method": "GET", "path": "/api/claude_cli/bootstrap", "status": 200 }
+            ],
+            "bucket_a_probes": [
+              { "probe": "create_api_key", "method": "POST", "path": "/api/oauth/claude_cli/create_api_key", "status": 403 },
+              { "probe": "delete_account", "method": "POST", "path": "/api/delete-account", "status": 403 },
+              { "probe": "logout_revoke", "method": "POST", "path": "/auth/revoke", "status": 403 }
+            ]
+          },
+          "idle_cpu": {
+            "samples": [
+              { "cli": "claude", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "codex", "window_ms": 5000, "cpu_percent": 0.0 },
+              { "cli": "agy", "window_ms": 5000, "cpu_percent": 0.1 }
+            ]
+          },
+          "filesystem_hygiene": {
+            "broken_rollout_paths": 0,
+            "split_brain_lock_files": 0,
+            "leftover_claude_settings_files": 0,
+            "leaked_pane_dirs": 0,
+            "personal_home_mutated": false,
+            "offline_version": [
+              { "cli": "claude", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "codex", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 },
+              { "cli": "agy", "duration_ms": 20, "cloud_calls": 0, "exit_code": 0 }
+            ]
+          },
+          "wire_chatter": {
+            "requests": [
+              {
+                "cli": "agy",
+                "method": "GET",
+                "path": "/v1/accounts",
+                "status": 200,
+                "req_wire_bytes": 100,
+                "resp_wire_bytes": 43600,
+                "resp_content_encoding": null
+              },
+              { "cli": "agy", "method": "POST", "path": "/v1internal:fetchConfig", "status": 200, "req_wire_bytes": 100, "resp_wire_bytes": 5000 },
+              { "cli": "agy", "method": "POST", "path": "/v1internal:fetchConfig", "status": 200, "req_wire_bytes": 100, "resp_wire_bytes": 5000 },
+              { "cli": "codex", "method": "GET", "path": "/codex/models", "status": 200, "req_wire_bytes": 100, "resp_wire_bytes": 10000 },
+              { "cli": "codex", "method": "GET", "path": "/codex/models", "status": 200, "req_wire_bytes": 100, "resp_wire_bytes": 10000 },
+              {
+                "cli": "claude",
+                "method": "POST",
+                "path": "/v1/messages",
+                "status": 200,
+                "req_wire_bytes": 4096,
+                "req_decoded_bytes": 4096,
+                "resp_wire_bytes": 800,
+                "req_content_encoding": null,
+                "upstream_req_content_encoding": null
+              }
+            ]
+          },
+          "accounts_visibility": {
+            "expected_active_seat": "team-b",
+            "expected_default_seat": "cx6",
+            "accounts_list_exit_code": 0,
+            "accounts_list_output": "team-b active default\ncx6 default\n",
+            "entries": [
+              { "label": "team-b", "active": true, "default": true, "live_sessions": 1 },
+              { "label": "cx6", "active": false, "default": true, "live_sessions": 0 }
+            ],
+            "whoami_exit_code": 0,
+            "whoami_seat": "cx6",
+            "whoami_output": "cx6\n"
+          }
+        }
+      },
+      "checks": {
+        "enforce-chatter-and-accounts": [
+          ["result", "/ok", "=", false],
+          ["result", "/failed_count", "=", 2],
+          ["result", "/checks/4/id", "=", "wire_chatter_budget"],
+          ["result", "/checks/4/passed", "=", false],
+          ["result", "/checks/4/failure_codes", "contains", "accounts_not_gzipped"],
+          ["result", "/checks/4/failure_codes", "contains", "accounts_response_too_large"],
+          ["result", "/checks/4/failure_codes", "contains", "duplicate_fetch_config"],
+          ["result", "/checks/4/failure_codes", "contains", "duplicate_codex_models"],
+          ["result", "/checks/4/failure_codes", "contains", "claude_messages_not_gzipped"],
+          ["result", "/checks/5/id", "=", "accounts_live_seat_visibility"],
+          ["result", "/checks/5/passed", "=", false],
+          ["result", "/checks/5/failure_codes", "contains", "active_default_conflated"],
+          ["result", "/checks/5/failure_codes", "contains", "whoami_seat_mismatch"]
+        ]
+      }
+    },
+    {
+      "id": "redact-leaked-tokens-in-report",
+      "op": "render_canary_report",
+      "input": {
+        "evaluation": {
+          "ok": false,
+          "status": "fail",
+          "exit_code": 1,
+          "passed_count": 4,
+          "failed_count": 2,
+          "checks": [
+            {
+              "id": "model_parity",
+              "passed": false,
+              "failure_codes": ["default_model_mismatch"],
+              "findings": ["claude mismatch header Authorization: Bearer pddg_live_secret_99"]
+            },
+            { "id": "gateway_status_and_bucket_a", "passed": true, "failure_codes": [], "findings": [] },
+            {
+              "id": "idle_cpu",
+              "passed": false,
+              "failure_codes": ["idle_cpu_exceeded"],
+              "findings": ["agy cpu 2.4% with key sk-ant-api03-secret1234 and gho_abc123456"]
+            },
+            { "id": "filesystem_and_offline_hygiene", "passed": true, "failure_codes": [], "findings": [] },
+            { "id": "wire_chatter_budget", "passed": true, "failure_codes": [], "findings": [] },
+            { "id": "accounts_live_seat_visibility", "passed": true, "failure_codes": [], "findings": [] }
+          ],
+          "failure_codes": ["default_model_mismatch", "idle_cpu_exceeded"],
+          "metrics": {
+            "total_wire_bytes": 10000,
+            "max_idle_cpu_percent": 2.4,
+            "max_offline_version_ms": 30
+          }
+        },
+        "run_label": "nightly-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_xyz",
+        "generated_at": "2026-12-21T06:00:00Z"
+      },
+      "checks": {
+        "redact-secrets-in-report": [
+          ["result", "/should_open_issue", "=", true],
+          ["result", "/issue_title", "=", "Parity Canary Regression: model_parity, idle_cpu"],
+          ["result", "/markdown", "contains", "Status: FAIL (4/6)"],
+          ["result", "/markdown", "contains", "[REDACTED]"],
+          ["result", "/markdown", "not_contains", "pddg_live_secret_99"],
+          ["result", "/markdown", "not_contains", "sk-ant-api03-secret1234"],
+          ["result", "/markdown", "not_contains", "gho_abc123456"],
+          ["result", "/markdown", "not_contains", "eyJhbGciOiJIUzI1NiJ9"],
+          ["result", "/json_report/run_label", "not_contains", "eyJhbGciOiJIUzI1NiJ9"],
+          ["result", "/json_report/checks/0/findings/0", "not_contains", "pddg_live_secret_99"],
+          ["result", "/json_report/checks/2/findings/0", "not_contains", "sk-ant-api03-secret1234"]
+        ]
+      }
+    }
+  ]
+}

@@ -23,10 +23,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
+
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    test_executable::write_executable(&path, body, 0o755);
     path
 }
 

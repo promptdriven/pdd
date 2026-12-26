@@ -1,0 +1,208 @@
+{
+  "entry_path": "prompts/cli/agy-proxy-dedupe.prompt.md",
+  "steps": [
+    {
+      "id": "enforce-2mib-byte-budget-lru-eviction",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "v=old",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "old",
+              "response_bytes": 1048576,
+              "stored_at_ms": 1000,
+              "last_accessed_ms": 1000,
+              "expires_at_ms": 61000
+            },
+            {
+              "cache_key": {
+                "lease_id": "ls-1",
+                "host": "aicode.googleapis.com",
+                "path": "/v1alpha:fetchConfig",
+                "query": "v=recent",
+                "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "accept_encoding": "gzip"
+              },
+              "status": 200,
+              "headers": {},
+              "body": "recent",
+              "response_bytes": 1048576,
+              "stored_at_ms": 1100,
+              "last_accessed_ms": 2000,
+              "expires_at_ms": 61100
+            }
+          ],
+          "in_flight": [],
+          "entry_count": 2,
+          "total_bytes": 2097152
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "www.googleapis.com",
+          "path": "/oauth2/v2/userinfo",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2500,
+        "status": 200,
+        "body": "me",
+        "response_bytes": 1024
+      },
+      "checks": {
+        "enforce-memory-and-entry-bounds": [
+          ["result", "/stored", "=", true],
+          ["result", "/evicted_count", "=", 1],
+          ["result", "/cache/entry_count", "=", 2],
+          ["result", "/cache/total_bytes", "=", 1049600],
+          ["result", "/cache/entries/0/cache_key/query", "=", "v=recent"]
+        ]
+      }
+    },
+    {
+      "id": "refuse-oversized-response-without-evicting",
+      "op": "complete_flight",
+      "input": {
+        "cache": {"$step": "enforce-2mib-byte-budget-lru-eviction#/cache"},
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "daily-cloudcode-pa.googleapis.com",
+          "path": "/v1internal:fetchAvailableModels",
+          "query": "",
+          "req_body_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 30,
+        "now_ms": 2600,
+        "status": 200,
+        "body": "huge",
+        "response_bytes": 2097153
+      },
+      "checks": {
+        "enforce-memory-and-entry-bounds": [
+          ["result", "/stored", "=", false],
+          ["result", "/evicted_count", "=", 0],
+          ["result", "/store_reason", "=", "response_too_large"],
+          ["result", "/cache/entry_count", "=", 2],
+          ["result", "/cache/total_bytes", "=", 1049600]
+        ]
+      }
+    },
+    {
+      "id": "refuse-scan-unsafe-response-without-caching",
+      "op": "complete_flight",
+      "input": {
+        "cache": {"$step": "refuse-oversized-response-without-evicting#/cache"},
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchLicenses",
+          "query": "",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 2700,
+        "status": 200,
+        "scan_unsafe": true,
+        "body": "corrupt-gzip",
+        "response_bytes": 256
+      },
+      "checks": {
+        "enforce-memory-and-entry-bounds": [
+          ["result", "/stored", "=", false],
+          ["result", "/purged", "=", false],
+          ["result", "/evicted_count", "=", 0],
+          ["result", "/store_reason", "=", "scan_unsafe"],
+          ["result", "/cache/entry_count", "=", 2],
+          ["result", "/cache/total_bytes", "=", 1049600]
+        ]
+      }
+    },
+    {
+      "id": "enforce-32-entry-cap-lru-eviction",
+      "op": "complete_flight",
+      "input": {
+        "cache": {
+          "generation": 0,
+          "entries": [
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=1","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1001,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=2","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1002,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=3","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1003,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=4","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1004,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=5","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1005,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=6","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1006,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=7","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1007,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=8","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1008,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=9","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1009,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=10","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1010,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=11","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1011,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=12","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1012,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=13","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1013,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=14","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1014,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=15","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1015,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=16","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1016,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=17","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1017,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=18","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1018,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=19","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1019,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=20","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1020,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=21","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1021,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=22","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1022,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=23","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1023,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=24","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1024,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=25","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1025,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=26","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1026,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=27","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1027,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=28","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1028,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=29","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1029,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=30","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1030,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=31","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1031,"expires_at_ms":61000},
+            {"cache_key":{"lease_id":"ls-1","host":"aicode.googleapis.com","path":"/v1alpha:fetchConfig","query":"k=32","req_body_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","accept_encoding":"gzip"},"status":200,"headers":{},"body":"","response_bytes":100,"stored_at_ms":1000,"last_accessed_ms":1032,"expires_at_ms":61000}
+          ],
+          "in_flight": [],
+          "entry_count": 32,
+          "total_bytes": 3200
+        },
+        "cache_key": {
+          "lease_id": "ls-1",
+          "host": "aicode.googleapis.com",
+          "path": "/v1alpha:fetchConfig",
+          "query": "k=33",
+          "req_body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "accept_encoding": "gzip"
+        },
+        "flight_generation": 0,
+        "ttl_seconds": 60,
+        "now_ms": 3000,
+        "status": 200,
+        "body": "",
+        "response_bytes": 100
+      },
+      "checks": {
+        "enforce-memory-and-entry-bounds": [
+          ["result", "/stored", "=", true],
+          ["result", "/evicted_count", "=", 1],
+          ["result", "/cache/entry_count", "=", 32],
+          ["result", "/cache/total_bytes", "=", 3200],
+          ["result", "/cache/entries/0/cache_key/query", "=", "k=2"],
+          ["result", "/cache/entries/31/cache_key/query", "=", "k=33"]
+        ]
+      }
+    }
+  ]
+}

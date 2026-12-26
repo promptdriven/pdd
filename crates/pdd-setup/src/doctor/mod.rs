@@ -23,7 +23,11 @@ use crate::skills::{executable_on_path, find_executable_on_path};
 use checks::{check_mcp_health, check_skills_health, parse_semver};
 use instructions::{check_instructions_health, format_instructions_section};
 use pdd_accounts::cloud::state::read_cloud_accounts_state;
+use pdd_core::live_local::{
+    load_repo_live_local_declarations, probe_host_readiness_readonly, LiveLocalChecklist,
+};
 use pdd_infra::cli_version::{check_repo_cli_version, current_cli_version};
+use pdd_infra::git::git_root;
 use pdd_infra::subprocess::{run_direct_command, ExecResult};
 use regex::Regex;
 use serde::Serialize;
@@ -218,6 +222,9 @@ pub struct DoctorReport {
     pub remediations: Vec<String>,
     /// Steps a person still needs, in the same order and words as the `pdd setup` `Next` block.
     pub next_steps: Vec<NextStep>,
+    /// Local proof readiness checklist when the repository declares `needs`, `runtime_parts`, or `proof_clauses`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<LiveLocalChecklist>,
 }
 
 pub(crate) fn has_gh_hosts_config(env: &BTreeMap<String, String>, home: &str) -> bool {
@@ -1168,10 +1175,30 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         remediations: install_rems,
     };
 
+    let live_local_root = git_root(opts.cwd).unwrap_or_else(|| opts.cwd.to_path_buf());
+    let live_local_decl = load_repo_live_local_declarations(&live_local_root);
+    let checklist = if live_local_decl.is_declared() {
+        let mut probe_env = opts.env.clone();
+        if !home.is_empty() {
+            probe_env
+                .entry("HOME".to_string())
+                .or_insert_with(|| home.clone());
+        }
+        let snapshot =
+            probe_host_readiness_readonly(&live_local_root, &live_local_decl, &probe_env, timeout);
+        Some(snapshot.build_checklist(&live_local_decl))
+    } else {
+        None
+    };
+    let live_local_issues = checklist
+        .as_ref()
+        .map_or(0, LiveLocalChecklist::actionable_count);
+
     let actionable_count = findings
         .iter()
         .filter(|f| f.severity == "error" || f.severity == "warn")
-        .count();
+        .count()
+        + live_local_issues;
     let advisory_count = findings.iter().filter(|f| f.severity == "advisory").count();
     let exit_code = if actionable_count > 0 { 1 } else { 0 };
 
@@ -1213,6 +1240,7 @@ pub fn collect_doctor_report(opts: &DoctorOptions<'_>) -> DoctorReport {
         findings,
         remediations: all_remediations,
         next_steps,
+        checklist,
     }
 }
 
@@ -1713,6 +1741,11 @@ pub fn format_doctor_report(report: &DoctorReport, home: Option<&str>) -> String
             );
             lines.push(format!("– PDD Cloud       {adv}"));
         }
+    }
+
+    if let Some(ref checklist) = report.checklist {
+        lines.push(String::new());
+        lines.extend(checklist.format_lines());
     }
 
     lines.push(String::new());

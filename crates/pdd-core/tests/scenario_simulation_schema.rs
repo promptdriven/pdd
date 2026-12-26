@@ -457,8 +457,8 @@ fn all_10_binding_families_auto_fill_defaults_and_universal_shorthands() {
                 "action": "fixture.lookup",
                 "world_pointer": "/counter",
                 "cases": [
-                    {"args": {}, "result": {"code": "A"}},
-                    {"args": {}, "result": {"code": "B"}}
+                    {"call_index": 1, "args": {}, "result": {"code": "A"}},
+                    {"call_index": 2, "args": {}, "result": {"code": "B"}}
                 ]
             },
             "db.dyn": {"action": "sql.execute", "world_pointer": "/db", "statement_argument_pointer": "/sql"},
@@ -1382,4 +1382,38 @@ fn simulation_shorthands_accept_sql_result_mode_and_key_value_prefix() {
         dup_res.refusal().map(|r| r.code()),
         Some("invalid-simulation-binding")
     );
+}
+
+#[test]
+fn indexed_fixture_story_preserves_authored_cases_and_rejects_missing_numbers() {
+    let story: Value =
+        serde_json::from_str(include_str!("../../../test/runtime/indexed-fixture.json")).unwrap();
+    for step in story["steps"].as_array().unwrap() {
+        let doc = &step["input"]["doc"];
+        let source = step["input"]["storySource"].as_str();
+        let compiled =
+            compile_scenario_text(&doc.to_string(), "tests/worker.json", None, source).unwrap();
+        let id = step["id"].as_str().unwrap();
+        match id {
+            "repeatable" | "explicit-calls" => {
+                assert!(compiled.refusal().is_none(), "{:?}", compiled.refusal());
+                assert_eq!(
+                    compiled.doc()["simulation"]["clock.now_ms"]["cases"],
+                    doc["simulation"]["clock.now_ms"]["cases"]
+                );
+            }
+            _ => {
+                let refusal = compiled.refusal().unwrap_or_else(|| {
+                    panic!("{id} accepted missing call_index: {:?}", compiled.doc())
+                });
+                assert_eq!(refusal.code(), "invalid-simulation-binding");
+                assert_eq!(refusal.section(), step["checks"][id][1][3]);
+                assert!(refusal.message().contains("world_pointer"));
+                assert!(!compiled.changed());
+                assert_eq!(compiled.doc(), doc);
+                let value = compile_scenario(doc, "tests/worker.json", None, source);
+                assert_eq!(value.refusal().unwrap().section(), refusal.section());
+            }
+        }
+    }
 }

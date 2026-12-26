@@ -9,9 +9,11 @@ use pdd_lint::ui::screen_compare::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::tempdir;
+
+#[path = "../../test-support/executable.rs"]
+mod test_executable;
 
 const SAMPLE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><g id="score"><rect x="20" y="20" width="120" height="80" fill="silver"/><text x="30" y="50">SCORE</text><text x="30" y="75">0</text></g><g id="ready"><rect x="20" y="280" width="350" height="45" fill="silver"/><text x="30" y="307">READY</text></g></svg>"#;
 
@@ -71,10 +73,7 @@ fn json_top_level_keys(serialized: &str) -> Vec<String> {
 
 fn write_mock_chrome(dir: &Path, name: &str, body: &str) -> BTreeMap<String, String> {
     let script = dir.join(name);
-    fs::write(&script, body).expect("write mock chrome");
-    let mut perms = fs::metadata(&script).expect("meta").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).expect("chmod");
+    test_executable::write_executable(&script, body, 0o755);
     let mut env = BTreeMap::new();
     env.insert(
         "PDD_CHROME_PATH".to_string(),

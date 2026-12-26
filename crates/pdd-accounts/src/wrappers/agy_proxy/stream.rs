@@ -500,6 +500,45 @@ impl LowCreditStreamScanner {
         self.stop_reason
     }
 
+    pub(super) fn is_scan_unsafe(&self) -> bool {
+        matches!(
+            self.stop_reason,
+            Some("decode-error" | "decode-cap-exceeded")
+        )
+    }
+
+    pub(super) fn finish(&mut self) -> bool {
+        let inner = std::mem::replace(&mut self.inner, ScannerInner::Disabled);
+        match inner {
+            ScannerInner::Disabled => self.stop_reason == Some("low-credit-detected"),
+            ScannerInner::Plain(sink) => {
+                if sink.matched {
+                    self.stop_reason = Some("low-credit-detected");
+                    true
+                } else {
+                    false
+                }
+            }
+            ScannerInner::Gzip(decoder) => match decoder.finish() {
+                Ok(sink) => {
+                    if sink.matched {
+                        self.stop_reason = Some("low-credit-detected");
+                        true
+                    } else if sink.cap_exceeded {
+                        self.stop_reason = Some("decode-cap-exceeded");
+                        false
+                    } else {
+                        false
+                    }
+                }
+                Err(_) => {
+                    self.stop_reason = Some("decode-error");
+                    false
+                }
+            },
+        }
+    }
+
     pub(super) fn push_chunk(&mut self, chunk: &[u8]) -> bool {
         if chunk.is_empty() {
             return false;
@@ -883,6 +922,7 @@ mod tests {
         let ca_pem = std::fs::read(&proxy.ca_cert).unwrap();
         let ca_cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
         let client = reqwest::Client::builder()
+            .no_gzip()
             .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
             .add_root_certificate(ca_cert)
             .build()

@@ -1,0 +1,245 @@
+{
+  "entry_path": "prompts/cli/login-pool.prompt.md",
+  "initial_world": {
+    "token_reads": 0,
+    "remembered_secrets": [],
+    "fs_reads": [],
+    "fs_writes": [],
+    "spawns": []
+  },
+  "simulation": {
+    "credentials.read_token": {
+      "action": "fixture.lookup",
+      "world_pointer": "/token_reads",
+      "cases": [
+        {"args": {}, "call_index": 1, "result": {"token": "gh-cached-tok-1"}},
+        {"args": {}, "call_index": 2, "result": {"token": "gh-refreshed-tok-2"}},
+        {"args": {}, "call_index": 3, "result": {"token": "gh-refreshed-tok-2"}}
+      ]
+    },
+    "secret-redaction.rememberSecrets": {
+      "action": "port.write",
+      "world_pointer": "/remembered_secrets",
+      "result_template": {"remembered": 1}
+    },
+    "fs.read": {
+      "action": "port.write",
+      "world_pointer": "/fs_reads",
+      "result_template": {"value": null}
+    },
+    "fs.write": {
+      "action": "port.write",
+      "world_pointer": "/fs_writes",
+      "result_template": {"ok": true}
+    },
+    "process.spawn": {
+      "action": "port.write",
+      "world_pointer": "/spawns",
+      "result_template": {"exit_code": 0}
+    },
+    "http.request": {
+      "action": "fixture.lookup",
+      "cases": [
+        {
+          "args": {
+            "url": "https://cache-test.example.invalid/v1/accounts",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer gh-cached-tok-1",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 42,
+            "data": {"accounts": [], "pending_invites": []}
+          }
+        },
+        {
+          "args": {
+            "url": "https://cache-test.example.invalid/v1/accounts/acc-refresh",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer gh-cached-tok-1",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 401,
+            "content_encoding": "identity",
+            "decoded_bytes": 24,
+            "data": {"error": "unauthorized"}
+          }
+        },
+        {
+          "args": {
+            "url": "https://cache-test.example.invalid/v1/accounts/acc-refresh",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer gh-refreshed-tok-2",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 200,
+            "content_encoding": "gzip",
+            "decoded_bytes": 48,
+            "data": {"account": {"account_id": "acc-refresh", "label": "cx-1"}}
+          }
+        },
+        {
+          "args": {
+            "url": "https://cache-test.example.invalid/v1/accounts/acc-still-401",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer gh-refreshed-tok-2",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 401,
+            "content_encoding": "identity",
+            "decoded_bytes": 24,
+            "data": {"error": "unauthorized"}
+          }
+        },
+        {
+          "args": {
+            "url": "https://cache-test.example.invalid/v1/accounts/acc-env-401",
+            "method": "GET",
+            "headers": {
+              "Authorization": "Bearer env-static-tok",
+              "X-PDD-Machine-Id": "dev-box",
+              "Accept": "application/json",
+              "Accept-Encoding": "gzip"
+            }
+          },
+          "result": {
+            "status": 401,
+            "content_encoding": "identity",
+            "decoded_bytes": 24,
+            "data": {"error": "unauthorized"}
+          }
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "id": "first-call-populates-gh-cache",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cache-test.example.invalid",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "cache-reuses-gh-token": [
+          ["result", "/status", "=", 200],
+          ["calls", "credentials.read_token", "=", 1],
+          ["calls", "fs.write", "=", 0],
+          ["world", "/token_reads", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "second-call-reuses-cached-gh-token",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts",
+        "cached_gh_token": "gh-cached-tok-1",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cache-test.example.invalid",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "cache-reuses-gh-token": [
+          ["result", "/status", "=", 200],
+          ["calls", "credentials.read_token", "=", 0],
+          ["calls", "fs.write", "=", 0],
+          ["world", "/token_reads", "=", 1]
+        ]
+      }
+    },
+    {
+      "id": "http-401-invalidates-cache-and-refreshes-once",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts/acc-refresh",
+        "cached_gh_token": "gh-cached-tok-1",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cache-test.example.invalid",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "invalidate-and-refresh-on-401": [
+          ["result", "/status", "=", 200],
+          ["result", "/data/account/account_id", "=", "acc-refresh"],
+          ["calls", "credentials.read_token", "=", 1],
+          ["calls", "http.request", "=", 2],
+          ["calls", "fs.write", "=", 0],
+          ["world", "/token_reads", "=", 2]
+        ]
+      }
+    },
+    {
+      "id": "unchanged-refreshed-token-stops-without-loop",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts/acc-still-401",
+        "cached_gh_token": "gh-refreshed-tok-2",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cache-test.example.invalid",
+          "PDD_MACHINE_ID": "dev-box"
+        }
+      },
+      "checks": {
+        "no-401-refresh-loop": [
+          ["error", "/code", "=", "http_error"],
+          ["calls", "credentials.read_token", "=", 1],
+          ["calls", "http.request", "=", 1],
+          ["world", "/token_reads", "=", 3]
+        ]
+      }
+    },
+    {
+      "id": "env-token-bypasses-gh-cache-and-does-not-retry-401",
+      "op": "cloud_accounts_request",
+      "input": {
+        "method": "GET",
+        "path": "/v1/accounts/acc-env-401",
+        "cached_gh_token": "gh-cached-tok-1",
+        "env": {
+          "PDD_ACCOUNTS_URL": "https://cache-test.example.invalid",
+          "PDD_MACHINE_ID": "dev-box",
+          "PDD_TOKEN": "env-static-tok"
+        }
+      },
+      "checks": {
+        "env-token-bypasses-gh-cache": [
+          ["error", "/code", "=", "http_error"],
+          ["calls", "credentials.read_token", "=", 0],
+          ["calls", "http.request", "=", 1],
+          ["world", "/token_reads", "=", 3]
+        ]
+      }
+    }
+  ]
+}

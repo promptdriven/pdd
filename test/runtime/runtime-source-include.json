@@ -1,0 +1,139 @@
+{
+  "entry_path": "prompts/cli/runtime-upload-scope.prompt.md",
+  "steps": [
+    {
+      "id": "parse-include-only",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"include\":[\"docs/shared-policy.md\",\"data/menu.json\"]}}"
+      },
+      "checks": {
+        "parse-runtime-include": [
+          ["result", "/configured", "=", false],
+          ["result", "/root", "=", null],
+          ["result", "/upload_allowlist", "=", null],
+          ["result", "/include/0", "=", "docs/shared-policy.md"],
+          ["result", "/include/1", "=", "data/menu.json"]
+        ]
+      }
+    },
+    {
+      "id": "resolve-pdd-json-only",
+      "op": "resolve_runtime_include",
+      "input": {
+        "policy": {
+          "configured": false,
+          "root": null,
+          "upload_allowlist": null,
+          "include": ["docs/shared-policy.md", "data/menu.json"]
+        },
+        "legacy_source_json": null
+      },
+      "checks": {
+        "parse-runtime-include": [
+          ["result", "/source", "=", "pdd.json"],
+          ["result", "/warning", "=", null],
+          ["result", "/include/0", "=", "docs/shared-policy.md"],
+          ["result", "/include/1", "=", "data/menu.json"]
+        ]
+      }
+    },
+    {
+      "id": "reject-include-traversal",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"include\":[\"../secret.txt\"]}}"
+      },
+      "checks": {
+        "reject-unsafe-runtime-include": [
+          ["error", "/code", "=", "runtime-config-invalid"]
+        ]
+      }
+    },
+    {
+      "id": "reject-include-glob",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"include\":[\"docs/*.md\"]}}"
+      },
+      "checks": {
+        "reject-unsafe-runtime-include": [
+          ["error", "/code", "=", "runtime-config-invalid"]
+        ]
+      }
+    },
+    {
+      "id": "reject-include-secret",
+      "op": "parse_runtime_upload_policy",
+      "input": {
+        "config_json": "{\"runtime\":{\"include\":[\".env\"]}}"
+      },
+      "checks": {
+        "reject-unsafe-runtime-include": [
+          ["error", "/code", "=", "runtime-config-invalid"]
+        ]
+      }
+    },
+    {
+      "id": "fallback-legacy-source",
+      "op": "resolve_runtime_include",
+      "input": {
+        "policy": {
+          "configured": false,
+          "root": null,
+          "upload_allowlist": null,
+          "include": null
+        },
+        "legacy_source_json": "{\"include\":[\"docs/shared-policy.md\"]}"
+      },
+      "checks": {
+        "fallback-legacy-pdd-source": [
+          ["result", "/source", "=", "pdd-source.json"],
+          ["result", "/include/0", "=", "docs/shared-policy.md"],
+          ["result", "/warning", "=", "pdd-source.json is deprecated; move \"include\" into \"runtime.include\" in pdd.json and remove pdd-source.json."]
+        ]
+      }
+    },
+    {
+      "id": "prefer-pdd-json-include",
+      "op": "resolve_runtime_include",
+      "input": {
+        "policy": {
+          "configured": false,
+          "root": null,
+          "upload_allowlist": null,
+          "include": ["data/menu.json"]
+        },
+        "legacy_source_json": "{\"include\":[\"docs/old.md\"]}"
+      },
+      "checks": {
+        "prefer-pdd-json-over-legacy": [
+          ["result", "/source", "=", "pdd.json"],
+          ["result", "/include", "count", 1],
+          ["result", "/include/0", "=", "data/menu.json"],
+          ["result", "/warning", "=", "pdd-source.json is deprecated and ignored because pdd.json defines \"runtime.include\"; remove pdd-source.json."]
+        ]
+      }
+    },
+    {
+      "id": "optional-pdd-json-none",
+      "op": "resolve_runtime_include",
+      "input": {
+        "policy": {
+          "configured": false,
+          "root": null,
+          "upload_allowlist": null,
+          "include": null
+        },
+        "legacy_source_json": null
+      },
+      "checks": {
+        "keep-pdd-json-optional": [
+          ["result", "/source", "=", "none"],
+          ["result", "/include", "=", null],
+          ["result", "/warning", "=", null]
+        ]
+      }
+    }
+  ]
+}

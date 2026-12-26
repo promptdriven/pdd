@@ -1,0 +1,630 @@
+{
+  "entry_path": "prompts/cli/live-local-access.prompt.md",
+  "initial_world": {
+    "keychain": [],
+    "passkeys": [],
+    "policies": [],
+    "approved_batches": [],
+    "events": []
+  },
+  "simulation": {
+    "keychain.store": {
+      "action": "port.write",
+      "world_pointer": "/keychain",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "passkey.verify": {
+      "action": "port.write",
+      "world_pointer": "/passkeys",
+      "result_template": {
+        "verified": true,
+        "server_signed": true,
+        "token_id": "tok-connect-1"
+      }
+    },
+    "approvals.save_policy": {
+      "action": "port.write",
+      "world_pointer": "/policies",
+      "result_template": {
+        "ok": true
+      }
+    },
+    "approvals.approve_queue": {
+      "action": "port.write",
+      "world_pointer": "/approved_batches",
+      "result_template": {
+        "ok": true,
+        "approved_count": 1
+      }
+    }
+  },
+  "steps": [
+    {
+      "id": "connect-stripe-test-key",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "stripe"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "sk_test_12345"
+      },
+      "checks": {
+        "connect-test-key": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "Create a Stripe test key (sk_test_ or rk_test_)."
+          ],
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "Connected stripe for repo my-app via signed OS keychain helper (key)."
+          ],
+          [
+            "result",
+            "/stdout",
+            "not_contains",
+            "sk_test_12345"
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            ""
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/keychain/0/helper",
+            "=",
+            "signed-pdd-keychain"
+          ],
+          [
+            "world",
+            "/keychain/0/repo",
+            "=",
+            "my-app"
+          ],
+          [
+            "world",
+            "/keychain/0/server_signed",
+            "=",
+            true
+          ],
+          [
+            "world",
+            "/keychain/0/approved_limits",
+            "=",
+            {
+              "max_calls_per_run": 10,
+              "max_calls_per_24h": 50
+            }
+          ],
+          [
+            "world",
+            "/keychain/0/pattern_source",
+            "=",
+            "builtin"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "connect-custom-host-with-owner-must-match",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "custom",
+          "--must-match",
+          "^custom_test_"
+        ],
+        "project": {
+          "needs": {
+            "custom": {
+              "kind": "test-api",
+              "hosts": [
+                "api.custom.example"
+              ],
+              "limits": {
+                "max_calls_per_run": 4,
+                "max_calls_per_24h": 20
+              },
+              "human": "Create a custom sandbox API key."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "custom_test_abc"
+      },
+      "checks": {
+        "connect-test-key": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "Connected custom for repo my-app via signed OS keychain helper (key)."
+          ],
+          [
+            "result",
+            "/stdout",
+            "not_contains",
+            "custom_test_abc"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/keychain/1/pattern_source",
+            "=",
+            "owner"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "connect-keychain-failure-fails-closed",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "stripe"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "sk_test_12345"
+      },
+      "simulation_overrides": [
+        {
+          "operation": "keychain.store",
+          "criterion_id": "connect-test-key",
+          "failure_quote": "keychain storage fails",
+          "reason": "Keychain helper write failure must fail closed with exit 3 and no Connected output.",
+          "binding": {
+            "action": "port.write",
+            "world_pointer": "/events",
+            "result_template": {
+              "ok": false
+            }
+          }
+        }
+      ],
+      "checks": {
+        "connect-test-key": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            3
+          ],
+          [
+            "result",
+            "/stdout",
+            "not_contains",
+            "Connected stripe"
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Failed to store secret in signed OS keychain helper for stripe.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-stripe-live-key",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "stripe"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_)."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "sk_live_99999"
+      },
+      "checks": {
+        "reject-live-or-repo-pattern": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            1
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Secret rejected for stripe: value does not match trusted pattern.\n"
+          ],
+          [
+            "result",
+            "/stdout",
+            "not_contains",
+            "sk_live_99999"
+          ],
+          [
+            "result",
+            "/stderr",
+            "not_contains",
+            "sk_live_99999"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-repo-must-match",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "stripe"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "api.stripe.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_).",
+              "must_match": "^sk_"
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "sk_live_99999"
+      },
+      "checks": {
+        "reject-live-or-repo-pattern": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Invalid test-api need stripe: repo config cannot supply must_match or credentials.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-unknown-mounts-and-bad-host",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "stripe"
+        ],
+        "project": {
+          "needs": {
+            "stripe": {
+              "kind": "test-api",
+              "hosts": [
+                "https://api.stripe.com/v1"
+              ],
+              "limits": {
+                "max_calls_per_run": 10,
+                "max_calls_per_24h": 50
+              },
+              "human": "Create a Stripe test key (sk_test_ or rk_test_).",
+              "mounts": [
+                "/tmp"
+              ]
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "sk_test_12345"
+      },
+      "checks": {
+        "reject-live-or-repo-pattern": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Invalid test-api need stripe.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "reject-copy-host-auth",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "gh-test",
+          "--copy-host-auth"
+        ],
+        "project": {
+          "needs": {
+            "gh-test": {
+              "kind": "test-api",
+              "hosts": [
+                "api.github.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 5,
+                "max_calls_per_24h": 25
+              },
+              "human": "Create a fine-grained single-test-repo GitHub token."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "github_pat_testrepo123"
+      },
+      "checks": {
+        "reject-live-or-repo-pattern": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            2
+          ],
+          [
+            "result",
+            "/stderr",
+            "=",
+            "Refusing to copy host auth folders; use a separate scoped login or test token.\n"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            0
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            0
+          ]
+        ]
+      }
+    },
+    {
+      "id": "connect-gh-scoped-token",
+      "op": "main",
+      "input": {
+        "argv": [
+          "connect",
+          "gh-test"
+        ],
+        "project": {
+          "needs": {
+            "gh-test": {
+              "kind": "test-api",
+              "hosts": [
+                "api.github.com"
+              ],
+              "limits": {
+                "max_calls_per_run": 5,
+                "max_calls_per_24h": 25
+              },
+              "human": "Create a fine-grained single-test-repo GitHub token."
+            }
+          }
+        },
+        "host": {
+          "interactive": true,
+          "repo": "my-app"
+        },
+        "hidden_secret": "github_pat_testrepo123"
+      },
+      "checks": {
+        "scoped-tool-token": [
+          [
+            "result",
+            "/exit_code",
+            "=",
+            0
+          ],
+          [
+            "result",
+            "/stdout",
+            "contains",
+            "Connected gh-test for repo my-app via signed OS keychain helper (scoped_token)."
+          ],
+          [
+            "result",
+            "/stdout",
+            "not_contains",
+            "github_pat_testrepo123"
+          ],
+          [
+            "calls",
+            "passkey.verify",
+            "=",
+            1
+          ],
+          [
+            "calls",
+            "keychain.store",
+            "=",
+            1
+          ],
+          [
+            "world",
+            "/keychain/2/auth_mode",
+            "=",
+            "scoped_token"
+          ],
+          [
+            "world",
+            "/keychain/2/repo",
+            "=",
+            "my-app"
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -78,6 +78,10 @@ const EMBEDDED_AUTOPILOT_FILES: &[(&str, &[u8])] = &[
         include_str!("../../../../skills/autopilot/playbooks/triage-and-pick.md").as_bytes(),
     ),
     (
+        "templates/PRD.md",
+        include_str!("../../../../skills/autopilot/templates/PRD.md").as_bytes(),
+    ),
+    (
         "templates/REVIEW.md",
         include_str!("../../../../skills/autopilot/templates/REVIEW.md").as_bytes(),
     ),

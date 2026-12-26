@@ -13,13 +13,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import {
+  DEPRECATED_SOURCE_IGNORED_WARNING,
+  DEPRECATED_SOURCE_WARNING,
   RuntimeScopeError,
   allowsUploadPath,
   assertCaptureAllowed,
   checkRegularNoSymlink,
   installRuntimeScopeOverlay,
+  loadRuntimeInclude,
   loadRuntimeUploadPolicy,
   parseRuntimeUploadPolicy,
+  resolveRuntimeIncludeFromJson,
   validateUploadEntries,
   withRuntimeScopeFetchGuard,
 } from '../runtime-jit/runtime-scope.mjs';
@@ -354,4 +358,260 @@ test('captureRepository and real runtime-client captureSource enforce pdd.json r
     () => captureRepository(root),
     err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
   );
+});
+
+test('runtime.include replaces pdd-source.json via virtual overlay with backward-compatible fallback and warnings', async t => {
+  const root = makeTmp(t);
+  initGit(root);
+  writeRel(
+    root,
+    'prompts/app.prompt.md',
+    '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'user_stories/app.md',
+    '# Ping app\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'docs/shared-policy.md', '# Policy\n');
+  writeRel(root, 'data/menu.json', '{"items":["tea"]}\n');
+
+  // 1. Standard repo without pdd.json or pdd-source.json: zero warnings, no overlay
+  const nonePolicy = loadRuntimeUploadPolicy(root);
+  assert.equal(nonePolicy.configured, false);
+  assert.equal(nonePolicy.include, null);
+  assert.deepEqual(loadRuntimeInclude(root, nonePolicy), { include: null, source: 'none', warning: null });
+
+  // 2. Canonical pdd.json runtime.include (without root/upload_allowlist): virtual pdd-source.json, zero warnings, no disk mutation
+  writeRel(root, 'pdd.json', JSON.stringify({
+    runtime: { include: ['docs/shared-policy.md', 'data/menu.json'] },
+  }));
+  const incPolicy = loadRuntimeUploadPolicy(root);
+  assert.equal(incPolicy.configured, false);
+  assert.deepEqual(incPolicy.include, ['docs/shared-policy.md', 'data/menu.json']);
+  assert.deepEqual(resolveRuntimeIncludeFromJson(incPolicy, null), {
+    include: ['docs/shared-policy.md', 'data/menu.json'],
+    source: 'pdd.json',
+    warning: null,
+  });
+
+  const warnings = [];
+  const overlay = installRuntimeScopeOverlay(root, { onWarning: w => warnings.push(w) });
+  try {
+    assert.equal(overlay.configured, false);
+    assert.equal(overlay.includeSource, 'pdd.json');
+    assert.equal(overlay.deprecationWarning, null);
+    assert.deepEqual(warnings, []);
+    const virtualSource = JSON.parse(readFileSync(join(root, 'pdd-source.json'), 'utf8'));
+    assert.deepEqual(virtualSource, { include: ['docs/shared-policy.md', 'data/menu.json'] });
+  } finally {
+    overlay.cleanup();
+  }
+  assert.equal(existsSync(join(root, 'pdd-source.json')), false);
+
+  // Client JIT captureRepository captures included files too
+  const jitPaths = captureRepository(root).sources.map(s => s.path).sort();
+  assert.ok(jitPaths.includes('docs/shared-policy.md'), `expected docs/shared-policy.md in ${jitPaths}`);
+  assert.ok(jitPaths.includes('data/menu.json'), `expected data/menu.json in ${jitPaths}`);
+
+  // Real runtime-client runCheck --files includes runtime.include files without physical pdd-source.json!
+  const located = resolveRuntimeClientLocation(process.env);
+  if (located) {
+    const mod = await import(`file://${join(located.dir, 'src', 'runtime', 'index.mjs')}`);
+    const runFiles = async onWarn => {
+      const ov = installRuntimeScopeOverlay(root, { onWarning: onWarn });
+      try {
+        let stdout = '';
+        let stderr = '';
+        const ports = {
+          ...buildHostPorts({
+            env: process.env,
+            activeVersion: located.version,
+            runtimeMod: mod,
+            payloadCwd: root,
+            runtimeScope: { ...ov, root },
+          }),
+          stdout: { isTTY: false, write: chunk => { stdout += String(chunk); return true; } },
+          stderr: { isTTY: false, write: chunk => { stderr += String(chunk); return true; } },
+        };
+        const code = await mod.runCheck({ cwd: root, words: [], options: { '--files': true, '--json': true } }, ports);
+        return { code, stdout, stderr, ov };
+      } finally {
+        ov.cleanup();
+      }
+    };
+
+    const warnCanonical = [];
+    const r1 = await runFiles(w => warnCanonical.push(w));
+    assert.equal(r1.code, 0, `canonical runtime.include failed: ${r1.stdout}\n${r1.stderr}`);
+    assert.deepEqual(warnCanonical, []);
+    const files1 = (JSON.parse(r1.stdout).files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+    assert.ok(files1.includes('docs/shared-policy.md'), JSON.stringify(files1));
+    assert.ok(files1.includes('data/menu.json'), JSON.stringify(files1));
+    assert.equal(existsSync(join(root, 'pdd-source.json')), false);
+
+    // 3. Both pdd.json runtime.include and pdd-source.json: pdd.json wins with deprecation warning
+    writeRel(root, 'pdd-source.json', JSON.stringify({ include: ['docs/shared-policy.md'] }));
+    writeRel(root, 'pdd.json', JSON.stringify({ runtime: { include: ['data/menu.json'] } }));
+    const warnBoth = [];
+    const r2 = await runFiles(w => warnBoth.push(w));
+    assert.equal(r2.code, 0, `coexistence failed: ${r2.stdout}\n${r2.stderr}`);
+    assert.deepEqual(warnBoth, [DEPRECATED_SOURCE_IGNORED_WARNING]);
+    const files2 = (JSON.parse(r2.stdout).files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+    assert.ok(files2.includes('data/menu.json'), JSON.stringify(files2));
+    assert.ok(!files2.includes('docs/shared-policy.md'), `pdd.json should win over pdd-source.json: ${files2}`);
+
+    // 4. Legacy pdd-source.json only (no pdd.json): backward-compatible read + soft deprecation warning
+    rmSync(join(root, 'pdd.json'));
+    const warnLegacy = [];
+    const r3 = await runFiles(w => warnLegacy.push(w));
+    assert.equal(r3.code, 0, `legacy pdd-source.json failed: ${r3.stdout}\n${r3.stderr}`);
+    assert.deepEqual(warnLegacy, [DEPRECATED_SOURCE_WARNING]);
+    const files3 = (JSON.parse(r3.stdout).files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+    assert.ok(files3.includes('docs/shared-policy.md'), JSON.stringify(files3));
+    assert.ok(!files3.includes('data/menu.json'), JSON.stringify(files3));
+  }
+
+  // 4b. Combined runtime.root + runtime.upload_allowlist + in-scope runtime.include happy path
+  rmSync(join(root, 'pdd-source.json'), { force: true });
+  writeRel(
+    root,
+    'runtime/prompts/app.prompt.md',
+    '# App\n\n<details>\n<summary>Inputs, outputs &amp; dependencies</summary>\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `ping` | `{}` | `{ ok: bool }` | — | — |\n\n</details>\n\n## Ping\n\n### `ping`\n\n**Returns `ok: true`.**\n',
+  );
+  writeRel(
+    root,
+    'runtime/user_stories/app.md',
+    '# Scoped ping\n\n## Acceptance criteria\n\n1. **ping-ok** Returns `ok: true`.\n',
+  );
+  writeRel(
+    root,
+    'runtime/tests/app.json',
+    JSON.stringify({
+      schema_version: 'prompt-runtime.program-scenario.v1',
+      story_path: 'runtime/user_stories/app.md',
+      criteria: [{ id: 'AC1', text: '**ping-ok** Returns `ok: true`.' }],
+      initial_world: {},
+      steps: [{
+        step_id: 's1',
+        entry_path: 'runtime/prompts/app.prompt.md',
+        operation: 'ping',
+        input: {},
+        checks: [{ criterion_id: 'AC1', target: 'result', path: '/ok', op: 'equals', value: true }],
+      }],
+    }),
+  );
+  writeRel(root, 'runtime/data/menu.json', '{"items":["chai"]}\n');
+  writeRel(root, 'src/secret.py', 'PRIVATE = True\n');
+  writeRel(root, 'pdd.json', JSON.stringify({
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: ['runtime/**'],
+      include: ['runtime/data/menu.json'],
+    },
+  }));
+  const scopedJitPaths = captureRepository(root).sources.map(s => s.path).sort();
+  assert.ok(scopedJitPaths.includes('runtime/data/menu.json'), `expected runtime/data/menu.json in ${scopedJitPaths}`);
+  assert.ok(!scopedJitPaths.includes('src/secret.py'), `src/secret.py must be excluded: ${scopedJitPaths}`);
+  if (located) {
+    const mod = await import(`file://${join(located.dir, 'src', 'runtime', 'index.mjs')}`);
+    const warnScoped = [];
+    const ov = installRuntimeScopeOverlay(root, { onWarning: w => warnScoped.push(w) });
+    try {
+      let stdout = '';
+      let stderr = '';
+      const ports = {
+        ...buildHostPorts({
+          env: process.env,
+          activeVersion: located.version,
+          runtimeMod: mod,
+          payloadCwd: root,
+          runtimeScope: { ...ov, root },
+        }),
+        stdout: { isTTY: false, write: chunk => { stdout += String(chunk); return true; } },
+        stderr: { isTTY: false, write: chunk => { stderr += String(chunk); return true; } },
+      };
+      const code = await mod.runCheck({ cwd: root, words: [], options: { '--files': true, '--json': true } }, ports);
+      assert.equal(code, 0, `combined scoped runtime.include failed: ${stdout}\n${stderr}`);
+      assert.deepEqual(warnScoped, []);
+      const filesScoped = (JSON.parse(stdout).files ?? []).map(f => typeof f === 'string' ? f : f.path).sort();
+      assert.ok(filesScoped.includes('runtime/data/menu.json'), JSON.stringify(filesScoped));
+      assert.ok(!filesScoped.includes('src/secret.py'), JSON.stringify(filesScoped));
+      assert.ok(!filesScoped.includes('data/menu.json'), JSON.stringify(filesScoped));
+    } finally {
+      ov.cleanup();
+    }
+    assert.equal(existsSync(join(root, 'pdd-source.json')), false);
+    assert.equal(existsSync(join(root, 'pdd-workspace.json')), false);
+  }
+
+  // 5. runtime.include combined with runtime.root/upload_allowlist rejects out-of-scope include fail-closed
+  rmSync(join(root, 'pdd-source.json'), { force: true });
+  writeRel(root, 'pdd.json', JSON.stringify({
+    runtime: {
+      root: 'runtime',
+      upload_allowlist: ['runtime/**'],
+      include: ['docs/shared-policy.md'],
+    },
+  }));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root, { emitWarning: false }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist' && err.exitCode === 4,
+  );
+  assert.throws(
+    () => captureRepository(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-outside-allowlist' && err.exitCode === 4,
+  );
+
+  // 6. Unscoped (configured: false) runtime.include fails closed on symlinked file and symlinked ancestor
+  const outside = makeTmp(t);
+  writeRel(outside, 'secret.txt', 'SECRET=1\n');
+  symlinkSync(join(outside, 'secret.txt'), join(root, 'data/leak.txt'));
+  writeRel(root, 'pdd.json', JSON.stringify({ runtime: { include: ['data/leak.txt'] } }));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root, { emitWarning: false }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+  assert.throws(
+    () => captureRepository(root),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+
+  symlinkSync(outside, join(root, 'linked_dir'));
+  writeRel(root, 'pdd.json', JSON.stringify({ runtime: { include: ['linked_dir/secret.txt'] } }));
+  assert.throws(
+    () => installRuntimeScopeOverlay(root, { emitWarning: false }),
+    err => err instanceof RuntimeScopeError && err.code === 'runtime-upload-symlink' && err.exitCode === 4,
+  );
+
+  // 7. Invalid runtime.include patterns fail closed
+  for (const bad of [
+    '{"runtime":{"include":["../secret.txt"]}}',
+    '{"runtime":{"include":["docs/*.md"]}}',
+    '{"runtime":{"include":[".env"]}}',
+    '{"runtime":{"include":["pdd-source.json"]}}',
+    '{"runtime":{"include":["docs/"]}}',
+  ]) {
+    assert.throws(
+      () => parseRuntimeUploadPolicy(bad),
+      err => err instanceof RuntimeScopeError && err.code === 'runtime-config-invalid' && err.exitCode === 4,
+    );
+  }
 });

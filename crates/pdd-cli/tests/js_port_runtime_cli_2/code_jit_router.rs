@@ -294,6 +294,9 @@ if sys.argv[1]=='http':
  HTTPServer(('127.0.0.1',int(os.environ['PORT'])),Handler).serve_forever()
 for line in sys.stdin:
  req=json.loads(line)
+ if 'setup' in req:
+  print(json.dumps({'v':'pdd.door.v2','setup_ok':True}),flush=True)
+  continue
  if 'id' not in req: continue
  reply={'id':req['id']}
  if 'call' in req:
@@ -474,6 +477,9 @@ export async function save({disk},ports) {
     .unwrap();
     fs::write(repo.join("read.py"),r#"# Prompt: prompts/read.prompt.md
 import sys,json
+setup=json.loads(next(sys.stdin))
+assert setup["v"]=="pdd.door.v2" and "setup" in setup
+print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
 for line in sys.stdin:
     i=json.loads(line)["id"]
     print(json.dumps(dict(id=i,port=dict(op="sql.execute",args=dict(statement="all",params=[])))),flush=True)

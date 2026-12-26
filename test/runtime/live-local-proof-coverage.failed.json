@@ -1,0 +1,39 @@
+{
+  "entry_path": "prompts/cli/live-local.prompt.md",
+  "initial_world": {
+    "approvals": [],
+    "prepare": {"state": "ready"},
+    "run": {"evidence": [{"clause": "sync", "part": "app", "status": "failed"}]},
+    "release": {"ok": true}
+  },
+  "simulation": {
+    "approval.save": {"action": "port.write", "world_pointer": "/approvals", "result_template": {"ok": true}},
+    "sandbox.prepare": "world.read(/prepare)",
+    "sandbox.run": "world.read(/run)",
+    "sandbox.release": "world.read(/release)"
+  },
+  "steps": [
+    {
+      "id": "app-fails-while-worker-unproved",
+      "op": "main",
+      "input": {
+        "argv": ["prove", "--json"],
+        "project": {
+          "needs": {"git": {"kind": "tool", "binary": "git"}},
+          "parts": ["app", "worker"],
+          "clauses": {"sync": {"parts": ["app", "worker"], "level": "Live-local", "needs": ["git"]}}
+        },
+        "host": {"approved": true, "tools": {"git": "ready"}}
+      },
+      "checks": {
+        "check-failure": [
+          ["result", "/exit_code", "=", 1],
+          ["result", "/stdout#json:/live_local/outcome", "=", "Failed"],
+          ["result", "/stdout#json:/live_local/coverage/sync/parts", "=", {"app": "Not proved", "worker": "Not proved"}],
+          ["result", "/stdout#json:/live_local/coverage/sync/status", "=", "Not proved"],
+          ["calls", "sandbox.release", "=", 1]
+        ]
+      }
+    }
+  ]
+}
