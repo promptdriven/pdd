@@ -59,6 +59,8 @@ pub struct CodeCheckResult {
     pub path: String,
     pub json_path: Option<String>,
     pub op: String,
+    /// Set for a length check, whose `actual` is the length and not the value.
+    pub measure: Option<String>,
     pub status: String,
     pub expected: ExactValue,
     pub actual: Option<ExactValue>,
@@ -83,6 +85,9 @@ impl CodeCheckResult {
         }
         if self.op != "equals" {
             entries.push(("op".to_string(), ExactValue::String(self.op.clone())));
+        }
+        if let Some(ref measure) = self.measure {
+            entries.push(("measure".to_string(), ExactValue::String(measure.clone())));
         }
         entries.push((
             "status".to_string(),
@@ -314,14 +319,7 @@ fn extract_ref_spec(check: &ExactValue) -> Option<RefSpec<'_>> {
 
 fn measure_value(val: &ExactValue, measure: &str) -> Option<ExactValue> {
     if measure == "length" {
-        return match val {
-            ExactValue::String(s) => {
-                Some(ExactValue::Int(BigInt::from_u64(s.chars().count() as u64)))
-            }
-            ExactValue::Array(a) => Some(ExactValue::Int(BigInt::from_u64(a.len() as u64))),
-            ExactValue::Object(o) => Some(ExactValue::Int(BigInt::from_u64(o.len() as u64))),
-            _ => None,
-        };
+        return val.length();
     }
     match val {
         ExactValue::Int(_) => Some(val.clone()),
@@ -487,6 +485,11 @@ fn build_result(
             .and_then(ExactValue::as_str)
             .unwrap_or("equals")
             .to_string(),
+        measure: check
+            .get("measure")
+            .and_then(ExactValue::as_str)
+            .filter(|measure| *measure == "length")
+            .map(String::from),
         status: status.to_string(),
         expected,
         actual,
