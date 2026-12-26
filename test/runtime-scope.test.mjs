@@ -669,11 +669,12 @@ test('installIgnoredBindingsOverlay hides leftover root pdd-bindings.json across
     assert.ok(!nulEntries.includes('pdd-bindings.json'), JSON.stringify(nulEntries));
     assert.ok(nulEntries.includes('prompts/app.prompt.md'), JSON.stringify(nulEntries));
 
-    const lineList = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' });
+    const lineList = spawnSync('git', ['-c', 'core.fsmonitor=false', 'ls-files'], { cwd: root, encoding: 'utf8' });
     assert.equal(lineList.status, 0);
     const lineEntries = lineList.stdout.split('\n').filter(Boolean);
     assert.ok(!lineEntries.includes('pdd-bindings.json'), JSON.stringify(lineEntries));
     assert.ok(lineEntries.includes('prompts/app.prompt.md'), JSON.stringify(lineEntries));
+    assert.equal(lineList.output[1], lineList.stdout);
 
     // Other files pass through untouched
     assert.equal(existsSync(promptPath), true);

@@ -83,7 +83,7 @@ jobs:
               fi
               case "$status:$path" in
                 # These fixtures and Story are inputs to Rust CLI tests.
-                [AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md)
+                [AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md|[AM]:test/runtime/new-command-names.json|[AM]:user_stories/new-command-names.md)
                   prompt_only=false; docs_only=false; break ;;
                 [AM]:prompts/*|[AM]:user_stories/*|[AM]:contracts/*|[AM]:product/*|[AM]:.pdd/cards/*|[AM]:test/runtime/*|[AM]:examples/*) ;;
                 # Mixed docs and prompt edits also need the docs test.

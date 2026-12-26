@@ -1214,9 +1214,10 @@ export function installIgnoredBindingsOverlay(root) {
     else return false;
     const abs = resolve(candidate);
     if (targets.has(abs)) return true;
+    if (posix.basename(abs.replaceAll('\\', '/')) !== 'pdd-bindings.json') return false;
     try {
       const parentReal = fs.realpathSync(dirname(abs));
-      return targets.has(resolve(parentReal, abs.slice(dirname(abs).length).replace(/^[/\\]+/, '')));
+      return targets.has(resolve(parentReal, 'pdd-bindings.json'));
     } catch {
       return false;
     }
@@ -1267,12 +1268,27 @@ export function installIgnoredBindingsOverlay(root) {
     if (isIgnored(p)) throw enoent('open', p);
     return arguments.length > 1 ? orig.readFileSync.call(this, p, opts) : orig.readFileSync.call(this, p);
   };
+  const isGitLsFiles = args => {
+    if (!Array.isArray(args)) return false;
+    let i = 0;
+    while (i < args.length) {
+      if (args[i] === '-c' && i + 1 < args.length) {
+        i += 2;
+        continue;
+      }
+      if (args[i] === '-C' && i + 1 < args.length) {
+        i += 2;
+        continue;
+      }
+      return args[i] === 'ls-files';
+    }
+    return false;
+  };
   childProcess.spawnSync = function (cmd, args, opts) {
     const res = orig.spawnSync.apply(this, arguments);
     if (
       cmd === 'git'
-      && Array.isArray(args)
-      && args[0] === 'ls-files'
+      && isGitLsFiles(args)
       && res?.status === 0
       && res.stdout != null
     ) {
@@ -1288,6 +1304,7 @@ export function installIgnoredBindingsOverlay(root) {
         if (filtered.length !== parts.length) {
           const next = filtered.join(sepChar);
           res.stdout = Buffer.isBuffer(res.stdout) ? Buffer.from(next, 'utf8') : next;
+          if (Array.isArray(res.output)) res.output[1] = res.stdout;
         }
       }
     }
