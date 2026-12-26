@@ -181,9 +181,14 @@ pub fn detect_project_languages(
                             && fs::read(entry.path()).is_ok_and(|bytes| {
                                 let head = &bytes[..bytes.len().min(4096)];
                                 std::str::from_utf8(head).is_ok_and(|s| {
-                                    pdd_core::ownership::header_prompts(s)
-                                        .iter()
-                                        .any(|p| p == o)
+                                    let needle = format!("Prompt: {o}");
+                                    s.lines().any(|line| {
+                                        let trimmed = line.trim();
+                                        trimmed
+                                            .strip_prefix("//")
+                                            .or_else(|| trimmed.strip_prefix('#'))
+                                            .is_some_and(|rest| rest.trim() == needle)
+                                    })
                                 })
                             })
                     });

@@ -107,6 +107,35 @@ fn require_ownership_header(path: &str, content: &str, owner: &str) -> io::Resul
     }
     Ok(())
 }
+
+fn preserve_other_pdd_targets(
+    existing: &serde_json::Value,
+    updated: &serde_json::Value,
+    owner: &str,
+) -> io::Result<()> {
+    for section in ["targets", "entries", "commands"] {
+        let Some(old_map) = existing
+            .get("code")
+            .and_then(|c| c.get(section))
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let new_map = updated
+            .get("code")
+            .and_then(|c| c.get(section))
+            .and_then(serde_json::Value::as_object);
+        for (key, old_val) in old_map {
+            if key == owner {
+                continue;
+            }
+            if new_map.and_then(|m| m.get(key)) != Some(old_val) {
+                return Err(err("pdd.json modified another target"));
+            }
+        }
+    }
+    Ok(())
+}
 fn queue(ws: &Workspace, owner: &str, previous: &Snapshot, pin: &Snapshot) -> io::Result<()> {
     let prior = ws.history(owner)?.unwrap_or_else(|| History {
         unit: owner.into(),
@@ -392,9 +421,23 @@ fn build(
     if scoped(copy, &unit)? != initial {
         return Err(err("builder modified inputs"));
     }
-    generated
-        .files
-        .retain(|path, content| initial.get(path) != Some(&hash(content)));
+    generated.files.retain(|path, content| {
+        let digest = hash(content.as_bytes());
+        if initial.get(path) == Some(&digest) {
+            return false;
+        }
+        if safe(path) {
+            let existing = copy.join(path);
+            if existing.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                && fs::read(&existing)
+                    .ok()
+                    .is_some_and(|bytes| hash(bytes) == digest)
+            {
+                return false;
+            }
+        }
+        true
+    });
     let project_languages = detect_project_languages(copy, Some(&owner), unit.owned())?;
     validate_candidate_languages(&project_languages, &generated.files, &generated.binding)?;
     for (path, content) in &generated.files {
@@ -407,6 +450,11 @@ fn build(
         }
         if path == "pdd.json" {
             let config = serde_json::from_str::<serde_json::Value>(content)?;
+            if copy.join("pdd.json").is_file() {
+                let existing_cfg =
+                    serde_json::from_slice::<serde_json::Value>(&fs::read(copy.join("pdd.json"))?)?;
+                preserve_other_pdd_targets(&existing_cfg, &config, &owner)?;
+            }
             if let Some(inputs) = config["code"]["targets"][&owner]["inputs"].as_array() {
                 for input in inputs {
                     let path = input

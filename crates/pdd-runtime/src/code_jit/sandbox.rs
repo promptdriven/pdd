@@ -58,18 +58,71 @@ fn is_forbidden_prefix(
         }
         if let Some(home) = real_home {
             let home_c = canonical_or_self(home);
-            if home.starts_with(raw) || home_c.starts_with(raw) {
-                return true;
+            for h in [home, home_c.as_path()] {
+                if h.starts_with(raw) {
+                    return true;
+                }
+                for sensitive in [
+                    ".local",
+                    ".local/share",
+                    ".local/state",
+                    ".config",
+                    ".cache",
+                    ".cargo",
+                    ".npm",
+                    ".ssh",
+                    ".aws",
+                    ".gnupg",
+                ] {
+                    let s = h.join(sensitive);
+                    if raw == s {
+                        return true;
+                    }
+                    if matches!(
+                        sensitive,
+                        ".local/share" | ".local/state" | ".ssh" | ".aws" | ".gnupg"
+                    ) && raw.starts_with(&s)
+                    {
+                        return true;
+                    }
+                }
             }
         }
         if let Some(repo) = real_repo_root {
             let repo_c = canonical_or_self(repo);
-            if repo.starts_with(raw) || repo_c.starts_with(raw) {
-                return true;
+            for r in [repo, repo_c.as_path()] {
+                if r.starts_with(raw) || raw.starts_with(r) {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// If `canon` lives inside a `node_modules` package (e.g.
+/// `.../node_modules/@openai/codex/bin/codex.js`), return that package root
+/// so only the package is readable rather than a broader prefix.
+fn node_modules_package_root(canon: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = canon.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        if comp.as_os_str() == "node_modules" {
+            let next = comps.get(idx + 1)?.as_os_str().to_str()?;
+            let pkg_end = if next.starts_with('@') {
+                idx + 3
+            } else {
+                idx + 2
+            };
+            if pkg_end <= comps.len() {
+                let mut root = PathBuf::new();
+                for c in &comps[..pkg_end] {
+                    root.push(c.as_os_str());
+                }
+                return Some(root);
+            }
+        }
+    }
+    None
 }
 
 fn find_in_path(program: &str) -> Option<PathBuf> {
@@ -116,25 +169,25 @@ fn add_runtime_prefix(
         return;
     }
     let canon = canonical_or_self(bin);
+    push_safe_ro(set, bin.to_path_buf(), real_home, real_repo_root);
+    push_safe_ro(set, canon.clone(), real_home, real_repo_root);
     if !allow_prefix_dir {
-        push_safe_ro(set, bin.to_path_buf(), real_home, real_repo_root);
-        push_safe_ro(set, canon, real_home, real_repo_root);
         return;
     }
-    for resolved in [bin, canon.as_path()] {
-        if let Some(parent) = resolved.parent() {
-            let candidate = if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
-                parent.parent().unwrap_or(parent)
-            } else {
-                parent
-            };
-            if !is_forbidden_prefix(candidate, real_home, real_repo_root) {
-                push_safe_ro(set, candidate.to_path_buf(), real_home, real_repo_root);
-            } else if !is_forbidden_prefix(parent, real_home, real_repo_root) {
-                push_safe_ro(set, parent.to_path_buf(), real_home, real_repo_root);
-            } else {
-                push_safe_ro(set, resolved.to_path_buf(), real_home, real_repo_root);
+    if let Some(pkg_root) = node_modules_package_root(&canon) {
+        push_safe_ro(set, pkg_root, real_home, real_repo_root);
+        return;
+    }
+    if let Some(parent) = canon.parent() {
+        if parent.file_name().and_then(|s| s.to_str()) == Some("bin") {
+            let grandparent = parent.parent().unwrap_or(parent);
+            if !is_forbidden_prefix(grandparent, real_home, real_repo_root) {
+                push_safe_ro(set, grandparent.to_path_buf(), real_home, real_repo_root);
+                return;
             }
+        }
+        if !is_forbidden_prefix(parent, real_home, real_repo_root) {
+            push_safe_ro(set, parent.to_path_buf(), real_home, real_repo_root);
         }
     }
 }
@@ -210,7 +263,12 @@ const LINUX_SYSTEM_RO_DIRS: &[&str] = &[
     "/lib",
     "/lib64",
     "/lib32",
-    "/proc",
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/version",
+    "/proc/uptime",
+    "/proc/sys/vm/overcommit_memory",
     "/sys/devices/system/cpu",
 ];
 
@@ -240,7 +298,6 @@ const LINUX_SYSTEM_RW_DEVS: &[&str] = &[
     "/dev/urandom",
     "/dev/tty",
     "/dev/pts",
-    "/dev/shm",
 ];
 
 fn sbpl_escape(path: &Path) -> String {
@@ -336,6 +393,7 @@ pub fn build_bwrap_read_limit_args(
         "--unshare-user".to_string(),
         "--unshare-pid".to_string(),
         "--die-with-parent".to_string(),
+        "--new-session".to_string(),
     ];
     for sys in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
         let p = Path::new(sys);
@@ -555,6 +613,29 @@ mod linux_landlock {
                         return Err(err);
                     }
                 }
+                // Grant read access to the child process's own `/proc/self` (never `/proc` wholesale)
+                // after fork() so other same-UID processes' environ/cmdline remain blocked.
+                let proc_self = c"/proc/self";
+                let self_fd = libc::open(proc_self.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                if self_fd >= 0 {
+                    let beneath = LandlockPathBeneathAttr {
+                        allowed_access: ro_dir,
+                        parent_fd: self_fd,
+                    };
+                    let rc = libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        rfd as libc::c_long,
+                        LANDLOCK_RULE_PATH_BENEATH as libc::c_ulong,
+                        &beneath as *const LandlockPathBeneathAttr,
+                        0 as libc::c_ulong,
+                    );
+                    libc::close(self_fd);
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        libc::close(rfd);
+                        return Err(err);
+                    }
+                }
                 let rc = libc::syscall(
                     SYS_LANDLOCK_RESTRICT_SELF,
                     rfd as libc::c_long,
@@ -577,12 +658,7 @@ pub fn prepare_builder_command(
     program_args: &[String],
     limit: &BuilderReadLimit,
 ) -> io::Result<Command> {
-    let bypass = env::var("PDD_JIT_UNSAFE_NO_READ_LIMIT").is_ok_and(|v| v == "1");
-    let mut cmd = if bypass {
-        let mut c = Command::new(program);
-        c.args(program_args);
-        c
-    } else {
+    let mut cmd = {
         #[cfg(target_os = "linux")]
         {
             if let Some(abi) = linux_landlock::probe_abi() {
@@ -615,7 +691,19 @@ pub fn prepare_builder_command(
         }
     };
 
-    for key in ["PWD", "OLDPWD"] {
+    for key in [
+        "PWD",
+        "OLDPWD",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "NPM_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "DATABASE_URL",
+    ] {
         cmd.env_remove(key);
     }
     cmd.env("TMPDIR", &limit.scratch_tmp)
@@ -638,21 +726,61 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_prefix_never_exposes_home_or_repo_root() {
+    fn forbidden_prefix_never_exposes_home_generic_dirs_or_repo_subtrees() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let repo = tmp.path().join("repo");
-        let tool = home.join(".npm-global");
-        fs::create_dir_all(&tool).unwrap();
-        fs::create_dir_all(&repo).unwrap();
+        let local_bin = home.join(".local/bin");
+        let local_state = home.join(".local/state/pdd");
+        let cargo_bin = home.join(".cargo/bin");
+        let repo_bin = repo.join("bin");
+        let npm_pkg = home.join(".npm-global/lib/node_modules/@openai/codex/bin");
+        for d in [&local_bin, &local_state, &cargo_bin, &repo_bin, &npm_pkg] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let local_tool = local_bin.join("codex");
+        let cargo_tool = cargo_bin.join("tool");
+        let repo_node = repo_bin.join("node");
+        let codex_js = npm_pkg.join("codex.js");
+        for f in [&local_tool, &cargo_tool, &repo_node, &codex_js] {
+            fs::write(f, "").unwrap();
+        }
+
         assert!(is_forbidden_prefix(&home, Some(&home), Some(&repo)));
         assert!(is_forbidden_prefix(&repo, Some(&home), Some(&repo)));
+        assert!(is_forbidden_prefix(&repo_bin, Some(&home), Some(&repo)));
+        assert!(is_forbidden_prefix(&repo_node, Some(&home), Some(&repo)));
         assert!(is_forbidden_prefix(
-            Path::new("/"),
+            &home.join(".local"),
             Some(&home),
             Some(&repo)
         ));
-        assert!(!is_forbidden_prefix(&tool, Some(&home), Some(&repo)));
+        assert!(is_forbidden_prefix(&local_state, Some(&home), Some(&repo)));
+        assert!(is_forbidden_prefix(
+            &home.join(".cargo"),
+            Some(&home),
+            Some(&repo)
+        ));
+
+        // Tool in ~/.local/bin never widens to ~/.local (which would expose ~/.local/state/pdd).
+        let mut ro = BTreeSet::new();
+        add_runtime_prefix(&mut ro, &local_tool, true, Some(&home), Some(&repo));
+        assert!(!ro.contains(&home.join(".local")), "{ro:?}");
+        assert!(ro.contains(&local_bin), "{ro:?}");
+
+        // Tool inside repo/bin is never added at all.
+        let mut repo_ro = BTreeSet::new();
+        add_runtime_prefix(&mut repo_ro, &repo_node, true, Some(&home), Some(&repo));
+        assert!(repo_ro.is_empty(), "{repo_ro:?}");
+
+        // Scoped npm package resolves to @openai/codex package root, not parent ~/.npm-global.
+        let mut npm_ro = BTreeSet::new();
+        add_runtime_prefix(&mut npm_ro, &codex_js, true, Some(&home), Some(&repo));
+        assert!(
+            npm_ro.contains(&home.join(".npm-global/lib/node_modules/@openai/codex")),
+            "{npm_ro:?}"
+        );
+        assert!(!npm_ro.contains(&home.join(".npm-global")), "{npm_ro:?}");
     }
 
     #[test]
@@ -684,6 +812,7 @@ mod tests {
 
         let bwrap = build_bwrap_read_limit_args(&limit, "codex", &["exec".into()]);
         assert!(!bwrap.iter().any(|a| a == "--unshare-net"));
+        assert!(bwrap.iter().any(|a| a == "--new-session"));
         assert!(bwrap.iter().any(|a| a == "--tmpfs"));
         assert!(bwrap
             .iter()
@@ -695,7 +824,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_builder_read_limit_blocks_sibling_projects_and_allows_copy() {
+    fn linux_builder_read_limit_blocks_sibling_projects_and_other_proc_environ() {
         if linux_landlock::probe_abi().is_none() {
             return;
         }
@@ -708,14 +837,17 @@ mod tests {
         }
         fs::write(copy.join("ok.txt"), "from-copy").unwrap();
         fs::write(sibling.join("secret.txt"), "from-sibling").unwrap();
+        let parent_pid = std::process::id();
         let limit =
             resolve_builder_read_limit(&copy, &scratch, None, dirs::home_dir().as_deref(), None);
         let script = format!(
-            "import os, pathlib; \
-print('copy:' + pathlib.Path({:?}).read_text()); \
-\ntry:\n os.listdir({:?}); print('LEAKED')\nexcept PermissionError:\n print('sibling:BLOCKED')",
+            "import os, pathlib\n\
+print('copy:' + pathlib.Path({:?}).read_text())\n\
+try:\n    os.listdir({:?})\n    print('LEAKED_SIBLING')\nexcept PermissionError:\n    print('sibling:BLOCKED')\n\
+try:\n    pathlib.Path('/proc/{}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept PermissionError:\n    print('proc:BLOCKED')\n",
             copy.join("ok.txt").to_string_lossy(),
-            sibling.to_string_lossy()
+            sibling.to_string_lossy(),
+            parent_pid,
         );
         let mut cmd = prepare_builder_command("python3", &["-c".into(), script], &limit).unwrap();
         let out = cmd.current_dir(&copy).output().unwrap();
@@ -723,6 +855,7 @@ print('copy:' + pathlib.Path({:?}).read_text()); \
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("copy:from-copy"), "{stdout}");
         assert!(stdout.contains("sibling:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("proc:BLOCKED"), "{stdout}");
         assert!(!stdout.contains("LEAKED"), "{stdout}");
     }
 }

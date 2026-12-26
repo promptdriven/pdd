@@ -67,6 +67,7 @@ fn trusted_teammate_runs_actual_cli_story_once_without_a_provider() {
     let adapter = ProcessAdapter {
         builder: Some(tmp.path().join("missing")),
         pdd: BIN.into(),
+        repo_root: Some(root.clone()),
     };
     assert!(verify_local(&ws, &pin, &adapter).is_err());
     ws.approve().unwrap();

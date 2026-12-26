@@ -499,6 +499,7 @@ fn prompt_edit_stops_a_real_inflight_process() {
     let adapter = ProcessAdapter {
         builder: Some(compiler),
         pdd: tmp.path().join("unused"),
+        repo_root: Some(ws.root().to_path_buf()),
     };
     let pin = unit.capture(ws.root()).unwrap();
     thread::scope(|scope| {
@@ -1007,6 +1008,7 @@ print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "c
     let adapter = ProcessAdapter {
         builder: Some(builder),
         pdd: tmp.path().join("unused"),
+        repo_root: Some(ws.root().to_path_buf()),
     };
     let pin = unit.capture(ws.root()).unwrap();
     // Builder runs inside read-limit, proves sibling & live repo are blocked with PermissionError,
@@ -1017,4 +1019,109 @@ print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "c
             .to_string(),
         "package approval required"
     );
+}
+
+#[test]
+fn pdd_json_must_preserve_other_targets_and_noop_shared_files_are_dropped() {
+    struct SharedAndConfigAdapter {
+        drop_other: bool,
+    }
+    impl Adapter for SharedAndConfigAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(
+                "src/add.rs".into(),
+                format!("// Prompt: {OWNER}\npub fn add(n: i32) -> i32 {{ n + 1 }}\n"),
+            );
+            // Identical to existing src/lib.rs: must be dropped so no empty review patch is created.
+            files.insert("src/lib.rs".into(), "pub fn base() {}\n".into());
+            if self.drop_other {
+                files.insert(
+                    "pdd.json".into(),
+                    serde_json::json!({
+                        "code": {
+                            "targets": {
+                                (OWNER): {"kind": "cli", "build": ["cargo", "build"], "command": ["target/debug/demo"]}
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            Ok(Generated {
+                files,
+                binding: Binding {
+                    kind: "cli".into(),
+                    build: vec!["cargo".into(), "build".into()],
+                    start: vec!["target/debug/demo".into()],
+                    env: vec![],
+                },
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _owner: &str,
+            _copy: &Path,
+            _local: bool,
+            _answers: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(
+        ws.root().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.root().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    fs::write(
+        ws.root().join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    "prompts/other.prompt.md": {"kind": "cli", "command": ["target/debug/other"]}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ws = open(ws.root(), &tmp.path().join("home"));
+    let pin = unit.capture(ws.root()).unwrap();
+
+    let err = promote(
+        &ws,
+        &pin,
+        &explicit(),
+        &SharedAndConfigAdapter { drop_other: true },
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(err, "pdd.json modified another target");
+
+    // When src/lib.rs is returned unchanged (and pdd.json untouched), no empty review patch is saved.
+    let res = promote(
+        &ws,
+        &pin,
+        &explicit(),
+        &SharedAndConfigAdapter { drop_other: false },
+    )
+    .unwrap();
+    assert_eq!(res.action, "publish");
+    assert_eq!(res.written, ["src/add.rs"]);
+    assert!(res.saved.is_empty());
 }

@@ -92,6 +92,7 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
     let adapter = ProcessAdapter {
         builder: opts.env.get("PDD_JIT_BUILDER").map(Into::into),
         pdd: std::env::current_exe()?,
+        repo_root: Some(root.clone()),
     };
     let mut results = vec![];
     for owner in found.visible().iter().filter(|p| {

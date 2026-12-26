@@ -21,6 +21,7 @@ use std::{
 pub struct ProcessAdapter {
     pub builder: Option<PathBuf>,
     pub pdd: PathBuf,
+    pub repo_root: Option<PathBuf>,
 }
 pub fn targets(root: &Path) -> io::Result<serde_json::Map<String, Value>> {
     let cfg = load_code_config(root, None);
@@ -198,7 +199,7 @@ impl Adapter for ProcessAdapter {
             scratch.path(),
             self.builder.as_deref(),
             dirs::home_dir().as_deref(),
-            None,
+            self.repo_root.as_deref(),
         );
         let (program, args, input) = if let Some(bin) = &self.builder {
             (
