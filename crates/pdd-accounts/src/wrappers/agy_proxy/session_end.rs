@@ -70,7 +70,7 @@ pub(super) struct RecordGatewayResponseOutput {
 }
 
 impl RecordGatewayResponseOutput {
-    fn unchanged(state: &SessionEndState) -> Self {
+    pub(super) fn unchanged(state: &SessionEndState) -> Self {
         Self {
             latched_now: false,
             session_ended: state.ended,

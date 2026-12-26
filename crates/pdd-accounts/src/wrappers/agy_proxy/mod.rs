@@ -741,14 +741,6 @@ impl Router {
         Ok((current, url, decision.local_response))
     }
 
-    fn is_current_active_lease(&self, candidate: &LeaseRoute) -> bool {
-        let cur = self
-            .lease_route
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
-        cur.lease_id == candidate.lease_id
-    }
-
     fn evict_cached_entries_for_active_lease(&self, candidate: &LeaseRoute) -> Option<u64> {
         let route_guard = self
             .lease_route
@@ -779,6 +771,20 @@ impl Router {
         }
         self.dedupe.purge(reason);
         true
+    }
+
+    fn transition_commit_context(&self) -> TransitionCommitContext {
+        TransitionCommitContext {
+            lease_route: Arc::clone(&self.lease_route),
+            session_end: Arc::clone(&self.session_end),
+            reacquire_lock: Arc::clone(&self.reacquire_lock),
+            dedupe: Arc::clone(&self.dedupe),
+            invalidate_lease: self.invalidate_lease.clone(),
+            invalidate_ended_lease: self.invalidate_ended_lease.clone(),
+            reacquire_lease: self.reacquire_lease.clone(),
+            stop_heartbeat: self.stop_heartbeat.clone(),
+            notice_sink: self.notice_sink.clone(),
+        }
     }
 
     fn deferred_latch_context(&self) -> DeferredLatchContext {
@@ -816,16 +822,6 @@ impl Router {
                 reacquire_succeeded: false,
             },
         );
-    }
-
-    fn emit_session_notice(&self, notice: &str) {
-        if let Some(sink) = &self.notice_sink {
-            sink(notice);
-        } else {
-            let mut err = io::stderr().lock();
-            let _ = writeln!(err, "{notice}");
-            let _ = err.flush();
-        }
     }
 
     async fn run_invalidation_callback(cb: Option<LeaseInvalidator>, lease_id: &str) -> bool {
@@ -1071,13 +1067,18 @@ impl Router {
         }
 
         if response_decision.invalidate_lease {
-            leader_guard.finish_without_storing(
+            let completed = leader_guard.finish_without_storing(
                 status.as_u16(),
                 lease_invalid_header,
                 false,
                 false,
             );
-            if self.is_current_active_lease(current) {
+            let reason = if lease_invalid_header {
+                PurgeReason::LeaseInvalidHeader
+            } else {
+                PurgeReason::LeaseInvalidated
+            };
+            if completed.purged || self.purge_dedupe_if_active_lease(&current.lease_id, reason) {
                 self.commit_lease_invalidation(current, response_decision)
                     .await;
             }
@@ -1147,9 +1148,19 @@ impl Router {
                 }
             };
             if scanner.push_chunk(&chunk) {
-                leader_guard.finish_without_storing(200, false, true, false);
-                Self::run_invalidation_callback(self.invalidate_lease.clone(), &current.lease_id)
+                let completed = leader_guard.finish_without_storing(200, false, true, false);
+                if completed.purged
+                    || self.purge_dedupe_if_active_lease(
+                        &current.lease_id,
+                        PurgeReason::LeaseInvalidated,
+                    )
+                {
+                    Self::run_invalidation_callback(
+                        self.invalidate_lease.clone(),
+                        &current.lease_id,
+                    )
                     .await;
+                }
                 return self.spill_buffered_and_stream(
                     status,
                     sanitized,
@@ -1206,8 +1217,14 @@ impl Router {
         }
 
         if eof_low_credit {
-            leader_guard.finish_without_storing(200, false, true, false);
-            Self::run_invalidation_callback(self.invalidate_lease.clone(), &current.lease_id).await;
+            let completed = leader_guard.finish_without_storing(200, false, true, false);
+            if completed.purged
+                || self
+                    .purge_dedupe_if_active_lease(&current.lease_id, PurgeReason::LeaseInvalidated)
+            {
+                Self::run_invalidation_callback(self.invalidate_lease.clone(), &current.lease_id)
+                    .await;
+            }
         } else if scanner.is_scan_unsafe() {
             leader_guard.finish_without_storing(200, false, false, true);
         } else {
@@ -1376,13 +1393,16 @@ impl Router {
             }
         }
 
-        let (peeked, error_code, network_error) = if declared_content_length
+        // Once HTTP 403 status and headers have been received cleanly, a mid-body stream error
+        // suppresses body-derived `error_code` extraction (`None`) while still honoring cleanly
+        // received header-driven invalidation, rotation, and terminal-header latching.
+        // True send/connect transport errors are handled before reaching this function.
+        let (peeked, error_code) = if declared_content_length
             .is_some_and(|cl| cl > MAX_ERROR_BODY_BYTES)
         {
             (
                 Peek403::Oversized(upstream),
                 extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1)),
-                false,
             )
         } else {
             let mut upstream_stream = upstream.bytes_stream();
@@ -1418,7 +1438,6 @@ impl Router {
                         err,
                     },
                     None,
-                    true,
                 )
             } else if let Some(overflow_chunk) = overflow {
                 (
@@ -1429,7 +1448,6 @@ impl Router {
                         continue_error_inspection: false,
                     },
                     extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1)),
-                    false,
                 )
             } else if timed_out {
                 (
@@ -1440,75 +1458,53 @@ impl Router {
                         continue_error_inspection: true,
                     },
                     None,
-                    false,
                 )
             } else {
                 let code = extract_gateway_error_code_from_wire(&buf, content_encoding.as_deref());
-                (Peek403::Complete(Bytes::from(buf)), code, false)
+                (Peek403::Complete(Bytes::from(buf)), code)
             }
         };
 
-        let is_latch_candidate = !network_error
-            && (canonical_definitive_code(error_code.as_deref()).is_some()
-                || (lease_invalid_header && no_retry_header));
-        let needs_transition_lock =
-            !network_error && (response_decision.reacquire_lease || is_latch_candidate);
+        let is_latch_candidate = canonical_definitive_code(error_code.as_deref()).is_some()
+            || (lease_invalid_header && no_retry_header);
+        let needs_transition_lock = response_decision.reacquire_lease || is_latch_candidate;
 
-        let mut ran_invalidation_cb = false;
-        let mut scanner_invalidated = false;
-        let mut reacquire_succeeded = false;
-
-        // Serialize rotatable re-acquisition and terminal-latch transitions under reacquire_lock
-        // so: (1) a late rotatable 403 can never resurrect an already-ended session,
-        // (2) an in-flight terminal 403 waits for an active rotation and observes the new lease_id,
-        // and (3) cancelling a rotatable request future can neither split membership/heartbeat
-        // from route publication NOR lose a definitive revocation when recovery fails.
-        let end_outcome = {
-            let mut transition_guard = if needs_transition_lock {
-                Some(Arc::clone(&self.reacquire_lock).lock_owned().await)
-            } else {
-                None
-            };
-
-            let mut precomputed_outcome: Option<self::session_end::RecordGatewayResponseOutput> =
-                None;
-
-            if !network_error && response_decision.invalidate_lease {
-                if response_decision.reacquire_lease {
-                    let rotation = self
-                        .run_cancellation_safe_rotation(
-                            transition_guard
-                                .take()
-                                .expect("reacquire_lease acquires transition_guard"),
-                            current,
-                            Some(recovery_purge_guard),
-                            Some(Rotation403Finalize {
-                                lease_invalid_header,
-                                no_retry_header,
-                                error_code: error_code.clone(),
-                            }),
+        // Transfer ownership of any rotatable OR terminal 403 transition into an un-cancellable
+        // runtime task BEFORE awaiting `reacquire_lock` so cancelling/dropping the HTTP request
+        // future while queued on `reacquire_lock` or during blocking re-acquisition can never
+        // discard a completed revocation, split membership/heartbeat from route publication, or
+        // lose a failed-rotation latch.
+        let (end_outcome, ran_invalidation_cb, mut scanner_invalidated, reacquire_succeeded) =
+            if needs_transition_lock {
+                let commit_ctx = self.transition_commit_context();
+                let current_owned = current.clone();
+                let error_code_owned = error_code.clone();
+                let commit_handle = tokio::spawn(async move {
+                    commit_ctx
+                        .commit_403_transition(
+                            current_owned,
+                            response_decision,
+                            lease_invalid_header,
+                            no_retry_header,
+                            error_code_owned,
+                            recovery_purge_guard,
                         )
-                        .await;
-                    reacquire_succeeded = rotation.reacquire_succeeded;
-                    ran_invalidation_cb = rotation.ran_invalidation_cb;
-                    precomputed_outcome = rotation.outcome_403;
-                    transition_guard = Some(rotation.transition_guard);
-                    recovery_purge_guard = rotation.recovery_purge_guard.unwrap_or_else(|| {
-                        RecoveryPurgeGuard::new(
-                            Arc::clone(&self.lease_route),
-                            Arc::clone(&self.dedupe),
-                            current.lease_id.clone(),
-                        )
-                    });
+                        .await
+                });
+                match commit_handle.await {
+                    Ok(res) => res,
+                    Err(_) => (
+                        self::session_end::RecordGatewayResponseOutput::unchanged(
+                            &self
+                                .session_end
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner()),
+                        ),
+                        false,
+                        response_decision.invalidate_lease,
+                        false,
+                    ),
                 }
-                scanner_invalidated = true;
-            }
-
-            let outcome = if let Some(outcome) = precomputed_outcome {
-                // `run_cancellation_safe_rotation` already evaluated `record_gateway_response` and
-                // committed all latch/purge/heartbeat/notice/invalidation side effects inside the
-                // un-cancellable blocking task while holding `transition_guard`.
-                outcome
             } else {
                 let outcome = {
                     let route_guard = self
@@ -1526,77 +1522,20 @@ impl Router {
                             lease_id: Some(&current.lease_id),
                             active_lease_id: Some(&route_guard.lease_id),
                             status: Some(StatusCode::FORBIDDEN.as_u16()),
-                            network_error,
+                            network_error: false,
                             lease_invalid_header,
                             no_retry_header,
                             error_code: error_code.as_deref(),
-                            reacquire_succeeded,
+                            reacquire_succeeded: false,
                         },
                     )
                 };
-
-                // Purge dedupe AFTER session_end has latched (or rotation finished) so released
-                // singleflight waiters immediately observe the new lease or the ended latch.
-                // Fallback purges are fenced by both active lease_id and armed generation so a
-                // stale concurrent recovery can never purge a freshly rotated lease's cache or
-                // waiters.
-                if outcome.purge_dedupe_cache {
-                    self.dedupe.purge(if lease_invalid_header {
-                        PurgeReason::LeaseInvalidHeader
-                    } else {
-                        PurgeReason::LeaseInvalidated
-                    });
-                    recovery_purge_guard.disarm();
-                } else if reacquire_succeeded {
-                    // run_cancellation_safe_rotation (or the winning concurrent rotation) already
-                    // purged with PurgeReason::LeaseRotated.
-                    recovery_purge_guard.disarm();
-                } else if recovery_purge_guard.is_armed() {
+                if recovery_purge_guard.is_armed() {
                     recovery_purge_guard
                         .purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
                 }
-
-                if outcome.stop_heartbeat {
-                    if let Some(stopper) = &self.stop_heartbeat {
-                        stopper(&current.lease_id);
-                    }
-                }
-                if outcome.emit_stderr_notice {
-                    if let Some(notice) = outcome.stderr_notice {
-                        self.emit_session_notice(notice);
-                    }
-                }
-                if outcome.invalidate_lease {
-                    if !ran_invalidation_cb {
-                        ran_invalidation_cb = Self::run_invalidation_callback(
-                            self.invalidate_ended_lease.clone(),
-                            &current.lease_id,
-                        )
-                        .await;
-                    }
-                    scanner_invalidated = true;
-                } else if !network_error
-                    && response_decision.invalidate_lease
-                    && !ran_invalidation_cb
-                    && !outcome.session_ended
-                    && self.is_current_active_lease(current)
-                {
-                    // Preserve `false` for pinned sessions (where `invalidate_lease` is `None`)
-                    // so deferred EOF latching still runs `invalidate_ended_lease` on private
-                    // `lease.json`.
-                    ran_invalidation_cb = Self::run_invalidation_callback(
-                        self.invalidate_lease.clone(),
-                        &current.lease_id,
-                    )
-                    .await;
-                    scanner_invalidated = true;
-                }
-                outcome
+                (outcome, false, false, false)
             };
-
-            drop(transition_guard);
-            outcome
-        };
 
         // Release any coalesced singleflight waiters ONLY AFTER the ended latch and
         // dedupe purge have been committed so waiters stay local with zero upstream calls.
@@ -1675,7 +1614,6 @@ impl Router {
                     scanner_invalidated = true;
                 }
                 let mut deferred_403 = if continue_error_inspection
-                    && !network_error
                     && !reacquire_succeeded
                     && !end_outcome.session_ended
                     && !matches!(
@@ -1717,17 +1655,17 @@ impl Router {
                 )
             }
             Peek403::Error { prefix, err } => {
-                if prefix.is_empty() {
-                    respond(StatusCode::BAD_GATEWAY)
-                } else {
-                    let frames = vec![Ok(Frame::data(prefix)), Err(err)];
-                    let mut response = Response::new(
-                        StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync(),
-                    );
-                    *response.status_mut() = StatusCode::FORBIDDEN;
-                    *response.headers_mut() = response_headers;
-                    response
+                let mut frames: Vec<Result<Frame<Bytes>, reqwest::Error>> = Vec::with_capacity(2);
+                if !prefix.is_empty() {
+                    frames.push(Ok(Frame::data(prefix)));
                 }
+                frames.push(Err(err));
+                let mut response = Response::new(
+                    StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync(),
+                );
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                *response.headers_mut() = response_headers;
+                response
             }
         }
     }
@@ -1738,10 +1676,15 @@ impl Router {
         response_decision: self::stream::GatewayResponseDecision,
     ) {
         if response_decision.reacquire_lease {
-            let guard = Arc::clone(&self.reacquire_lock).lock_owned().await;
-            let _ = self
-                .run_cancellation_safe_rotation(guard, current, None, None)
-                .await;
+            let ctx = self.transition_commit_context();
+            let failed = current.clone();
+            let handle = tokio::spawn(async move {
+                let guard = Arc::clone(&ctx.reacquire_lock).lock_owned().await;
+                let _ = ctx
+                    .run_cancellation_safe_rotation(guard, &failed, None, None)
+                    .await;
+            });
+            let _ = handle.await;
         } else {
             Self::run_invalidation_callback(self.invalidate_lease.clone(), &current.lease_id).await;
         }
@@ -1912,12 +1855,307 @@ impl Router {
         response
     }
 
-    /// Executes lease invalidation, blocking re-acquisition, atomic route/latch/cache publication,
-    /// and (for 403 responses) failed-rotation terminal latch evaluation under ownership of
-    /// `transition_guard` inside `spawn_blocking`. Cancelling or dropping the triggering HTTP
-    /// request future can therefore neither release `reacquire_lock` early, split
-    /// `membership.json`/heartbeat state from `Router.lease_route`, nor lose a definitive 403
-    /// revocation when re-acquisition returns `None`.
+    async fn forward_direct_upstream(
+        &self,
+        host: &str,
+        parts: RequestParts,
+        body: Incoming,
+    ) -> Response<ProxyBody> {
+        if !GATEWAY_HOSTS.contains(&host) {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        let suffix = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        if !suffix.starts_with('/') || suffix.starts_with("//") {
+            return respond(StatusCode::BAD_REQUEST);
+        }
+        let url = if let Some(base) = &self.direct_upstream {
+            let prefix = format!("{}/{host}", base.as_str().trim_end_matches('/'));
+            let Ok(url) = Url::parse(&format!("{prefix}{suffix}")) else {
+                return respond(StatusCode::BAD_REQUEST);
+            };
+            if !url.as_str().starts_with(&format!("{prefix}/")) || url.fragment().is_some() {
+                return respond(StatusCode::BAD_REQUEST);
+            }
+            url
+        } else {
+            let Ok(url) = Url::parse(&format!("https://{host}{suffix}")) else {
+                return respond(StatusCode::BAD_REQUEST);
+            };
+            if url.scheme() != "https"
+                || url.host_str() != Some(host)
+                || url.port().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+            {
+                return respond(StatusCode::BAD_REQUEST);
+            }
+            url
+        };
+        let mut headers = filtered_headers(&parts.headers);
+        headers.remove(HOST);
+        let request = self.upstream.request(parts.method, url).headers(headers);
+        let request = if body.is_end_stream() {
+            request
+        } else {
+            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
+        };
+        let Ok(upstream) = request.send().await else {
+            return respond(StatusCode::BAD_GATEWAY);
+        };
+        let status = upstream.status();
+        let mut headers = filtered_headers(upstream.headers());
+        headers.remove("alt-svc");
+        let body_stream = upstream.bytes_stream().map(|chunk| chunk.map(Frame::data));
+        let mut response = Response::new(StreamBody::new(body_stream).boxed_unsync());
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
+    }
+}
+
+struct RecoveryPurgeGuard {
+    lease_route: Arc<RwLock<LeaseRoute>>,
+    dedupe: Arc<DedupeCache>,
+    lease_id: String,
+    armed_generation: Option<u64>,
+}
+
+impl RecoveryPurgeGuard {
+    fn new(
+        lease_route: Arc<RwLock<LeaseRoute>>,
+        dedupe: Arc<DedupeCache>,
+        lease_id: String,
+    ) -> Self {
+        Self {
+            lease_route,
+            dedupe,
+            lease_id,
+            armed_generation: None,
+        }
+    }
+
+    fn arm(&mut self, generation: u64) {
+        self.armed_generation = Some(generation);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed_generation.is_some()
+    }
+
+    fn disarm(&mut self) {
+        self.armed_generation = None;
+    }
+
+    fn purge_if_still_active_and_disarm(&mut self, reason: PurgeReason) {
+        if let Some(expected_gen) = self.armed_generation.take() {
+            let route_guard = self
+                .lease_route
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            if route_guard.lease_id == self.lease_id {
+                self.dedupe.purge_if_generation(expected_gen, reason);
+            }
+        }
+    }
+}
+
+impl Drop for RecoveryPurgeGuard {
+    fn drop(&mut self) {
+        self.purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
+    }
+}
+
+struct Rotation403Finalize {
+    lease_invalid_header: bool,
+    no_retry_header: bool,
+    error_code: Option<String>,
+}
+
+struct ReacquireTaskResult {
+    reacquire_succeeded: bool,
+    ran_invalidation_cb: bool,
+    outcome_403: Option<self::session_end::RecordGatewayResponseOutput>,
+    transition_guard: tokio::sync::OwnedMutexGuard<()>,
+    recovery_purge_guard: Option<RecoveryPurgeGuard>,
+}
+
+#[derive(Clone)]
+struct TransitionCommitContext {
+    lease_route: Arc<RwLock<LeaseRoute>>,
+    session_end: Arc<Mutex<SessionEndState>>,
+    reacquire_lock: Arc<TokioMutex<()>>,
+    dedupe: Arc<DedupeCache>,
+    invalidate_lease: Option<LeaseInvalidator>,
+    invalidate_ended_lease: Option<LeaseInvalidator>,
+    reacquire_lease: Option<LeaseReacquirer>,
+    stop_heartbeat: Option<HeartbeatStopper>,
+    notice_sink: Option<NoticeSink>,
+}
+
+impl TransitionCommitContext {
+    fn emit_notice(&self, notice: &str) {
+        if let Some(sink) = &self.notice_sink {
+            sink(notice);
+        } else {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "{notice}");
+            let _ = err.flush();
+        }
+    }
+
+    fn is_current_active_lease(&self, candidate: &LeaseRoute) -> bool {
+        let cur = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        cur.lease_id == candidate.lease_id
+    }
+
+    async fn commit_403_transition(
+        self,
+        current: LeaseRoute,
+        response_decision: self::stream::GatewayResponseDecision,
+        lease_invalid_header: bool,
+        no_retry_header: bool,
+        error_code: Option<String>,
+        mut recovery_purge_guard: RecoveryPurgeGuard,
+    ) -> (
+        self::session_end::RecordGatewayResponseOutput,
+        bool,
+        bool,
+        bool,
+    ) {
+        let mut transition_guard = Arc::clone(&self.reacquire_lock).lock_owned().await;
+        let mut ran_invalidation_cb = false;
+        let mut scanner_invalidated = false;
+        let mut reacquire_succeeded = false;
+        let mut precomputed_outcome: Option<self::session_end::RecordGatewayResponseOutput> = None;
+
+        if response_decision.invalidate_lease {
+            if response_decision.reacquire_lease {
+                let rotation = self
+                    .run_cancellation_safe_rotation(
+                        transition_guard,
+                        &current,
+                        Some(recovery_purge_guard),
+                        Some(Rotation403Finalize {
+                            lease_invalid_header,
+                            no_retry_header,
+                            error_code: error_code.clone(),
+                        }),
+                    )
+                    .await;
+                reacquire_succeeded = rotation.reacquire_succeeded;
+                ran_invalidation_cb = rotation.ran_invalidation_cb;
+                precomputed_outcome = rotation.outcome_403;
+                transition_guard = rotation.transition_guard;
+                recovery_purge_guard = rotation.recovery_purge_guard.unwrap_or_else(|| {
+                    RecoveryPurgeGuard::new(
+                        Arc::clone(&self.lease_route),
+                        Arc::clone(&self.dedupe),
+                        current.lease_id.clone(),
+                    )
+                });
+            }
+            scanner_invalidated = true;
+        }
+
+        let outcome = if let Some(outcome) = precomputed_outcome {
+            // `run_cancellation_safe_rotation` already evaluated `record_gateway_response` and
+            // committed all latch/purge/heartbeat/notice/invalidation side effects inside the
+            // un-cancellable blocking task while holding `transition_guard`.
+            outcome
+        } else {
+            let outcome = {
+                let route_guard = self
+                    .lease_route
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner());
+                let mut end_guard = self
+                    .session_end
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                let outcome = record_gateway_response(
+                    &mut end_guard,
+                    &RecordGatewayResponseInput {
+                        is_gateway_route: true,
+                        lease_id: Some(&current.lease_id),
+                        active_lease_id: Some(&route_guard.lease_id),
+                        status: Some(StatusCode::FORBIDDEN.as_u16()),
+                        network_error: false,
+                        lease_invalid_header,
+                        no_retry_header,
+                        error_code: error_code.as_deref(),
+                        reacquire_succeeded,
+                    },
+                );
+                // Commit the latch and dedupe purge atomically under (lease_route, session_end,
+                // dedupe) so no concurrent request can observe a CacheHit after the latch flips.
+                if outcome.purge_dedupe_cache {
+                    self.dedupe.purge(if lease_invalid_header {
+                        PurgeReason::LeaseInvalidHeader
+                    } else {
+                        PurgeReason::LeaseInvalidated
+                    });
+                }
+                outcome
+            };
+
+            if outcome.purge_dedupe_cache || reacquire_succeeded {
+                // Either purged atomically above, or run_cancellation_safe_rotation (or the
+                // winning concurrent rotation) already purged with PurgeReason::LeaseRotated.
+                recovery_purge_guard.disarm();
+            } else if recovery_purge_guard.is_armed() {
+                recovery_purge_guard
+                    .purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
+            }
+
+            if outcome.stop_heartbeat {
+                if let Some(stopper) = &self.stop_heartbeat {
+                    stopper(&current.lease_id);
+                }
+            }
+            if outcome.emit_stderr_notice {
+                if let Some(notice) = outcome.stderr_notice {
+                    self.emit_notice(notice);
+                }
+            }
+            if outcome.invalidate_lease {
+                if !ran_invalidation_cb {
+                    ran_invalidation_cb = Router::run_invalidation_callback(
+                        self.invalidate_ended_lease.clone(),
+                        &current.lease_id,
+                    )
+                    .await;
+                }
+                scanner_invalidated = true;
+            } else if response_decision.invalidate_lease
+                && !ran_invalidation_cb
+                && !outcome.session_ended
+                && self.is_current_active_lease(&current)
+            {
+                // Preserve `false` for pinned sessions (where `invalidate_lease` is `None`) so
+                // deferred EOF latching still runs `invalidate_ended_lease` on private `lease.json`.
+                ran_invalidation_cb = Router::run_invalidation_callback(
+                    self.invalidate_lease.clone(),
+                    &current.lease_id,
+                )
+                .await;
+                scanner_invalidated = true;
+            }
+            outcome
+        };
+
+        drop(transition_guard);
+        (
+            outcome,
+            ran_invalidation_cb,
+            scanner_invalidated,
+            reacquire_succeeded,
+        )
+    }
+
     async fn run_cancellation_safe_rotation(
         &self,
         transition_guard: tokio::sync::OwnedMutexGuard<()>,
@@ -2049,7 +2287,7 @@ impl Router {
                 let outcome = {
                     let route_guard = lease_route.read().unwrap_or_else(|err| err.into_inner());
                     let mut end_guard = session_end.lock().unwrap_or_else(|err| err.into_inner());
-                    record_gateway_response(
+                    let outcome = record_gateway_response(
                         &mut end_guard,
                         &RecordGatewayResponseInput {
                             is_gateway_route: true,
@@ -2062,18 +2300,17 @@ impl Router {
                             error_code: finalize.error_code.as_deref(),
                             reacquire_succeeded,
                         },
-                    )
-                };
-                if outcome.purge_dedupe_cache {
-                    dedupe.purge(if finalize.lease_invalid_header {
-                        PurgeReason::LeaseInvalidHeader
-                    } else {
-                        PurgeReason::LeaseInvalidated
-                    });
-                    if let Some(guard) = recovery_purge_guard.as_mut() {
-                        guard.disarm();
+                    );
+                    if outcome.purge_dedupe_cache {
+                        dedupe.purge(if finalize.lease_invalid_header {
+                            PurgeReason::LeaseInvalidHeader
+                        } else {
+                            PurgeReason::LeaseInvalidated
+                        });
                     }
-                } else if reacquire_succeeded {
+                    outcome
+                };
+                if outcome.purge_dedupe_cache || reacquire_succeeded {
                     if let Some(guard) = recovery_purge_guard.as_mut() {
                         guard.disarm();
                     }
@@ -2133,130 +2370,6 @@ impl Router {
             }
         }
     }
-
-    async fn forward_direct_upstream(
-        &self,
-        host: &str,
-        parts: RequestParts,
-        body: Incoming,
-    ) -> Response<ProxyBody> {
-        if !GATEWAY_HOSTS.contains(&host) {
-            return respond(StatusCode::BAD_REQUEST);
-        }
-        let suffix = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        if !suffix.starts_with('/') || suffix.starts_with("//") {
-            return respond(StatusCode::BAD_REQUEST);
-        }
-        let url = if let Some(base) = &self.direct_upstream {
-            let prefix = format!("{}/{host}", base.as_str().trim_end_matches('/'));
-            let Ok(url) = Url::parse(&format!("{prefix}{suffix}")) else {
-                return respond(StatusCode::BAD_REQUEST);
-            };
-            if !url.as_str().starts_with(&format!("{prefix}/")) || url.fragment().is_some() {
-                return respond(StatusCode::BAD_REQUEST);
-            }
-            url
-        } else {
-            let Ok(url) = Url::parse(&format!("https://{host}{suffix}")) else {
-                return respond(StatusCode::BAD_REQUEST);
-            };
-            if url.scheme() != "https"
-                || url.host_str() != Some(host)
-                || url.port().is_some()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                return respond(StatusCode::BAD_REQUEST);
-            }
-            url
-        };
-        let mut headers = filtered_headers(&parts.headers);
-        headers.remove(HOST);
-        let request = self.upstream.request(parts.method, url).headers(headers);
-        let request = if body.is_end_stream() {
-            request
-        } else {
-            request.body(reqwest::Body::wrap_stream(BodyDataStream::new(body)))
-        };
-        let Ok(upstream) = request.send().await else {
-            return respond(StatusCode::BAD_GATEWAY);
-        };
-        let status = upstream.status();
-        let mut headers = filtered_headers(upstream.headers());
-        headers.remove("alt-svc");
-        let body_stream = upstream.bytes_stream().map(|chunk| chunk.map(Frame::data));
-        let mut response = Response::new(StreamBody::new(body_stream).boxed_unsync());
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        response
-    }
-}
-
-struct RecoveryPurgeGuard {
-    lease_route: Arc<RwLock<LeaseRoute>>,
-    dedupe: Arc<DedupeCache>,
-    lease_id: String,
-    armed_generation: Option<u64>,
-}
-
-impl RecoveryPurgeGuard {
-    fn new(
-        lease_route: Arc<RwLock<LeaseRoute>>,
-        dedupe: Arc<DedupeCache>,
-        lease_id: String,
-    ) -> Self {
-        Self {
-            lease_route,
-            dedupe,
-            lease_id,
-            armed_generation: None,
-        }
-    }
-
-    fn arm(&mut self, generation: u64) {
-        self.armed_generation = Some(generation);
-    }
-
-    fn is_armed(&self) -> bool {
-        self.armed_generation.is_some()
-    }
-
-    fn disarm(&mut self) {
-        self.armed_generation = None;
-    }
-
-    fn purge_if_still_active_and_disarm(&mut self, reason: PurgeReason) {
-        if let Some(expected_gen) = self.armed_generation.take() {
-            let route_guard = self
-                .lease_route
-                .read()
-                .unwrap_or_else(|err| err.into_inner());
-            if route_guard.lease_id == self.lease_id {
-                self.dedupe.purge_if_generation(expected_gen, reason);
-            }
-        }
-    }
-}
-
-impl Drop for RecoveryPurgeGuard {
-    fn drop(&mut self) {
-        self.purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
-    }
-}
-
-struct Rotation403Finalize {
-    lease_invalid_header: bool,
-    no_retry_header: bool,
-    error_code: Option<String>,
-}
-
-struct ReacquireTaskResult {
-    reacquire_succeeded: bool,
-    ran_invalidation_cb: bool,
-    outcome_403: Option<self::session_end::RecordGatewayResponseOutput>,
-    transition_guard: tokio::sync::OwnedMutexGuard<()>,
-    recovery_purge_guard: Option<RecoveryPurgeGuard>,
 }
 
 #[derive(Clone)]
@@ -2361,7 +2474,7 @@ impl Deferred403Inspector {
                     .session_end
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
-                record_gateway_response(
+                let outcome = record_gateway_response(
                     &mut end_guard,
                     &RecordGatewayResponseInput {
                         is_gateway_route: true,
@@ -2374,15 +2487,16 @@ impl Deferred403Inspector {
                         error_code: error_code.as_deref(),
                         reacquire_succeeded: false,
                     },
-                )
+                );
+                if outcome.purge_dedupe_cache {
+                    self.router.dedupe.purge(if self.lease_invalid_header {
+                        PurgeReason::LeaseInvalidHeader
+                    } else {
+                        PurgeReason::LeaseInvalidated
+                    });
+                }
+                outcome
             };
-            if outcome.purge_dedupe_cache {
-                self.router.dedupe.purge(if self.lease_invalid_header {
-                    PurgeReason::LeaseInvalidHeader
-                } else {
-                    PurgeReason::LeaseInvalidated
-                });
-            }
             if outcome.stop_heartbeat {
                 if let Some(stopper) = &self.router.stop_heartbeat {
                     stopper(&self.current.lease_id);
