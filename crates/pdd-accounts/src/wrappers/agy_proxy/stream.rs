@@ -1021,7 +1021,29 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
         });
 
-        // 4. Terminal 403 with X-PDD-Lease-Invalid: 1 + X-PDD-No-Retry: 1 invalidates WITHOUT reacquiring!
+        // 4. Non-gzip plain error stream continues working identically while lease is active.
+        rt.block_on(async {
+            let before_inv = invalidations.load(Ordering::SeqCst);
+            let resp = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:plainError")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.bytes().await.unwrap();
+            for _ in 0..40 {
+                if invalidations.load(Ordering::SeqCst) > before_inv {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(invalidations.load(Ordering::SeqCst), before_inv + 1);
+        });
+
+        // 5. Terminal 403 with X-PDD-Lease-Invalid: 1 + X-PDD-No-Retry: 1 invalidates WITHOUT
+        // reacquiring and latches the session so subsequent gateway polls stay local!
         rt.block_on(async {
             let before_inv = invalidations.load(Ordering::SeqCst);
             let resp = client
@@ -1044,27 +1066,18 @@ mod tests {
                 0,
                 "X-PDD-No-Retry: 1 must block mid-session lease re-acquisition storms"
             );
-        });
 
-        // 5. Non-gzip plain error stream continues working identically.
-        rt.block_on(async {
-            let before_inv = invalidations.load(Ordering::SeqCst);
-            let resp = client
-                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:plainError")
+            // Subsequent gateway poll on the ended lease must return local HTTP 403 with zero upstream call.
+            let seen_before = seen_headers.lock().unwrap().len();
+            let blocked = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
                 .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
                 .body("{}")
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let _ = resp.bytes().await.unwrap();
-            for _ in 0..40 {
-                if invalidations.load(Ordering::SeqCst) > before_inv {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert_eq!(invalidations.load(Ordering::SeqCst), before_inv + 1);
+            assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+            assert_eq!(seen_headers.lock().unwrap().len(), seen_before);
         });
 
         // 6. Direct passthrough (no placeholder bearer) must NEVER inject X-PDD-Agy-Gzip-Response or rewrite Accept-Encoding.

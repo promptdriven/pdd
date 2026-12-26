@@ -1,6 +1,9 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
 mod dedupe;
+mod session_end;
+#[cfg(test)]
+mod session_end_tests;
 mod stream;
 
 use self::dedupe::{
@@ -11,9 +14,14 @@ use self::dedupe::{
     SINGLEFLIGHT_WAIT_TIMEOUT,
 };
 pub(super) use self::dedupe::{DedupeCache, PurgeReason};
+use self::session_end::{
+    check_session_gate, extract_gateway_error_code, extract_gateway_error_code_from_wire,
+    local_ended_response_to_http, record_gateway_response, LocalEndedResponse,
+    RecordGatewayResponseInput, SessionEndState, MAX_ERROR_BODY_BYTES,
+};
 use self::stream::{
     apply_gateway_gzip_request_headers, classify_gateway_response, join_header_values,
-    response_has_flag_header, LowCreditStreamScanner, LEASE_INVALID_HEADER,
+    response_has_flag_header, LowCreditStreamScanner, LEASE_INVALID_HEADER, NO_RETRY_HEADER,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -21,7 +29,8 @@ use futures_util::StreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyDataStream, BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION,
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST,
+    PROXY_AUTHORIZATION,
 };
 use hyper::http::request::Parts as RequestParts;
 use hyper::http::uri::Authority;
@@ -41,7 +50,7 @@ use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,6 +104,17 @@ fn lease_id_from_route(route: &Url) -> String {
 }
 
 pub(super) type LeaseReacquirer = Arc<dyn Fn() -> Option<LeaseRoute> + Send + Sync>;
+pub(super) type HeartbeatStopper = Arc<dyn Fn(&str) + Send + Sync>;
+pub(super) type NoticeSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(super) struct SessionProxyHooks {
+    pub invalidate_lease: Option<LeaseInvalidator>,
+    pub invalidate_ended_lease: Option<LeaseInvalidator>,
+    pub reacquire_lease: Option<LeaseReacquirer>,
+    pub stop_heartbeat: Option<HeartbeatStopper>,
+    pub notice_sink: Option<NoticeSink>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct UpstreamProxyConfig {
@@ -205,11 +225,15 @@ struct Router {
     userinfo_path: String,
     tls: TlsAcceptor,
     invalidate_lease: Option<LeaseInvalidator>,
+    invalidate_ended_lease: Option<LeaseInvalidator>,
     reacquire_lease: Option<LeaseReacquirer>,
+    stop_heartbeat: Option<HeartbeatStopper>,
+    notice_sink: Option<NoticeSink>,
     reacquire_lock: Arc<TokioMutex<()>>,
     direct_upstream: Option<Url>,
     upstream_proxy: UpstreamProxyConfig,
     dedupe: Arc<DedupeCache>,
+    session_end: Arc<Mutex<SessionEndState>>,
 }
 
 pub(super) struct SessionProxy {
@@ -277,11 +301,37 @@ impl SessionProxy {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn start_with_dedupe(
         dir: &Path,
         initial_lease: LeaseRoute,
         invalidate_lease: Option<LeaseInvalidator>,
         reacquire_lease: Option<LeaseReacquirer>,
+        direct_upstream: Option<Url>,
+        upstream_proxy: UpstreamProxyConfig,
+        dedupe: Arc<DedupeCache>,
+    ) -> io::Result<Self> {
+        let hooks = SessionProxyHooks {
+            invalidate_ended_lease: invalidate_lease.clone(),
+            invalidate_lease,
+            reacquire_lease,
+            stop_heartbeat: None,
+            notice_sink: None,
+        };
+        Self::start_with_hooks(
+            dir,
+            initial_lease,
+            hooks,
+            direct_upstream,
+            upstream_proxy,
+            dedupe,
+        )
+    }
+
+    pub(super) fn start_with_hooks(
+        dir: &Path,
+        initial_lease: LeaseRoute,
+        hooks: SessionProxyHooks,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
         dedupe: Arc<DedupeCache>,
@@ -326,12 +376,18 @@ impl SessionProxy {
             proxy_auth,
             userinfo_path,
             tls,
-            invalidate_lease,
-            reacquire_lease,
+            invalidate_ended_lease: hooks
+                .invalidate_ended_lease
+                .or_else(|| hooks.invalidate_lease.clone()),
+            invalidate_lease: hooks.invalidate_lease,
+            reacquire_lease: hooks.reacquire_lease,
+            stop_heartbeat: hooks.stop_heartbeat,
+            notice_sink: hooks.notice_sink,
             reacquire_lock: Arc::new(TokioMutex::new(())),
             direct_upstream,
             upstream_proxy,
             dedupe: Arc::clone(&dedupe),
+            session_end: Arc::new(Mutex::new(SessionEndState::default())),
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -654,6 +710,87 @@ impl Router {
         self.forward_to_gateway(host, &suffix, parts, body).await
     }
 
+    fn snapshot_lease_and_check_gate(
+        &self,
+        host: &str,
+        suffix: &str,
+        method: &str,
+        path: &str,
+    ) -> Result<(LeaseRoute, Url, Option<LocalEndedResponse>), StatusCode> {
+        let route_guard = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let url =
+            build_gateway_url(&route_guard.route, host, suffix).ok_or(StatusCode::BAD_REQUEST)?;
+        let current = route_guard.clone();
+        let mut end_guard = self
+            .session_end
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let decision = check_session_gate(
+            &mut end_guard,
+            true,
+            Some(&current.lease_id),
+            method,
+            host,
+            path,
+        );
+        Ok((current, url, decision.local_response))
+    }
+
+    fn is_current_active_lease(&self, candidate: &LeaseRoute) -> bool {
+        let cur = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        cur.lease_id == candidate.lease_id
+    }
+
+    fn record_gateway_network_error(&self, current: &LeaseRoute) {
+        let route_guard = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut end_guard = self
+            .session_end
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _ = record_gateway_response(
+            &mut end_guard,
+            &RecordGatewayResponseInput {
+                is_gateway_route: true,
+                lease_id: Some(&current.lease_id),
+                active_lease_id: Some(&route_guard.lease_id),
+                status: None,
+                network_error: true,
+                lease_invalid_header: false,
+                no_retry_header: false,
+                error_code: None,
+                reacquire_succeeded: false,
+            },
+        );
+    }
+
+    fn emit_session_notice(&self, notice: &str) {
+        if let Some(sink) = &self.notice_sink {
+            sink(notice);
+        } else {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "{notice}");
+            let _ = err.flush();
+        }
+    }
+
+    async fn run_invalidation_callback(cb: Option<LeaseInvalidator>) -> bool {
+        if let Some(invalidate) = cb {
+            let _ = tokio::task::spawn_blocking(move || invalidate()).await;
+            true
+        } else {
+            false
+        }
+    }
+
     async fn forward_to_gateway(
         &self,
         host: &str,
@@ -661,15 +798,19 @@ impl Router {
         parts: RequestParts,
         body: Incoming,
     ) -> Response<ProxyBody> {
-        let current = self
-            .lease_route
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        let start_generation = self.dedupe.generation();
-        let Some(url) = build_gateway_url(&current.route, host, suffix) else {
-            return respond(StatusCode::BAD_REQUEST);
+        let (path, query) = match suffix.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (suffix, None),
         };
+        let (current, url, local_ended) =
+            match self.snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path) {
+                Ok(snapshot) => snapshot,
+                Err(status) => return respond(status),
+            };
+        if let Some(local) = local_ended {
+            return local_ended_response_to_http(&local);
+        }
+        let start_generation = self.dedupe.generation();
         let unsafe_req_headers = has_unsafe_request_headers(&parts.headers);
         let mut headers = filtered_headers(&parts.headers);
         headers.remove(HOST);
@@ -677,11 +818,6 @@ impl Router {
         headers.remove("cookie");
         apply_gateway_gzip_request_headers(&mut headers);
         let effective_ae = join_header_values(&headers, &ACCEPT_ENCODING);
-
-        let (path, query) = match suffix.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (suffix, None),
-        };
         let pre = classify_pre_body(
             true,
             Some(&current.lease_id),
@@ -795,16 +931,20 @@ impl Router {
                     return cached_response_to_http(cached);
                 }
                 // Waiter released (non-stored completion, purge, leader disconnect, or timeout):
-                // forward directly upstream under the active lease without re-entering singleflight.
-                let latest = self
-                    .lease_route
-                    .read()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .clone();
-                let latest_gen = self.dedupe.generation();
-                let Some(latest_url) = build_gateway_url(&latest.route, host, suffix) else {
-                    return respond(StatusCode::BAD_REQUEST);
+                // re-check the session-ended gate before dialing upstream under the active lease.
+                let (latest, latest_url, local_ended) = match self.snapshot_lease_and_check_gate(
+                    host,
+                    suffix,
+                    parts.method.as_str(),
+                    path,
+                ) {
+                    Ok(snapshot) => snapshot,
+                    Err(status) => return respond(status),
                 };
+                if let Some(local) = local_ended {
+                    return local_ended_response_to_http(&local);
+                }
+                let latest_gen = self.dedupe.generation();
                 self.forward_gateway_streaming(
                     &latest,
                     latest_gen,
@@ -859,6 +999,7 @@ impl Router {
             request = request.body(req_body);
         }
         let Ok(upstream) = request.send().await else {
+            self.record_gateway_network_error(current);
             drop(leader_guard);
             return respond(StatusCode::BAD_GATEWAY);
         };
@@ -866,6 +1007,21 @@ impl Router {
         let response_decision = classify_gateway_response(status, upstream.headers());
         let lease_invalid_header =
             response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
+        let no_retry_header = response_has_flag_header(upstream.headers(), NO_RETRY_HEADER);
+
+        if status == StatusCode::FORBIDDEN {
+            return self
+                .handle_403_gateway_response(
+                    current,
+                    start_gen,
+                    upstream,
+                    response_decision,
+                    lease_invalid_header,
+                    no_retry_header,
+                    Some(leader_guard),
+                )
+                .await;
+        }
 
         if response_decision.invalidate_lease {
             leader_guard.finish_without_storing(
@@ -874,8 +1030,10 @@ impl Router {
                 false,
                 false,
             );
-            self.commit_lease_invalidation(current, response_decision)
-                .await;
+            if self.is_current_active_lease(current) {
+                self.commit_lease_invalidation(current, response_decision)
+                    .await;
+            }
             return self.stream_gateway_response(
                 upstream,
                 status,
@@ -1064,23 +1222,40 @@ impl Router {
             }
         };
         let Ok(upstream) = request.send().await else {
+            self.record_gateway_network_error(current);
             return respond(StatusCode::BAD_GATEWAY);
         };
         let status = upstream.status();
         let response_decision = classify_gateway_response(status, upstream.headers());
         let lease_invalid_header =
             response_has_flag_header(upstream.headers(), LEASE_INVALID_HEADER);
-        let already_invalidated = if response_decision.invalidate_lease {
-            self.dedupe.purge_if_generation(
-                start_generation,
-                if lease_invalid_header {
-                    PurgeReason::LeaseInvalidHeader
-                } else {
-                    PurgeReason::LeaseInvalidated
-                },
-            );
-            self.commit_lease_invalidation(current, response_decision)
+        let no_retry_header = response_has_flag_header(upstream.headers(), NO_RETRY_HEADER);
+        if status == StatusCode::FORBIDDEN {
+            return self
+                .handle_403_gateway_response(
+                    current,
+                    start_generation,
+                    upstream,
+                    response_decision,
+                    lease_invalid_header,
+                    no_retry_header,
+                    None,
+                )
                 .await;
+        }
+        let already_invalidated = if response_decision.invalidate_lease {
+            if self.is_current_active_lease(current) {
+                self.dedupe.purge_if_generation(
+                    start_generation,
+                    if lease_invalid_header {
+                        PurgeReason::LeaseInvalidHeader
+                    } else {
+                        PurgeReason::LeaseInvalidated
+                    },
+                );
+                self.commit_lease_invalidation(current, response_decision)
+                    .await;
+            }
             true
         } else {
             false
@@ -1094,17 +1269,268 @@ impl Router {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_403_gateway_response(
+        &self,
+        current: &LeaseRoute,
+        start_generation: u64,
+        upstream: reqwest::Response,
+        response_decision: self::stream::GatewayResponseDecision,
+        lease_invalid_header: bool,
+        no_retry_header: bool,
+        leader_guard: Option<self::dedupe::LeaderGuard<'_>>,
+    ) -> Response<ProxyBody> {
+        enum Peek403<S> {
+            Complete(Bytes),
+            Oversized(reqwest::Response),
+            Spilled {
+                prefix: Bytes,
+                overflow_chunk: Bytes,
+                rest: S,
+            },
+            Error {
+                prefix: Bytes,
+                err: reqwest::Error,
+            },
+        }
+
+        let upstream_headers = upstream.headers().clone();
+        let mut response_headers = filtered_headers(&upstream_headers);
+        for name in ["authorization", "set-cookie", "alt-svc", "www-authenticate"] {
+            response_headers.remove(name);
+        }
+        let content_encoding = join_header_values(&upstream_headers, &CONTENT_ENCODING);
+
+        let (peeked, error_code, network_error) = if parse_content_length(&upstream_headers)
+            .is_some_and(|cl| cl > MAX_ERROR_BODY_BYTES)
+        {
+            (
+                Peek403::Oversized(upstream),
+                extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1)),
+                false,
+            )
+        } else {
+            let mut upstream_stream = upstream.bytes_stream();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut overflow: Option<Bytes> = None;
+            let mut stream_err: Option<reqwest::Error> = None;
+            while let Some(next_chunk) = upstream_stream.next().await {
+                match next_chunk {
+                    Ok(chunk) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
+                            overflow = Some(chunk);
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Err(err) => {
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = stream_err {
+                (
+                    Peek403::Error {
+                        prefix: Bytes::from(buf),
+                        err,
+                    },
+                    None,
+                    true,
+                )
+            } else if let Some(overflow_chunk) = overflow {
+                (
+                    Peek403::Spilled {
+                        prefix: Bytes::from(buf),
+                        overflow_chunk,
+                        rest: upstream_stream,
+                    },
+                    extract_gateway_error_code(None, Some(MAX_ERROR_BODY_BYTES + 1)),
+                    false,
+                )
+            } else {
+                let code = extract_gateway_error_code_from_wire(&buf, content_encoding.as_deref());
+                (Peek403::Complete(Bytes::from(buf)), code, false)
+            }
+        };
+
+        let mut ran_invalidation_cb = false;
+        let mut scanner_invalidated = false;
+        let mut reacquire_succeeded = false;
+        // Only attempt mid-session re-acquisition before latching when the response is rotatable
+        // (X-PDD-Lease-Invalid: 1 WITHOUT X-PDD-No-Retry: 1). Do NOT purge dedupe before latching,
+        // so waking singleflight waiters immediately observe either the rotated lease or the latch.
+        if !network_error && response_decision.invalidate_lease {
+            if response_decision.reacquire_lease && self.is_current_active_lease(current) {
+                ran_invalidation_cb =
+                    Self::run_invalidation_callback(self.invalidate_lease.clone()).await;
+                reacquire_succeeded = self.try_reacquire_lease(current).await;
+            }
+            scanner_invalidated = true;
+        }
+
+        let end_outcome = {
+            let route_guard = self
+                .lease_route
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
+            let mut end_guard = self
+                .session_end
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            record_gateway_response(
+                &mut end_guard,
+                &RecordGatewayResponseInput {
+                    is_gateway_route: true,
+                    lease_id: Some(&current.lease_id),
+                    active_lease_id: Some(&route_guard.lease_id),
+                    status: Some(StatusCode::FORBIDDEN.as_u16()),
+                    network_error,
+                    lease_invalid_header,
+                    no_retry_header,
+                    error_code: error_code.as_deref(),
+                    reacquire_succeeded,
+                },
+            )
+        };
+
+        // Purge dedupe AFTER session_end has latched so any released singleflight waiter
+        // sees session_end.ended == true immediately and stays strictly local.
+        if end_outcome.purge_dedupe_cache {
+            self.dedupe.purge(if lease_invalid_header {
+                PurgeReason::LeaseInvalidHeader
+            } else {
+                PurgeReason::LeaseInvalidated
+            });
+        } else if !network_error
+            && response_decision.invalidate_lease
+            && !reacquire_succeeded
+            && self.is_current_active_lease(current)
+        {
+            self.dedupe
+                .purge_if_generation(start_generation, PurgeReason::LeaseInvalidHeader);
+        }
+
+        if end_outcome.stop_heartbeat {
+            if let Some(stopper) = &self.stop_heartbeat {
+                stopper(&current.lease_id);
+            }
+        }
+        if end_outcome.emit_stderr_notice {
+            if let Some(notice) = end_outcome.stderr_notice {
+                self.emit_session_notice(notice);
+            }
+        }
+        if end_outcome.invalidate_lease {
+            if !ran_invalidation_cb {
+                Self::run_invalidation_callback(self.invalidate_ended_lease.clone()).await;
+            }
+            scanner_invalidated = true;
+        } else if !network_error
+            && response_decision.invalidate_lease
+            && !ran_invalidation_cb
+            && self.is_current_active_lease(current)
+        {
+            Self::run_invalidation_callback(self.invalidate_lease.clone()).await;
+            scanner_invalidated = true;
+        }
+
+        // Release any coalesced singleflight waiters ONLY AFTER the ended latch and
+        // dedupe purge have been committed so waiters stay local with zero upstream calls.
+        if let Some(guard) = leader_guard {
+            guard.finish_without_storing(
+                StatusCode::FORBIDDEN.as_u16(),
+                lease_invalid_header || end_outcome.purge_dedupe_cache,
+                false,
+                false,
+            );
+        }
+
+        match peeked {
+            Peek403::Complete(body_bytes) => {
+                if !scanner_invalidated {
+                    let mut scanner =
+                        LowCreditStreamScanner::for_mode(response_decision.stream_scan_mode);
+                    let matched = scanner.push_chunk(&body_bytes) || scanner.finish();
+                    if matched && self.is_current_active_lease(current) {
+                        self.dedupe
+                            .purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
+                        Self::run_invalidation_callback(self.invalidate_lease.clone()).await;
+                    }
+                }
+                response_headers.remove(CONTENT_LENGTH);
+                if let Ok(cl) = hyper::header::HeaderValue::from_str(&body_bytes.len().to_string())
+                {
+                    response_headers.insert(CONTENT_LENGTH, cl);
+                }
+                let mut response = Response::new(
+                    Full::new(body_bytes)
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                );
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                *response.headers_mut() = response_headers;
+                response
+            }
+            Peek403::Oversized(upstream) => self.stream_gateway_response(
+                upstream,
+                StatusCode::FORBIDDEN,
+                response_decision.stream_scan_mode,
+                scanner_invalidated,
+                start_generation,
+            ),
+            Peek403::Spilled {
+                prefix,
+                overflow_chunk,
+                rest,
+            } => {
+                let mut scanner =
+                    LowCreditStreamScanner::for_mode(response_decision.stream_scan_mode);
+                if !scanner_invalidated
+                    && (scanner.push_chunk(&prefix) || scanner.push_chunk(&overflow_chunk))
+                {
+                    if self.is_current_active_lease(current) {
+                        self.dedupe
+                            .purge_if_generation(start_generation, PurgeReason::LeaseInvalidated);
+                        Self::run_invalidation_callback(self.invalidate_lease.clone()).await;
+                    }
+                    scanner_invalidated = true;
+                }
+                self.spill_buffered_and_stream(
+                    StatusCode::FORBIDDEN,
+                    response_headers,
+                    prefix,
+                    overflow_chunk,
+                    rest,
+                    scanner,
+                    scanner_invalidated,
+                    start_generation,
+                )
+            }
+            Peek403::Error { prefix, err } => {
+                if prefix.is_empty() {
+                    respond(StatusCode::BAD_GATEWAY)
+                } else {
+                    let frames = vec![Ok(Frame::data(prefix)), Err(err)];
+                    let mut response = Response::new(
+                        StreamBody::new(futures_util::stream::iter(frames)).boxed_unsync(),
+                    );
+                    *response.status_mut() = StatusCode::FORBIDDEN;
+                    *response.headers_mut() = response_headers;
+                    response
+                }
+            }
+        }
+    }
+
     async fn commit_lease_invalidation(
         &self,
         current: &LeaseRoute,
         response_decision: self::stream::GatewayResponseDecision,
     ) {
-        if let Some(invalidate) = self.invalidate_lease.clone() {
-            // Commit the local invalidation before the child can act on the response.
-            let _ = tokio::task::spawn_blocking(move || invalidate()).await;
-        }
+        Self::run_invalidation_callback(self.invalidate_lease.clone()).await;
         if response_decision.reacquire_lease {
-            self.try_reacquire_lease(current).await;
+            let _ = self.try_reacquire_lease(current).await;
         }
     }
 
@@ -1192,9 +1618,9 @@ impl Router {
         response
     }
 
-    async fn try_reacquire_lease(&self, failed: &LeaseRoute) {
+    async fn try_reacquire_lease(&self, failed: &LeaseRoute) -> bool {
         let Some(reacquire) = self.reacquire_lease.clone() else {
-            return;
+            return false;
         };
         let _guard = self.reacquire_lock.lock().await;
         {
@@ -1204,18 +1630,26 @@ impl Router {
                 .unwrap_or_else(|err| err.into_inner());
             if cur.grant != failed.grant || cur.route != failed.route {
                 // Another concurrent request already swapped in a fresh lease.
-                return;
+                return true;
             }
         }
         if let Ok(Some(fresh)) = tokio::task::spawn_blocking(move || reacquire()).await {
-            let mut write = self
-                .lease_route
-                .write()
-                .unwrap_or_else(|err| err.into_inner());
-            *write = fresh;
-            drop(write);
+            {
+                let mut write = self
+                    .lease_route
+                    .write()
+                    .unwrap_or_else(|err| err.into_inner());
+                *write = fresh;
+                let mut end_guard = self
+                    .session_end
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                end_guard.reset();
+            }
             self.dedupe.purge(PurgeReason::LeaseRotated);
+            return true;
         }
+        false
     }
 
     async fn forward_direct_upstream(

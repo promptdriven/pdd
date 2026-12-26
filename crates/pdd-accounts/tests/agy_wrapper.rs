@@ -37,10 +37,15 @@ struct Captured {
     pool: Option<Vec<Value>>,
     gateway_status: Option<u16>,
     gateway_lease_invalid: bool,
+    gateway_no_retry: bool,
+    gateway_error_code: Option<String>,
+    gateway_policy_and_transient_mode: bool,
     gateway_stream_body: Option<String>,
+    direct_requests: Vec<String>,
     heartbeat_account_id: Option<String>,
     heartbeat_status: Option<u16>,
     heartbeats: Vec<String>,
+    heartbeat_instants: Vec<Instant>,
     list_calls: usize,
     list_status: Option<u16>,
     accepts: usize,
@@ -133,8 +138,14 @@ fn handle_http(
             .unwrap_or(0)
     ];
     reader.read_exact(&mut body).unwrap();
+    if path.starts_with("/direct/") {
+        captured.lock().unwrap().direct_requests.push(path);
+        respond_json(socket, json!({"direct_ok": true}));
+        return;
+    }
     if path.contains("/v1/agy-gateway/") {
-        let (status, lease_invalid, stream_body) = {
+        let req_path = path.clone();
+        let (status, lease_invalid, no_retry, error_code, policy_mode, stream_body) = {
             let mut cloud = captured.lock().unwrap();
             cloud.requests.push(CapturedRequest {
                 path,
@@ -145,31 +156,77 @@ fn handle_http(
             (
                 cloud.gateway_status,
                 cloud.gateway_lease_invalid,
+                cloud.gateway_no_retry,
+                cloud.gateway_error_code.clone(),
+                cloud.gateway_policy_and_transient_mode,
                 cloud.gateway_stream_body.clone(),
             )
         };
-        if let Some(status) = status {
-            if lease_invalid {
-                let body = json!({"error":"synthetic gateway rejection"}).to_string();
+        if policy_mode {
+            if req_path.contains("policyDenied") {
+                let payload = json!({"code":"gateway_request_rejected","message":"Policy denied"})
+                    .to_string();
                 let response = format!(
-                    "HTTP/1.1 {status} Rejected
+                    "HTTP/1.1 403 Forbidden
 Content-Type: application/json
-X-PDD-Lease-Invalid: 1
+X-PDD-No-Retry: 1
 Content-Length: {}
 Connection: close
 
 {}",
-                    body.len(),
-                    body
+                    payload.len(),
+                    payload
                 );
                 let _ = socket.write_all(response.as_bytes());
-            } else {
+                return;
+            }
+            if req_path.contains("bare403") {
                 respond_status(
                     socket,
-                    status,
-                    json!({"error":"synthetic gateway rejection"}),
+                    403,
+                    json!({"code":"permission_denied","message":"Transient permission denied"}),
+                );
+                return;
+            }
+            respond_json(socket, json!({"healthy": true}));
+            return;
+        }
+        if let Some(status) = status {
+            let payload = if let Some(code) = error_code {
+                json!({
+                    "code": code,
+                    "message": "Gateway grant was revoked",
+                    "error": {"code": code, "message": "Gateway grant was revoked"},
+                    "detail": {"error": code, "message": "Gateway grant was revoked"},
+                })
+            } else {
+                json!({"error":"synthetic gateway rejection"})
+            }
+            .to_string();
+            let mut extra = String::new();
+            if lease_invalid {
+                extra.push_str(
+                    "X-PDD-Lease-Invalid: 1
+",
                 );
             }
+            if no_retry {
+                extra.push_str(
+                    "X-PDD-No-Retry: 1
+",
+                );
+            }
+            let response = format!(
+                "HTTP/1.1 {status} Rejected
+Content-Type: application/json
+{extra}Content-Length: {}
+Connection: close
+
+{}",
+                payload.len(),
+                payload
+            );
+            let _ = socket.write_all(response.as_bytes());
             return;
         }
         if let Some(payload) = stream_body {
@@ -286,6 +343,7 @@ Connection: close
     } else if let Some(id) = lease_operation(&path, "/heartbeat") {
         let mut cloud = captured.lock().unwrap();
         cloud.heartbeats.push(id.to_owned());
+        cloud.heartbeat_instants.push(Instant::now());
         if let Some(status) = cloud.heartbeat_status {
             respond_status(
                 socket,
@@ -1977,6 +2035,287 @@ exit 19
         fs::read_to_string(hooks.join("fixture")).unwrap(),
         "untouched"
     );
+}
+
+#[test]
+fn session_ended_e2e_child() {
+    let Ok(mode) = std::env::var("AGY_TEST_SESSION_END_MODE") else {
+        return;
+    };
+    let client = proxy_client();
+    let plain_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+
+    match mode.as_str() {
+        "revoked_burst" => {
+            // 1. Trigger definitive revocation on the first gateway poll.
+            let first = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:listExperiments")
+                .bearer_auth("pdd-agy-placeholder")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(first.status().as_u16(), 403);
+            if let Ok(marker) = std::env::var("AGY_TEST_LATCHED_MARKER") {
+                fs::write(marker, "latched").unwrap();
+            }
+
+            // 2. Fire 20 rapid background polls (4 endpoints x 5 rounds) + USER_INFO_OVERRIDE_URL.
+            let endpoints = [
+                "/v1internal:listExperiments?key=secret_q_777",
+                "/v1internal:loadCodeAssist",
+                "/v1internal:fetchAvailableModels",
+                "/v1internal:fetchUserInfo",
+            ];
+            for _ in 0..5 {
+                for ep in endpoints {
+                    let resp = client
+                        .post(format!("https://daily-cloudcode-pa.googleapis.com{ep}"))
+                        .bearer_auth("pdd-agy-placeholder")
+                        .body("{}")
+                        .send()
+                        .unwrap();
+                    assert_eq!(resp.status().as_u16(), 403);
+                    assert_eq!(
+                        resp.headers()
+                            .get("x-pdd-lease-invalid")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        resp.headers()
+                            .get("x-pdd-no-retry")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        resp.headers()
+                            .get("cache-control")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    assert_eq!(
+                        resp.headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("application/json")
+                    );
+                    let raw = resp.text().unwrap();
+                    let parsed: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(parsed["code"], "gateway_grant_revoked");
+                    assert_eq!(parsed["error"]["code"], "gateway_grant_revoked");
+                    assert_eq!(parsed["detail"]["error"], "gateway_grant_revoked");
+                    assert_eq!(
+                        parsed["message"],
+                        "Your PDD Antigravity session has ended. Start a new pdd agy session."
+                    );
+                    assert!(!raw.contains(LEASE));
+                    assert!(!raw.contains(LEASE_A));
+                    assert!(!raw.contains(GRANT));
+                    assert!(!raw.contains("secret_q_777"));
+                }
+            }
+            let uinfo_url = std::env::var("USER_INFO_OVERRIDE_URL").unwrap();
+            let uinfo = plain_client
+                .get(uinfo_url)
+                .bearer_auth("pdd-agy-placeholder")
+                .send()
+                .unwrap();
+            assert_eq!(uinfo.status().as_u16(), 403);
+
+            // 3. Direct passthrough remains unblocked even after gateway latch.
+            let direct = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:directAfterLatch")
+                .bearer_auth("user-personal-token")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(direct.status().as_u16(), 200);
+            assert_eq!(direct.json::<Value>().unwrap()["direct_ok"], true);
+
+            // 4. Wait across multiple fast loopback heartbeat intervals to prove zero heartbeats fire after latch.
+            thread::sleep(Duration::from_millis(300));
+        }
+        "transient_and_policy" => {
+            let r1 = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:policyDenied")
+                .bearer_auth("pdd-agy-placeholder")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(r1.status().as_u16(), 403);
+            let r2 = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:bare403")
+                .bearer_auth("pdd-agy-placeholder")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(r2.status().as_u16(), 403);
+            let r3 = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .bearer_auth("pdd-agy-placeholder")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(r3.status().as_u16(), 200);
+            assert_eq!(r3.json::<Value>().unwrap()["healthy"], true);
+        }
+        "fresh_recovery" => {
+            let resp = client
+                .post("https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist")
+                .bearer_auth("pdd-agy-placeholder")
+                .body("{}")
+                .send()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+        other => panic!("unknown AGY_TEST_SESSION_END_MODE: {other}"),
+    }
+}
+
+#[test]
+fn session_ended_latch_stops_background_polls_and_heartbeats_while_preserving_healthy_and_passthrough_flows(
+) {
+    const NOTICE: &str =
+        "pdd agy: this session has ended on the server. Start a new pdd agy session.";
+
+    // Case 1 + Case 3 + Fresh Session Recovery:
+    // Revoked gateway 403 latches once, emits 1 redacted stderr line, stops heartbeats,
+    // answers 20 background polls + userinfo locally (total upstream hits == 1),
+    // keeps direct passthrough unblocked, and recovers cleanly in a fresh session.
+    let tmp = tempdir().unwrap();
+    let cloud = FakeCloud::start(None);
+    let env = cloud.env(tmp.path());
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        state.gateway_status = Some(403);
+        state.gateway_lease_invalid = true;
+        state.gateway_no_retry = true;
+        state.gateway_error_code = Some("gateway_grant_revoked".into());
+    }
+    let fixture = fake_script(
+        tmp.path(),
+        r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
+    );
+    let marker = tmp.path().join("latched-marker");
+    let started_at = Instant::now();
+    let child = run_wrapper(&env, &fixture)
+        .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
+        .env("AGY_TEST_SESSION_END_MODE", "revoked_burst")
+        .env("AGY_TEST_LATCHED_MARKER", &marker)
+        .env("PDD_AGY_HEARTBEAT_INTERVAL_MS", "50")
+        .env(
+            "PDD_AGY_DIRECT_UPSTREAM_URL",
+            format!("{}/direct", cloud.origin),
+        )
+        .spawn()
+        .unwrap();
+    wait_for(|| marker.exists());
+    let latched_at = Instant::now();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "revoked_burst failed: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(latched_at >= started_at);
+    {
+        let state = cloud.captured.lock().unwrap();
+        assert_eq!(
+            state.requests.len(),
+            1,
+            "only the initial 403 may reach upstream; all 20 follow-up polls + userinfo must stay local"
+        );
+        assert_eq!(
+            state.direct_requests.len(),
+            1,
+            "direct passthrough must stay unblocked even after gateway latch"
+        );
+        // Allow small grace for a tick that started right before the marker file was written.
+        let heartbeats_after = state
+            .heartbeat_instants
+            .iter()
+            .filter(|&&t| t > latched_at + Duration::from_millis(25))
+            .count();
+        assert_eq!(
+            heartbeats_after, 0,
+            "heartbeat loop must stop immediately after session-ended latch"
+        );
+    }
+    assert_eq!(
+        stderr.matches(NOTICE).count(),
+        1,
+        "stderr must print the session-ended notice exactly once, got: {stderr:?}"
+    );
+    assert!(!stderr.contains(LEASE_A));
+    assert!(!stderr.contains(GRANT));
+    assert!(
+        !shared_path(&env).exists(),
+        "shared.json must be cleared on session end"
+    );
+
+    // Fresh session recovers cleanly on a healthy gateway!
+    {
+        let mut state = cloud.captured.lock().unwrap();
+        state.gateway_status = None;
+        state.gateway_lease_invalid = false;
+        state.gateway_no_retry = false;
+        state.gateway_error_code = None;
+        state.requests.clear();
+    }
+    let recovery = run_wrapper(&env, &fixture)
+        .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
+        .env("AGY_TEST_SESSION_END_MODE", "fresh_recovery")
+        .output()
+        .unwrap();
+    assert!(
+        recovery.status.success(),
+        "fresh_recovery failed: {}",
+        String::from_utf8_lossy(&recovery.stderr)
+    );
+    assert_eq!(cloud.captured.lock().unwrap().requests.len(), 1);
+    assert_eq!(
+        String::from_utf8_lossy(&recovery.stderr)
+            .matches(NOTICE)
+            .count(),
+        0
+    );
+
+    // Case 2: Policy denial 403 (gateway_request_rejected + X-PDD-No-Retry: 1) and
+    // transient bare 403 (permission_denied) preserve a healthy session.
+    let tmp2 = tempdir().unwrap();
+    let cloud2 = FakeCloud::start(None);
+    let env2 = cloud2.env(tmp2.path());
+    {
+        let mut state = cloud2.captured.lock().unwrap();
+        state.pool = Some(vec![pool_account("acc_a", "pool-a")]);
+        state.gateway_policy_and_transient_mode = true;
+    }
+    let fixture2 = fake_script(
+        tmp2.path(),
+        r#"exec "$AGY_TEST_EXE" --exact session_ended_e2e_child --nocapture"#,
+    );
+    let transient = run_wrapper(&env2, &fixture2)
+        .env("AGY_TEST_EXE", std::env::current_exe().unwrap())
+        .env("AGY_TEST_SESSION_END_MODE", "transient_and_policy")
+        .output()
+        .unwrap();
+    let transient_stderr = String::from_utf8_lossy(&transient.stderr);
+    assert!(
+        transient.status.success(),
+        "transient_and_policy failed: {transient_stderr}"
+    );
+    assert_eq!(
+        cloud2.captured.lock().unwrap().requests.len(),
+        3,
+        "policy denial + bare 403 + healthy 200 must all reach upstream"
+    );
+    assert_eq!(transient_stderr.matches(NOTICE).count(), 0);
 }
 
 #[path = "support/agy_native_parity_tests.rs"]

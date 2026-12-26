@@ -7,8 +7,8 @@ use self::selection::{
 };
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{
-    DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason, SessionProxy,
-    UpstreamProxyConfig, PLACEHOLDER,
+    DedupeCache, HeartbeatStopper, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason,
+    SessionProxy, SessionProxyHooks, UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
@@ -391,8 +391,7 @@ impl Lease {
     fn start_proxy(
         self,
         session: &Path,
-        invalidate: Option<LeaseInvalidator>,
-        reacquire: Option<LeaseReacquirer>,
+        hooks: SessionProxyHooks,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
         dedupe: Arc<DedupeCache>,
@@ -403,15 +402,14 @@ impl Lease {
                 "invalid_direct_upstream",
             ));
         }
-        SessionProxy::start_with_dedupe(
+        SessionProxy::start_with_hooks(
             session,
             LeaseRoute {
                 lease_id: self.id,
                 route: self.route,
                 grant: self.grant,
             },
-            invalidate,
-            reacquire,
+            hooks,
             direct_upstream,
             upstream_proxy,
             dedupe,
@@ -806,16 +804,41 @@ fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> Le
     })
 }
 
-type ActiveHeartbeatSlot = Arc<std::sync::Mutex<Option<HeartbeatHandle>>>;
+fn pinned_ended_lease_invalidator(
+    root: PathBuf,
+    session: PathBuf,
+    initial_group: Uuid,
+) -> LeaseInvalidator {
+    Arc::new(move || {
+        let _ = locked(&root, || {
+            let group = read_json::<Membership>(&session.join("membership.json"))
+                .map(|m| m.group)
+                .unwrap_or(initial_group);
+            // Pinned sessions never own shared.json; invalidate only their private lease record.
+            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+        });
+    })
+}
+
+#[derive(Default)]
+struct ActiveHeartbeatState {
+    current: Option<(String, HeartbeatHandle)>,
+    retired: Vec<HeartbeatHandle>,
+}
+
+type ActiveHeartbeatSlot = Arc<std::sync::Mutex<ActiveHeartbeatState>>;
 
 struct ActiveHeartbeat {
     slot: ActiveHeartbeatSlot,
 }
 
 impl ActiveHeartbeat {
-    fn new(initial: HeartbeatHandle) -> Self {
+    fn new(lease_id: String, initial: HeartbeatHandle) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Some(initial))),
+            slot: Arc::new(std::sync::Mutex::new(ActiveHeartbeatState {
+                current: Some((lease_id, initial)),
+                retired: Vec::new(),
+            })),
         }
     }
 
@@ -823,8 +846,35 @@ impl ActiveHeartbeat {
         Arc::clone(&self.slot)
     }
 
+    fn stopper(&self) -> HeartbeatStopper {
+        let slot = Arc::clone(&self.slot);
+        Arc::new(move |ended_lease_id: &str| {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .current
+                .as_ref()
+                .is_some_and(|(active_id, _)| active_id == ended_lease_id)
+            {
+                if let Some((_, hb)) = guard.current.take() {
+                    hb.signal_stop();
+                    guard.retired.push(hb);
+                }
+            }
+        })
+    }
+
     fn stop(&self) {
-        if let Some(mut hb) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let (current, retired) = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.current.take().map(|(_, hb)| hb),
+                std::mem::take(&mut guard.retired),
+            )
+        };
+        if let Some(mut hb) = current {
+            hb.stop();
+        }
+        for mut hb in retired {
             hb.stop();
         }
     }
@@ -836,9 +886,13 @@ impl Drop for ActiveHeartbeat {
     }
 }
 
-fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
-    let prev = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(next);
-    if let Some(mut old) = prev {
+fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, lease_id: String, next: HeartbeatHandle) {
+    let prev = slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current
+        .replace((lease_id, next));
+    if let Some((_, mut old)) = prev {
         old.stop();
     }
 }
@@ -983,7 +1037,7 @@ fn lease_reacquirer(
 
         let new_route = if let Some((new_member, route)) = swapped {
             let next_hb = heartbeat(&root, &new_member, &cwd, &env, Arc::clone(&dedupe));
-            replace_active_heartbeat(&active_beat, next_hb);
+            replace_active_heartbeat(&active_beat, new_member.lease_id.clone(), next_hb);
             Some(route)
         } else {
             None
@@ -1662,6 +1716,13 @@ fn run_session(
     let invalidate = pinned_label
         .is_none()
         .then(|| lease_invalidator(root.clone(), session.clone(), member.group));
+    let invalidate_ended = invalidate.clone().or_else(|| {
+        Some(pinned_ended_lease_invalidator(
+            root.clone(),
+            session.clone(),
+            member.group,
+        ))
+    });
     let requested_pool = Some(
         requested_group
             .unwrap_or(AgyModelGroup::Gemini)
@@ -1671,8 +1732,10 @@ fn run_session(
     // Declared before `proxy` so on any early return `proxy` drops (stopping reacquire)
     // before `active_beat` stops the active HeartbeatHandle.
     let dedupe = Arc::new(DedupeCache::new());
-    let active_beat =
-        ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)));
+    let active_beat = ActiveHeartbeat::new(
+        member.lease_id.clone(),
+        heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)),
+    );
     let reacquire = pinned_label.is_none().then(|| {
         lease_reacquirer(
             root.clone(),
@@ -1685,14 +1748,14 @@ fn run_session(
             Arc::clone(&dedupe),
         )
     });
-    let proxy = lease.start_proxy(
-        &session,
-        invalidate,
-        reacquire,
-        direct_upstream,
-        upstream_proxy,
-        dedupe,
-    )?;
+    let hooks = SessionProxyHooks {
+        invalidate_lease: invalidate,
+        invalidate_ended_lease: invalidate_ended,
+        reacquire_lease: reacquire,
+        stop_heartbeat: Some(active_beat.stopper()),
+        notice_sink: None,
+    };
+    let proxy = lease.start_proxy(&session, hooks, direct_upstream, upstream_proxy, dedupe)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     if let Some(signal) = signals.received_signal_name() {
