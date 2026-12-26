@@ -720,7 +720,7 @@ impl Router {
         suffix: &str,
         method: &str,
         path: &str,
-    ) -> Result<(LeaseRoute, Url, Option<LocalEndedResponse>), StatusCode> {
+    ) -> Result<(LeaseRoute, Url, u64, Option<LocalEndedResponse>), StatusCode> {
         let route_guard = self
             .lease_route
             .read()
@@ -740,7 +740,79 @@ impl Router {
             host,
             path,
         );
-        Ok((current, url, decision.local_response))
+        let generation = self.dedupe.generation();
+        Ok((current, url, generation, decision.local_response))
+    }
+
+    /// Atomically snapshots the active lease, evaluates the session-ended gate, and registers
+    /// singleflight/cache lookup under `lease_route.read()` so a concurrent rotation cannot
+    /// publish a new lease and purge between snapshot and `lookup_or_begin`, preventing a retired
+    /// lease's flight from ever inheriting the new lease's cache generation.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn snapshot_gate_and_lookup_dedupe<'a>(
+        &'a self,
+        host: &str,
+        suffix: &str,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        body_sha: &str,
+        body_len: usize,
+        effective_ae: Option<&str>,
+        unsafe_req_headers: bool,
+    ) -> Result<
+        (
+            LeaseRoute,
+            Url,
+            u64,
+            Option<LocalEndedResponse>,
+            Option<LiveLookup<'a>>,
+        ),
+        StatusCode,
+    > {
+        let route_guard = self
+            .lease_route
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let url =
+            build_gateway_url(&route_guard.route, host, suffix).ok_or(StatusCode::BAD_REQUEST)?;
+        let current = route_guard.clone();
+        let mut end_guard = self
+            .session_end
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let gate = check_session_gate(
+            &mut end_guard,
+            true,
+            Some(&current.lease_id),
+            method,
+            host,
+            path,
+        );
+        if let Some(local) = gate.local_response {
+            return Ok((current, url, self.dedupe.generation(), Some(local), None));
+        }
+        drop(end_guard);
+        let decision = classify_dedupe_request(&ClassifyInput {
+            is_gateway_route: true,
+            lease_id: Some(&current.lease_id),
+            method,
+            host,
+            path,
+            query,
+            req_body_sha256: Some(body_sha),
+            req_body_bytes: Some(body_len as i64),
+            accept_encoding: effective_ae,
+            has_unsafe_request_headers: unsafe_req_headers,
+        });
+        if let (Some(cache_key), Some(ttl_seconds)) = (decision.cache_key, decision.ttl_seconds) {
+            let lookup = self.dedupe.lookup_or_begin(cache_key, ttl_seconds);
+            let generation = self.dedupe.generation();
+            Ok((current, url, generation, None, Some(lookup)))
+        } else {
+            let generation = self.dedupe.generation();
+            Ok((current, url, generation, None, None))
+        }
     }
 
     fn evict_cached_entries_for_active_lease(&self, candidate: &LeaseRoute) -> Option<u64> {
@@ -847,7 +919,7 @@ impl Router {
             Some((p, q)) => (p, Some(q)),
             None => (suffix, None),
         };
-        let (current, url, local_ended) =
+        let (current, url, start_generation, local_ended) =
             match self.snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path) {
                 Ok(snapshot) => snapshot,
                 Err(status) => return respond(status),
@@ -855,7 +927,6 @@ impl Router {
         if let Some(local) = local_ended {
             return local_ended_response_to_http(&local);
         }
-        let start_generation = self.dedupe.generation();
         let unsafe_req_headers = has_unsafe_request_headers(&parts.headers);
         let mut headers = filtered_headers(&parts.headers);
         headers.remove(HOST);
@@ -913,30 +984,22 @@ impl Router {
             }
         }
 
-        let bounded = read_bounded_request_body(body, max_req_body).await;
-        if matches!(bounded, BoundedBody::Error) {
-            return respond(StatusCode::BAD_REQUEST);
-        }
-        // Re-check the active lease and session-ended gate AFTER asynchronously collecting the
-        // request body so a slow allowlisted POST cannot slip past a concurrent latch or dial with
-        // a retired lease snapshot.
-        let (current, url, local_ended) =
-            match self.snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path) {
-                Ok(snapshot) => snapshot,
-                Err(status) => return respond(status),
-            };
-        if let Some(local) = local_ended {
-            return local_ended_response_to_http(&local);
-        }
-        let start_generation = self.dedupe.generation();
-
-        let req_body = match bounded {
+        let req_body = match read_bounded_request_body(body, max_req_body).await {
             BoundedBody::Complete(bytes) => bytes,
             BoundedBody::Exceeded {
                 prefix,
                 overflow_chunk,
                 rest,
             } => {
+                let (current, url, start_generation, local_ended) = match self
+                    .snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(status) => return respond(status),
+                };
+                if let Some(local) = local_ended {
+                    return local_ended_response_to_http(&local);
+                }
                 return self
                     .forward_gateway_streaming(
                         &current,
@@ -952,7 +1015,7 @@ impl Router {
                     )
                     .await;
             }
-            BoundedBody::Error => unreachable!("handled above"),
+            BoundedBody::Error => return respond(StatusCode::BAD_REQUEST),
         };
 
         let body_sha = if req_body.is_empty() {
@@ -960,20 +1023,27 @@ impl Router {
         } else {
             sha256_hex(&req_body)
         };
-        let decision = classify_dedupe_request(&ClassifyInput {
-            is_gateway_route: true,
-            lease_id: Some(&current.lease_id),
-            method: parts.method.as_str(),
-            host,
-            path,
-            query,
-            req_body_sha256: Some(&body_sha),
-            req_body_bytes: Some(req_body.len() as i64),
-            accept_encoding: effective_ae.as_deref(),
-            has_unsafe_request_headers: unsafe_req_headers,
-        });
-        let (Some(cache_key), Some(ttl_seconds)) = (decision.cache_key, decision.ttl_seconds)
-        else {
+        // Atomically re-check the active lease & session-ended gate AND register singleflight
+        // lookup under `lease_route.read()` after awaiting body collection!
+        let (current, url, start_generation, local_ended, lookup) = match self
+            .snapshot_gate_and_lookup_dedupe(
+                host,
+                suffix,
+                parts.method.as_str(),
+                path,
+                query,
+                &body_sha,
+                req_body.len(),
+                effective_ae.as_deref(),
+                unsafe_req_headers,
+            ) {
+            Ok(res) => res,
+            Err(status) => return respond(status),
+        };
+        if let Some(local) = local_ended {
+            return local_ended_response_to_http(&local);
+        }
+        let Some(lookup) = lookup else {
             return self
                 .forward_gateway_streaming(
                     &current,
@@ -986,7 +1056,7 @@ impl Router {
                 .await;
         };
 
-        match self.dedupe.lookup_or_begin(cache_key, ttl_seconds) {
+        match lookup {
             LiveLookup::CacheHit(cached) => cached_response_to_http(cached),
             LiveLookup::JoinSingleflight(waiter) => {
                 if let Some(cached) = waiter.wait(SINGLEFLIGHT_WAIT_TIMEOUT).await {
@@ -994,19 +1064,15 @@ impl Router {
                 }
                 // Waiter released (non-stored completion, purge, leader disconnect, or timeout):
                 // re-check the session-ended gate before dialing upstream under the active lease.
-                let (latest, latest_url, local_ended) = match self.snapshot_lease_and_check_gate(
-                    host,
-                    suffix,
-                    parts.method.as_str(),
-                    path,
-                ) {
+                let (latest, latest_url, latest_gen, local_ended) = match self
+                    .snapshot_lease_and_check_gate(host, suffix, parts.method.as_str(), path)
+                {
                     Ok(snapshot) => snapshot,
                     Err(status) => return respond(status),
                 };
                 if let Some(local) = local_ended {
                     return local_ended_response_to_http(&local);
                 }
-                let latest_gen = self.dedupe.generation();
                 self.forward_gateway_streaming(
                     &latest,
                     latest_gen,
@@ -2006,7 +2072,19 @@ where
                     Err(_) => break,
                 }
             } else {
-                upstream_stream.next().await
+                tokio::select! {
+                    biased;
+                    _ = tail_tx.closed() => {
+                        downstream_closed = true;
+                        if !inspector_active {
+                            break;
+                        }
+                        detached_deadline =
+                            Some(tokio::time::Instant::now() + DETACHED_INSPECTION_TIMEOUT);
+                        continue;
+                    }
+                    item = upstream_stream.next() => item,
+                }
             };
 
             match next_item {

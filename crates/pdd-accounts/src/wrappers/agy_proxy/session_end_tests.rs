@@ -3598,16 +3598,30 @@ fn live_proxy_stale_concurrent_rotatable_403_does_not_purge_new_lease_cache() {
         assert_eq!(dedupe.entry_count(), 1);
         assert_eq!(fetch_hits.load(Ordering::SeqCst), 2);
 
-        // Abort C mid-peek so its RecoveryPurgeGuard drops AFTER rotation to ls-stale-v2!
+        // Abort C mid-peek AND let its detached pump complete AFTER rotation to ls-stale-v2 so
+        // its RecoveryPurgeGuard actually finishes/drops and cannot hide a delayed erroneous purge!
         f_c.abort();
         let _ = f_c.await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        release_stale_b.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             dedupe.entry_count(),
             1,
-            "dropping stale RecoveryPurgeGuard after rotation must never purge new lease's cache"
+            "completing/dropping stale RecoveryPurgeGuard after rotation must never purge new lease's cache"
         );
-        release_stale_b.notify_one();
+        let cfg4 = client
+            .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg4.status(), StatusCode::OK);
+        let _ = cfg4.bytes().await.unwrap();
+        assert_eq!(
+            fetch_hits.load(Ordering::SeqCst),
+            2,
+            "ls-stale-v2 cache must still serve hits after cancelled stale pump completes"
+        );
     });
 }
 
@@ -6004,4 +6018,177 @@ fn live_proxy_cancelled_body_only_and_failed_rotatable_403_preserve_bounded_insp
             assert_eq!(gw_hits.load(Ordering::SeqCst), 1);
         });
     }
+}
+
+#[test]
+fn live_proxy_stale_buffered_leader_429_after_rotation_never_purges_new_lease_cache() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let old_leader_entered = Arc::new(Notify::new());
+    let release_old_leader = Arc::new(Notify::new());
+    let new_fetch_hits = Arc::new(AtomicUsize::new(0));
+    let gw_addr = rt.block_on({
+        let old_leader_entered = Arc::clone(&old_leader_entered);
+        let release_old_leader = Arc::clone(&release_old_leader);
+        let new_fetch_hits = Arc::clone(&new_fetch_hits);
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let old_leader_entered = Arc::clone(&old_leader_entered);
+                    let release_old_leader = Arc::clone(&release_old_leader);
+                    let new_fetch_hits = Arc::clone(&new_fetch_hits);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(socket);
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let old_leader_entered = Arc::clone(&old_leader_entered);
+                            let release_old_leader = Arc::clone(&release_old_leader);
+                            let new_fetch_hits = Arc::clone(&new_fetch_hits);
+                            async move {
+                                let path = req.uri().path().to_string();
+                                if path.contains("/ls-atomic-old/") && path.contains("fetchConfig")
+                                {
+                                    old_leader_entered.notify_one();
+                                    release_old_leader.notified().await;
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(br#"{"error":"quota"}"#))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                if path.contains("triggerRotate") {
+                                    let mut resp = Response::new(
+                                        Full::new(Bytes::from_static(br#"{"error":"rotate"}"#))
+                                            .map_err(|never| match never {})
+                                            .boxed_unsync(),
+                                    );
+                                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                                    resp.headers_mut().insert(
+                                        HeaderName::from_static(LEASE_INVALID_HEADER),
+                                        HeaderValue::from_static("1"),
+                                    );
+                                    return Ok::<_, Infallible>(resp);
+                                }
+                                if path.contains("/ls-atomic-new/") && path.contains("fetchConfig")
+                                {
+                                    new_fetch_hits.fetch_add(1, Ordering::SeqCst);
+                                }
+                                let resp = Response::new(
+                                    Full::new(Bytes::from(format!(r#"{{"path":"{path}"}}"#)))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync(),
+                                );
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            addr
+        }
+    });
+
+    let dedupe = Arc::new(DedupeCache::new());
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = SessionProxy::start_with_hooks(
+        dir.path(),
+        LeaseRoute {
+            lease_id: "ls-atomic-old".into(),
+            route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-atomic-old")).unwrap(),
+            grant: "pddg_atomic_old".into(),
+        },
+        SessionProxyHooks {
+            reacquire_lease: Some(Arc::new(move || {
+                Some(LeaseRoute {
+                    lease_id: "ls-atomic-new".into(),
+                    route: Url::parse(&format!("http://{gw_addr}/v1/agy-gateway/ls-atomic-new"))
+                        .unwrap(),
+                    grant: "pddg_atomic_new".into(),
+                })
+            })),
+            ..Default::default()
+        },
+        None,
+        UpstreamProxyConfig::default(),
+        Arc::clone(&dedupe),
+    )
+    .unwrap();
+
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(&proxy.ca_cert).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .proxy(reqwest::Proxy::all(&proxy.url).unwrap())
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let c_old = client.clone();
+        let f_old = tokio::spawn(async move {
+            c_old
+                .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+                .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(2), old_leader_entered.notified())
+            .await
+            .unwrap();
+
+        let r_rot = client
+            .post("https://daily-cloudcode-pa.googleapis.com/v1internal:triggerRotate")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rot.status(), StatusCode::FORBIDDEN);
+        let _ = r_rot.bytes().await.unwrap();
+
+        let cfg_new = client
+            .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_new.status(), StatusCode::OK);
+        assert!(cfg_new
+            .text()
+            .await
+            .unwrap()
+            .contains("/v1/agy-gateway/ls-atomic-new/"));
+        assert_eq!(dedupe.entry_count(), 1);
+        assert_eq!(new_fetch_hits.load(Ordering::SeqCst), 1);
+
+        release_old_leader.notify_one();
+        let r_old = f_old.await.unwrap();
+        assert_eq!(r_old.status(), StatusCode::TOO_MANY_REQUESTS);
+        let _ = r_old.bytes().await.unwrap();
+
+        assert_eq!(
+            dedupe.entry_count(),
+            1,
+            "stale leader 429 from retired lease must never purge newly rotated lease's cache"
+        );
+        let cfg_cached = client
+            .get("https://aicode.googleapis.com/v1alpha:fetchConfig")
+            .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_cached.status(), StatusCode::OK);
+        let _ = cfg_cached.bytes().await.unwrap();
+        assert_eq!(new_fetch_hits.load(Ordering::SeqCst), 1);
+    });
 }

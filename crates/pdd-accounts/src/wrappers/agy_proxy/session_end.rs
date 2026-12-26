@@ -310,6 +310,8 @@ pub(super) fn record_gateway_response(
     }
 }
 
+/// Evaluates whether an outgoing gateway call may forward upstream or must be answered locally.
+/// `_method`, `_host`, and `_path` are intentionally never interpolated into `local_response`.
 pub(super) fn check_session_gate(
     state: &mut SessionEndState,
     is_gateway_route: bool,
