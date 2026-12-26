@@ -927,17 +927,18 @@ pub fn humanize_reauth_reason(raw: &str) -> String {
 /// standard re-sign-in command is already sufficient.
 pub fn reauth_reason_action_hint(raw: &str, provider: Option<&str>) -> Option<String> {
     let safe = sanitize_reauth_field(Some(raw))?;
+    let prov = match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+        Some("claude") => "claude",
+        Some("agy") => "agy",
+        _ => "codex",
+    };
     match canonical_reauth_reason_key(&safe).as_str() {
-        "refresh_token_reused" | "refresh_token_invalidated" => {
-            let prov = match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
-                Some("claude") => "claude",
-                Some("agy") => "agy",
-                _ => "codex",
-            };
-            Some(format!(
-                "Check for older pdd versions or stock {prov} logins on machines sharing this seat."
-            ))
-        }
+        "refresh_token_reused" => Some(format!(
+            "Check for older pdd versions or stock {prov} logins on machines sharing this seat."
+        )),
+        "refresh_token_invalidated" => Some(format!(
+            "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {prov} --label <label> --replace."
+        )),
         "oauth_not_allowed_for_organization" | "oauth_org_not_allowed" => {
             Some("Check organization/workspace OAuth settings.".to_string())
         }
@@ -1355,10 +1356,23 @@ mod tests {
                 reauth_reason_action_hint("refresh_token_reused", Some("codex")).as_deref(),
                 Some("Check for older pdd versions or stock codex logins on machines sharing this seat.")
             );
-            assert_eq!(
-                reauth_reason_action_hint("refresh_token_invalidated", Some("claude")).as_deref(),
-                Some("Check for older pdd versions or stock claude logins on machines sharing this seat.")
-            );
+            for (prov, expected_prov) in [
+                (Some("codex"), "codex"),
+                (Some("claude"), "claude"),
+                (Some("agy"), "agy"),
+                (None, "codex"),
+            ] {
+                let hint = reauth_reason_action_hint("refresh_token_invalidated", prov)
+                    .expect("invalidated hint");
+                assert_eq!(
+                    hint,
+                    format!(
+                        "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider {expected_prov} --label <label> --replace."
+                    )
+                );
+                assert!(!hint.contains("older pdd"));
+                assert!(!hint.contains("stock "));
+            }
             assert_eq!(
                 reauth_reason_action_hint("oauth_not_allowed_for_organization", Some("codex"))
                     .as_deref(),
@@ -1424,6 +1438,24 @@ mod tests {
                 "{show_lines}"
             );
             assert!(show_lines.contains("Hint:          Check for older pdd versions or stock codex logins on machines sharing this seat."), "{show_lines}");
+            let with_inv = json!({
+                "state": "reauth_required",
+                "provider": "codex",
+                "reauth_reason": "refresh_token_invalidated",
+                "reauth_at": "2026-12-14T10:45:00Z"
+            });
+            let inv_lines = format_reauth_show_lines(&with_inv, "reauth_required", true);
+            assert!(
+                inv_lines.contains(
+                    "Re-auth:       refresh token invalidated (since 2026-12-14 10:45 UTC)"
+                ),
+                "{inv_lines}"
+            );
+            assert!(
+                inv_lines.contains("Hint:          The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+                "{inv_lines}"
+            );
+            assert!(!inv_lines.contains("older pdd"));
             assert_eq!(format_reauth_show_lines(&with_reason, "ready", true), "");
         }
 

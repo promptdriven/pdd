@@ -1095,6 +1095,10 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
         "{out}"
     );
     assert!(
+        out.contains("The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+        "{out}"
+    );
+    assert!(
         out.contains("Check organization/workspace OAuth settings."),
         "{out}"
     );
@@ -1187,6 +1191,10 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
         ),
         "{wout}"
     );
+    assert!(
+        wout.contains("The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
+        "{wout}"
+    );
     assert!(!wout.contains("secret_owner_detail"), "{wout}");
     assert!(!wout.contains("SYNTHETIC_FIXTURE"), "{wout}");
 
@@ -1220,6 +1228,18 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
     assert_eq!(
         by_label("maya-work")["reasons"][0],
         "sign in required (refresh token reused)"
+    );
+    assert_eq!(
+        by_label("maya-work")["reasons"][1],
+        "Check for older pdd versions or stock codex logins on machines sharing this seat."
+    );
+    assert_eq!(
+        by_label("maya-legacy-err")["reasons"][0],
+        "sign in required (refresh token invalidated)"
+    );
+    assert_eq!(
+        by_label("maya-legacy-err")["reasons"][1],
+        "The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."
     );
     assert_eq!(by_label("maya-legacy")["reauth_reason"], Value::Null);
     assert_eq!(by_label("maya-legacy")["reauth_at"], Value::Null);
@@ -1291,6 +1311,11 @@ fn accounts_reauth_reason_surfaces_across_list_why_show_status_and_verify() {
         status_text.message().contains(
             "Hint: Check for older pdd versions or stock codex logins on machines sharing this seat."
         ),
+        "{}",
+        status_text.message()
+    );
+    assert!(
+        status_text.message().contains("Hint: The provider ended this session (common on busy Team/Business workspaces or security sign-outs); re-authenticate with pdd accounts add --provider codex --label <label> --replace."),
         "{}",
         status_text.message()
     );
