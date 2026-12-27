@@ -94,7 +94,7 @@ pub const HELP_ADVANCED_GROUP: HelpGroup = HelpGroup {
         "  pdd mcp                        Serve repository Prompt Interpreter MCP.",
         "  pdd jobs                       List active local Prompt Interpreter jobs.",
         "  pdd door check                 Check a local Door and roll back writes.",
-        "  pdd jit status|compile|invalidate",
+        "  pdd jit status|compile|apply|invalidate",
         "                                 Opt-in Client JIT (needs Node 22+).",
         "  pdd completion bash|zsh        Print shell tab-completion script.",
         "  pdd connect <need>             Connect a test-api key via signed keychain.",

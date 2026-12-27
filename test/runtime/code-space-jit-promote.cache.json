@@ -1,0 +1,47 @@
+{
+  "entry_path": "prompts/cli/code-space-jit-promote.prompt.md",
+  "steps": [
+    {
+      "id": "ci-miss",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"actor":"ci","runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"share-build":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "swarm-miss",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"actor":"swarm","agents":200,"runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"share-build":[["result","/action","=","skip"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "opted-in",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"actor":"swarm","agents":200,"opt_in":true,"runs":[{"revision":"r","id":"1"},{"revision":"r","id":"2"},{"revision":"r","id":"3"}]},
+      "checks": {"share-build":[["result","/action","=","build"],["result","/builds","=",1]]}
+    },
+    {
+      "id": "same-machine",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"prompt-only","revision":"r","quiet_seconds":30,"cache":"building","explicit":true},
+      "checks": {"share-build":[["result","/action","=","join"],["result","/builds","=",0]]}
+    },
+    {
+      "id": "ci-hit",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":30,"cache":"hit","actor":"ci"},
+      "checks": {"share-build":[["result","/action","=","reuse"],["result","/builds","=",0],["result","/ai_calls","=",0]]}
+    },
+    {
+      "id": "teammate",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"stale","revision":"r","quiet_seconds":0,"cache":"committed"},
+      "checks": {"share-build":[["result","/action","=","verify-local"],["result","/story_runs","=",1],["result","/receipt","=","after-pass"],["result","/ai_calls","=",0],["result","/builds","=",0]]}
+    },
+    {
+      "id": "teammate-warm",
+      "op": "evaluate_compile_hint",
+      "input": {"state":"ready","revision":"r","quiet_seconds":0},
+      "checks": {"share-build":[["result","/action","=","reuse"],["result","/ai_calls","=",0],["result","/builds","=",0]]}
+    }
+  ]
+}

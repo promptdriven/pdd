@@ -1118,6 +1118,7 @@ version = "0.2.11"
 dependencies = [
  "chrono",
  "dirs",
+ "flate2",
  "hex",
  "libc",
  "pdd-core",
