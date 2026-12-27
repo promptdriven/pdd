@@ -1322,7 +1322,7 @@ fn run_claude(
     let parsed = match parse_claude_args(argv, wrapper_invocation) {
         Ok(p) => p,
         Err(err) => {
-            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "{}", err.redacted_message());
             return err.exit_code();
         }
     };
@@ -1471,7 +1471,7 @@ fn run_claude(
                 0
             }
             Err(err) => {
-                let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+                let _ = writeln!(stderr, "{}", err.redacted_message());
                 err.exit_code()
             }
         };
@@ -1519,7 +1519,7 @@ fn run_claude(
     let extracted = match extract_and_parse_user_claude_settings(parsed.claude_args(), cwd) {
         Ok(e) => e,
         Err(err) => {
-            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "{}", err.redacted_message());
             return err.exit_code();
         }
     };
@@ -1566,7 +1566,7 @@ fn run_claude(
                 )
                 .finish(stdout, stderr);
             }
-            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "{}", err.redacted_message());
             return err.exit_code();
         }
     };

@@ -455,7 +455,7 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         topics: &[],
         operands: &[],
         options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd doctor [--json]", description: "Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, instruction blocks, and gh sign-in. Exits 0 when healthy, 1 when actionable issues are found." }],
+        forms: &[HelpForm { form: "pdd doctor [--json]", description: "Run read-only health checks for Node (>= 22.16.0), competing pdd installs, login-shell PATH splits, legacy shell blocks, agent skills, MCP configs, instruction blocks, gh sign-in, OS hosts-file overrides, and bounded strict-TLS Cloud Accounts reachability. Exits 0 when healthy, 1 when actionable issues are found." }],
         hidden_forms: &[],
     },
     RouteSpec {

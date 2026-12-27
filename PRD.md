@@ -88,7 +88,7 @@ flowchart LR
 | `pdd run [TARGET]` | Shortcut `pdd .` — runs a prompt, Story, or connected multi-part app live in one shared session (browser screen, `127.0.0.1` HTTP, or CLI shell). | `--port`, `--call`, `--stop` |
 | `pdd test [TARGET]` | Runs Stories on real code where ready and prompts elsewhere (`--mock` all simulated, `--code` real code only). | `--mock` or `--code`, `--changed`, `--failed`, `--fresh` |
 
-**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (offline health), `pdd update`, `pdd uninstall`.
+**Machine commands:** `pdd setup` (skills, MCP, access, opt-in telemetry), `pdd doctor` (read-only health, hosts-file, and Cloud Accounts TLS check), `pdd update`, `pdd uninstall`.
 
 ### Universal project model
 

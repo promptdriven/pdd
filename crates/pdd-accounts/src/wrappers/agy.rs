@@ -489,10 +489,10 @@ impl Lease {
         pinned_default_id: Option<&str>,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
+    ) -> Result<(SharedLeaseDisposition, Option<Vec<Value>>), CloudAccountsError> {
         let (disposition, accounts) =
-            self.validate_for_reuse(requested, pinned_default_id, cwd, env);
-        match disposition {
+            self.validate_for_reuse(requested, pinned_default_id, cwd, env)?;
+        Ok(match disposition {
             SharedLeaseDisposition::Reuse if self.reusable() => {
                 (SharedLeaseDisposition::Reuse, accounts)
             }
@@ -504,7 +504,7 @@ impl Lease {
                 let _ = write_json(lease_path, self);
                 (SharedLeaseDisposition::Invalidate, accounts)
             }
-        }
+        })
     }
 
     fn refresh(&mut self, beat: &Value) -> bool {
@@ -540,22 +540,25 @@ impl Lease {
         pinned_default_id: Option<&str>,
         cwd: &Path,
         env: &BTreeMap<String, String>,
-    ) -> (SharedLeaseDisposition, Option<Vec<Value>>) {
+    ) -> Result<(SharedLeaseDisposition, Option<Vec<Value>>), CloudAccountsError> {
         let heartbeat_ok = match heartbeat_cloud_lease(&self.id, cwd, env, REUSE_PROBE_TIMEOUT_MS) {
             Ok(Some(beat)) => {
                 self.refresh(&beat);
                 true
             }
+            Err(err) if err.code() == "tls_error" => {
+                return Err(err);
+            }
             Err(err) if matches!(err.status(), 401 | 403 | 404 | 409 | 429) => {
-                return (SharedLeaseDisposition::Invalidate, None);
+                return Ok((SharedLeaseDisposition::Invalidate, None));
             }
             _ => false,
         };
         if self.account_id.is_empty() {
-            return (SharedLeaseDisposition::Invalidate, None);
+            return Ok((SharedLeaseDisposition::Invalidate, None));
         }
         match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
-            Ok(listed) => match listed["accounts"].as_array() {
+            Ok(listed) => Ok(match listed["accounts"].as_array() {
                 Some(accounts) => (
                     shared_lease_decision(&self.account_id, accounts, requested, pinned_default_id),
                     Some(accounts.clone()),
@@ -568,15 +571,16 @@ impl Lease {
                     },
                     None,
                 ),
-            },
-            Err(err) => (
+            }),
+            Err(err) if err.code() == "tls_error" => Err(err),
+            Err(err) => Ok((
                 if heartbeat_ok && matches!(err.status(), 0 | 408 | 429 | 500..=599) {
                     SharedLeaseDisposition::Reuse
                 } else {
                     SharedLeaseDisposition::Invalidate
                 },
                 None,
-            ),
+            )),
         }
     }
 }
@@ -599,17 +603,8 @@ fn is_loopback_url(url: &Url) -> bool {
 }
 
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
-    let mut url = Url::parse(url).ok()?;
-    let loopback = is_loopback_url(&url);
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
+    let endpoint = pdd_infra::http::validate_cloud_accounts_endpoint(url).ok()?;
+    let mut url = Url::parse(&endpoint.request_url).ok()?;
     let path = url.path().trim_end_matches('/');
     let suffix = format!("/v1/agy-gateway/{id}");
     let path = if path.ends_with(&suffix) {
@@ -639,26 +634,18 @@ fn parse_direct_upstream_override(
             "invalid_direct_upstream",
         )
     };
-    let accounts_raw = env
-        .get("PDD_ACCOUNTS_URL")
-        .or_else(|| env.get("PDD_CLOUD_URL"))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(invalid)?;
-    let accounts_url = Url::parse(accounts_raw).map_err(|_| invalid())?;
-    if !is_loopback_url(&accounts_url) {
+    let accounts_raw = crate::cloud::client::resolve_cloud_accounts_raw_url(env);
+    let endpoint =
+        pdd_infra::http::validate_cloud_accounts_endpoint(&accounts_raw).map_err(|_| invalid())?;
+    if !endpoint.is_loopback {
         return Err(invalid());
     }
-    let url = Url::parse(raw).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !is_loopback_url(&url)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    let upstream_ep =
+        pdd_infra::http::validate_cloud_accounts_endpoint(raw).map_err(|_| invalid())?;
+    if !upstream_ep.is_loopback {
         return Err(invalid());
     }
+    let url = Url::parse(&upstream_ep.request_url).map_err(|_| invalid())?;
     Ok(Some(url))
 }
 
@@ -751,7 +738,7 @@ fn find_shared_lease(
     }
 
     let (disposition, accounts) =
-        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env);
+        lease.validate_or_invalidate(&lease_path, requested, pinned_default_id, cwd, env)?;
     match disposition {
         SharedLeaseDisposition::Reuse => {
             if !has_live_pids() {
@@ -794,10 +781,15 @@ fn find_shared_lease(
     }
 }
 
-fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> Option<Vec<Value>> {
-    list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0))
-        .ok()
-        .and_then(|listed| listed["accounts"].as_array().cloned())
+fn fetch_agy_accounts_best_effort(
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<Option<Vec<Value>>, CloudAccountsError> {
+    match list_cloud_accounts(false, cwd, env, REUSE_PROBE_TIMEOUT_MS, Some(0)) {
+        Ok(listed) => Ok(listed["accounts"].as_array().cloned()),
+        Err(err) if err.code() == "tls_error" => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 fn read_json_checked<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, io::Error> {
@@ -1207,9 +1199,10 @@ fn join(
             }
             (group, lease, false)
         } else {
-            let accounts = lookup
-                .accounts
-                .or_else(|| fetch_agy_accounts_fail_open(cwd, env));
+            let accounts = match lookup.accounts {
+                Some(accounts) => Some(accounts),
+                None => fetch_agy_accounts_best_effort(cwd, env)?,
+            };
             let group = Uuid::new_v4();
             let holder = format!("pdd-agy-{group}");
             let requested_pool = Some(
@@ -1409,11 +1402,10 @@ fn apply_agy_heartbeat_refresh_detect_rotation(path: &Path, id: &str, beat: &Val
 }
 
 fn agy_heartbeat_interval_ms(env: &BTreeMap<String, String>) -> u64 {
-    let is_loopback_accounts = env
-        .get("PDD_ACCOUNTS_URL")
-        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    let is_loopback_accounts = pdd_infra::http::validate_cloud_accounts_endpoint(
+        &crate::cloud::client::resolve_cloud_accounts_raw_url(env),
+    )
+    .is_ok_and(|ep| ep.is_loopback);
     if is_loopback_accounts {
         if let Some(ms) = env
             .get("PDD_AGY_HEARTBEAT_INTERVAL_MS")
@@ -2207,7 +2199,7 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
     match result {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(stderr, "pdd-agy: {}", redact_secrets(error.message(), &[]));
+            let _ = writeln!(stderr, "pdd-agy: {}", error.redacted_message());
             error.exit_code()
         }
     }

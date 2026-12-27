@@ -303,7 +303,11 @@ impl OutputFileSnapshot {
 
 pub fn format_codex_lease_error(err: &CloudAccountsError) -> String {
     let code = normalize_structured_code(err.code());
-    redact_secrets(&format!("pdd-codex: [{code}] {}", err.message()), &[])
+    format!(
+        "pdd-codex: [{}] {}",
+        redact_secrets(code, &[]),
+        err.redacted_message()
+    )
 }
 
 fn normalize_structured_code(raw: &str) -> &str {
@@ -778,12 +782,12 @@ pub(super) fn run_codex_exec_with_failover(
                     );
                     return fb.exit_code();
                 }
-                let err_code = normalize_structured_code(lease_err.code());
-                let base_msg = lease_err.message().trim_end_matches('.');
-                let msg = redact_secrets(
-                    &format!("pdd-codex: [{err_code}] {base_msg} (last failure: {failure_code})."),
-                    &[],
-                );
+                let err_code = redact_secrets(normalize_structured_code(lease_err.code()), &[]);
+                let base_msg = lease_err.redacted_message();
+                let base_msg = base_msg.trim_end_matches('.');
+                let safe_failure = redact_secrets(failure_code, &[]);
+                let msg =
+                    format!("pdd-codex: [{err_code}] {base_msg} (last failure: {safe_failure}).");
                 let _ = writeln!(stderr, "{msg}");
                 return 1;
             }

@@ -74,7 +74,7 @@ pdd codex
 
 ## Runtime requirements
 
-- **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`) and **PDD Accounts** (`pdd accounts`, `pdd codex`, `pdd claude`, `pdd agy`) run natively from the compiled Rust binary in the wheel with **no Node.js required** by PDD itself.
+- **Offline commands** (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`), read-only **`pdd doctor`** (local checks, OS hosts-file check, and bounded unauthenticated strict-TLS Cloud Accounts probe), and **PDD Accounts** (`pdd accounts`, `pdd codex`, `pdd claude`, `pdd agy`) run natively from the compiled Rust binary in the wheel with **no Node.js required** by PDD itself.
 - **Hosted Prompt Interpreter & Client JIT commands** (`pdd test`, `pdd <PROMPT.md|STORY|.>`, `pdd lint --remote`, `pdd mcp`, `pdd jit ...`, `pdd test --jit`) require **Node.js >= 22.16.0** (`pdd setup` pre-stages `@promptdriven/runtime-client`). Client JIT also uses the local host from the npm package (`runtime-jit/`), or `PDD_JIT_BRIDGE_PATH` pointing to its `runtime-jit/bridge.mjs`.
 
 ## Docs

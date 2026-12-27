@@ -182,7 +182,7 @@ fn run_codex(
     let parsed = match parse_codex_args(argv, wrapper_invocation) {
         Ok(p) => p,
         Err(err) => {
-            let _ = writeln!(stderr, "{}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "{}", err.redacted_message());
             return err.exit_code();
         }
     };
@@ -279,7 +279,7 @@ fn run_codex(
         return match run_pdd_codex_logout(cwd, env, codex_bin, stdout) {
             Ok(code) => code,
             Err(err) => {
-                let _ = writeln!(stderr, "pdd-codex: {}", redact_secrets(err.message(), &[]));
+                let _ = writeln!(stderr, "pdd-codex: {}", err.redacted_message());
                 1
             }
         };
@@ -336,7 +336,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         let root = resolve_absolute(&resolve_codex_runtime_root(env, None));
         if let Err(err) = assert_safe_runtime_dir(&root, true, Some(uid), "PDD Codex runtime root")
         {
-            let _ = writeln!(stderr, "pdd-codex: {}", redact_secrets(err.message(), &[]));
+            let _ = writeln!(stderr, "pdd-codex: {}", err.redacted_message());
             return 1;
         }
         let unique = &Uuid::new_v4().simple().to_string()[..12];
@@ -425,7 +425,7 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                     }
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, "pdd-codex: {}", redact_secrets(err.message(), &[]));
+                    let _ = writeln!(stderr, "pdd-codex: {}", err.redacted_message());
                     1
                 }
             }

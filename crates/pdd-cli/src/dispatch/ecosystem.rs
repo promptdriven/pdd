@@ -806,6 +806,8 @@ pub(crate) fn dispatch_doctor(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i3
         login_shells: None,
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: None,
+        cloud_probe_override: None,
     };
     let mut stdout = io::stdout().lock();
     run_doctor(&doc_opts, &mut stdout).exit_code

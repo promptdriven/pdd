@@ -11,6 +11,8 @@ mod code_jit_router;
 #[path = "../parity/mock_lint.rs"]
 mod mock_lint;
 
+#[path = "../../../test-support/cloud_stub.rs"]
+mod cloud_stub;
 #[path = "../../../test-support/executable.rs"]
 mod test_executable;
 

@@ -105,7 +105,8 @@
       "count": 0
     },
     "access_checks": [],
-    "git_checks": []
+    "git_checks": [],
+    "cloud_probes": []
   },
   "simulation": {
     "access.get": {
@@ -188,6 +189,14 @@
       "world_pointer": "/git_checks",
       "result_template": {
         "root": "/repo"
+      }
+    },
+    "cloud_accounts.probe": {
+      "action": "port.write",
+      "world_pointer": "/cloud_probes",
+      "result_template": {
+        "reachable": true,
+        "status": 200
       }
     }
   },
