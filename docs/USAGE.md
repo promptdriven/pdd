@@ -66,7 +66,7 @@ pdd doctor
 
 ## 2. Sign in for PDD Cloud
 
-Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd doctor`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account.
+Offline commands (`pdd lint`, `pdd draw`, `pdd status`, `pdd owner`, `pdd prove`, `pdd init`, `pdd autopilot`, `pdd help`, and authoring with `/pdd`) work locally with zero network calls and no account; `pdd doctor` runs read-only local checks plus one bounded unauthenticated TLS reachability check to Cloud Accounts.
 
 The **Prompt Interpreter** requires GitHub sign-in and approved PDD Cloud access for live runs (`pdd run`), hosted prompt tests (`pdd test`), `pdd lint --remote`, and `pdd mcp`.
 
@@ -189,7 +189,6 @@ Zero network, zero AI, native compiled Rust:
 | `pdd draw` | Renders `<stem>.prompt.svg` cards offline (`--check` verifies freshness). |
 | `pdd status` | Shows prompts, Stories, tests, ownership, and `verify.checks` offline. |
 | `pdd owner` | Shows which prompt owns each code file from its top-of-file owner line. |
-| `pdd doctor` | Checks Node.js >= 22.16.0, installs, skills, MCP configs, and local `gh` sign-in. |
 | `pdd prove` | Runs offline diff lint, matched real-path checks, and repository tests using merge-base configuration by default. Use `--trust-worktree` for local configuration. |
 | `pdd init` | Adds the four-line Prompt Space block to `AGENTS.md`/`CLAUDE.md` and `.prompt.svg` rules to `.gitattributes`. |
 | `pdd autopilot` | Prints a quick offline Autopilot setup and runner guide. |
@@ -199,6 +198,7 @@ Zero network, zero AI, native compiled Rust:
 
 | Command | What it does |
 |---|---|
+| `pdd doctor` | Runs read-only checks on Node.js >= 22.16.0, installs, skills, MCP configs, local `gh` sign-in, hosts-file overrides, and bounded strict-TLS Cloud Accounts reachability. |
 | `pdd setup` | Checks prerequisites and PDD Cloud access, installs skills, pre-stages `@promptdriven/runtime-client`, and registers MCP tools. |
 | `pdd update` | Updates `pdd` through npm, Volta, uv tool, or pipx and refreshes skills. |
 | `pdd request-access` | Applies for PDD Cloud access (`--status` checks approval status). |

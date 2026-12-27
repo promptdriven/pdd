@@ -137,6 +137,8 @@ fn uninstall_dry_run_real_run_idempotent_and_preserves_user_data_and_symlink_tar
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert!(doc.findings.iter().any(|f| f.code == "legacy-shell-block"));
     let doc_text = format_doctor_report(&doc, Some(&home.to_string_lossy()));
@@ -865,6 +867,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(doc_broken.exit_code, 1);
     assert_eq!(doc_broken.checks.git.status, "warn");
@@ -912,6 +916,8 @@ fn setup_gates_ready_on_working_git_gh_cloud_status_agents_and_mcp_and_doctor_ch
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert_eq!(doc_ok.checks.git.status, "ok");
     assert_eq!(doc_ok.checks.git.version.as_deref(), Some("2.45.0"));

@@ -361,6 +361,8 @@ fn equal_and_older_skill_versions_do_not_emit_cli_older_skew_warning() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
     assert!(
         !report_eq
@@ -405,6 +407,8 @@ fn doctor_surfaces_cli_older_than_installed_skill_read_only_with_pdd_update() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
 
     assert_eq!(report.checks.skills.status, "warn");
@@ -810,6 +814,8 @@ fn older_marker_never_masks_newer_skill_md_frontmatter_in_setup_sync_or_doctor()
             login_shells: Some(&[]),
             uid_override: None,
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         });
         let skew_finding = report
             .findings
@@ -884,6 +890,8 @@ fn malformed_pdd_skills_frontmatter_with_trailing_garbage_is_rejected() {
             login_shells: Some(&[]),
             uid_override: None,
             spawn_override: None,
+            hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+            cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
         });
         assert!(
             !doc.findings
@@ -995,6 +1003,8 @@ fn doctor_deduplicates_newer_skill_findings_across_multiple_roots() {
         login_shells: Some(&[]),
         uid_override: None,
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
 
     let skew_findings: Vec<_> = report

@@ -88,6 +88,8 @@ fn p0_3_doctor_is_read_only_and_dedupes_setup_yes_across_skills_and_mcp() {
         login_shells: Some(&[]),
         uid_override: Some(None),
         spawn_override: None,
+        hosts_override_path: pdd_setup::doctor::offline_no_hosts_override(),
+        cloud_probe_override: Some(&pdd_setup::doctor::offline_reachable_cloud_probe),
     });
 
     assert_eq!(report.exit_code, 1);

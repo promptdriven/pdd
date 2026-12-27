@@ -1,3 +1,4 @@
+use crate::cloud_stub::EphemeralCloudOkStub;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -22,14 +23,17 @@ fn git(root: &Path, args: &[&str]) {
 }
 
 fn run_pdd(cwd: &Path, home: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(pdd_bin())
-        .args(args)
+    let cloud = (args.first().copied() == Some("doctor")).then(EphemeralCloudOkStub::start);
+    let mut cmd = Command::new(pdd_bin());
+    cmd.args(args)
         .current_dir(cwd)
         .env("HOME", home)
         .env("PDD_NO_UPDATE_CHECK", "1")
-        .env("PDD_STATE_DIR", home.join(".pdd-state"))
-        .output()
-        .unwrap();
+        .env("PDD_STATE_DIR", home.join(".pdd-state"));
+    if let Some(ref stub) = cloud {
+        cmd.env("PDD_ACCOUNTS_URL", &stub.origin);
+    }
+    let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
