@@ -54,6 +54,8 @@ struct Record {
     baseline: Snapshot,
     #[serde(default)]
     prompt_text: Option<String>,
+    #[serde(default)]
+    context_digest: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Receipt(Record);
@@ -70,6 +72,10 @@ impl Receipt {
     }
     pub fn origin(&self) -> Origin {
         self.0.origin
+    }
+    /// Digest of verified workspace inputs and Stories captured with this receipt.
+    pub fn context_digest(&self) -> Option<&str> {
+        self.0.context_digest.as_deref()
     }
 }
 
@@ -337,6 +343,16 @@ impl Workspace {
     }
     /// Host callback after a passing build or local Stories, never a development turn.
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
+        self.record_pass_with_context(stem, pinned, origin, None)
+    }
+    /// Host callback persisting an additional verified workspace/Story context digest.
+    pub fn record_pass_with_context(
+        &self,
+        stem: &str,
+        pinned: &Snapshot,
+        origin: Origin,
+        context_digest: Option<String>,
+    ) -> io::Result<()> {
         self.binding(stem)?;
         let _lock = self.lock()?;
         let prompt_text = pinned
@@ -372,6 +388,7 @@ impl Workspace {
                 origin,
                 baseline: pinned.clone(),
                 prompt_text,
+                context_digest,
             },
         )
     }

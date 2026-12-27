@@ -1007,7 +1007,7 @@ for forbidden in [{sibling:?}, {live:?}]:
         os.listdir(forbidden)
         sys.stderr.write(f"LEAKED:{{forbidden}}\n")
         sys.exit(99)
-    except PermissionError:
+    except (PermissionError, FileNotFoundError):
         pass
 print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "cli", "start": ["python3", "math/add.py"], "build": [], "env": []}}}}))
 "#,
@@ -1436,4 +1436,272 @@ fn pdd_json_rejects_global_edits_and_unrelated_commands_and_versioned_foreign_st
         assert_eq!(adapter.suites.load(Ordering::SeqCst), 0);
         assert!(!ws.root().join("src/add.rs").exists());
     }
+}
+
+#[test]
+fn ready_receipt_invalidates_on_unlisted_helper_or_story_edit_and_resets_frequency() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::create_dir_all(ws.root().join("user_stories")).unwrap();
+    fs::write(ws.root().join("src/util.py"), "X = 1\n").unwrap();
+    fs::write(ws.root().join("user_stories/add.md"), "# Story v1\n").unwrap();
+    for p in ["src/util.py", "user_stories/add.md"] {
+        fs::File::open(ws.root().join(p))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+
+    unit.add_owned(TARGET.into());
+    let pin_ready = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin_ready, &explicit(), &calc).unwrap().action,
+        "reuse"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+
+    // P1 #3: Editing an unlisted source helper invalidates ready receipt!
+    fs::write(ws.root().join("src/util.py"), "X = 2\n").unwrap();
+    assert_eq!(
+        promote(&ws, &pin_ready, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 2);
+
+    // Editing a Story ALSO invalidates ready receipt AND resets advisory/frequency!
+    fs::write(ws.root().join("user_stories/add.md"), "# Story v2\n").unwrap();
+    assert_eq!(
+        promote(&ws, &pin_ready, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 3);
+
+    // P2 #16: Advisory resets to 0 when matching hint disappears.
+    let gate1 = observe(
+        &ws,
+        &pin,
+        State::PromptOnly,
+        &Options {
+            run_id: Some("h1".into()),
+            compile_hints: Some(Hint {
+                revision: revision(&pin),
+                count: 42,
+            }),
+            ..Default::default()
+        },
+        100,
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(gate1.advisory, 42);
+    let gate2 = observe(
+        &ws,
+        &pin,
+        State::PromptOnly,
+        &Options {
+            run_id: Some("h2".into()),
+            compile_hints: None,
+            ..Default::default()
+        },
+        100,
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(gate2.advisory, 0);
+}
+
+#[test]
+fn concurrent_explicit_waiters_share_failed_flight_and_subsequent_retry_runs_fresh() {
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+
+    struct SlowBrokenAdapter {
+        calls: AtomicUsize,
+    }
+    impl Adapter for SlowBrokenAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(120));
+            Ok(Generated {
+                files: std::collections::BTreeMap::from([(
+                    TARGET.into(),
+                    format!("# Prompt: {OWNER}\nprint(999)\n"),
+                )]),
+                binding: binding(),
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _owner: &str,
+            _copy: &Path,
+            _local: bool,
+            _answers: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 3,
+                passed: 0,
+                parity: false,
+            })
+        }
+    }
+
+    let adapter = SlowBrokenAdapter {
+        calls: AtomicUsize::new(0),
+    };
+    let barrier = Barrier::new(6);
+    thread::scope(|s| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                s.spawn(|| {
+                    barrier.wait();
+                    let err = promote(&ws, &pin, &explicit(), &adapter)
+                        .unwrap_err()
+                        .to_string();
+                    assert_eq!(err, "stories");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    // All 6 simultaneous explicit callers shared ONE failed flight!
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+
+    // A later independent explicit retry starts a fresh flight.
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &adapter)
+            .unwrap_err()
+            .to_string(),
+        "stories"
+    );
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn newly_declared_artifact_input_edited_during_generation_triggers_conflict_and_tests_source_publishes(
+) {
+    // P1 #6: editing tools/build/constants.py during generation is caught!
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("tools/build")).unwrap();
+    let constants = ws.root().join("tools/build/constants.py");
+    fs::write(&constants, "VALUE = 1\n").unwrap();
+    let calc = Calculator {
+        extra_input: Some("tools/build/constants.py"),
+        edit: Some(constants.clone()),
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    assert!(!ws.root().join(TARGET).exists());
+
+    // P1 #12: generating an owned source file under `tests/add.py` succeeds without self-conflict!
+    struct TestsDirSourceAdapter;
+    impl Adapter for TestsDirSourceAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            Ok(Generated {
+                files: std::collections::BTreeMap::from([(
+                    "tests/add.py".into(),
+                    format!("# Prompt: {OWNER}\nprint(42)\n"),
+                )]),
+                binding: Binding {
+                    kind: "cli".into(),
+                    build: vec![],
+                    start: vec!["python3".into(), "tests/add.py".into()],
+                    env: vec![],
+                },
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _owner: &str,
+            _copy: &Path,
+            _local: bool,
+            _answers: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+    let (_tmp2, ws2, unit2) = project();
+    fs::create_dir_all(ws2.root().join("tests")).unwrap();
+    fs::write(ws2.root().join("tests/add.json"), "{}").unwrap();
+    let pin2 = unit2.capture(ws2.root()).unwrap();
+    let res = promote(&ws2, &pin2, &explicit(), &TestsDirSourceAdapter).unwrap();
+    assert_eq!(res.action, "publish");
+    assert_eq!(res.written, ["tests/add.py"]);
+    assert!(ws2.root().join("tests/add.py").is_file());
+}
+
+#[test]
+fn failed_replacement_review_preserves_existing_verified_diff() {
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator {
+        config: true,
+        ..Default::default()
+    };
+    let review_a = promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
+    assert_eq!(review_a.action, "review");
+    let patch_path = review_a.patch.unwrap();
+    let diff_a = fs::read_to_string(&patch_path).unwrap();
+
+    // Candidate B fails after generation due to concurrent edit to helper -> diff_a MUST stay intact!
+    unit.add_owned(TARGET.into());
+    fs::write(ws.root().join(OWNER), "2\n").unwrap();
+    let pin_b = unit.capture(ws.root()).unwrap();
+    let calc_b = Calculator {
+        config: true,
+        edit: Some(ws.root().join("helper")),
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin_b, &explicit(), &calc_b)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    assert_eq!(fs::read_to_string(&patch_path).unwrap(), diff_a);
+
+    // Tampering with verified.diff is rejected by accept_pending_patch!
+    fs::write(ws.root().join("helper"), "uncommitted").unwrap();
+    fs::write(ws.root().join(OWNER), "1\n").unwrap();
+    fs::write(&patch_path, "TAMPERED DIFF").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        "conflict"
+    );
+    // Restoring exact verified.diff allows acceptance!
+    fs::write(&patch_path, &diff_a).unwrap();
+    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
 }

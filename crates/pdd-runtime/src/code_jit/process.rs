@@ -2,14 +2,20 @@
 
 use super::{
     builder::{Adapter, Generated, Proof, Request},
-    sandbox::{prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit},
+    language::detect_project_languages,
+    patch_store::{is_secret_path, is_workspace_input, safe},
+    sandbox::{
+        prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
+        resolve_hosted_inference_sandbox,
+    },
 };
 use crate::compiled_test::binding::{
     load_code_config, resolve_code_binding, validate_command_spec,
 };
 use pdd_core::code_jit::Binding;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -137,6 +143,63 @@ fn copy_answers(from: &Path, to: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Collect a bounded, secret-free snapshot of project layout, detected languages, and key
+/// manifest/source files from `copy` so hosted inference can run inside an EMPTY isolated
+/// directory without direct filesystem access to the repository or host.
+pub(crate) fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::Result<Value> {
+    const MAX_TOTAL_BYTES: usize = 48 * 1024;
+    const MAX_FILE_BYTES: usize = 8 * 1024;
+    let langs: Vec<&'static str> = detect_project_languages(copy, Some(owner), &[])?
+        .into_iter()
+        .map(|l| l.label())
+        .collect();
+    let mut file_list = Vec::new();
+    let mut snippets: BTreeMap<String, String> = BTreeMap::new();
+    let mut remaining = MAX_TOTAL_BYTES;
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(copy.join(&dir)) else {
+            continue;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let rel = dir.join(entry.file_name());
+            let Some(name) = rel.to_str() else { continue };
+            let rel_slash = name.replace(std::path::MAIN_SEPARATOR, "/");
+            if !safe(&rel_slash) || is_secret_path(&rel_slash) {
+                continue;
+            }
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if ty.is_dir() {
+                dirs.push(rel);
+            } else if ty.is_file() {
+                if file_list.len() < 200 {
+                    file_list.push(rel_slash.clone());
+                }
+                if remaining > 0 && is_workspace_input(&rel_slash) {
+                    if let Ok(bytes) = fs::read(entry.path()) {
+                        if bytes.len() <= MAX_FILE_BYTES && bytes.len() <= remaining {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                remaining = remaining.saturating_sub(text.len());
+                                snippets.insert(rel_slash, text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "project_languages": langs,
+        "files": file_list,
+        "context_snippets": snippets,
+    }))
+}
+
 /// Language-neutral instructions for the built-in Code-Space JIT builder.
 pub fn builder_instructions(owner: &str, request_json: &str) -> String {
     let example_config = serde_json::json!({
@@ -189,49 +252,75 @@ impl Adapter for ProcessAdapter {
         r: &Request,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<Generated> {
-        let raw_request = serde_json::to_string(r)?;
         let scratch_parent = copy.parent().unwrap_or(copy);
         let scratch = tempfile::Builder::new()
             .prefix("builder-tmp-")
             .tempdir_in(scratch_parent)?;
-        let limit = resolve_builder_read_limit(
-            copy,
+
+        if let Some(bin) = &self.builder {
+            // Custom local builder runs inside the strictly network-denied sandbox with
+            // read-only access to the secret-filtered workspace copy.
+            let raw_request = serde_json::to_string(r)?;
+            let limit = resolve_builder_read_limit(
+                copy,
+                scratch.path(),
+                Some(bin.as_path()),
+                dirs::home_dir().as_deref(),
+                self.repo_root.as_deref(),
+            );
+            let mut cmd = prepare_builder_command(&bin.to_string_lossy(), &[], &limit)?;
+            return Ok(serde_json::from_slice(&run(
+                &mut cmd,
+                copy,
+                raw_request.as_bytes(),
+                cancel,
+            )?)?);
+        }
+
+        // Default hosted inference (`codex exec`): separate project inspection from hosted
+        // inference. Collect a bounded, secret-stripped project context first, then run
+        // `codex exec` inside an EMPTY working directory with zero filesystem access to the
+        // repository or workspace copy, minimal allowlisted env, and HTTPS/DNS-only egress.
+        let context = collect_bounded_project_context(copy, &r.owner)?;
+        let mut req_val = serde_json::to_value(r)?;
+        if let Some(obj) = req_val.as_object_mut() {
+            obj.insert("project_context".to_string(), context);
+        }
+        let raw_request = serde_json::to_string(&req_val)?;
+        let empty_dir = tempfile::Builder::new()
+            .prefix("hosted-infer-")
+            .tempdir_in(scratch_parent)?;
+        let limit = resolve_hosted_inference_sandbox(
+            empty_dir.path(),
             scratch.path(),
-            self.builder.as_deref(),
             dirs::home_dir().as_deref(),
             self.repo_root.as_deref(),
         );
-        let (program, args, input) = if let Some(bin) = &self.builder {
-            (
-                bin.to_string_lossy().into_owned(),
-                Vec::new(),
-                raw_request.into_bytes(),
-            )
-        } else {
-            let mut args = vec![
-                "exec".to_string(),
-                "--skip-git-repo-check".to_string(),
-                "--sandbox".to_string(),
-                "read-only".to_string(),
-            ];
-            if let Some(m) = &r.model {
-                args.push("--model".to_string());
-                args.push(m.clone());
-            }
-            if let Some(e) = &r.effort {
-                args.push("-c".to_string());
-                args.push(format!(
-                    "model_reasoning_effort={}",
-                    serde_json::to_string(e)?
-                ));
-            }
-            args.push("-".to_string());
-            let prompt_bytes = builder_instructions(&r.owner, &raw_request).into_bytes();
-            ("codex".to_string(), args, prompt_bytes)
-        };
-        let mut cmd = prepare_builder_command(&program, &args, &limit)?;
+        let mut args = vec![
+            "exec".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "--sandbox".to_string(),
+            "read-only".to_string(),
+        ];
+        if let Some(m) = &r.model {
+            args.push("--model".to_string());
+            args.push(m.clone());
+        }
+        if let Some(e) = &r.effort {
+            args.push("-c".to_string());
+            args.push(format!(
+                "model_reasoning_effort={}",
+                serde_json::to_string(e)?
+            ));
+        }
+        args.push("-".to_string());
+        let prompt_bytes = builder_instructions(&r.owner, &raw_request).into_bytes();
+        let mut cmd = prepare_builder_command("codex", &args, &limit)?;
         Ok(serde_json::from_slice(&run(
-            &mut cmd, copy, &input, cancel,
+            &mut cmd,
+            empty_dir.path(),
+            &prompt_bytes,
+            cancel,
         )?)?)
     }
     fn verify(
@@ -277,9 +366,39 @@ impl Adapter for ProcessAdapter {
                 cancel,
             )?;
         }
-        // Build once inside the isolated build sandbox (minimal allowlisted env,
-        // zero ambient credentials, zero outbound network, no host/repo access).
-        // Only start commands belong to individual Story steps.
+        // Discover the complete expected suite BEFORE running verification so incomplete
+        // reports or dropped Stories can never satisfy proof.
+        let found = pdd_core::discovery::discover_project(copy, true)
+            .map_err(|e| io::Error::other(e.message().to_owned()))?;
+        let expected_scenarios: BTreeSet<String> =
+            found.tests().iter().map(|c| c.path().to_owned()).collect();
+        let owner_scenarios: BTreeSet<String> = found
+            .tests()
+            .iter()
+            .filter(|case| pdd_core::verification_records::scenario_prompts(case).contains(owner))
+            .map(|c| c.path().to_owned())
+            .collect();
+        let expected_stories: BTreeSet<String> = found
+            .stories()
+            .iter()
+            .map(|s| s.path().to_owned())
+            .chain(
+                found
+                    .tests()
+                    .iter()
+                    .flat_map(|c| c.story_paths().iter().cloned()),
+            )
+            .collect();
+        if owner_scenarios.is_empty()
+            || expected_scenarios.is_empty()
+            || expected_stories.is_empty()
+        {
+            return Err(io::Error::other(
+                "no complete Story proof for selected prompt",
+            ));
+        }
+
+        // Build once inside the isolated, network-denied build sandbox.
         if let Some(bound) = binding(copy, owner)? {
             if let Some((program, args)) = bound.build.split_first() {
                 let mut build_args = args.to_vec();
@@ -363,20 +482,17 @@ impl Adapter for ProcessAdapter {
         let report: Value = serde_json::from_slice(
             &result.map_err(|_| io::Error::other(if local { "stories" } else { "parity" }))?,
         )?;
-        // A global green report alone cannot authorize an untested owner.
-        let found = pdd_core::discovery::discover_project(copy, true)
-            .map_err(|e| io::Error::other(e.message().to_owned()))?;
+        // Require complete coverage of EVERY discovered scenario and Story, with zero
+        // missing or duplicate rows.
         let code = crate::compiled_test::exact_json::parse_exact_json(&fs::read_to_string(
             copy.join(".pdd/code-test/latest.json"),
         )?)
         .map_err(io::Error::other)?;
         let checked = crate::compiled_test::checked_scenarios(&code);
-        let covered = found
-            .tests()
+        if expected_scenarios
             .iter()
-            .filter(|case| pdd_core::verification_records::scenario_prompts(case).contains(owner))
-            .collect::<Vec<_>>();
-        if covered.is_empty() || covered.iter().any(|case| !checked.contains(case.path())) {
+            .any(|path| !checked.contains(path))
+        {
             return Err(io::Error::other(
                 "no complete Story proof for selected prompt",
             ));
@@ -384,6 +500,18 @@ impl Adapter for ProcessAdapter {
         let rows = report["stories"]
             .as_array()
             .ok_or_else(|| io::Error::other("stories"))?;
+        let mut reported_stories: BTreeSet<String> = BTreeSet::new();
+        for row in rows {
+            let Some(story_path) = row.get("story").and_then(Value::as_str) else {
+                return Err(io::Error::other("incomplete Story report"));
+            };
+            if !reported_stories.insert(story_path.to_owned()) {
+                return Err(io::Error::other("duplicate Story entry in report"));
+            }
+        }
+        if reported_stories != expected_stories {
+            return Err(io::Error::other("incomplete Story suite coverage"));
+        }
         let passed = rows
             .iter()
             .filter(|s| {
@@ -395,14 +523,22 @@ impl Adapter for ProcessAdapter {
             })
             .count();
         let summary = &report["summary"];
+        let parity_rows_complete = rows.iter().all(|s| {
+            s["status"] == "agree"
+                && s["code_status"] == "passed"
+                && s["interpreter_status"] == "passed"
+                && s["not_compared"]
+                    .as_array()
+                    .is_none_or(|arr| arr.is_empty())
+        });
         Ok(Proof {
-            stories: rows.len(),
+            stories: expected_stories.len(),
             passed,
             parity: !local
                 && summary["disagree"] == 0
                 && summary["not_compared"] == 0
                 && summary["compared"].as_u64().is_some_and(|n| n > 0)
-                && rows.iter().all(|s| s["status"] == "agree")
+                && parity_rows_complete
                 && report["interpreter"]["exit_code"] == 0,
         })
     }

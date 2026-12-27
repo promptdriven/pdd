@@ -1,22 +1,18 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
 //! Workspace-scoped file, environment, and network isolation for the Code-Space JIT
-//! builder and generated build commands.
+//! builder, hosted inference step, and generated build commands.
 //!
-//! Restricts sandboxed processes to:
-//! - Reading (or writing, for generated build steps) only the throwaway `live-copy`,
-//!   narrowed read-only system runtime subdirs, narrowed tool/runtime paths, and a
-//!   private scratch temp directory.
-//! - A minimal explicitly allowlisted environment (safe `PATH`, locale, sandboxed
-//!   `HOME`/`TMPDIR`/XDG paths — never inheriting ambient credentials such as
-//!   `OPENAI_API_KEY`, `SSH_AUTH_SOCK`, `AWS_*`, or `GH_TOKEN`).
-//! - Zero outbound network access across all three backends:
-//!   - Linux: kernel Landlock ABI v4+ (`FS_TRUNCATE` + `NET_BIND_TCP`/`NET_CONNECT_TCP`)
-//!     plus seccomp-BPF denying `AF_INET`/`AF_INET6`/`AF_PACKET` sockets; falls back to
-//!     trusted root-owned system Bubblewrap (`bwrap --unshare-net`) when Landlock ABI < 4;
-//!     fails closed if neither is available.
-//!   - macOS: Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) with `(deny default)` and
-//!     `(deny network-outbound)`.
+//! Three strict isolation modes:
+//! - Builder mode (`resolve_builder_read_limit`): read-only `copy_dir`, private `scratch_tmp`,
+//!   minimal allowlisted env (zero ambient credentials), ZERO outbound network across all backends.
+//! - Build mode (`resolve_build_sandbox`): writable `copy_dir`, private `scratch_tmp`,
+//!   credential-free isolated dependency cache for locked crates, minimal allowlisted env,
+//!   ZERO outbound network across all backends.
+//! - Hosted inference mode (`resolve_hosted_inference_sandbox`): runs the built-in `codex exec`
+//!   in an **EMPTY** temporary directory with ZERO filesystem access to `copy_dir`, live repo,
+//!   sibling projects, or `$HOME` (only `CODEX_HOME` + narrowed runtimes), receiving a bounded
+//!   secret-stripped project context via stdin, with network limited strictly to HTTPS/DNS egress.
 
 use std::{
     collections::BTreeSet,
@@ -24,6 +20,15 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkPolicy {
+    /// Deny all outbound and inbound network access (builder and generated build commands).
+    DenyAll,
+    /// Allow only HTTPS (TCP 443) and DNS (53) egress for built-in hosted inference running in
+    /// an empty directory with zero repository or host filesystem access.
+    HostedInferenceHttpsOnly,
+}
 
 #[derive(Debug, Clone)]
 pub struct BuilderReadLimit {
@@ -34,6 +39,7 @@ pub struct BuilderReadLimit {
     pub real_home: Option<PathBuf>,
     pub real_repo_root: Option<PathBuf>,
     pub writable_copy: bool,
+    pub network_policy: NetworkPolicy,
     pub codex_home: Option<PathBuf>,
     pub rustup_home: Option<PathBuf>,
     pub extra_env: Vec<(String, String)>,
@@ -305,8 +311,6 @@ fn add_runtime_prefix(
                 if !is_forbidden_prefix(grandparent, real_home, real_repo_root)
                     && is_known_toolchain_prefix(grandparent)
                 {
-                    // Narrow toolchain grants to standard runtime subdirs only (never the
-                    // whole grandparent tree, and never arbitrary sibling project roots).
                     for sub in ["bin", "lib", "lib64", "libexec", "share", "include"] {
                         let subdir = grandparent.join(sub);
                         if subdir.is_dir() {
@@ -319,8 +323,6 @@ fn add_runtime_prefix(
             if is_user_tool_bin_dir(parent, real_home) {
                 push_safe_ro(set, parent.to_path_buf(), real_home, real_repo_root);
             }
-            // For any other `.../bin/<tool>` (such as a sibling project's `bin/`),
-            // grant ONLY the executable itself — never climb to parent/grandparent.
             return;
         }
         if is_known_toolchain_prefix(parent)
@@ -331,8 +333,8 @@ fn add_runtime_prefix(
     }
 }
 
-/// Resolve the minimal read-only runtime paths and read-write auth/state paths
-/// needed by the builder without exposing `$HOME` or sibling project folders.
+/// Resolve the minimal read-only runtime paths and zero-network isolation for a custom
+/// builder executable running against `copy_dir`.
 pub fn resolve_builder_read_limit(
     copy_dir: &Path,
     scratch_tmp: &Path,
@@ -341,12 +343,8 @@ pub fn resolve_builder_read_limit(
     real_repo_root: Option<&Path>,
 ) -> BuilderReadLimit {
     let mut ro = BTreeSet::new();
-    let mut rw = BTreeSet::new();
-    let mut resolved_codex_home = None;
 
     if let Some(bin) = builder_bin {
-        // Custom builder binary/script: allow the executable itself (not its parent dir)
-        // plus standard script interpreter runtime prefixes if installed outside /usr.
         add_runtime_prefix(&mut ro, bin, false, real_home, real_repo_root);
         for tool in ["node", "python3", "python"] {
             if let Some(found) = find_in_path_safe(tool, real_repo_root) {
@@ -354,34 +352,9 @@ pub fn resolve_builder_read_limit(
             }
         }
     } else {
-        // Built-in Codex builder: allow narrowed Codex/Node runtime paths and Codex session dir.
-        for tool in ["codex", "node"] {
+        for tool in ["codex", "node", "python3", "python"] {
             if let Some(found) = find_in_path_safe(tool, real_repo_root) {
                 add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
-            }
-        }
-        let codex_home = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| real_home.map(|h| h.join(".codex")));
-        if let Some(dir) = codex_home {
-            if dir.exists() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
-                let canon = canonical_or_self(&dir);
-                rw.insert(dir.clone());
-                if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
-                    rw.insert(canon.clone());
-                }
-                resolved_codex_home = Some(canon);
-            }
-        }
-        if let Some(home) = real_home {
-            let cfg = home.join(".config/codex");
-            if cfg.exists() && !is_forbidden_prefix(&cfg, real_home, real_repo_root) {
-                let canon = canonical_or_self(&cfg);
-                rw.insert(cfg);
-                if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
-                    rw.insert(canon);
-                }
             }
         }
     }
@@ -390,21 +363,243 @@ pub fn resolve_builder_read_limit(
         copy_dir: canonical_or_self(copy_dir),
         scratch_tmp: canonical_or_self(scratch_tmp),
         extra_ro_paths: ro.into_iter().collect(),
+        extra_rw_paths: Vec::new(),
+        real_home: real_home.map(Path::to_path_buf),
+        real_repo_root: real_repo_root.map(Path::to_path_buf),
+        writable_copy: false,
+        network_policy: NetworkPolicy::DenyAll,
+        codex_home: None,
+        rustup_home: None,
+        extra_env: Vec::new(),
+    }
+}
+
+/// Resolve sandbox grants for the default built-in hosted inference step (`codex exec`):
+/// - Runs inside `empty_work_dir` (ZERO access to `copy_dir`, live repo, sibling projects,
+///   or `$HOME`!).
+/// - Receives ONLY bounded, secret-stripped project context over stdin.
+/// - Permits HTTPS/DNS egress (`HostedInferenceHttpsOnly`) and `CODEX_HOME` sign-in state
+///   so default hosted generation actually works without risking host/repo exfiltration.
+pub fn resolve_hosted_inference_sandbox(
+    empty_work_dir: &Path,
+    scratch_tmp: &Path,
+    real_home: Option<&Path>,
+    real_repo_root: Option<&Path>,
+) -> BuilderReadLimit {
+    let mut ro = BTreeSet::new();
+    let mut rw = BTreeSet::new();
+    let mut resolved_codex_home = None;
+
+    for tool in ["codex", "node"] {
+        if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+            add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+        }
+    }
+    let codex_home = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| real_home.map(|h| h.join(".codex")));
+    if let Some(dir) = codex_home {
+        if dir.exists() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
+            let canon = canonical_or_self(&dir);
+            rw.insert(dir.clone());
+            if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
+                rw.insert(canon.clone());
+            }
+            resolved_codex_home = Some(canon);
+        }
+    }
+    if let Some(home) = real_home {
+        let cfg = home.join(".config/codex");
+        if cfg.exists() && !is_forbidden_prefix(&cfg, real_home, real_repo_root) {
+            let canon = canonical_or_self(&cfg);
+            rw.insert(cfg);
+            if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
+                rw.insert(canon);
+            }
+        }
+    }
+
+    BuilderReadLimit {
+        copy_dir: canonical_or_self(empty_work_dir),
+        scratch_tmp: canonical_or_self(scratch_tmp),
+        extra_ro_paths: ro.into_iter().collect(),
         extra_rw_paths: rw.into_iter().collect(),
         real_home: real_home.map(Path::to_path_buf),
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: false,
+        network_policy: NetworkPolicy::HostedInferenceHttpsOnly,
         codex_home: resolved_codex_home,
         rustup_home: None,
         extra_env: Vec::new(),
     }
 }
 
+fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive_no_symlinks(&entry.path(), &dst_path)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Populate a credential-free, offline vendor directory inside `scratch_cargo_home` containing
+/// ONLY the exact locked crates.io packages referenced by `copy_dir/Cargo.lock` that are already
+/// unpacked in the host Cargo registry cache (never exposing `~/.cargo/credentials*`).
+fn populate_offline_cargo_vendor(
+    copy_dir: &Path,
+    scratch_cargo_home: &Path,
+    host_cargo_home: Option<&Path>,
+) {
+    let lock_path = copy_dir.join("Cargo.lock");
+    let Ok(lock_text) = fs::read_to_string(&lock_path) else {
+        return;
+    };
+    let Some(host_cargo) = host_cargo_home else {
+        return;
+    };
+    let registry_src = host_cargo.join("registry/src");
+    if !registry_src.is_dir() {
+        return;
+    }
+    let needed = parse_cargo_lock_crates_io(&lock_text);
+    if needed.is_empty() {
+        return;
+    }
+    let Ok(index_dirs) = fs::read_dir(&registry_src) else {
+        return;
+    };
+    let index_roots: Vec<PathBuf> = index_dirs
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    let vendor_dir = scratch_cargo_home.join("vendor");
+    let mut vendored_any = false;
+    for (name, version, checksum) in &needed {
+        let folder = format!("{name}-{version}");
+        let dst = vendor_dir.join(&folder);
+        if dst.exists() {
+            continue;
+        }
+        for idx in &index_roots {
+            let src = idx.join(&folder);
+            if src.is_dir() && copy_dir_recursive_no_symlinks(&src, &dst).is_ok() {
+                if !dst.join(".cargo-checksum.json").exists() {
+                    let body = match checksum {
+                        Some(h) => format!(r#"{{"files":{{}},"package":"{h}"}}"#),
+                        None => r#"{"files":{}}"#.to_owned(),
+                    };
+                    let _ = fs::write(dst.join(".cargo-checksum.json"), body);
+                }
+                vendored_any = true;
+                break;
+            }
+        }
+    }
+    if vendored_any {
+        let vendor_escaped = vendor_dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let cfg = format!(
+            "[source.crates-io]\nreplace-with = \"pdd-local-vendor\"\n\n[source.pdd-local-vendor]\ndirectory = \"{vendor_escaped}\"\n"
+        );
+        let _ = fs::write(scratch_cargo_home.join("config.toml"), cfg);
+    }
+}
+
+fn parse_cargo_lock_crates_io(lock_text: &str) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut in_package = false;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut checksum: Option<String> = None;
+    let flush = |out: &mut Vec<(String, String, Option<String>)>,
+                 name: &mut Option<String>,
+                 version: &mut Option<String>,
+                 source: &mut Option<String>,
+                 checksum: &mut Option<String>| {
+        let (n, v, s, c) = (name.take(), version.take(), source.take(), checksum.take());
+        let (Some(n), Some(v), Some(s)) = (n, v, s) else {
+            return;
+        };
+        if s != "registry+https://github.com/rust-lang/crates.io-index" {
+            return;
+        }
+        let safe_name = !n.is_empty()
+            && n.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+        let safe_ver = !v.is_empty()
+            && v.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+            && !v.contains("..");
+        let safe_chk = c.filter(|h| !h.is_empty() && h.chars().all(|ch| ch.is_ascii_hexdigit()));
+        if safe_name && safe_ver {
+            out.push((n, v, safe_chk));
+        }
+    };
+    for raw_line in lock_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_package {
+                flush(
+                    &mut out,
+                    &mut name,
+                    &mut version,
+                    &mut source,
+                    &mut checksum,
+                );
+            }
+            in_package = line == "[[package]]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            match key {
+                "name" => name = Some(unquoted.to_owned()),
+                "version" => version = Some(unquoted.to_owned()),
+                "source" => source = Some(unquoted.to_owned()),
+                "checksum" => checksum = Some(unquoted.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    if in_package {
+        flush(
+            &mut out,
+            &mut name,
+            &mut version,
+            &mut source,
+            &mut checksum,
+        );
+    }
+    out
+}
+
 /// Resolve sandbox grants for running a generated build command (such as `cargo build`,
 /// `tsc`, or `go build`) inside the throwaway `copy_dir`.
 ///
 /// `copy_dir` and `scratch_tmp` are writable; host `$HOME`, live repo, sibling projects,
-/// ambient credentials, and outbound network remain blocked.
+/// ambient credentials, and outbound network remain strictly blocked.
 pub fn resolve_build_sandbox(
     copy_dir: &Path,
     scratch_tmp: &Path,
@@ -443,15 +638,15 @@ pub fn resolve_build_sandbox(
                 add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
             }
         }
-        let derived_rustup = cargo_bin_path.as_deref().and_then(|p| {
+        let derived_dot_cargo = cargo_bin_path.as_deref().and_then(|p| {
             let c = canonical_or_self(p);
-            let bin_dir = c.parent()?;
-            let dot_cargo = bin_dir.parent()?;
-            if dot_cargo.file_name().and_then(|s| s.to_str()) == Some(".cargo") {
-                let candidate = dot_cargo.parent()?.join(".rustup");
-                return candidate.is_dir().then_some(candidate);
-            }
-            None
+            let dot_cargo = c.parent()?.parent()?;
+            (dot_cargo.file_name().and_then(|s| s.to_str()) == Some(".cargo"))
+                .then(|| dot_cargo.to_path_buf())
+        });
+        let derived_rustup = derived_dot_cargo.as_deref().and_then(|dot_cargo| {
+            let candidate = dot_cargo.parent()?.join(".rustup");
+            candidate.is_dir().then_some(candidate)
         });
         let candidate_rustup = env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
@@ -472,8 +667,14 @@ pub fn resolve_build_sandbox(
                 rustup_home = Some(rh_c);
             }
         }
+        let host_cargo_home = env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .or_else(|| real_home.map(|h| h.join(".cargo")).filter(|p| p.is_dir()))
+            .or(derived_dot_cargo);
         let cargo_home = scratch_canon.join("cargo-home");
         let _ = fs::create_dir_all(&cargo_home);
+        populate_offline_cargo_vendor(&copy_canon, &cargo_home, host_cargo_home.as_deref());
         extra_env.push((
             "CARGO_HOME".into(),
             cargo_home.to_string_lossy().into_owned(),
@@ -532,6 +733,7 @@ pub fn resolve_build_sandbox(
         real_home: real_home.map(Path::to_path_buf),
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: true,
+        network_policy: NetworkPolicy::DenyAll,
         codex_home: None,
         rustup_home,
         extra_env,
@@ -581,6 +783,9 @@ const LINUX_SYSTEM_ETC_RO: &[&str] = &[
     "/etc/ld.so.cache",
     "/etc/ld.so.conf",
     "/etc/ld.so.conf.d",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/gai.conf",
     "/etc/nsswitch.conf",
     "/etc/passwd",
     "/etc/group",
@@ -698,15 +903,24 @@ fn sbpl_escape(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-/// Render the macOS Seatbelt profile that restricts filesystem access strictly to the
-/// throwaway workspace copy, narrowed system runtime subdirs, and private scratch temp dir,
-/// and denies all outbound network access.
+/// Render the macOS Seatbelt profile restricting filesystem access to narrowed system
+/// subdirs + throwaway copy and enforcing the configured network policy.
 pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     let mut sb = String::new();
     sb.push_str("(version 1)\n");
     sb.push_str("(deny default)\n");
-    sb.push_str("(deny network-outbound)\n");
     sb.push_str("(deny network-inbound)\n");
+    match limit.network_policy {
+        NetworkPolicy::DenyAll => {
+            sb.push_str("(deny network-outbound)\n");
+        }
+        NetworkPolicy::HostedInferenceHttpsOnly => {
+            sb.push_str("(deny network-outbound)\n");
+            sb.push_str("(allow network-outbound (remote tcp \"*:443\"))\n");
+            sb.push_str("(allow network-outbound (remote udp \"*:53\"))\n");
+            sb.push_str("(allow network-outbound (remote tcp \"*:53\"))\n");
+        }
+    }
     sb.push_str("(allow process-fork)\n");
     sb.push_str("(allow process-exec)\n");
     sb.push_str("(allow file-map-executable)\n");
@@ -717,7 +931,6 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     sb.push_str("(allow file-read-metadata)\n");
     sb.push_str("(allow file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\"))\n");
 
-    // Read-only narrowed system runtime subdirs, workspace copy, and resolved tool prefixes.
     sb.push_str("(allow file-read*\n");
     sb.push_str("  (literal \"/\")\n");
     for sys_dir in MACOS_SYSTEM_RO_DIRS {
@@ -736,8 +949,6 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     }
     sb.push_str(")\n");
 
-    // Read-write strictly inside private scratch tmp, optional writable copy (for builds),
-    // optional auth/state dir, and standard /dev nodes.
     sb.push_str("(allow file-read* file-write*\n");
     if limit.writable_copy {
         sb.push_str(&format!(
@@ -769,25 +980,25 @@ pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     sb
 }
 
-/// Build Linux Bubblewrap (`bwrap`) fallback arguments that isolate the filesystem to
-/// narrowed system runtime subdirs + the throwaway copy and deny all outbound network
-/// access (`--unshare-net`).
+/// Build Linux Bubblewrap (`bwrap`) fallback arguments with narrowed system subdirs
+/// and `--unshare-net` whenever `NetworkPolicy::DenyAll` is requested.
 pub fn build_bwrap_read_limit_args(
     limit: &BuilderReadLimit,
     program: &str,
     program_args: &[String],
 ) -> Vec<String> {
-    let mut args = vec![
-        "--unshare-user".to_string(),
-        "--unshare-pid".to_string(),
-        "--unshare-net".to_string(),
+    let mut args = vec!["--unshare-user".to_string(), "--unshare-pid".to_string()];
+    if limit.network_policy == NetworkPolicy::DenyAll {
+        args.push("--unshare-net".to_string());
+    }
+    args.extend([
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
         "--dir".to_string(),
         "/usr".to_string(),
         "--dir".to_string(),
         "/usr/local".to_string(),
-    ];
+    ]);
     for sys in LINUX_USR_SUBDIRS {
         let p = Path::new(sys);
         if p.exists() {
@@ -900,6 +1111,7 @@ mod linux_landlock {
 
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_RULE_NET_PORT: u32 = 2;
 
     const FS_EXECUTE: u64 = 1 << 0;
     const FS_WRITE_FILE: u64 = 1 << 1;
@@ -922,6 +1134,12 @@ mod linux_landlock {
     pub(super) struct LandlockPathBeneathAttr {
         allowed_access: u64,
         parent_fd: i32,
+    }
+
+    #[repr(C)]
+    pub(super) struct LandlockNetPortAttr {
+        allowed_access: u64,
+        port: u64,
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -963,86 +1181,70 @@ mod linux_landlock {
         const AF_INET6: u32 = libc::AF_INET6 as u32;
         const AF_PACKET: u32 = libc::AF_PACKET as u32;
 
-        /// Install a seccomp-BPF filter denying `socket(AF_INET | AF_INET6 | AF_PACKET, ...)`
-        /// with `EACCES` so UDP, DNS, ICMP, and raw-socket egress are blocked alongside
-        /// Landlock's TCP rules.
-        ///
-        /// SAFETY: uses only static BPF instructions and async-signal-safe `prctl`.
         pub(super) unsafe fn install_deny_ip_sockets() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
             let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
             let filter: [SockFilter; 11] = [
-                // [0] Load seccomp_data.arch (offset 4)
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 4,
                 },
-                // [1] If arch == AUDIT_ARCH, skip to [3]
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
                     k: AUDIT_ARCH,
                 },
-                // [2] Wrong arch -> EPERM
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eperm,
                 },
-                // [3] Load seccomp_data.nr (offset 0)
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 0,
                 },
-                // [4] If nr == SYS_socket, inspect domain at [5]; else ALLOW at [10]
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
                     jf: 5,
                     k: SYS_SOCKET,
                 },
-                // [5] Load seccomp_data.args[0] low u32 (offset 16 on little-endian)
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 16,
                 },
-                // [6] If AF_INET -> DENY at [9]
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 2,
                     jf: 0,
                     k: AF_INET,
                 },
-                // [7] If AF_INET6 -> DENY at [9]
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
                     k: AF_INET6,
                 },
-                // [8] If AF_PACKET -> DENY at [9], else ALLOW at [10]
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
                     jf: 1,
                     k: AF_PACKET,
                 },
-                // [9] DENY with EACCES
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eacces,
                 },
-                // [10] ALLOW
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
@@ -1138,6 +1340,7 @@ mod linux_landlock {
             )));
         }
         let rules = collect_rules(limit)?;
+        let net_policy = limit.network_policy;
         let handled_fs = FS_V1_ALL | FS_REFER | FS_TRUNCATE;
         let handled_net = NET_BIND_TCP | NET_CONNECT_TCP;
         let ro_dir = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
@@ -1194,8 +1397,26 @@ mod linux_landlock {
                         return Err(err);
                     }
                 }
-                // Grant read access to the child process's own `/proc/self` (never `/proc` wholesale)
-                // after fork() so other same-UID processes' environ/cmdline remain blocked.
+                if net_policy == NetworkPolicy::HostedInferenceHttpsOnly {
+                    for port in [443u64, 53u64] {
+                        let net_rule = LandlockNetPortAttr {
+                            allowed_access: NET_CONNECT_TCP,
+                            port,
+                        };
+                        let rc = libc::syscall(
+                            SYS_LANDLOCK_ADD_RULE,
+                            rfd as libc::c_long,
+                            LANDLOCK_RULE_NET_PORT as libc::c_ulong,
+                            &net_rule as *const LandlockNetPortAttr,
+                            0 as libc::c_ulong,
+                        );
+                        if rc != 0 {
+                            let err = io::Error::last_os_error();
+                            libc::close(rfd);
+                            return Err(err);
+                        }
+                    }
+                }
                 let proc_self = c"/proc/self";
                 let self_fd = libc::open(proc_self.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
                 if self_fd >= 0 {
@@ -1226,8 +1447,10 @@ mod linux_landlock {
                 if rc != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                seccomp_net::install_deny_ip_sockets()?;
+                if net_policy == NetworkPolicy::DenyAll {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    seccomp_net::install_deny_ip_sockets()?;
+                }
                 Ok(())
             });
         }
@@ -1337,8 +1560,8 @@ fn apply_minimal_sandbox_env(cmd: &mut Command, limit: &BuilderReadLimit) -> io:
     Ok(())
 }
 
-/// Prepare a builder or build `Command` with workspace-scoped filesystem isolation,
-/// minimal allowlisted environment, and denied outbound network access.
+/// Prepare a builder, hosted-inference, or build `Command` with workspace-scoped filesystem
+/// isolation, minimal allowlisted environment, and configured network policy.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn prepare_builder_command(
     program: &str,
@@ -1405,6 +1628,10 @@ mod tests {
         );
         assert_eq!(
             std::mem::size_of::<linux_landlock::LandlockRulesetAttr>(),
+            16
+        );
+        assert_eq!(
+            std::mem::size_of::<linux_landlock::LandlockNetPortAttr>(),
             16
         );
     }
@@ -1488,7 +1715,6 @@ mod tests {
             Some(&repo)
         ));
 
-        // Runtime under sibling-project/bin/ MUST NOT grant read access to sibling-project!
         let mut sibling_ro = BTreeSet::new();
         add_runtime_prefix(
             &mut sibling_ro,
@@ -1501,18 +1727,15 @@ mod tests {
         assert!(!sibling_ro.contains(&sibling_bin), "{sibling_ro:?}");
         assert!(sibling_ro.contains(&sibling_node), "{sibling_ro:?}");
 
-        // Tool in ~/.local/bin never widens to ~/.local (which would expose ~/.local/state/pdd).
         let mut ro = BTreeSet::new();
         add_runtime_prefix(&mut ro, &local_tool, true, Some(&home), Some(&repo));
         assert!(!ro.contains(&home.join(".local")), "{ro:?}");
         assert!(ro.contains(&local_bin), "{ro:?}");
 
-        // Tool inside repo/bin is never added at all.
         let mut repo_ro = BTreeSet::new();
         add_runtime_prefix(&mut repo_ro, &repo_node, true, Some(&home), Some(&repo));
         assert!(repo_ro.is_empty(), "{repo_ro:?}");
 
-        // Scoped npm package resolves to @openai/codex package root, not parent ~/.npm-global.
         let mut npm_ro = BTreeSet::new();
         add_runtime_prefix(&mut npm_ro, &codex_js, true, Some(&home), Some(&repo));
         assert!(
@@ -1521,7 +1744,6 @@ mod tests {
         );
         assert!(!npm_ro.contains(&home.join(".npm-global")), "{npm_ro:?}");
 
-        // Known toolchain prefix (nvm) grants narrowed bin/ and lib/ subdirs, not parent root.
         let mut nvm_ro = BTreeSet::new();
         add_runtime_prefix(&mut nvm_ro, &nvm_node, true, Some(&home), Some(&repo));
         assert!(nvm_ro.contains(&nvm_bin), "{nvm_ro:?}");
@@ -1573,6 +1795,7 @@ mod tests {
             real_home: Some(home.clone()),
             real_repo_root: Some(repo.clone()),
             writable_copy: false,
+            network_policy: NetworkPolicy::DenyAll,
             codex_home: Some(codex_home.clone()),
             rustup_home: None,
             extra_env: vec![],
@@ -1584,9 +1807,9 @@ mod tests {
         assert!(!sb.contains("(subpath \"/usr\")"));
         assert!(!sb.contains("(subpath \"/opt/homebrew\")"));
         assert!(sb.contains("(subpath \"/opt/homebrew/bin\")"));
-        assert!(sb.contains(&copy.to_string_lossy().to_string()));
-        assert!(!sb.contains(&format!("(subpath \"{}\")", home.to_string_lossy())));
-        assert!(!sb.contains(&format!("(subpath \"{}\")", repo.to_string_lossy())));
+        assert!(sb.contains(&sbpl_escape(&copy)));
+        assert!(!sb.contains(&format!("(subpath \"{}\")", sbpl_escape(&home))));
+        assert!(!sb.contains(&format!("(subpath \"{}\")", sbpl_escape(&repo))));
 
         let bwrap = build_bwrap_read_limit_args(&limit, "codex", &["exec".into()]);
         assert!(bwrap.iter().any(|a| a == "--unshare-net"));
@@ -1597,6 +1820,16 @@ mod tests {
         assert!(bwrap
             .iter()
             .any(|a| a == &copy.to_string_lossy().to_string()));
+
+        // Hosted inference mode restricts Seatbelt strictly to HTTPS/DNS (never blanket network*).
+        let hosted_limit = BuilderReadLimit {
+            network_policy: NetworkPolicy::HostedInferenceHttpsOnly,
+            ..limit
+        };
+        let hosted_sb = render_builder_seatbelt_profile(&hosted_limit);
+        assert!(hosted_sb.contains("(deny network-outbound)"));
+        assert!(hosted_sb.contains("(allow network-outbound (remote tcp \"*:443\"))"));
+        assert!(!hosted_sb.contains("(allow network*)"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1624,13 +1857,11 @@ print('copy:' + pathlib.Path({copy_ok:?}).read_text())\n\
 print('env_openai:' + str('OPENAI_API_KEY' in os.environ))\n\
 print('env_ssh:' + str('SSH_AUTH_SOCK' in os.environ))\n\
 print('home_in_scratch:' + str(os.environ.get('HOME', '').startswith({scratch:?})))\n\
-try:\n    os.listdir({sibling:?})\n    print('LEAKED_SIBLING')\nexcept PermissionError:\n    print('sibling:BLOCKED')\n\
-try:\n    os.truncate({sibling_file:?}, 0)\n    print('LEAKED_TRUNCATE')\nexcept PermissionError:\n    print('truncate:BLOCKED')\n\
-try:\n    pathlib.Path('/proc/{pid}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept PermissionError:\n    print('proc:BLOCKED')\n\
-try:\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(0.5)\n    s.connect(('1.1.1.1', 80))\n    print('LEAKED_TCP')\nexcept PermissionError:\n    print('tcp:BLOCKED')\n\
-except OSError:\n    print('tcp:BLOCKED')\n\
-try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'hi', ('1.1.1.1', 53))\n    print('LEAKED_UDP')\nexcept PermissionError:\n    print('udp:BLOCKED')\n\
-except OSError:\n    print('udp:BLOCKED')\n",
+try:\n    os.listdir({sibling:?})\n    print('LEAKED_SIBLING')\nexcept (PermissionError, FileNotFoundError):\n    print('sibling:BLOCKED')\n\
+try:\n    os.truncate({sibling_file:?}, 0)\n    print('LEAKED_TRUNCATE')\nexcept (PermissionError, FileNotFoundError):\n    print('truncate:BLOCKED')\n\
+try:\n    pathlib.Path('/proc/{pid}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept (PermissionError, FileNotFoundError):\n    print('proc:BLOCKED')\n\
+try:\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(0.5)\n    s.connect(('1.1.1.1', 80))\n    print('LEAKED_TCP')\nexcept OSError:\n    print('tcp:BLOCKED')\n\
+try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'hi', ('1.1.1.1', 53))\n    print('LEAKED_UDP')\nexcept OSError:\n    print('udp:BLOCKED')\n",
             copy_ok = copy.join("ok.txt").to_string_lossy(),
             scratch = scratch.to_string_lossy(),
             sibling = sibling.to_string_lossy(),

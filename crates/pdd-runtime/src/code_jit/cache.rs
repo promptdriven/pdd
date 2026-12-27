@@ -44,27 +44,51 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 pub(super) fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(path.parent().unwrap())?;
     serde_json::to_writer(&mut tmp, data)?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
 }
 
 /// Keep this guard through admission so waiters never see a half-installed build.
+/// Waiters joining an already-active flight receive the leader's outcome (success
+/// or failure) instead of repeating a broken build.
 pub struct Flight {
     _guard: File,
     dir: PathBuf,
+    waited: bool,
 }
 impl Flight {
     pub(super) fn dir(&self) -> &Path {
         &self.dir
     }
 
+    pub(super) fn waited(&self) -> bool {
+        self.waited
+    }
+
     pub fn acquire(ws: &Workspace, key: &str) -> io::Result<Self> {
         let dir = directory(ws.state_dir().join("cache").join(hash(key)))?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("flight.lock"))?;
+        let waited = match file.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => {
+                file.lock()?;
+                true
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        };
         Ok(Self {
-            _guard: lock(&dir.join("flight.lock"))?,
+            _guard: file,
             dir,
+            waited,
         })
     }
+
     pub fn get<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
         let Some((checksum, bytes)) = read::<(String, String)>(&self.dir.join("verified.json"))?
         else {
@@ -75,8 +99,34 @@ impl Flight {
         }
         Ok(Some(serde_json::from_str(&bytes)?))
     }
+
     pub(super) fn put(&self, artifact: &impl Serialize) -> io::Result<()> {
         let bytes = serde_json::to_string(artifact)?;
-        save(&self.dir.join("verified.json"), &(hash(&bytes), bytes))
+        save(&self.dir.join("verified.json"), &(hash(&bytes), bytes))?;
+        self.clear_failure()?;
+        Ok(())
+    }
+
+    pub(super) fn get_failure(&self) -> io::Result<Option<String>> {
+        let Some((checksum, reason)) = read::<(String, String)>(&self.dir.join("failed.json"))?
+        else {
+            return Ok(None);
+        };
+        if hash(&reason) != checksum {
+            return Ok(None);
+        }
+        Ok(Some(reason))
+    }
+
+    pub(super) fn put_failure(&self, reason: &str) -> io::Result<()> {
+        save(&self.dir.join("failed.json"), &(hash(reason), reason))
+    }
+
+    pub(super) fn clear_failure(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("failed.json")) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }

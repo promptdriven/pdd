@@ -71,6 +71,7 @@ fn transaction<T>(ws: &Workspace, f: impl FnOnce(&mut Ledger) -> T) -> io::Resul
 fn key(ws: &Workspace, pin: &Snapshot) -> String {
     format!("{}/{}", ws.id(), pin.unit().owner())
 }
+
 pub fn observe(
     ws: &Workspace,
     pin: &Snapshot,
@@ -81,11 +82,26 @@ pub fn observe(
     reserve: bool,
 ) -> io::Result<Gate> {
     let rev = revision(pin);
+    observe_revision(ws, pin, &rev, state, options, now, edited, reserve)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn observe_revision(
+    ws: &Workspace,
+    pin: &Snapshot,
+    effective_rev: &str,
+    state: State,
+    options: &Options,
+    now: u64,
+    edited: u64,
+    reserve: bool,
+) -> io::Result<Gate> {
+    let base_rev = revision(pin);
     transaction(ws, |ledger| {
         let c = ledger.units.entry(key(ws, pin)).or_default();
-        if c.revision != rev {
+        if c.revision != effective_rev {
             *c = Counter {
-                revision: rev.clone(),
+                revision: effective_rev.to_owned(),
                 edited,
                 ..Default::default()
             };
@@ -112,9 +128,12 @@ pub fn observe(
         if reserve && action == "build" {
             *spent = spent.saturating_add(1)
         }
-        if let Some(h) = options.compile_hints.as_ref().filter(|h| h.revision == rev) {
-            c.advisory = h.count;
-        }
+        // Always update advisory on every observation, defaulting to 0 when no matching hint exists.
+        c.advisory = options
+            .compile_hints
+            .as_ref()
+            .filter(|h| h.revision == effective_rev || h.revision == base_rev)
+            .map_or(0, |h| h.count);
         Gate {
             action,
             count: c.runs.len(),
@@ -123,18 +142,33 @@ pub fn observe(
         }
     })
 }
-pub(super) fn failure(ws: &Workspace, pin: &Snapshot, reason: Option<String>) -> io::Result<()> {
+
+pub(super) fn failure_revision(
+    ws: &Workspace,
+    pin: &Snapshot,
+    effective_rev: &str,
+    reason: Option<String>,
+) -> io::Result<()> {
     transaction(ws, |l| {
         if let Some(c) = l
             .units
             .get_mut(&key(ws, pin))
-            .filter(|c| c.revision == revision(pin))
+            .filter(|c| c.revision == effective_rev)
         {
             c.failure = reason;
         }
     })
 }
+
 pub fn last_edit(ws: &Workspace, pin: &Snapshot) -> io::Result<u64> {
+    last_edit_with_extras(ws, pin, std::iter::empty::<&str>())
+}
+
+pub(super) fn last_edit_with_extras<'a>(
+    ws: &Workspace,
+    pin: &'a Snapshot,
+    extras: impl IntoIterator<Item = &'a str>,
+) -> io::Result<u64> {
     let u = pin.unit();
     u.has_owner()
         .then_some(u.owner())
@@ -146,18 +180,21 @@ pub fn last_edit(ws: &Workspace, pin: &Snapshot) -> io::Result<u64> {
                 .chain(u.owned())
                 .map(String::as_str),
         )
+        .chain(extras)
         .try_fold(0, |last, p| {
-            Ok(last.max(
-                ws.root()
-                    .join(p)
-                    .metadata()?
+            let mtime = match ws.root().join(p).metadata() {
+                Ok(meta) => meta
                     .modified()?
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
-            ))
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(e),
+            };
+            Ok(last.max(mtime))
         })
 }
+
 pub fn run_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -189,13 +226,27 @@ pub fn advisory(
         .filter_map(|v| serde_json::from_value::<Hint>(v.clone()).ok())
         .find(|h| h.revision == rev)
 }
+
 pub fn status(ws: &Workspace, pin: &Snapshot) -> io::Result<serde_json::Value> {
+    let effective_rev = super::builder::effective_revision(ws, pin)?;
+    status_revision(ws, pin, &effective_rev)
+}
+
+pub(super) fn status_revision(
+    ws: &Workspace,
+    pin: &Snapshot,
+    effective_rev: &str,
+) -> io::Result<serde_json::Value> {
     let ledger: Ledger = read(&ws.state_dir().join("frequency.json"))?.unwrap_or_default();
     let c = ledger
         .units
         .get(&key(ws, pin))
-        .filter(|c| c.revision == revision(pin));
-    Ok(
-        serde_json::json!({"revision":revision(pin),"count":c.map_or(0,|c|c.runs.len()),"advisory":c.map_or(0,|c|c.advisory),"failure":c.and_then(|c|c.failure.as_ref()),"last_edit":c.map(|c|c.edited)}),
-    )
+        .filter(|c| c.revision == effective_rev);
+    Ok(serde_json::json!({
+        "revision": effective_rev,
+        "count": c.map_or(0, |c| c.runs.len()),
+        "advisory": c.map_or(0, |c| c.advisory),
+        "failure": c.and_then(|c| c.failure.as_ref()),
+        "last_edit": c.map(|c| c.edited)
+    }))
 }

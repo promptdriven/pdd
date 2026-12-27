@@ -4,7 +4,7 @@ use super::{find_local_project_root, RunCliOptions};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::{code_jit::*, discovery::discover_project};
 use pdd_runtime::code_jit::{
-    builder::{build_trust, promote, verify_local},
+    builder::{build_trust, promote, receipt_matches_context, verify_local},
     frequency::{advisory, consumer, status, Options},
     patch_store::{accept_pending_patch, patch_dir},
     process::{interpret_only, parse_binding, targets, ProcessAdapter},
@@ -131,10 +131,14 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             ws.approve()?;
         }
         let trust = build_trust(&ws, owner, &pin)?;
+        let valid_receipt = trust
+            .receipt
+            .as_ref()
+            .filter(|r| receipt_matches_context(&ws, owner, &pin, r).unwrap_or(false));
         let decision = classify_code_unit_freshness(
             trust.receipt.as_ref().map(Receipt::baseline),
             Ok(&pin),
-            trust.receipt.as_ref(),
+            valid_receipt,
             Policy {
                 new_prompt: unbound,
                 ..Default::default()
@@ -228,11 +232,18 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
             }
         }
     }
+    let model = plan.options.get("--model").and_then(OptionValue::as_str);
+    let effort = plan.options.get("--effort").and_then(OptionValue::as_str);
     for owner in owners {
         let mut cmd = Command::new(bin);
-        cmd.current_dir(&root)
-            .args(["jit", "compile", &owner])
-            .env("PDD_JIT_RUN_ID", pdd_runtime::code_jit::frequency::run_id())
+        cmd.current_dir(&root).args(["jit", "compile", &owner]);
+        if let Some(m) = model {
+            cmd.args(["--model", m]);
+        }
+        if let Some(e) = effort {
+            cmd.args(["--effort", e]);
+        }
+        cmd.env("PDD_JIT_RUN_ID", pdd_runtime::code_jit::frequency::run_id())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

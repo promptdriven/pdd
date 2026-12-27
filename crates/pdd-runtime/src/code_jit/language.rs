@@ -266,11 +266,66 @@ fn is_disallowed_shell_or_foreign_tool(normalized: &str) -> bool {
         || matches_versioned(normalized, "lua")
 }
 
+fn is_build_output_dir_artifact(raw_program: &str, project: &BTreeSet<Language>) -> bool {
+    if !project.is_empty() && !project.iter().any(|l| l.is_compiled_native()) {
+        return false;
+    }
+    if raw_program.starts_with('/')
+        || raw_program.starts_with('\\')
+        || raw_program.contains(':')
+        || !raw_program.contains('/')
+    {
+        return false;
+    }
+    let rel = raw_program.strip_prefix("./").unwrap_or(raw_program);
+    if !is_canonical_repo_path(rel) {
+        return false;
+    }
+    let Some(first_dir) = rel.split('/').next() else {
+        return false;
+    };
+    if !matches!(
+        first_dir,
+        "target" | "build" | ".build" | "bin" | "out" | "dist"
+    ) {
+        return false;
+    }
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    !matches!(
+        ext.as_deref(),
+        Some(
+            "py" | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "tsx"
+                | "mts"
+                | "cts"
+                | "rb"
+                | "pl"
+                | "php"
+                | "lua"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "ps1"
+                | "bat"
+                | "cmd"
+        )
+    )
+}
+
 fn is_project_compiled_artifact(
     raw_program: &str,
     normalized: &str,
     project: &BTreeSet<Language>,
 ) -> bool {
+    if is_build_output_dir_artifact(raw_program, project) {
+        return true;
+    }
     if !project.is_empty() && !project.iter().any(|l| l.is_compiled_native()) {
         return false;
     }
@@ -417,15 +472,9 @@ pub fn detect_project_languages(
     Ok(languages)
 }
 
-pub(super) fn has_owner_header(path: &Path, owner: &str) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; 4096];
-    let Ok(n) = file.read(&mut buf) else {
-        return false;
-    };
-    let Ok(head) = std::str::from_utf8(&buf[..n]) else {
+pub(super) fn has_owner_header_bytes(bytes: &[u8], owner: &str) -> bool {
+    let slice = &bytes[..bytes.len().min(4096)];
+    let Ok(head) = std::str::from_utf8(slice) else {
         return false;
     };
     let needle = format!("Prompt: {owner}");
@@ -436,6 +485,17 @@ pub(super) fn has_owner_header(path: &Path, owner: &str) -> bool {
             .or_else(|| trimmed.strip_prefix('#'))
             .is_some_and(|rest| rest.trim() == needle)
     })
+}
+
+pub(super) fn has_owner_header(path: &Path, owner: &str) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = file.read(&mut buf) else {
+        return false;
+    };
+    has_owner_header_bytes(&buf[..n], owner)
 }
 
 fn format_languages(languages: &BTreeSet<Language>) -> String {
@@ -459,6 +519,11 @@ fn validate_command_argv(
     } else {
         format_languages(project)
     };
+    // Check explicit compiled build-output artifacts (such as `target/debug/node` in a Rust
+    // project) before applying interpreter-name classification.
+    if !is_build && is_build_output_dir_artifact(raw, project) {
+        return Ok(());
+    }
     if let Some(lang) = program_language(&normalized) {
         if !project.is_empty() && !project.contains(&lang) {
             return Err(io::Error::other(format!(
@@ -622,5 +687,14 @@ mod tests {
             env: vec![],
         };
         assert!(validate_candidate_languages(&js_langs, &js_files, &js_bin_binding).is_err());
+
+        // Rust package literally named `node` producing `target/debug/node` is accepted!
+        let rust_node_bin = Binding {
+            kind: "cli".into(),
+            build: vec!["cargo".into(), "build".into()],
+            start: vec!["target/debug/node".into()],
+            env: vec![],
+        };
+        assert!(validate_candidate_languages(&rust_langs, &rs_files, &rust_node_bin).is_ok());
     }
 }
