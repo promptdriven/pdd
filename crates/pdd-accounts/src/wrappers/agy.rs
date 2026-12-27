@@ -813,7 +813,10 @@ fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> Le
                 return Ok(());
             }
             clear_shared_group(&root, group);
-            Lease::invalidate_file(&lease_path)
+            if Lease::invalidate_file(&lease_path).is_err() {
+                unlink_quiet(&lease_path);
+            }
+            Ok(())
         });
     })
 }
@@ -842,7 +845,10 @@ fn pinned_ended_lease_invalidator(
                 return Ok(());
             }
             // Pinned sessions never own shared.json; invalidate only their private lease record.
-            Lease::invalidate_file(&lease_path)
+            if Lease::invalidate_file(&lease_path).is_err() {
+                unlink_quiet(&lease_path);
+            }
+            Ok(())
         });
     })
 }

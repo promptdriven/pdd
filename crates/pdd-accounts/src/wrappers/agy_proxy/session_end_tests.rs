@@ -6233,6 +6233,7 @@ fn router_snapshot_gate_and_lookup_dedupe_retains_session_end_lock_through_looku
         detached_inspection_timeout: super::DETACHED_INSPECTION_TIMEOUT,
         reacquire_waiters: Arc::new(AtomicUsize::new(0)),
         published_403_bodies: Arc::new(AtomicUsize::new(0)),
+        overflowed_403_bodies: Arc::new(AtomicUsize::new(0)),
     });
 
     // Hold `dedupe.inner` so Thread 1 enters `snapshot_gate_and_lookup_dedupe`, passes
@@ -7528,6 +7529,7 @@ fn router_resolve_singleflight_waiter_blocks_stale_replay_after_latch_rotation_o
         detached_inspection_timeout: super::DETACHED_INSPECTION_TIMEOUT,
         reacquire_waiters: Arc::new(AtomicUsize::new(0)),
         published_403_bodies: Arc::new(AtomicUsize::new(0)),
+        overflowed_403_bodies: Arc::new(AtomicUsize::new(0)),
     };
 
     let mut cached_headers = hyper::HeaderMap::new();
@@ -7844,13 +7846,20 @@ fn live_proxy_slow_rotatable_403_overflowing_16kib_during_recovery_never_latches
             .await
             .expect("blocking reacquire must start after 500ms peek");
 
-        // Send the >16 KiB overflow chunk WHILE recovery is blocked so concurrent commit draining
-        // records `overflow = Some(chunk2)`.
+        // Send the >16 KiB overflow chunk WHILE recovery is blocked and wait deterministically
+        // until the proxy's commit-drain loop records `overflow = Some(chunk2)`.
         release_overflow.notify_one();
         tokio::time::timeout(Duration::from_secs(2), overflow_sent.notified())
             .await
             .expect("overflow chunk must be flushed while recovery is blocked");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ovf_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while proxy.overflowed_403_bodies() < 1 {
+            assert!(
+                std::time::Instant::now() < ovf_deadline,
+                "proxy commit-drain loop must deterministically record >16 KiB overflow before recovery resolves"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
 
         // Fail recovery -> Phase 2 MUST NOT inspect the <=16 KiB prefix once overflow occurred!
         release_reacquire_tx.send(()).unwrap();
@@ -7876,7 +7885,9 @@ fn live_proxy_slow_rotatable_403_overflowing_16kib_during_recovery_never_latches
 }
 
 #[test]
-fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacquire_lock() {
+fn commit_403_transition_linearizes_late_body_publication_before_releasing_waiters_and_lock() {
+    use std::sync::atomic::AtomicBool;
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -7895,16 +7906,55 @@ fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacq
     let notices = Arc::new(Mutex::new(Vec::<String>::new()));
     let shared_body_state = Arc::new(Mutex::new(super::Shared403BodyState::new(None)));
 
+    // Register a REAL singleflight leader + coalesced waiter on `dedupe`, then evict for recovery
+    // and arm `RecoveryPurgeGuard` (mirroring `handle_gateway_403_streaming`).
+    let cache_key = super::dedupe::classify_dedupe_request(&super::dedupe::ClassifyInput {
+        is_gateway_route: true,
+        lease_id: Some("ls-lin-1"),
+        method: "POST",
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:loadCodeAssist",
+        query: None,
+        req_body_sha256: Some(super::dedupe::EMPTY_BODY_SHA256),
+        req_body_bytes: Some(0),
+        accept_encoding: Some("gzip"),
+        has_unsafe_request_headers: false,
+    })
+    .cache_key
+    .expect("loadCodeAssist must be dedupe-eligible");
+
+    let (leader_lookup, _gen0) = dedupe.lookup_or_begin(cache_key.clone(), 60);
+    let _leader_guard = match leader_lookup {
+        super::dedupe::LiveLookup::FetchLeader(g) => g,
+        _ => panic!("expected FetchLeader"),
+    };
+    let (waiter_lookup, _gen0b) = dedupe.lookup_or_begin(cache_key, 60);
+    let sf_waiter = match waiter_lookup {
+        super::dedupe::LiveLookup::JoinSingleflight(w) => w,
+        _ => panic!("expected JoinSingleflight waiter"),
+    };
+    let evicted_gen = dedupe.evict_cached_entries_for_recovery();
+    let mut recovery_purge_guard = super::RecoveryPurgeGuard::new(
+        Arc::clone(&lease_route),
+        Arc::clone(&dedupe),
+        "ls-lin-1".into(),
+    );
+    recovery_purge_guard.arm(evicted_gen);
+
     let inv_entered = Arc::new(Notify::new());
     let (release_inv_tx, release_inv_rx) = std::sync::mpsc::channel::<()>();
     let release_inv_rx = Arc::new(Mutex::new(Some(release_inv_rx)));
 
-    // Exercise the EXACT late-publication race window: `commit_403_transition` first snapshots
-    // `error_code == None` (producing `session_ended == false`), then runs `invalidate_lease`
-    // while still holding `transition_guard`. During that window (AFTER the initial snapshot,
-    // BEFORE unlock), the pump publishes `Some("lease_revoked")`. The pre-unlock linearization
-    // loop MUST commit the latch + purge + heartbeat stop BEFORE dropping `transition_guard` so
-    // a queued waiter on `reacquire_lock` immediately observes `ended == true`.
+    // Exercise the EXACT late-publication race with an ARMED RecoveryPurgeGuard and a REAL
+    // coalesced SingleflightWaiter:
+    // 1. `commit_403_transition` first snapshots `error_code == None` (`session_ended == false`).
+    // 2. It enters `invalidate_lease` while holding `transition_guard` AND keeping
+    //    `recovery_purge_guard` ARMED (so the real SingleflightWaiter MUST stay parked!).
+    // 3. While inside `invalidate_lease` (AFTER initial snapshot, BEFORE unlock), the pump
+    //    publishes `Some("lease_revoked")` to `shared_body_state`.
+    // 4. Upon release, the pre-unlock linearization loop MUST commit `lease_revoked` + atomic
+    //    `dedupe.purge` BEFORE waking the SingleflightWaiter OR unlocking `reacquire_lock`, so
+    //    BOTH the coalesced waiter AND a queued `reacquire_lock` waiter observe `ended == true`!
     let ie_cb = Arc::clone(&inv_entered);
     let sbs_cb = Arc::clone(&shared_body_state);
     let hb_cb = Arc::clone(&hb_stops);
@@ -7933,13 +7983,28 @@ fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacq
     };
 
     let current = lease_route.read().unwrap().clone();
-    let recovery_purge_guard = super::RecoveryPurgeGuard::new(
-        Arc::clone(&lease_route),
-        Arc::clone(&dedupe),
-        current.lease_id.clone(),
-    );
 
     rt.block_on(async {
+        let waiter_woke = Arc::new(AtomicBool::new(false));
+        let ww = Arc::clone(&waiter_woke);
+        let sf_end = Arc::clone(&session_end);
+        let sf_route = Arc::clone(&lease_route);
+        let sf_task = tokio::spawn(async move {
+            let awaited = sf_waiter.wait(Duration::from_secs(5)).await;
+            ww.store(true, Ordering::SeqCst);
+            let route = sf_route.read().unwrap().clone();
+            let mut end = sf_end.lock().unwrap();
+            let gate = check_session_gate(
+                &mut end,
+                true,
+                Some(&route.lease_id),
+                "POST",
+                "daily-cloudcode-pa.googleapis.com",
+                "/v1internal:loadCodeAssist",
+            );
+            (awaited.is_some(), gate.local_response)
+        });
+
         let decision = super::stream::GatewayResponseDecision {
             invalidate_lease: true,
             reacquire_lease: false,
@@ -7954,17 +8019,21 @@ fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacq
             recovery_purge_guard,
         ));
 
-        // Wait until `commit_403_transition` has already snapshotted `error_code == None` and
-        // entered `invalidate_lease` while holding `transition_guard`.
+        // 1. Wait until initial snapshot saw `None` and entered `invalidate_lease`.
         tokio::time::timeout(Duration::from_secs(2), inv_entered.notified())
             .await
             .expect("commit_403_transition must snapshot None and enter invalidate_lease");
+        tokio::task::yield_now().await;
         assert!(
             !session_end.lock().unwrap().ended,
-            "initial snapshot was None so session must still be unlatched at this point"
+            "initial snapshot was None so session must still be unlatched"
+        );
+        assert!(
+            !waiter_woke.load(Ordering::SeqCst),
+            "armed RecoveryPurgeGuard must NOT wake singleflight waiters before final late-body check"
         );
 
-        // Park a queued task waiting on `reacquire_lock`.
+        // 2. Park a queued task waiting on `reacquire_lock`.
         let lock_waiter = Arc::clone(&reacquire_lock);
         let end_waiter = Arc::clone(&session_end);
         let queued_task = tokio::spawn(async move {
@@ -7974,31 +8043,43 @@ fn commit_403_transition_linearizes_late_body_publication_before_unlocking_reacq
         });
         tokio::task::yield_now().await;
 
-        // Publish `lease_revoked` AFTER the initial snapshot and BEFORE unlock!
-        let after_unlock = sbs_cb.lock().unwrap().publish(Some("lease_revoked".into()));
+        // 3. Publish `lease_revoked` AFTER the initial snapshot and BEFORE unlock!
+        let after_unlock = sbs_cb
+            .lock()
+            .unwrap()
+            .publish(Some("lease_revoked".into()));
         assert!(
             !after_unlock,
             "late publication before transition_unlocked must report after_unlock == false"
         );
 
+        // 4. Release `invalidate_lease` -> pre-unlock loop MUST latch AND atomically purge
+        //    so BOTH the coalesced SingleflightWaiter and the queued lock waiter see `lease_revoked`!
         release_inv_tx.send(()).unwrap();
         let (outcome, _ran_inv, _scan_inv, reacquire_ok) = commit_task.await.unwrap();
         assert!(!reacquire_ok);
         assert!(outcome.session_ended);
         assert_eq!(outcome.reason_code.as_deref(), Some("lease_revoked"));
 
-        // The queued task acquiring `reacquire_lock` MUST see `ended == true` immediately!
+        let (sf_got_cached, sf_local_ended) =
+            tokio::time::timeout(Duration::from_secs(2), sf_task)
+                .await
+                .expect("singleflight waiter must wake once latch+purge commits")
+                .unwrap();
+        assert!(!sf_got_cached);
+        let sf_local = sf_local_ended.expect(
+            "coalesced singleflight waiter must immediately observe local ended 403 and never dial upstream",
+        );
+        assert_eq!(sf_local.reason_code, "lease_revoked");
+
         let (queued_saw_ended, queued_reason) = queued_task.await.unwrap();
         assert!(
             queued_saw_ended,
-            "late-published body must commit BEFORE releasing reacquire_lock to queued waiters"
+            "queued task acquiring reacquire_lock must observe ended == true immediately"
         );
         assert_eq!(queued_reason.as_deref(), Some("lease_revoked"));
         assert!(sbs_cb.lock().unwrap().transition_unlocked);
-        assert_eq!(
-            hb_stops.lock().unwrap().as_slice(),
-            &["ls-lin-1".to_string()]
-        );
+        assert_eq!(hb_stops.lock().unwrap().as_slice(), &["ls-lin-1".to_string()]);
         assert_eq!(
             notices.lock().unwrap().as_slice(),
             &[SESSION_ENDED_STDERR_NOTICE.to_string()]

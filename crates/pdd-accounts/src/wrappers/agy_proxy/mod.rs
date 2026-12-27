@@ -291,6 +291,8 @@ struct Router {
     reacquire_waiters: Arc<AtomicUsize>,
     #[cfg(test)]
     published_403_bodies: Arc<AtomicUsize>,
+    #[cfg(test)]
+    overflowed_403_bodies: Arc<AtomicUsize>,
 }
 
 pub(super) struct SessionProxy {
@@ -302,6 +304,8 @@ pub(super) struct SessionProxy {
     reacquire_waiters: Arc<AtomicUsize>,
     #[cfg(test)]
     published_403_bodies: Arc<AtomicUsize>,
+    #[cfg(test)]
+    overflowed_403_bodies: Arc<AtomicUsize>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -477,6 +481,8 @@ impl SessionProxy {
         let reacquire_waiters = Arc::new(AtomicUsize::new(0));
         #[cfg(test)]
         let published_403_bodies = Arc::new(AtomicUsize::new(0));
+        #[cfg(test)]
+        let overflowed_403_bodies = Arc::new(AtomicUsize::new(0));
         let router = Arc::new(Router {
             upstream,
             lease_route: Arc::new(RwLock::new(initial_lease)),
@@ -500,6 +506,8 @@ impl SessionProxy {
             reacquire_waiters: Arc::clone(&reacquire_waiters),
             #[cfg(test)]
             published_403_bodies: Arc::clone(&published_403_bodies),
+            #[cfg(test)]
+            overflowed_403_bodies: Arc::clone(&overflowed_403_bodies),
         });
         let thread = thread::Builder::new()
             .name("pdd-agy-proxy".into())
@@ -515,24 +523,24 @@ impl SessionProxy {
                         let socket = match result {
                             Ok((socket, _)) => socket,
                             Err(error) => {
-                                if Instant::now() >= next_accept_warning
-                                    && !accept_warn_in_flight.swap(true, Ordering::AcqRel)
-                                {
-                                    let msg = format!("pdd-agy: proxy accept failed: {error}");
-                                    let flag = Arc::clone(&accept_warn_in_flight);
-                                    if thread::Builder::new()
-                                        .name("pdd-agy-accept-warn".into())
-                                        .spawn(move || {
-                                            let mut err = io::stderr().lock();
-                                            let _ = writeln!(err, "{msg}");
-                                            let _ = err.flush();
-                                            flag.store(false, Ordering::Release);
-                                        })
-                                        .is_err()
-                                    {
-                                        accept_warn_in_flight.store(false, Ordering::Release);
-                                    }
+                                if Instant::now() >= next_accept_warning {
                                     next_accept_warning = Instant::now() + ACCEPT_WARNING_INTERVAL;
+                                    if !accept_warn_in_flight.swap(true, Ordering::AcqRel) {
+                                        let msg = format!("pdd-agy: proxy accept failed: {error}");
+                                        let flag = Arc::clone(&accept_warn_in_flight);
+                                        if thread::Builder::new()
+                                            .name("pdd-agy-accept-warn".into())
+                                            .spawn(move || {
+                                                let mut err = io::stderr().lock();
+                                                let _ = writeln!(err, "{msg}");
+                                                let _ = err.flush();
+                                                flag.store(false, Ordering::Release);
+                                            })
+                                            .is_err()
+                                        {
+                                            accept_warn_in_flight.store(false, Ordering::Release);
+                                        }
+                                    }
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
@@ -561,6 +569,8 @@ impl SessionProxy {
             reacquire_waiters,
             #[cfg(test)]
             published_403_bodies,
+            #[cfg(test)]
+            overflowed_403_bodies,
             shutdown: Some(shutdown),
             thread: Some(thread),
         })
@@ -575,6 +585,10 @@ impl SessionProxy {
 
     pub(super) fn published_403_bodies(&self) -> usize {
         self.published_403_bodies.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn overflowed_403_bodies(&self) -> usize {
+        self.overflowed_403_bodies.load(Ordering::SeqCst)
     }
 }
 
@@ -1042,9 +1056,10 @@ impl Router {
 
     async fn run_invalidation_callback(cb: Option<LeaseInvalidator>, lease_id: &str) -> bool {
         if let Some(invalidate) = cb {
-            let lease_id = lease_id.to_string();
-            let _ = tokio::task::spawn_blocking(move || invalidate(&lease_id)).await;
-            true
+            let lease_id = lease_id.trim().to_string();
+            tokio::task::spawn_blocking(move || invalidate(&lease_id))
+                .await
+                .is_ok()
         } else {
             false
         }
@@ -1703,6 +1718,8 @@ impl Router {
             self.detached_inspection_timeout,
             #[cfg(test)]
             Arc::clone(&self.published_403_bodies),
+            #[cfg(test)]
+            Arc::clone(&self.overflowed_403_bodies),
         );
 
         let Ok(initial) = initial_rx.await else {
@@ -2105,6 +2122,7 @@ fn spawn_403_upstream_pump<S>(
     recovery_purge_guard: RecoveryPurgeGuard,
     detached_inspection_timeout: Duration,
     #[cfg(test)] published_403_bodies: Arc<AtomicUsize>,
+    #[cfg(test)] overflowed_403_bodies: Arc<AtomicUsize>,
 ) -> oneshot::Receiver<Initial403Outcome>
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -2340,6 +2358,8 @@ where
                                 Some(Ok(chunk)) => {
                                     if buf.len().saturating_add(chunk.len()) > MAX_ERROR_BODY_BYTES {
                                         overflow = Some(chunk);
+                                        #[cfg(test)]
+                                        overflowed_403_bodies.fetch_add(1, Ordering::SeqCst);
                                     } else {
                                         buf.extend_from_slice(&chunk);
                                         if declared_content_length.is_some_and(|len| buf.len() >= len) {
@@ -2849,10 +2869,10 @@ impl TransitionCommitContext {
             if outcome.purge_dedupe_cache || reacquire_succeeded {
                 // Either purged atomically above, or run_cancellation_safe_rotation (or the
                 // winning concurrent rotation) already purged with PurgeReason::LeaseRotated.
+                // Otherwise keep `recovery_purge_guard` armed until the final pre-unlock
+                // `shared_body_state` check so singleflight waiters never wake ahead of a late
+                // definitive revocation.
                 recovery_purge_guard.disarm();
-            } else if recovery_purge_guard.is_armed() {
-                recovery_purge_guard
-                    .purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
             }
 
             if outcome.stop_heartbeat {
@@ -2886,11 +2906,11 @@ impl TransitionCommitContext {
             outcome
         };
 
-        // Linearize body publication and transition unlock through `shared_body_state`:
-        // atomically check whether the pump published a definitive error code AFTER our initial
-        // snapshot while we STILL hold `transition_guard`. Only release `transition_guard` inside
-        // the `shared_body_state` critical section once no uncommitted definitive code exists,
-        // preventing any queued rotation from sneaking in ahead of a completed revocation body.
+        // Linearize body publication, fallback waiter release, and transition unlock through
+        // `shared_body_state`: check whether the pump published a definitive error code AFTER our
+        // initial snapshot while we STILL hold `transition_guard` AND `recovery_purge_guard` is
+        // still armed (keeping singleflight waiters parked). Only run the fallback purge and
+        // release `transition_guard` once no uncommitted definitive code exists.
         let mut transition_guard = Some(transition_guard);
         let mut committed_late = false;
         loop {
@@ -2908,9 +2928,6 @@ impl TransitionCommitContext {
                 };
                 if late.is_none() {
                     state.transition_unlocked = true;
-                    // Release `reacquire_lock` atomically with `transition_unlocked = true`
-                    // (pure atomic wake on Tokio's semaphore; zero nested locks).
-                    drop(transition_guard.take());
                     None
                 } else {
                     committed_late = true;
@@ -2918,8 +2935,17 @@ impl TransitionCommitContext {
                 }
             };
             let Some(late_code) = late_code else {
+                // No late definitive revocation arrived before unlock (or it already latched and
+                // disarmed `recovery_purge_guard` above). Run any remaining fallback purge now,
+                // waking singleflight waiters only after the final body decision, then unlock.
+                if recovery_purge_guard.is_armed() {
+                    recovery_purge_guard
+                        .purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
+                }
+                drop(transition_guard.take());
                 break;
             };
+            debug_assert!(!outcome.session_ended);
             outcome = {
                 let route_guard = self
                     .lease_route
@@ -3154,11 +3180,11 @@ impl TransitionCommitContext {
                     if let Some(guard) = recovery_purge_guard.as_mut() {
                         guard.disarm();
                     }
-                } else if let Some(guard) = recovery_purge_guard.as_mut() {
-                    if guard.is_armed() {
-                        guard.purge_if_still_active_and_disarm(PurgeReason::LeaseInvalidHeader);
-                    }
                 }
+                // If neither rotation nor latch purged yet, intentionally leave
+                // `recovery_purge_guard` armed until `commit_403_transition`'s final synchronized
+                // `shared_body_state` check so coalesced singleflight waiters stay parked until
+                // any late-published definitive body commits its latch!
                 if outcome.stop_heartbeat {
                     if let Some(stopper) = &stop_heartbeat {
                         stopper(&failed_lease_id);
