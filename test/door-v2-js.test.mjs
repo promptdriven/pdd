@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,11 +49,14 @@ for (const python of [false, true]) {
     if (python && !existsSync(pythonDoor)) return t.skip('runtime-client is not installed');
     const source = python ? (await import(pythonDoor)).pythonDoorRunnerSource() : undefined;
     if (python) assert.equal(typeof source, 'string');
-    const result = run(t, [call(1), call(2), call(3, 'handle_event'),
+    const prefix = python ? [] : [{ v: 'pdd.door.v2', setup: {} }];
+    const result = run(t, [...prefix, call(1), call(2), call(3, 'handle_event'),
       { id: 3, invoke_result: 1000 }, { id: 3, reply: 'stored' }], source);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /noise/);
+    const expectedPrefix = python ? [] : [{ v: 'pdd.door.v2', setup_ok: true }];
     assert.deepEqual(result.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+      ...expectedPrefix,
       { id: 1, result: 1 }, { id: 2, result: 2 },
       { id: 3, invoke: { prompt: 'tax.prompt.md', op: 'price', input: 9 } },
       { id: 3, port: { op: 'sql.execute', args: { statement: 'save', params: [1000] } } },
@@ -62,16 +65,28 @@ for (const python of [false, true]) {
   });
 }
 
-test('invalid IDs, duplicate calls and mismatched replies terminate the wire', t => {
-  for (const frames of [[call('1')], [call(0)], [call(2.3)], [call(1), call(1)],
-    [call(1, 'handle_event'), { id: 2, invoke_result: 10 }]]) {
+test('call before setup, invalid IDs, duplicate calls and mismatched replies terminate the wire', t => {
+  const setup = { v: 'pdd.door.v2', setup: {} };
+  for (const frames of [
+    [call(1)],
+    [setup, call('1')],
+    [setup, call(0)],
+    [setup, call(2.3)],
+    [setup, call(1), call(1)],
+    [setup, call(1, 'handle_event'), { id: 2, invoke_result: 10 }],
+  ]) {
     assert.equal(run(t, frames).status, 1);
   }
 });
 
 test('operation errors do not expose exception details', t => {
-  const result = run(t, [call(1, 'other')]);
-  assert.deepEqual(JSON.parse(result.stdout), { id: 1, error: { code: 'door-application-error' } });
+  const result = run(t, [{ v: 'pdd.door.v2', setup: {} }, call(1, 'other')]);
+  assert.equal(result.status, 0, result.stderr);
+  const out = result.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(out, [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, error: { code: 'door-application-error' } },
+  ]);
 });
 
 test('setup frame pins file hashes, fixed clock, metadata and handles declared errors', t => {
@@ -121,6 +136,7 @@ test('setup frame pins file hashes, fixed clock, metadata and handles declared e
       file_hashes: { 'app.mjs': appHash },
       fixed_time: '2026-01-15T12:00:00Z',
       record: true,
+      declared_errors: ['OUT_OF_STOCK'],
     },
   };
   const frames = [
@@ -303,6 +319,12 @@ test('undeclared filesystem and Node runtime exceptions never leak private paths
     export async function rethrowUndeclared(_input, ports) {
       await ports.invoke('sub.prompt.md', 'boom', {});
     }
+    export function undeclaredCustomCode() {
+      const err = new Error('internal secret /etc/passwd');
+      err.code = 'CUSTOM_INTERNAL_CRASH';
+      err.details = { token: 'secret-token' };
+      throw err;
+    }
     export function domainNonJsonDetails() {
       const err = new Error('Quota reached');
       err.code = 'QUOTA_EXCEEDED';
@@ -312,11 +334,13 @@ test('undeclared filesystem and Node runtime exceptions never leak private paths
   `);
 
   const frames = [
+    { v: 'pdd.door.v2', setup: { declared_errors: ['QUOTA_EXCEEDED'] } },
     { v: 'pdd.door.v2', id: 1, call: { prompt: 'errors.prompt.md', op: 'fsLeak', input: {} } },
     { v: 'pdd.door.v2', id: 2, call: { prompt: 'errors.prompt.md', op: 'urlErr', input: {} } },
     { v: 'pdd.door.v2', id: 3, call: { prompt: 'errors.prompt.md', op: 'rethrowUndeclared', input: {} } },
     { id: 3, error: { code: 'INTERNAL_SECRET', declared: false, message: 'secret /etc/shadow' } },
     { v: 'pdd.door.v2', id: 4, call: { prompt: 'errors.prompt.md', op: 'domainNonJsonDetails', input: {} } },
+    { v: 'pdd.door.v2', id: 5, call: { prompt: 'errors.prompt.md', op: 'undeclaredCustomCode', input: {} } },
   ];
 
   const res = spawnSync(process.execPath, [host, appPath], {
@@ -331,14 +355,18 @@ test('undeclared filesystem and Node runtime exceptions never leak private paths
   assert.equal(res.stdout.includes('ENOENT'), false, 'POSIX errno code must never leak');
   assert.equal(res.stdout.includes('ERR_INVALID_URL'), false, 'Node ERR_* code must never leak');
   assert.equal(res.stdout.includes('/etc/shadow'), false, 'undeclared invoke message must never leak');
+  assert.equal(res.stdout.includes('CUSTOM_INTERNAL_CRASH'), false, 'undeclared custom code must never leak');
+  assert.equal(res.stdout.includes('secret-token'), false, 'undeclared custom details must never leak');
 
   const out = res.stdout.trim().split('\n').map(x => JSON.parse(x));
   assert.deepEqual(out, [
+    { v: 'pdd.door.v2', setup_ok: true },
     { id: 1, error: { code: 'door-application-error' } },
     { id: 2, error: { code: 'door-application-error' } },
     { id: 3, invoke: { prompt: 'sub.prompt.md', op: 'boom', input: {} } },
     { id: 3, error: { code: 'door-application-error' } },
     { id: 4, error: { code: 'QUOTA_EXCEEDED', message: 'Quota reached' } },
+    { id: 5, error: { code: 'door-application-error' } },
   ]);
 });
 
@@ -378,11 +406,16 @@ test('setup.file cannot widen containment root to / or /tmp, and UTF-8 error mes
     cwd,
     encoding: 'utf8',
     timeout: 5000,
-    input: JSON.stringify({ v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'bigUtf8', input: {} } }) + '\n',
+    input: [
+      { v: 'pdd.door.v2', setup: { declared_errors: ['UTF8_LIMIT'] } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'app.prompt.md', op: 'bigUtf8', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
   });
   assert.ifError(utf8Res.error);
   assert.equal(utf8Res.status, 0, utf8Res.stderr);
-  const frame = JSON.parse(utf8Res.stdout.trim());
+  const utf8Frames = utf8Res.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(utf8Frames[0], { v: 'pdd.door.v2', setup_ok: true });
+  const frame = utf8Frames[1];
   assert.equal(frame.id, 1);
   assert.equal(frame.error.code, 'UTF8_LIMIT');
   assert.ok(Buffer.byteLength(frame.error.message, 'utf8') <= 1024);
@@ -396,14 +429,220 @@ test('envelope id validation does not reject nested application data fields name
   writeFileSync(appPath, `export function echo(input) { return input; }\n`);
   // Raw JSON line contains nested `"id": 1e2` (non-canonical number text) inside `input`,
   // while envelope `id` is canonical safe integer `1`.
-  const line = '{"v":"pdd.door.v2","id":1,"call":{"prompt":"echo.prompt.md","op":"echo","input":{"nested":{"id":1e2}}}}\n';
+  const lines = '{"v":"pdd.door.v2","setup":{}}\n'
+    + '{"v":"pdd.door.v2","id":1,"call":{"prompt":"echo.prompt.md","op":"echo","input":{"nested":{"id":1e2}}}}\n';
   const res = spawnSync(process.execPath, [host, appPath], {
     cwd,
     encoding: 'utf8',
     timeout: 5000,
-    input: line,
+    input: lines,
   });
   assert.ifError(res.error);
   assert.equal(res.status, 0, res.stderr);
-  assert.deepEqual(JSON.parse(res.stdout.trim()), { id: 1, result: { nested: { id: 100 } } });
+  assert.deepEqual(
+    res.stdout.trim().split('\n').map(x => JSON.parse(x)),
+    [{ v: 'pdd.door.v2', setup_ok: true }, { id: 1, result: { nested: { id: 100 } } }],
+  );
+});
+
+test('fixed JS clock covers Date.prototype.constructor, derived Date subclasses, and Intl.DateTimeFormat', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-clock-ext-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'clock_ext.mjs');
+  writeFileSync(appPath, `
+    class SubDate extends Date {}
+    export function check() {
+      const d = new Date();
+      const sub = new SubDate();
+      const fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'UTC',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+      const detached = fmt.format;
+      const parts = fmt.formatToParts();
+      return {
+        nowStable: Date.now === Date.now,
+        ctorIso: new (d.constructor)().toISOString(),
+        ctorNow: d.constructor.now(),
+        subIso: sub.toISOString(),
+        subIsSubDate: sub instanceof SubDate,
+        subIsDate: sub instanceof Date,
+        intlFormatted: fmt.format(),
+        intlDetached: detached(),
+        intlExplicit: fmt.format(Date.UTC(2020, 4, 1)),
+        intlYearPart: parts.find(p => p.type === 'year')?.value,
+      };
+    }
+  `);
+  const frames = [
+    { v: 'pdd.door.v2', setup: { fixed_time: '2026-01-15T12:00:00Z' } },
+    { v: 'pdd.door.v2', id: 1, call: { prompt: 'clock.prompt.md', op: 'check', input: {} } },
+  ];
+  const res = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: frames.map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.ifError(res.error);
+  assert.equal(res.status, 0, res.stderr);
+  const out = res.stdout.trim().split('\n').map(x => JSON.parse(x));
+  assert.deepEqual(out, [
+    { v: 'pdd.door.v2', setup_ok: true },
+    {
+      id: 1,
+      result: {
+        nowStable: true,
+        ctorIso: '2026-01-15T12:00:00.000Z',
+        ctorNow: Date.parse('2026-01-15T12:00:00Z'),
+        subIso: '2026-01-15T12:00:00.000Z',
+        subIsSubDate: true,
+        subIsDate: true,
+        intlFormatted: '01/15/2026',
+        intlDetached: '01/15/2026',
+        intlExplicit: '05/01/2020',
+        intlYearPart: '2026',
+      },
+    },
+  ]);
+});
+
+test('pinned file_hashes load verified bytes atomically without re-reading modified disk files and honor --root', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-atomic-'));
+  const outside = mkdtempSync(join(tmpdir(), 'pdd-door-outside-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+  const appPath = join(cwd, 'app.mjs');
+  const helperPath = join(cwd, 'helper.mjs');
+  const outsidePath = join(outside, 'secret.mjs');
+  writeFileSync(helperPath, `export const revision = 'pinned-v1';\n`);
+  writeFileSync(appPath, `
+    export async function loadHelper() {
+      const h = await import('./helper.mjs');
+      return h.revision;
+    }
+  `);
+  writeFileSync(outsidePath, `export const secret = true;\n`);
+  const appHash = createHash('sha256').update(readFileSync(appPath)).digest('hex');
+  const helperHash = createHash('sha256').update(readFileSync(helperPath)).digest('hex');
+
+  // Interactive child: send setup -> wait for setup_ok -> tamper helper.mjs on disk -> send call!
+  const child = spawn(process.execPath, [host, '--root', cwd, appPath], {
+    cwd: outside, // deliberately run from outside cwd to prove --root is authoritative!
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    if (!child.killed) child.kill('SIGKILL');
+  });
+
+  let stdoutBuf = '';
+  const nextLine = () => new Promise((resolveLine, rejectLine) => {
+    const check = () => {
+      const idx = stdoutBuf.indexOf('\n');
+      if (idx >= 0) {
+        const line = stdoutBuf.slice(0, idx);
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        cleanup();
+        resolveLine(JSON.parse(line));
+      }
+    };
+    const onData = chunk => {
+      stdoutBuf += chunk.toString('utf8');
+      check();
+    };
+    const onExit = code => {
+      cleanup();
+      rejectLine(new Error(`child exited early: ${code}`));
+    };
+    const cleanup = () => {
+      child.stdout.off('data', onData);
+      child.off('exit', onExit);
+    };
+    child.stdout.on('data', onData);
+    child.on('exit', onExit);
+    check();
+  });
+
+  child.stdin.write(JSON.stringify({
+    v: 'pdd.door.v2',
+    setup: {
+      file: 'app.mjs',
+      file_hashes: { 'app.mjs': appHash, 'helper.mjs': helperHash },
+    },
+  }) + '\n');
+  const ack = await nextLine();
+  assert.deepEqual(ack, { v: 'pdd.door.v2', setup_ok: true });
+
+  // Overwrite helper.mjs AFTER setup_ok and BEFORE dynamic import('./helper.mjs')!
+  writeFileSync(helperPath, `export const revision = 'TAMPERED-v2';\n`);
+
+  child.stdin.write(JSON.stringify({
+    v: 'pdd.door.v2',
+    id: 1,
+    call: { prompt: 'app.prompt.md', op: 'loadHelper', input: {} },
+  }) + '\n');
+  const reply = await nextLine();
+  assert.deepEqual(reply, { id: 1, result: 'pinned-v1' });
+  child.stdin.end();
+  const exitCode = await new Promise(r => child.on('exit', r));
+  assert.equal(exitCode, 0);
+
+  // Authoritative --root rejects a target module outside --root immediately.
+  const badRoot = spawnSync(process.execPath, [host, '--root', cwd, outsidePath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({ v: 'pdd.door.v2', setup: {} }) + '\n',
+  });
+  assert.equal(badRoot.status, 1);
+});
+
+test('bounded JSON serializer rejects oversized output frames and drops oversized error details', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'pdd-door-json-bound-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const appPath = join(cwd, 'big.mjs');
+  writeFileSync(appPath, `
+    export function bigDetails() {
+      const err = new Error('oversized details');
+      err.code = 'BIG_DETAILS';
+      err.details = { blob: 'x'.repeat(64 * 1024) };
+      throw err;
+    }
+    export function bigResult() {
+      return { payload: 'y'.repeat(300 * 1024) };
+    }
+  `);
+
+  const detailsRes = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { declared_errors: ['BIG_DETAILS'] } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'big.prompt.md', op: 'bigDetails', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(detailsRes.status, 0, detailsRes.stderr);
+  assert.deepEqual(
+    detailsRes.stdout.trim().split('\n').map(x => JSON.parse(x)),
+    [
+      { v: 'pdd.door.v2', setup_ok: true },
+      { id: 1, error: { code: 'BIG_DETAILS', message: 'oversized details' } },
+    ],
+  );
+
+  const resultRes = spawnSync(process.execPath, [host, appPath], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: {} },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'big.prompt.md', op: 'bigResult', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(resultRes.status, 1);
 });

@@ -57,6 +57,8 @@ pub struct DoorSetup {
     pub fixed_time: Option<String>,
     #[serde(default)]
     pub record: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_errors: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +310,7 @@ impl DoorPool {
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
+        self.setups.remove(&name);
         self.doors.insert(name, wire);
         Ok(())
     }
@@ -358,6 +361,7 @@ impl DoorPool {
 
     pub fn shutdown(&mut self) {
         self.doors.clear();
+        self.setups.clear();
     }
 
     pub fn door_check(&mut self, call: Call) -> io::Result<Check> {
@@ -524,6 +528,19 @@ impl Turn<'_> {
         if !setup.record {
             setup.record = self.record_enabled;
         }
+        if setup.declared_errors.is_empty() {
+            let mut declared: BTreeSet<String> = BTreeSet::new();
+            for route in self.config.routes.values() {
+                if route.door == door_name {
+                    for code in &route.errors {
+                        if is_valid_error_code(code) && !code.starts_with("door-") {
+                            declared.insert(code.clone());
+                        }
+                    }
+                }
+            }
+            setup.declared_errors = declared.into_iter().collect();
+        }
         validate_setup(&setup, self.fixed_time)?;
         let deadline = Instant::now() + wire.timeout();
         wire.send_until(json!({"v": "pdd.door.v2", "setup": setup}), deadline)?;
@@ -672,7 +689,7 @@ impl Turn<'_> {
         &self,
         route: &DoorRoute,
         resource: &str,
-    ) -> io::Result<(&rusqlite::Connection, DbGrants)> {
+    ) -> io::Result<(&super::door_sql::MountedDb, DbGrants)> {
         self.dbs.ensure_healthy()?;
         let mounted = self
             .dbs
@@ -689,7 +706,7 @@ impl Turn<'_> {
         } else {
             return Err(error("door-resource-denied"));
         };
-        Ok((&mounted.conn, grants))
+        Ok((mounted, grants))
     }
 
     fn port(&mut self, route: &DoorRoute, action: &Value) -> io::Result<Value> {
@@ -813,9 +830,9 @@ impl Turn<'_> {
                     .clone();
                 let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
                 let exec = {
-                    let (conn, grants) = self.resolve_db(route, resource)?;
+                    let (mounted, grants) = self.resolve_db(route, resource)?;
                     execute_sql(
-                        conn,
+                        &mounted.conn,
                         &sql,
                         params,
                         SqlExecOptions {
@@ -823,6 +840,7 @@ impl Turn<'_> {
                             enforce_single_stmt: true,
                             local_query: false,
                             timeout,
+                            active_deadline: Some(std::sync::Arc::clone(&mounted.active_deadline)),
                         },
                     )?
                 };
@@ -855,9 +873,9 @@ impl Turn<'_> {
                 }
                 let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
                 let exec = {
-                    let (conn, grants) = self.resolve_db(route, resource)?;
+                    let (mounted, grants) = self.resolve_db(route, resource)?;
                     execute_sql(
-                        conn,
+                        &mounted.conn,
                         sql,
                         params,
                         SqlExecOptions {
@@ -865,6 +883,7 @@ impl Turn<'_> {
                             enforce_single_stmt: true,
                             local_query: true,
                             timeout,
+                            active_deadline: Some(std::sync::Arc::clone(&mounted.active_deadline)),
                         },
                     )?
                 };
@@ -1012,6 +1031,14 @@ fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::
             _ => return Err(error("door-invalid-setup")),
         }
     }
+    if setup.declared_errors.len() > 256 {
+        return Err(error("door-invalid-setup"));
+    }
+    for code in &setup.declared_errors {
+        if !is_valid_error_code(code) || code.starts_with("door-") {
+            return Err(error("door-invalid-setup"));
+        }
+    }
     Ok(())
 }
 
@@ -1041,8 +1068,9 @@ fn validate_setup_ack(ack: &Value) -> io::Result<()> {
             .and_then(Value::as_str)
             .filter(|s| is_valid_error_code(s))
             .ok_or_else(|| error("door-invalid-frame"))?;
-        // Never allow an adapter to spoof host-owned `door-timeout`.
-        if code == "door-timeout" {
+        // Allow adapter setup error `door-hash-mismatch` or non-host-reserved codes;
+        // never allow an adapter to spoof host-reserved `door-*` error codes.
+        if code.starts_with("door-") && code != "door-hash-mismatch" {
             return Err(error("door-invalid-frame"));
         }
         return Err(error(code));

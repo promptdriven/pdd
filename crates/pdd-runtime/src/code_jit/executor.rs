@@ -279,9 +279,7 @@ impl Executor {
             _ => None,
         }
     }
-    /// For `door` bindings invoking `door-v2-js.mjs <relative-target>`, resolve the target
-    /// module path against the workspace root before switching the child cwd to scratch.
-    fn door_target_index(&self) -> Option<usize> {
+    fn js_door_script_index(&self) -> Option<usize> {
         let binding = self.binding();
         if binding.kind != "door" {
             return None;
@@ -290,11 +288,14 @@ impl Executor {
         let script_name = Path::new(&binding.start[script_idx])
             .file_name()
             .and_then(|s| s.to_str())?;
-        if script_name != "door-v2-js.mjs" {
-            return None;
-        }
+        (script_name == "door-v2-js.mjs").then_some(script_idx)
+    }
+    /// For `door` bindings invoking `door-v2-js.mjs <relative-target>`, resolve the target
+    /// module path against the workspace root before switching the child cwd to scratch.
+    fn door_target_index(&self) -> Option<usize> {
+        let script_idx = self.js_door_script_index()?;
         let target_idx = script_idx + 1;
-        let target = binding.start.get(target_idx)?;
+        let target = self.binding().start.get(target_idx)?;
         if target.starts_with('-') || Path::new(target).is_absolute() {
             return None;
         }
@@ -320,12 +321,34 @@ impl Executor {
             path.to_owned()
         });
         let artifact_idx = self.artifact_index();
+        let js_door_script_idx = self.js_door_script_index();
         let door_target_idx = self.door_target_index();
+        let authoritative_root = if !build {
+            js_door_script_idx.and_then(|script_idx| {
+                let target_arg = args.get(script_idx + 1)?;
+                let canon_root = fs::canonicalize(self.workspace.root()).ok()?;
+                let resolved_target = if Path::new(target_arg).is_absolute() {
+                    PathBuf::from(target_arg)
+                } else {
+                    self.workspace.root().join(target_arg)
+                };
+                let canon_target = fs::canonicalize(resolved_target).ok()?;
+                (canon_target.starts_with(&canon_root) && canon_target != canon_root)
+                    .then_some(canon_root)
+            })
+        } else {
+            None
+        };
         for (i, arg) in args.iter().enumerate().skip(1) {
             if !build && (artifact_idx == Some(i) || door_target_idx == Some(i)) {
                 cmd.arg(self.workspace.root().join(arg));
             } else {
                 cmd.arg(arg);
+            }
+            if !build && js_door_script_idx == Some(i) {
+                if let Some(root) = &authoritative_root {
+                    cmd.arg("--root").arg(root);
+                }
             }
         }
         cmd.env_clear().envs(&self.env).current_dir(if build {
@@ -388,6 +411,25 @@ impl Executor {
         if self.binding().kind != kind {
             return Err(error("wrong-boundary"));
         }
+        if let Some(script_idx) = self.js_door_script_index() {
+            if self.binding().start[script_idx + 1..]
+                .iter()
+                .any(|arg| arg == "--root" || arg.starts_with("--root="))
+            {
+                return Err(error("permission"));
+            }
+        }
+        if let Some(idx) = self.door_target_index() {
+            let rel = &self.binding().start[idx];
+            if rel.contains('\0') || rel.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(error("permission"));
+            }
+            let root = fs::canonicalize(self.workspace.root())?;
+            let target = fs::canonicalize(self.workspace.root().join(rel))?;
+            if !target.starts_with(&root) || target == root {
+                return Err(error("permission"));
+            }
+        }
         Ok(self.command(&self.binding().start, false))
     }
     pub fn cli(&self, argv: &[String], stdin: &[u8]) -> io::Result<Output> {
@@ -438,7 +480,6 @@ impl Executor {
         let mut out_res: Option<io::Result<Vec<u8>>> = None;
         let mut err_res: Option<io::Result<Vec<u8>>> = None;
         let mut write_res: Option<io::Result<()>> = None;
-        let mut exit_status: Option<std::process::ExitStatus> = None;
 
         loop {
             if out_res.is_none() {
@@ -464,51 +505,58 @@ impl Executor {
                     write_res = Some(r);
                 }
             }
-            if exit_status.is_none()
-                && process.has_exited()?
-                && out_res.is_some()
-                && err_res.is_some()
+            if process.has_exited()?
+                && matches!(
+                    (&out_res, &err_res, &write_res),
+                    (Some(_), Some(_), Some(_))
+                )
             {
-                if let Some(child) = process.child.as_mut() {
-                    if let Some(status) = child.try_wait()? {
-                        process.reaped = true;
-                        exit_status = Some(status);
-                    }
-                }
-            }
-            if let (Some(status), Some(Ok(stdout)), Some(Ok(stderr))) =
-                (exit_status, out_res.as_ref(), err_res.as_ref())
-            {
+                let (Some(out_r), Some(err_r), Some(write_r)) = (out_res, err_res, write_res)
+                else {
+                    unreachable!();
+                };
+                // Kill any background grandchildren in the child process group BEFORE reaping
+                // the direct child (while pgid is still pinned), then collect the exit status.
+                process.kill_process_group();
+                let status = process.reap_exited()?;
                 let _ = out_reader.join();
                 let _ = err_reader.join();
-                let write_outcome = match write_res {
-                    Some(r) => r,
-                    None => write_rx
-                        .recv_timeout(Duration::from_millis(50))
-                        .unwrap_or(Ok(())),
-                };
-                if let Err(e) = write_outcome {
+                let _ = writer.join();
+                if let Err(e) = write_r {
                     if e.kind() != io::ErrorKind::BrokenPipe {
                         return Err(e);
                     }
                 }
-                let _ = writer.join();
                 return Ok(Output {
                     status,
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
+                    stdout: out_r?,
+                    stderr: err_r?,
                 });
             }
             if Instant::now() >= deadline {
                 process.terminate_until(Instant::now() + TEARDOWN_WAIT_BUDGET);
-                // Give killed pipes a brief bounded chance to deliver EOF to reader/writer threads.
                 let join_deadline = Instant::now() + TEARDOWN_WAIT_BUDGET;
-                let _ =
-                    out_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
-                let _ =
-                    err_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
-                let _ =
-                    write_rx.recv_timeout(join_deadline.saturating_duration_since(Instant::now()));
+                if out_res.is_some()
+                    || out_rx
+                        .recv_timeout(join_deadline.saturating_duration_since(Instant::now()))
+                        .is_ok()
+                {
+                    let _ = out_reader.join();
+                }
+                if err_res.is_some()
+                    || err_rx
+                        .recv_timeout(join_deadline.saturating_duration_since(Instant::now()))
+                        .is_ok()
+                {
+                    let _ = err_reader.join();
+                }
+                if write_res.is_some()
+                    || write_rx
+                        .recv_timeout(join_deadline.saturating_duration_since(Instant::now()))
+                        .is_ok()
+                {
+                    let _ = writer.join();
+                }
                 return Err(error("cli-timeout"));
             }
             thread::sleep(Duration::from_millis(5));
@@ -540,7 +588,7 @@ impl Executor {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = Process::spawn(&mut cmd)?;
-        let http = Http {
+        let mut http = Http {
             child,
             host: self,
             client,
@@ -582,6 +630,7 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>>
 
 struct Process {
     child: Option<Child>,
+    exit_status: Option<std::process::ExitStatus>,
     reaped: bool,
 }
 impl Process {
@@ -603,19 +652,43 @@ impl Process {
         let child = cmd.spawn()?;
         Ok(Self {
             child: Some(child),
+            exit_status: None,
             reaped: false,
         })
     }
     fn id(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
     }
-    /// Non-reaping liveness check on Unix (`WNOWAIT`) so the child PID/PGID remains pinned
-    /// until `terminate_until()` kills the entire process group and reaps the child.
-    fn has_exited(&self) -> io::Result<bool> {
+    fn kill_process_group(&self) {
         if self.reaped {
-            return Ok(true);
+            return;
         }
         let Some(child) = self.child.as_ref() else {
+            return;
+        };
+        let pid = child.id();
+        #[cfg(unix)]
+        if let Ok(pgid) = libc::pid_t::try_from(pid) {
+            if pgid > 0 {
+                // Direct child has not been reaped yet, so pgid cannot have been recycled.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+        }
+    }
+    /// Non-reaping liveness check on Unix (`WNOWAIT`) so the child PID/PGID remains pinned
+    /// until `kill_process_group()` / `terminate_until()` runs; cross-platform `try_wait`
+    /// fallback on non-Unix platforms (e.g. Windows) caches the exit status cleanly.
+    fn has_exited(&mut self) -> io::Result<bool> {
+        if self.reaped || self.exit_status.is_some() {
+            return Ok(true);
+        }
+        let Some(child) = self.child.as_mut() else {
             return Ok(true);
         };
         #[cfg(unix)]
@@ -634,8 +707,30 @@ impl Process {
                     return Ok(unsafe { siginfo.si_pid() != 0 });
                 }
             }
+            Ok(false)
         }
-        Ok(false)
+        #[cfg(not(unix))]
+        {
+            if let Some(status) = child.try_wait()? {
+                self.exit_status = Some(status);
+                self.reaped = true;
+                self.child = None;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+    fn reap_exited(&mut self) -> io::Result<std::process::ExitStatus> {
+        if let Some(status) = self.exit_status {
+            return Ok(status);
+        }
+        let Some(mut child) = self.child.take() else {
+            return Err(error("cli-exited"));
+        };
+        let status = child.wait()?;
+        self.exit_status = Some(status);
+        self.reaped = true;
+        Ok(status)
     }
     fn terminate_until(&mut self, deadline: Instant) {
         if self.reaped {

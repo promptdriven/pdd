@@ -69,6 +69,7 @@ pub(super) struct MountedDb {
     pub conn: Connection,
     pub path: PathBuf,
     pub grants: DbGrants,
+    pub active_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 pub(super) struct DbPool {
@@ -424,7 +425,20 @@ impl DbPool {
 
         let release_sql = format!("RELEASE SAVEPOINT {name}");
         let rollback_sql = format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}");
-        let keys: Vec<String> = self.dbs.keys().cloned().collect();
+        // Release unchanged DBs first and dirty DBs last so a single-dirty-DB turn never
+        // commits its write before an unchanged DB could fail to release.
+        let mut keys: Vec<String> = self
+            .dbs
+            .keys()
+            .filter(|k| !self.dirty_dbs.contains(*k))
+            .cloned()
+            .collect();
+        keys.extend(
+            self.dbs
+                .keys()
+                .filter(|k| self.dirty_dbs.contains(*k))
+                .cloned(),
+        );
         let mut released: Vec<String> = Vec::with_capacity(keys.len());
 
         for (idx, key) in keys.iter().enumerate() {
@@ -556,29 +570,42 @@ pub(super) fn parse_fixed_time(raw: &str) -> io::Result<DateTime<Utc>> {
     Ok(dt.with_timezone(&Utc))
 }
 
+fn extract_cstr_prefix(val: ValueRef<'_>) -> Option<&str> {
+    let bytes = match val {
+        ValueRef::Text(b) | ValueRef::Blob(b) => b,
+        _ => return None,
+    };
+    let prefix = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    std::str::from_utf8(prefix).ok()
+}
+
 fn is_now_literal(val: ValueRef<'_>) -> bool {
-    matches!(
-        val,
-        ValueRef::Text(bytes)
-            if std::str::from_utf8(bytes).is_ok_and(|s| s.eq_ignore_ascii_case("now"))
-    )
+    extract_cstr_prefix(val).is_some_and(|s| s.eq_ignore_ascii_case("now"))
 }
 
 fn is_subsec_literal(val: ValueRef<'_>) -> bool {
-    matches!(
-        val,
-        ValueRef::Text(bytes)
-            if std::str::from_utf8(bytes).is_ok_and(|s| {
-                s.eq_ignore_ascii_case("subsec") || s.eq_ignore_ascii_case("subsecond")
-            })
-    )
+    extract_cstr_prefix(val)
+        .is_some_and(|s| s.eq_ignore_ascii_case("subsec") || s.eq_ignore_ascii_case("subsecond"))
 }
 
 fn eval_helper_datetime(
     helper: &Mutex<Connection>,
+    active_deadline: &Mutex<Option<Instant>>,
     fn_name: &str,
     args: &[Sql],
 ) -> rusqlite::Result<Sql> {
+    let now = Instant::now();
+    let outer_deadline = active_deadline.lock().ok().and_then(|g| *g);
+    let deadline = match outer_deadline {
+        Some(outer) => outer.min(now + CLOCK_HELPER_TIMEOUT),
+        None => now + CLOCK_HELPER_TIMEOUT,
+    };
+    if now >= deadline {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
     let placeholders = if args.is_empty() {
         String::new()
     } else {
@@ -588,7 +615,6 @@ fn eval_helper_datetime(
     let guard = helper
         .lock()
         .map_err(|_| rusqlite::Error::UserFunctionError("clock helper poisoned".into()))?;
-    let deadline = Instant::now() + CLOCK_HELPER_TIMEOUT;
     guard.progress_handler(1000, Some(move || Instant::now() >= deadline));
     let res = guard.query_row(&sql, rusqlite::params_from_iter(args.iter()), |row| {
         row.get::<_, Sql>(0)
@@ -600,6 +626,7 @@ fn eval_helper_datetime(
 fn install_clock_functions(
     conn: &Connection,
     fixed_time: Option<(DateTime<Utc>, &str)>,
+    active_deadline: Arc<Mutex<Option<Instant>>>,
 ) -> io::Result<()> {
     let Some((dt, raw)) = fixed_time else {
         conn.create_scalar_function(
@@ -621,9 +648,14 @@ fn install_clock_functions(
     } else {
         dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
     };
-    let helper = Arc::new(Mutex::new(
-        Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?,
-    ));
+    let helper_conn =
+        Connection::open_in_memory().map_err(|_| error("door-db-operation-failed"))?;
+    helper_conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_RESULT_BYTES as i32);
+    helper_conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 16 * 1024);
+    helper_conn
+        .execute_batch("PRAGMA cache_size = -1024;")
+        .map_err(|_| error("door-db-operation-failed"))?;
+    let helper = Arc::new(Mutex::new(helper_conn));
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
@@ -652,6 +684,7 @@ fn install_clock_functions(
 
     for fn_name in ["date", "time", "datetime", "julianday", "unixepoch"] {
         let helper_ref = Arc::clone(&helper);
+        let deadline_ref = Arc::clone(&active_deadline);
         let ts_ref = fixed_sql_ts.clone();
         conn.create_scalar_function(fn_name, -1, flags, move |ctx| {
             let n = ctx.len();
@@ -679,13 +712,14 @@ fn install_clock_functions(
                 }
                 collected
             };
-            eval_helper_datetime(&helper_ref, fn_name, &args)
+            eval_helper_datetime(&helper_ref, &deadline_ref, fn_name, &args)
         })
         .map_err(|_| error("door-db-operation-failed"))?;
     }
 
     {
         let helper_ref = Arc::clone(&helper);
+        let deadline_ref = Arc::clone(&active_deadline);
         let ts_ref = fixed_sql_ts.clone();
         conn.create_scalar_function("strftime", -1, flags, move |ctx| {
             let n = ctx.len();
@@ -715,13 +749,14 @@ fn install_clock_functions(
                 }
                 collected
             };
-            eval_helper_datetime(&helper_ref, "strftime", &args)
+            eval_helper_datetime(&helper_ref, &deadline_ref, "strftime", &args)
         })
         .map_err(|_| error("door-db-operation-failed"))?;
     }
 
     {
         let helper_ref = Arc::clone(&helper);
+        let deadline_ref = Arc::clone(&active_deadline);
         let ts_ref = fixed_sql_ts;
         conn.create_scalar_function("timediff", 2, flags, move |ctx| {
             let args: Vec<Sql> = (0..2)
@@ -734,7 +769,7 @@ fn install_clock_functions(
                     }
                 })
                 .collect();
-            eval_helper_datetime(&helper_ref, "timediff", &args)
+            eval_helper_datetime(&helper_ref, &deadline_ref, "timediff", &args)
         })
         .map_err(|_| error("door-db-operation-failed"))?;
     }
@@ -764,40 +799,79 @@ fn open_isolated_db(
         .map_err(|_| error("door-db-operation-failed"))?;
         backup_connection(&src_conn, &mut conn, deadline)?;
     }
-    // Enable WAL mode on every scratch DB so disk-backed multi-DB recovery can snapshot
-    // pre-transaction committed state lazily at commit time without blocking or RAM copies.
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
-        .map_err(|_| error("door-db-operation-failed"))?;
-    install_clock_functions(&conn, fixed_time.zip(fixed_time_raw))?;
-    if !res.seed.trim().is_empty() {
-        let guard = SqlDeadlineGuard::start(&conn, deadline)?;
-        let timed_out = guard.timed_out_flag();
-        conn.execute_batch(&res.seed)
-            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
-        if guard.is_timed_out() {
-            return Err(error("door-timeout"));
-        }
-    }
-    // Enforce defense-in-depth schema, memory, and page-count bounds (verify pragmas succeed).
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_RESULT_BYTES as i32);
-    let current_pages: i64 = conn
+    // Enforce working-memory, length, and page-count limits BEFORE executing any seed SQL.
+    let pre_seed_pages: i64 = conn
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(|_| error("door-db-operation-failed"))?;
-    let max_pages = current_pages
+    let max_pages = pre_seed_pages
         .saturating_add(MAX_EXTRA_DB_PAGES)
         .max(MAX_EXTRA_DB_PAGES);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQL_RESULT_BYTES as i32);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_RESULT_BYTES as i32);
+    // Enable WAL mode on every scratch DB so disk-backed multi-DB recovery can snapshot
+    // pre-transaction committed state lazily at commit time without blocking or RAM copies.
     conn.execute_batch(&format!(
-        "PRAGMA trusted_schema = OFF;
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
          PRAGMA cache_size = -4096;
+         PRAGMA temp_store = FILE;
          PRAGMA max_page_count = {max_pages};
          PRAGMA temp.max_page_count = {MAX_TEMP_DB_PAGES};"
     ))
     .map_err(|_| error("door-db-operation-failed"))?;
+    let active_deadline = Arc::new(Mutex::new(None));
+    install_clock_functions(
+        &conn,
+        fixed_time.zip(fixed_time_raw),
+        Arc::clone(&active_deadline),
+    )?;
+    if !res.seed.trim().is_empty() {
+        let seed_deadline = Instant::now() + timeout;
+        let _dl_guard = ActiveDeadlineGuard::set(&active_deadline, seed_deadline);
+        let guard = SqlDeadlineGuard::start(&conn, seed_deadline)?;
+        let timed_out = guard.timed_out_flag();
+        conn.execute_batch(&res.seed)
+            .map_err(|e| map_deadline_err(e, &timed_out, seed_deadline))?;
+        if guard.is_timed_out() {
+            return Err(error("door-timeout"));
+        }
+        if !conn.is_autocommit() {
+            return Err(error("door-db-operation-failed"));
+        }
+    }
+    // Re-assert and verify defense-in-depth schema, FK, memory, and page-count bounds after seed
+    // so seed SQL cannot disable foreign keys or raise limits.
+    let current_pages: i64 = conn
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(|_| error("door-db-operation-failed"))?;
+    let post_max_pages = current_pages
+        .saturating_add(MAX_EXTRA_DB_PAGES)
+        .max(max_pages);
+    conn.execute_batch(&format!(
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -4096;
+         PRAGMA temp_store = FILE;
+         PRAGMA max_page_count = {post_max_pages};
+         PRAGMA temp.max_page_count = {MAX_TEMP_DB_PAGES};"
+    ))
+    .map_err(|_| error("door-db-operation-failed"))?;
+    let fk_enabled: i64 = conn
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .map_err(|_| error("door-db-operation-failed"))?;
+    let trusted_schema: i64 = conn
+        .pragma_query_value(None, "trusted_schema", |row| row.get(0))
+        .map_err(|_| error("door-db-operation-failed"))?;
+    if fk_enabled != 1 || trusted_schema != 0 || !conn.is_autocommit() {
+        return Err(error("door-db-operation-failed"));
+    }
 
     Ok(MountedDb {
         conn,
         path: dest,
         grants: res.grants,
+        active_deadline,
     })
 }
 
@@ -1138,11 +1212,33 @@ impl Drop for UpdateHookGuard<'_> {
     }
 }
 
+struct ActiveDeadlineGuard {
+    slot: Arc<Mutex<Option<Instant>>>,
+}
+impl ActiveDeadlineGuard {
+    fn set(slot: &Arc<Mutex<Option<Instant>>>, deadline: Instant) -> Self {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(deadline);
+        }
+        Self {
+            slot: Arc::clone(slot),
+        }
+    }
+}
+impl Drop for ActiveDeadlineGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub(super) struct SqlExecOptions {
     pub grants: DbGrants,
     pub enforce_single_stmt: bool,
     pub local_query: bool,
     pub timeout: Duration,
+    pub active_deadline: Option<Arc<Mutex<Option<Instant>>>>,
 }
 
 pub(super) fn execute_sql(
@@ -1156,6 +1252,7 @@ pub(super) fn execute_sql(
         enforce_single_stmt,
         local_query,
         timeout,
+        active_deadline,
     } = opts;
     if !params.is_array() && !params.is_object() {
         return Err(invalid_action());
@@ -1183,6 +1280,7 @@ pub(super) fn execute_sql(
     {
         let admin_flag = Arc::clone(&denied_admin);
         let grant_flag = Arc::clone(&denied_grant);
+        let allow_read = grants.read;
         let allow_write = grants.write;
         db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             // Restrict transactional SQL to the `main` schema (blocking TEMP DDL, ATTACH,
@@ -1233,10 +1331,27 @@ pub(super) fn execute_sql(
                     Authorization::Deny
                 }
             }
-            AuthAction::Select
-            | AuthAction::Read { .. }
-            | AuthAction::Recursive
-            | AuthAction::Function { .. } => Authorization::Allow,
+            // Enforce read grants directly at the SQLite authorizer layer: write-only
+            // grants cannot execute SELECT, subqueries, INSERT ... SELECT, UPDATE ... FROM,
+            // or recursive CTEs, while ordinary single-table UPDATE/DELETE predicates and
+            // foreign-key checks remain permitted without returning rows.
+            AuthAction::Select | AuthAction::Recursive => {
+                if allow_read {
+                    Authorization::Allow
+                } else {
+                    grant_flag.store(true, Ordering::Release);
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Read { .. } => {
+                if allow_read || allow_write {
+                    Authorization::Allow
+                } else {
+                    grant_flag.store(true, Ordering::Release);
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Function { .. } => Authorization::Allow,
             _ => {
                 admin_flag.store(true, Ordering::Release);
                 Authorization::Deny
@@ -1246,6 +1361,9 @@ pub(super) fn execute_sql(
     let _auth_guard = AuthorizerGuard(db);
 
     let deadline = Instant::now() + timeout;
+    let _active_dl_guard = active_deadline
+        .as_ref()
+        .map(|slot| ActiveDeadlineGuard::set(slot, deadline));
     let deadline_guard = SqlDeadlineGuard::start(db, deadline)?;
     let timed_out = deadline_guard.timed_out_flag();
     let returning_limit_hit = Arc::new(AtomicBool::new(false));
@@ -1639,6 +1757,58 @@ mod tests {
     }
 
     #[test]
+    fn single_dirty_db_releases_last_so_unchanged_db_failure_rolls_back_cleanly() {
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let resources = BTreeMap::from([
+            (
+                "a_dirty".into(),
+                DatabaseResource {
+                    seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL);".into(),
+                    source_path: None,
+                    grants: rw,
+                },
+            ),
+            (
+                "z_clean".into(),
+                DatabaseResource {
+                    seed: "CREATE TABLE other (id INTEGER PRIMARY KEY);".into(),
+                    source_path: None,
+                    grants: rw,
+                },
+            ),
+        ]);
+        let mut pool = DbPool::open(&resources, "", None, None, Duration::from_secs(5)).unwrap();
+        pool.savepoint_begin("pdd_turn").unwrap();
+        pool.dbs["a_dirty"]
+            .conn
+            .execute("INSERT INTO items (id, v) VALUES (1, 'uncommitted')", [])
+            .unwrap();
+        pool.mark_dirty("a_dirty");
+
+        // Even though `a_dirty` sorts alphabetically before `z_clean`, `z_clean` MUST release
+        // first so a failure on `z_clean` rolls back `a_dirty` cleanly with zero partial writes.
+        let err = pool
+            .savepoint_release_with_hooks(
+                "pdd_turn",
+                |name, _| {
+                    if name == "z_clean" {
+                        Err(error("door-db-operation-failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), "door-db-operation-failed");
+        let snap = pool.snapshot_tables().unwrap();
+        assert_eq!(snap["a_dirty"]["items"], Vec::<Value>::new());
+    }
+
+    #[test]
     fn pre_existing_orphan_row_does_not_block_unrelated_commits_while_new_deferred_fk_does() {
         let rw = DbGrants {
             read: true,
@@ -1712,6 +1882,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .err()
@@ -1737,6 +1908,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::ZERO,
+                active_deadline: None,
             },
         )
         .err()
@@ -1754,6 +1926,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_millis(50),
+                active_deadline: None,
             },
         )
         .err()
@@ -1771,6 +1944,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .unwrap();
@@ -1786,6 +1960,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .unwrap();
@@ -1798,6 +1973,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .unwrap();
@@ -1810,6 +1986,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .unwrap();
@@ -1824,6 +2001,7 @@ mod tests {
                 enforce_single_stmt: true,
                 local_query: true,
                 timeout: Duration::from_secs(5),
+                active_deadline: None,
             },
         )
         .err()
