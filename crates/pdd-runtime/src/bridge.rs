@@ -206,10 +206,15 @@ impl RealCodeHandoff {
             {
                 return false;
             }
+            let cwd_path = Path::new(&unit.cwd);
             if unit.cwd.is_empty()
                 || unit.cwd.len() > 1024
                 || unit.cwd.contains('\0')
-                || !Path::new(&unit.cwd).starts_with(worktree_path)
+                || !cwd_path.is_absolute()
+                || cwd_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || !cwd_path.starts_with(worktree_path)
             {
                 return false;
             }
@@ -225,11 +230,17 @@ impl RealCodeHandoff {
             {
                 return false;
             }
-            if unit.files.iter().any(|f| !is_safe_handoff_rel_path(f)) {
+            let mut unique_files = BTreeSet::new();
+            for f in &unit.files {
+                if !is_safe_handoff_rel_path(f) || !unique_files.insert(f.as_str()) {
+                    return false;
+                }
+            }
+            if unique_files.len() != unit.file_hashes.len() {
                 return false;
             }
             if unit.file_hashes.iter().any(|(f, h)| {
-                !is_safe_handoff_rel_path(f)
+                !unique_files.contains(f.as_str())
                     || h.len() != 64
                     || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             }) {
@@ -298,6 +309,7 @@ pub struct TryOptionsExt {
     pub serve_options: ServeOptions,
     pub live_local: LiveLocalOptions,
     pub real_code: Option<RealCodeHandoff>,
+    pub allow_unverified_real_code: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1728,10 +1740,21 @@ pub fn run_try_ext(
     if let (Some(map), Some(path)) = (payload.as_object_mut(), arch_graph_path) {
         map.insert("arch_graph_path".to_string(), Value::String(path));
     }
+    let is_ci = env
+        .get("CI")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    let allow_unverified = ext.allow_unverified_real_code && !is_ci;
     if !ext.live_local.enabled {
-        if let Some(handoff) = ext.real_code.as_ref().filter(|h| h.is_valid(true)) {
+        if let Some(handoff) = ext
+            .real_code
+            .as_ref()
+            .filter(|h| h.is_valid(allow_unverified))
+        {
             if let (Some(map), Ok(val)) = (payload.as_object_mut(), serde_json::to_value(handoff)) {
                 map.insert("real_code".to_string(), val);
+                if allow_unverified {
+                    map.insert("real_code_dev".to_string(), Value::Bool(true));
+                }
             }
         }
     }
@@ -2195,6 +2218,20 @@ mod payload_file_tests {
             .file_hashes
             .insert("shop/basket.py".into(), "not-a-sha".into());
         assert!(!make(bad_hash).is_valid(true));
+
+        let mut env_indirect = valid_unit();
+        env_indirect.program = vec!["env".into(), "cargo".into(), "run".into()];
+        assert!(!make(env_indirect).is_valid(true));
+
+        let mut mismatched_files = valid_unit();
+        mismatched_files.files.push("shop/extra.py".into());
+        assert!(!make(mismatched_files).is_valid(true));
+
+        let mut extra_hash = valid_unit();
+        extra_hash
+            .file_hashes
+            .insert("shop/extra.py".into(), valid_hash.clone());
+        assert!(!make(extra_hash).is_valid(true));
     }
 }
 

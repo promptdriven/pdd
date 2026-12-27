@@ -1282,6 +1282,7 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
                 serve_options: serve_options.clone(),
                 live_local: ll,
                 real_code: None,
+                allow_unverified_real_code: false,
             };
             run_try_ext(opts.cwd, scoped_operands, &ext, bridge_env)
         };
@@ -1302,11 +1303,15 @@ pub(crate) fn dispatch_try(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
         return code;
     }
+    let allow_unverified_real_code = has_flag(&plan.options, "--dev")
+        && !has_flag(&plan.options, "--ci")
+        && !super::code_jit::is_ci_env(opts.env);
     let ext = TryOptionsExt {
         base: try_opts,
         serve_options,
         live_local,
         real_code: super::code_jit::real_code_handoff(plan, opts, false),
+        allow_unverified_real_code,
     };
     run_try_ext(opts.cwd, &plan.operands, &ext, opts.env)
 }

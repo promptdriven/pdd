@@ -426,6 +426,13 @@ impl DoorPool {
         setup: DoorSetup,
     ) -> io::Result<()> {
         validate_setup(&setup, self.fixed_time.as_deref())?;
+        if let Some(built) = executor.setup() {
+            if build_relevant_setup(built) != build_relevant_setup(&setup) {
+                return Err(error("door-invalid-setup"));
+            }
+        } else if executor.has_build() && build_relevant_setup(&setup) != DoorSetup::default() {
+            return Err(error("door-invalid-setup"));
+        }
         // Stage DB clock re-seeding and child process startup BEFORE mutating pool state so
         // a failed bind never leaves stale setup or clock configuration behind. Never allow
         // introducing a fixed clock after any turn has executed (would wipe retained DB state).
@@ -2501,6 +2508,14 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
             message: None,
             details: None,
         })
+    }
+}
+
+pub(crate) fn build_relevant_setup(setup: &DoorSetup) -> DoorSetup {
+    DoorSetup {
+        fixed_time: None,
+        record: false,
+        ..setup.clone()
     }
 }
 

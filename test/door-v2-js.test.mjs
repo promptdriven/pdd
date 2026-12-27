@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1074,4 +1074,138 @@ test('round-7: aggregate file_hashes budget, root package.json CJS/ESM format, r
   assert.equal(out[1].result, '2020-02-02T00:00:00.000Z');
   assert.equal(globalThis.Date, origDateRef, 'globalThis.Date must be restored after serveDoor');
   assert.equal(new Date().getUTCFullYear(), beforeYear, 'real clock must be restored after serveDoor');
+});
+
+test('door-v2-js supports setup.modules swap and typed error class round-trip scoped per route', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'pdd-door-modules-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const rootDir = realpathSync(tmp);
+  const srcDir = join(rootDir, 'src');
+  mkdirSync(srcDir, { recursive: true });
+
+  writeFileSync(join(srcDir, 'errors.mjs'), `
+export class OutOfStock extends Error {
+  constructor(msg) { super(msg); this.name = 'OutOfStock'; }
+}
+export class PricingOnlyError extends Error {
+  constructor(msg) { super(msg); this.name = 'PricingOnlyError'; }
+}
+`);
+  writeFileSync(join(srcDir, 'pricing.mjs'), `
+export async function quote(sku) {
+  return { from: 'real-disk-pricing', sku };
+}
+`);
+  writeFileSync(join(srcDir, 'basket.mjs'), `
+import { quote } from './pricing.mjs';
+import { OutOfStock, PricingOnlyError } from './errors.mjs';
+
+export async function buy(input) {
+  if (input.mode === 'throw-typed') {
+    throw new OutOfStock('sold out');
+  }
+  if (input.mode === 'throw-other-route') {
+    throw new PricingOnlyError('secret pricing detail');
+  }
+  try {
+    return await quote(input.sku);
+  } catch (err) {
+    return {
+      caughtOutOfStock: err instanceof OutOfStock,
+      code: err.code ?? null,
+      message: err.message ?? null,
+    };
+  }
+}
+`);
+
+  const setup = {
+    file: 'src/basket.mjs',
+    modules: {
+      'prompts/basket.prompt.md': {
+        file: 'src/basket.mjs',
+        operations: { buy: ['input'] },
+        errors: { OUT_OF_STOCK: 'src/errors.mjs#OutOfStock' },
+      },
+      'prompts/pricing.prompt.md': {
+        file: 'src/pricing.mjs',
+        operations: { quote: ['sku'] },
+        swap: { kind: 'prompt', prompt: 'prompts/pricing.prompt.md' },
+        errors: {
+          OUT_OF_STOCK: 'src/errors.mjs#OutOfStock',
+          PRICING_ONLY: 'src/errors.mjs#PricingOnlyError',
+        },
+      },
+    },
+  };
+
+  const child = spawn(process.execPath, [host, '--root', rootDir, join(srcDir, 'basket.mjs')], {
+    cwd: rootDir,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill());
+
+  let buf = '';
+  const pendingResolvers = [];
+  const lines = [];
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const parsed = JSON.parse(line);
+      if (pendingResolvers.length > 0) {
+        pendingResolvers.shift()(parsed);
+      } else {
+        lines.push(parsed);
+      }
+    }
+  });
+  const nextFrame = () => lines.length > 0
+    ? Promise.resolve(lines.shift())
+    : new Promise(r => pendingResolvers.push(r));
+  const send = obj => child.stdin.write(JSON.stringify(obj) + '\n');
+
+  send({ v: 'pdd.door.v2', setup });
+  assert.deepEqual(await nextFrame(), { v: 'pdd.door.v2', setup_ok: true });
+
+  // 1. Module swap intercepts src/pricing.mjs and invokes prompts/pricing.prompt.md instead of disk module.
+  send({ v: 'pdd.door.v2', id: 1, call: { prompt: 'prompts/basket.prompt.md', op: 'buy', input: { sku: 'tea' } } });
+  const inv1 = await nextFrame();
+  assert.deepEqual(inv1, {
+    id: 1,
+    invoke: { prompt: 'prompts/pricing.prompt.md', op: 'quote', input: { sku: 'tea' } },
+  });
+  send({ id: 1, invoke_result: { from: 'swapped-prompt', total: 500 } });
+  assert.deepEqual(await nextFrame(), { id: 1, result: { from: 'swapped-prompt', total: 500 } });
+
+  // 2. Inbound typed error: invoke error OUT_OF_STOCK reconstructs OutOfStock instance.
+  send({ v: 'pdd.door.v2', id: 2, call: { prompt: 'prompts/basket.prompt.md', op: 'buy', input: { sku: 'rare' } } });
+  const inv2 = await nextFrame();
+  assert.equal(inv2.invoke.prompt, 'prompts/pricing.prompt.md');
+  send({ id: 2, error: { code: 'OUT_OF_STOCK', declared: true, message: 'empty shelf' } });
+  assert.deepEqual(await nextFrame(), {
+    id: 2,
+    result: { caughtOutOfStock: true, code: 'OUT_OF_STOCK', message: 'empty shelf' },
+  });
+
+  // 3. Outbound typed error: throwing new OutOfStock() without .code serializes OUT_OF_STOCK.
+  send({ v: 'pdd.door.v2', id: 3, call: { prompt: 'prompts/basket.prompt.md', op: 'buy', input: { mode: 'throw-typed' } } });
+  assert.deepEqual(await nextFrame(), {
+    id: 3,
+    error: { code: 'OUT_OF_STOCK', message: 'sold out' },
+  });
+
+  // 4. Route scoping: throwing another module's error class on basket route fails closed.
+  send({ v: 'pdd.door.v2', id: 4, call: { prompt: 'prompts/basket.prompt.md', op: 'buy', input: { mode: 'throw-other-route' } } });
+  assert.deepEqual(await nextFrame(), {
+    id: 4,
+    error: { code: 'door-application-error' },
+  });
+
+  child.stdin.end();
+  await new Promise(resolve => child.once('exit', resolve));
 });

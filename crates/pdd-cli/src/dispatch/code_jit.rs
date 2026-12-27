@@ -780,17 +780,7 @@ fn route(
     }
     let requested = plan.options.get("--target").and_then(|t| t.as_str());
     let is_door_check = has("--door-check") || plan.command_id == "door.check";
-    let hosted_selector = check_blockers_only
-        || (test
-            && (has("--lf")
-                || has("--step")
-                || has("--journeys")
-                || has("--scenario-only")
-                || (has("--single-request") && !has("--jit"))
-                || ((has("--cache-clear") || has("--fresh"))
-                    && !has("--jit")
-                    && requested.is_none())))
-        || (!test && has("--fresh") && !has("--jit") && !is_door_check);
+    let hosted_selector = check_blockers_only || is_hosted_only_selector(plan, test);
     let hosted = || {
         if (test && !has("--target") && !has("--jit") && !hosted_selector) || forced {
             eprintln!("Interpreter");
@@ -1026,11 +1016,7 @@ fn route(
         }
         workspace.approve()?;
     }
-    let ci = has("--ci")
-        || opts
-            .env
-            .get("CI")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let ci = has("--ci") || is_ci_env(opts.env);
     let dev = has("--dev") && !ci && !test;
     // Enforce stored freshness/conflict/lost-baseline guards for selected prompts whose
     // `start` binding was removed from `pdd.json`, so deleting a target cannot bypass CI guards.
@@ -1662,12 +1648,13 @@ fn route(
                     .get(owner)
                     .ok_or_else(|| io::Error::other("missing-binding"))?
                     .clone();
+                let opening = open_executor_with_setup(&workspace, &targets[owner])?;
                 if cold.contains(owner) {
-                    Executor::stories(workspace.clone(), unit)
+                    Executor::stories(opening, unit)
                 } else if unit.policy.declared_unowned {
-                    Executor::unowned(workspace.clone(), unit)
+                    Executor::unowned(opening, unit)
                 } else {
-                    Executor::verified(workspace.clone(), vec![unit])
+                    Executor::verified(opening, vec![unit])
                 }
             },
             |owner| {
@@ -1847,12 +1834,13 @@ fn route(
                 .get(unit_owner)
                 .ok_or_else(|| io::Error::other("missing-binding"))?
                 .clone();
+            let opening = open_executor_with_setup(&workspace, &targets[unit_owner])?;
             if let Some(outcome) = dev_outcomes.get(unit_owner) {
-                Executor::development(workspace.clone(), unit, outcome)
+                Executor::development(opening, unit, outcome)
             } else if unit.policy.declared_unowned {
-                Executor::unowned(workspace.clone(), unit)
+                Executor::unowned(opening, unit)
             } else {
-                Executor::verified(workspace.clone(), vec![unit])
+                Executor::verified(opening, vec![unit])
             }
         };
         return match workspace.binding(owner)?.kind.as_str() {
@@ -2367,34 +2355,146 @@ fn collect_unit_operations(
     ops.into_iter().collect()
 }
 
-fn candidate_start_files(canon_root: &Path, start: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (idx, arg) in start.iter().enumerate() {
-        if idx > 0 && arg.starts_with('-') {
-            continue;
+pub(crate) fn is_ci_env(env: &BTreeMap<String, String>) -> bool {
+    env.get("CI")
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+fn is_hosted_only_selector(plan: &ParsedPlan, is_check: bool) -> bool {
+    let has = |s: &str| plan.options.contains_key(s);
+    let requested = plan.options.get("--target").and_then(|t| t.as_str());
+    let is_door_check = has("--door-check") || plan.command_id == "door.check";
+    let check_blockers_only = is_check
+        && [
+            "--lint",
+            "--local",
+            "--files",
+            "--read",
+            "--retry",
+            "--explain-bindings",
+            "--reconcile",
+            "--reconcile-stale",
+        ]
+        .iter()
+        .any(|s| has(s));
+    check_blockers_only
+        || (is_check
+            && (has("--lf")
+                || has("--step")
+                || has("--journeys")
+                || has("--scenario-only")
+                || (has("--single-request") && !has("--jit"))
+                || ((has("--cache-clear") || has("--fresh"))
+                    && !has("--jit")
+                    && requested.is_none())))
+        || (!is_check && has("--fresh") && !has("--jit") && !is_door_check)
+}
+
+fn parse_target_door_setup(target: &Value) -> io::Result<Option<DoorSetup>> {
+    if target["kind"].as_str() != Some("door") {
+        if target.get("setup").is_some() {
+            return Err(io::Error::other("wrong-boundary"));
         }
-        if is_safe_handoff_rel_path(arg) {
-            if let Ok(canon) = fs::canonicalize(canon_root.join(arg)) {
-                let canon = strip_windows_verbatim_path(canon);
-                if canon.starts_with(canon_root) && canon != canon_root && canon.is_file() {
-                    if let Ok(rel) = canon.strip_prefix(canon_root) {
-                        if let Some(rel_str) = rel.to_str() {
-                            let norm = rel_str.replace('\\', "/");
-                            if is_safe_handoff_rel_path(&norm) {
-                                out.push(norm);
-                            }
-                        }
+        return Ok(None);
+    }
+    let has_explicit_setup = target.get("setup").is_some();
+    let has_fixed_time = target.get("fixed_time").and_then(Value::as_str).is_some();
+    if !has_explicit_setup && !has_fixed_time {
+        return Ok(None);
+    }
+    let mut setup: DoorSetup = match target.get("setup") {
+        Some(raw) => serde_json::from_value(raw.clone())
+            .map_err(|_| io::Error::other("door-invalid-setup"))?,
+        None => DoorSetup::default(),
+    };
+    if setup.declared_errors.is_empty() {
+        if let Some(arr) = target.get("errors").and_then(Value::as_array) {
+            let mut errs = BTreeSet::new();
+            for code in arr.iter().filter_map(Value::as_str) {
+                if !code.is_empty() && !code.starts_with("door-") {
+                    errs.insert(code.to_owned());
+                }
+            }
+            setup.declared_errors = errs.into_iter().collect();
+        }
+    }
+    if setup.fixed_time.is_none() {
+        setup.fixed_time = target
+            .get("fixed_time")
+            .and_then(Value::as_str)
+            .map(String::from);
+    }
+    validate_door_setup(&setup, None)?;
+    if setup == DoorSetup::default() {
+        Ok(None)
+    } else {
+        Ok(Some(setup))
+    }
+}
+
+fn open_executor_with_setup(workspace: &Workspace, target: &Value) -> io::Result<Opening> {
+    match parse_target_door_setup(target)? {
+        Some(setup) => Ok(Opening::from((workspace.clone(), setup))),
+        None => Ok(Opening::from(workspace.clone())),
+    }
+}
+
+fn hash_dirty_workspace_path(hasher: &mut Sha256, canon_root: &Path, rel: &[u8]) {
+    const MAX_FULL_HASH_BYTES: u64 = 16 * 1024 * 1024;
+    hasher.update(b"path\0");
+    hasher.update(rel);
+    hasher.update(b"\0");
+    let Ok(rel_str) = std::str::from_utf8(rel) else {
+        hasher.update(b"nonutf8\0");
+        return;
+    };
+    if !is_safe_handoff_rel_path(rel_str) {
+        hasher.update(b"unsafe\0");
+        return;
+    }
+    let full = canon_root.join(rel_str);
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        hasher.update(b"missing\0");
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        hasher.update(b"symlink\0");
+        if let Ok(target) = fs::read_link(&full) {
+            hasher.update(target.to_string_lossy().as_bytes());
+        }
+        hasher.update(b"\0");
+    } else if meta.is_file() {
+        let len = meta.len();
+        hasher.update(b"file\0");
+        hasher.update(len.to_le_bytes());
+        if let Ok(mut file) = fs::File::open(&full) {
+            if len <= MAX_FULL_HASH_BYTES {
+                let _ = io::copy(&mut file, hasher);
+            } else {
+                use std::io::{Seek, SeekFrom};
+                let mut buf = vec![0u8; 65_536];
+                if let Ok(n) = file.read(&mut buf) {
+                    hasher.update(&buf[..n]);
+                }
+                if file.seek(SeekFrom::End(-65_536)).is_ok() {
+                    if let Ok(n) = file.read(&mut buf) {
+                        hasher.update(&buf[..n]);
                     }
                 }
             }
         }
+        hasher.update(b"\0");
+    } else if meta.is_dir() {
+        hasher.update(b"dir\0");
+    } else {
+        hasher.update(b"other\0");
     }
-    out
 }
 
 fn resolve_handoff_commit(
     canon_root: &Path,
     units: &BTreeMap<String, pdd_runtime::RealCodeUnit>,
+    unit_digests: &BTreeMap<String, (String, String)>,
     env: &BTreeMap<String, String>,
 ) -> String {
     let mut git_head = std::process::Command::new("git");
@@ -2412,34 +2512,62 @@ fn resolve_handoff_commit(
         .filter(|s| (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
     let mut git_status = std::process::Command::new("git");
-    git_status
-        .current_dir(canon_root)
-        .args(["status", "--porcelain", "--untracked-files=normal"]);
+    git_status.current_dir(canon_root).args([
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ]);
     if let Some(path) = env.get("PATH") {
         git_status.env("PATH", path);
     }
-    let status = git_status
+    let status_bytes = git_status
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        .map(|o| o.stdout);
 
-    if let (Some(ref sha), Some(ref st)) = (&head, &status) {
-        if st.trim().is_empty() {
+    if let (Some(ref sha), Some(ref st)) = (&head, &status_bytes) {
+        if st.is_empty() {
             return sha.to_ascii_lowercase();
         }
     }
 
     let mut hasher = Sha256::new();
+    hasher.update(b"dirty-v2\0");
     hasher.update(head.as_deref().unwrap_or("no-head").as_bytes());
     hasher.update(b"\0");
-    if let Some(st) = status.as_deref() {
-        hasher.update(st.as_bytes());
+    if let Some(st) = status_bytes.as_deref() {
+        hasher.update(st);
+        hasher.update(b"\0");
+        let mut entries = st.split(|&b| b == 0);
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let x = entry[0];
+            let y = entry[1];
+            let path_bytes = &entry[3..];
+            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes);
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                if let Some(orig) = entries.next() {
+                    hasher.update(b"orig\0");
+                    hasher.update(orig);
+                    hasher.update(b"\0");
+                }
+            }
+        }
     }
-    hasher.update(b"\0");
+    hasher.update(b"units\0");
     for (prompt, unit) in units {
         hasher.update(prompt.as_bytes());
         hasher.update(b"\0");
+        if let Some((prompt_hash, proof_hash)) = unit_digests.get(prompt) {
+            hasher.update(prompt_hash.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(proof_hash.as_bytes());
+            hasher.update(b"\0");
+        }
         hasher.update(unit.kind.as_bytes());
         hasher.update(b"\0");
         hasher.update(unit.cwd.as_bytes());
@@ -2453,6 +2581,12 @@ fn resolve_handoff_commit(
             hasher.update(b"=");
             hasher.update(hash.as_bytes());
             hasher.update(b"\0");
+        }
+        if let Some(setup) = &unit.setup {
+            if let Ok(setup_bytes) = serde_json::to_vec(setup) {
+                hasher.update(&setup_bytes);
+                hasher.update(b"\0");
+            }
         }
     }
     let digest = hex::encode(hasher.finalize());
@@ -2479,20 +2613,7 @@ pub(crate) fn real_code_handoff(
     {
         return None;
     }
-    if is_check
-        && [
-            "--lint",
-            "--local",
-            "--files",
-            "--read",
-            "--retry",
-            "--explain-bindings",
-            "--reconcile",
-            "--reconcile-stale",
-        ]
-        .iter()
-        .any(|flag| has(flag))
-    {
+    if is_hosted_only_selector(plan, is_check) {
         return None;
     }
     if !is_check && (has("--stop") || has("--save-last")) {
@@ -2540,15 +2661,12 @@ pub(crate) fn real_code_handoff(
     }
     let workspace = Workspace::open(&root, bindings).ok()?;
     let found = discover_project(&root, false).ok()?;
-    let ci = has("--ci")
-        || opts
-            .env
-            .get("CI")
-            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let ci = has("--ci") || is_ci_env(opts.env);
     let dev = !is_check && !ci && has("--dev");
     let surf = if is_check { "test" } else { "prompt" };
 
     let mut units = BTreeMap::new();
+    let mut unit_digests = BTreeMap::new();
     for (owner, target) in &targets {
         if is_interpret_only(target) || !is_safe_handoff_rel_path(owner) {
             continue;
@@ -2642,23 +2760,41 @@ pub(crate) fn real_code_handoff(
             continue;
         }
 
-        let unit_cwd = if let Some(rel_cwd) = target.get("cwd").and_then(Value::as_str) {
-            if !is_safe_handoff_rel_path(rel_cwd) {
-                continue;
-            }
-            let Ok(canon_cwd) = fs::canonicalize(canon_root.join(rel_cwd)) else {
-                continue;
+        let Ok(setup) = parse_target_door_setup(target) else {
+            continue;
+        };
+        let required = Required {
+            stem: owner.clone(),
+            snapshot: snapshot.clone(),
+            policy,
+        };
+        if !is_build_warm(&workspace, &required, setup.as_ref()) {
+            continue;
+        }
+
+        let (unit_cwd_path, unit_cwd) =
+            if let Some(rel_cwd) = target.get("cwd").and_then(Value::as_str) {
+                if !is_safe_handoff_rel_path(rel_cwd) {
+                    continue;
+                }
+                let Ok(canon_cwd) = fs::canonicalize(canon_root.join(rel_cwd)) else {
+                    continue;
+                };
+                let canon_cwd = strip_windows_verbatim_path(canon_cwd);
+                if !canon_cwd.starts_with(&canon_root) || !canon_cwd.is_dir() {
+                    continue;
+                }
+                let Some(cwd_str) = canon_cwd.to_str() else {
+                    continue;
+                };
+                (canon_cwd.clone(), cwd_str.to_owned())
+            } else {
+                (canon_root.clone(), worktree.clone())
             };
-            let canon_cwd = strip_windows_verbatim_path(canon_cwd);
-            if !canon_cwd.starts_with(&canon_root) || !canon_cwd.is_dir() {
-                continue;
-            }
-            let Some(cwd_str) = canon_cwd.to_str() else {
-                continue;
-            };
-            cwd_str.to_owned()
-        } else {
-            worktree.clone()
+
+        let Ok((program, start_files)) = resolve_handoff_program(&canon_root, &unit_cwd_path, b)
+        else {
+            continue;
         };
 
         let unit_env: BTreeMap<String, String> = b
@@ -2680,51 +2816,16 @@ pub(crate) fn real_code_handoff(
         {
             file_set.insert(target_file.replace('\\', "/"));
         }
-        for start_file in candidate_start_files(&canon_root, &b.start) {
+        for start_file in start_files {
             file_set.insert(start_file);
         }
-
-        let mut setup_opt = if b.kind == "door" {
-            let mut setup: DoorSetup = match target.get("setup") {
-                Some(raw_setup) => match serde_json::from_value(raw_setup.clone()) {
-                    Ok(parsed) => parsed,
-                    Err(_) => continue,
-                },
-                None => DoorSetup::default(),
-            };
-            for m in setup.modules.values() {
+        if let Some(s) = &setup {
+            for m in s.modules.values() {
                 if m.swap.is_none() && is_safe_handoff_rel_path(&m.file) {
                     file_set.insert(m.file.replace('\\', "/"));
                 }
             }
-            if setup.declared_errors.is_empty() {
-                let mut errs = BTreeSet::new();
-                if let Some(arr) = target.get("errors").and_then(Value::as_array) {
-                    for code in arr.iter().filter_map(Value::as_str) {
-                        if !code.is_empty() && !code.starts_with("door-") {
-                            errs.insert(code.to_owned());
-                        }
-                    }
-                }
-                for m in setup.modules.values() {
-                    for code in m.errors.keys() {
-                        if !code.is_empty() && !code.starts_with("door-") {
-                            errs.insert(code.clone());
-                        }
-                    }
-                }
-                setup.declared_errors = errs.into_iter().collect();
-            }
-            if setup.fixed_time.is_none() {
-                setup.fixed_time = target
-                    .get("fixed_time")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-            }
-            Some(setup)
-        } else {
-            None
-        };
+        }
 
         let files: Vec<String> = file_set.into_iter().collect();
         let mut file_hashes = BTreeMap::new();
@@ -2743,24 +2844,19 @@ pub(crate) fn real_code_handoff(
         if hash_failed {
             continue;
         }
-        if let Some(setup) = setup_opt.as_mut() {
-            if setup.file_hashes.is_none() && !file_hashes.is_empty() {
-                setup.file_hashes = Some(file_hashes.clone());
-            }
-            if validate_door_setup(setup, None).is_err() {
-                continue;
-            }
-        }
-        let setup = setup_opt.filter(|s| *s != DoorSetup::default());
         let operations = collect_unit_operations(&canon_root, owner, target, &found);
 
+        unit_digests.insert(
+            owner.clone(),
+            (snapshot.prompt_hash.clone(), snapshot.proof_hash.clone()),
+        );
         units.insert(
             owner.clone(),
             pdd_runtime::RealCodeUnit {
                 prompt: owner.clone(),
                 state: state_label.to_owned(),
                 kind: b.kind.clone(),
-                program: b.start.clone(),
+                program,
                 cwd: unit_cwd,
                 env: unit_env,
                 operations,
@@ -2774,7 +2870,7 @@ pub(crate) fn real_code_handoff(
     if units.is_empty() {
         return None;
     }
-    let commit = resolve_handoff_commit(&canon_root, &units, opts.env);
+    let commit = resolve_handoff_commit(&canon_root, &units, &unit_digests, opts.env);
     let handoff = pdd_runtime::RealCodeHandoff {
         schema_version: pdd_runtime::REAL_CODE_HANDOFF_SCHEMA_VERSION.to_owned(),
         commit,

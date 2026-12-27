@@ -206,6 +206,37 @@ fn configure_door(
     operations: impl IntoIterator<Item = String>,
     target: &Value,
 ) -> io::Result<()> {
+    let mut setup_errors: BTreeSet<String> = BTreeSet::new();
+    if let Some(raw_setup) = target.get("setup") {
+        let setup: DoorSetup =
+            serde_json::from_value(raw_setup.clone()).map_err(|_| error("door-invalid-setup"))?;
+        validate_door_setup(&setup, config.fixed_time.as_deref())?;
+        if config.fixed_time.is_none() {
+            config.fixed_time = setup.fixed_time.clone();
+        }
+        for code in &setup.declared_errors {
+            if !code.starts_with("door-") {
+                setup_errors.insert(code.clone());
+            }
+        }
+        if let Some(module) = setup.modules.get(prompt) {
+            for code in module.errors.keys() {
+                if !code.starts_with("door-") {
+                    setup_errors.insert(code.clone());
+                }
+            }
+        }
+    }
+    if let Some(ts) = target.get("fixed_time").and_then(Value::as_str) {
+        let probe = DoorSetup {
+            fixed_time: Some(ts.to_owned()),
+            ..Default::default()
+        };
+        validate_door_setup(&probe, config.fixed_time.as_deref())?;
+        if config.fixed_time.is_none() {
+            config.fixed_time = Some(ts.to_owned());
+        }
+    }
     if let Some(statements) = target.get("statements") {
         let statements: BTreeMap<String, String> = serde_json::from_value(statements.clone())?;
         for (name, sql) in statements {
@@ -225,6 +256,9 @@ fn configure_door(
         }
         if let Some(errors) = target.get("errors") {
             route.errors = serde_json::from_value(errors.clone())?;
+        }
+        for code in &setup_errors {
+            route.errors.insert(code.clone());
         }
         for (p, o) in target_invokes(target) {
             route.invokes.insert((p, o));

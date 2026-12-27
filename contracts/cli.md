@@ -179,14 +179,14 @@ Each `units[prompt]` entry is a `RealCodeUnit` object with:
 | Field | Type | Req | Rules |
 |---|---|---|---|
 | prompt | text | yes | Repo-relative prompt path matching the map key. |
-| state | text | yes | `"ready"` or `"declared-unowned"`, or `"unverified"` only in explicit dev code-only Try mode (never for Check, CI, or proof). |
+| state | text | yes | `"ready"` or `"declared-unowned"`, or `"unverified"` only when the host explicitly sets `real_code_dev: true` for dev code-only Try mode outside CI (never for Check, CI, or proof). |
 | kind | text | yes | `"door"`, `"cli"`, `"http"`, or `"mcp"`. |
-| program | array | yes | Non-empty UTF-8 argv array for the permitted local program (no indirect launchers). |
-| cwd | text | yes | Canonical working folder path (`<= 1024` chars) contained within `worktree`. |
+| program | array | yes | Non-empty UTF-8 argv array for the permitted local program (includes `--root <worktree>` for bundled JS doors; rejects indirect launchers including wrapper forms such as `env cargo run`). |
+| cwd | text | yes | Canonical working folder path (`<= 1024` chars) canonically contained within `worktree`. |
 | env | object | yes | Explicit allowlisted environment map (`Record<string, string>`, `{}` when none); local host-to-client only and never sent to the hosted Interpreter. |
 | operations | array | yes | Sorted list of permitted operation names (empty array when unscoped). |
-| files | array | yes | Sorted repo-relative owned or bound file paths. |
-| file_hashes | object | yes | Map of repo-relative file path to lowercase 64-char hex SHA-256 pinned at handoff time. |
-| setup | object | no | Optional `DoorSetup` payload (`modules`, `errors`, `declared_errors`, `fixed_time`, `file_hashes`, etc.) when `kind` is `"door"`. |
+| files | array | yes | Sorted unique repo-relative owned or bound file paths (keys match `file_hashes` 1-to-1). |
+| file_hashes | object | yes | Map of repo-relative file path to lowercase 64-char hex SHA-256 pinned at handoff time (exact 1-to-1 key match with `files`). |
+| setup | object | no | Optional `DoorSetup` payload (`modules`, `substitutions`, `declared_errors`, `fixed_time`, `file_hashes`, etc.) when `kind` is `"door"` and configured on the target (never auto-populating `setup.file_hashes`). |
 
 Fail-closed rules: omit `realCode` completely when `units` is empty, workspace approval is missing, or `--no-jit`, `--interpreter-only`, `--target interpreter`, `--target both`, `--live-local`, or diagnostic modes apply. When `input.realCode` is absent or a prompt is not listed in `units`, the client MUST NOT execute local code for that prompt and must use the hosted Interpreter.

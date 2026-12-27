@@ -2047,9 +2047,11 @@ pub(super) fn execute_sql(
 
     let denied_admin = Arc::new(AtomicBool::new(false));
     let denied_grant = Arc::new(AtomicBool::new(false));
+    let saw_top_level_insert = Arc::new(AtomicBool::new(false));
     {
         let admin_flag = Arc::clone(&denied_admin);
         let grant_flag = Arc::clone(&denied_grant);
+        let insert_flag = Arc::clone(&saw_top_level_insert);
         let allow_read = grants.read;
         let allow_write = grants.write;
         db.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -2091,8 +2093,18 @@ pub(super) fn execute_sql(
                     admin_flag.store(true, Ordering::Release);
                     Authorization::Deny
                 }
-                AuthAction::Insert { .. }
-                | AuthAction::Update { .. }
+                AuthAction::Insert { .. } => {
+                    if allow_write {
+                        if ctx.accessor.is_none() {
+                            insert_flag.store(true, Ordering::Release);
+                        }
+                        Authorization::Allow
+                    } else {
+                        grant_flag.store(true, Ordering::Release);
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Update { .. }
                 | AuthAction::Delete { .. }
                 | AuthAction::CreateTable { .. }
                 | AuthAction::CreateIndex { .. }
@@ -2278,6 +2290,31 @@ pub(super) fn execute_sql(
         return Err(error("door-timeout"));
     }
 
+    // Track whether the current statement actually inserted a row (SQLite retains
+    // sqlite3_last_insert_rowid() across UPDATE/DELETE/ignored INSERTs), and for
+    // write statements returning rows (INSERT/UPDATE/DELETE ... RETURNING), bound
+    // SQLite's pre-row-1 materialization directly via update_hook at MAX_SQL_ROWS.
+    let did_insert = Arc::new(AtomicBool::new(false));
+    let _update_guard = if is_write {
+        let modified = Arc::new(AtomicUsize::new(0));
+        let limit_flag = Arc::clone(&returning_limit_hit);
+        let insert_flag = Arc::clone(&did_insert);
+        let enforce_row_limit = returns_rows;
+        let interrupt = db.get_interrupt_handle();
+        db.update_hook(Some(move |action: Action, _: &str, _: &str, _: i64| {
+            if action == Action::SQLITE_INSERT {
+                insert_flag.store(true, Ordering::Release);
+            }
+            if enforce_row_limit && modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
+                limit_flag.store(true, Ordering::Release);
+                interrupt.interrupt();
+            }
+        }));
+        Some(UpdateHookGuard(db))
+    } else {
+        None
+    };
+
     if !returns_rows {
         let raw_affected = stmt.raw_execute().map_err(&map_sql_err)?;
         if deadline_guard.is_timed_out() {
@@ -2285,7 +2322,11 @@ pub(super) fn execute_sql(
         }
         // SQLite leaves sqlite3_changes() stale on DDL; report 0 for non-DML statements.
         let affected = if is_ddl { 0 } else { raw_affected };
-        let last_insert_id = (is_write && !is_ddl).then(|| db.last_insert_rowid());
+        let last_insert_id = (is_write
+            && !is_ddl
+            && saw_top_level_insert.load(Ordering::Acquire)
+            && did_insert.load(Ordering::Acquire))
+        .then(|| db.last_insert_rowid());
         let wire_value = if local_query {
             json!({
                 "columns": [],
@@ -2305,24 +2346,6 @@ pub(super) fn execute_sql(
             did_write: is_write,
         });
     }
-
-    // For write statements returning rows (INSERT/UPDATE/DELETE ... RETURNING), SQLite
-    // materializes all RETURNING rows before emitting row 1. Bound that materialization
-    // directly via update_hook so runaway RETURNING statements abort at MAX_SQL_ROWS.
-    let _update_guard = if is_write {
-        let modified = Arc::new(AtomicUsize::new(0));
-        let limit_flag = Arc::clone(&returning_limit_hit);
-        let interrupt = db.get_interrupt_handle();
-        db.update_hook(Some(move |_: Action, _: &str, _: &str, _: i64| {
-            if modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
-                limit_flag.store(true, Ordering::Release);
-                interrupt.interrupt();
-            }
-        }));
-        Some(UpdateHookGuard(db))
-    } else {
-        None
-    };
 
     let names: Vec<_> = stmt.column_names().into_iter().map(String::from).collect();
     // For object-keyed `sql.execute`, reject duplicate column names instead of silently
@@ -2396,7 +2419,10 @@ pub(super) fn execute_sql(
     let row_count = result.len();
     let affected_rows = (is_write && !is_ddl).then(|| db.changes() as usize);
     let wire_value = if local_query {
-        let last_insert_id = affected_rows.map(|_| db.last_insert_rowid());
+        let last_insert_id = (affected_rows.is_some()
+            && saw_top_level_insert.load(Ordering::Acquire)
+            && did_insert.load(Ordering::Acquire))
+        .then(|| db.last_insert_rowid());
         json!({
             "columns": names.clone(),
             "rows": result.clone(),
@@ -3297,5 +3323,70 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(dup_err.to_string(), "door-invalid-action");
+    }
+
+    #[test]
+    fn local_query_last_insert_id_only_reports_current_insert() {
+        let mut dbs = BTreeMap::new();
+        dbs.insert(
+            "app".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);".into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        let pool = DbPool::open(&dbs, "", None, None, Duration::from_secs(5)).unwrap();
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let run = |sql: &str| {
+            execute_sql(
+                &pool.dbs["app"].conn,
+                sql,
+                &json!([]),
+                SqlExecOptions {
+                    grants: rw,
+                    enforce_single_stmt: true,
+                    local_query: true,
+                    timeout: Duration::from_secs(5),
+                    active_deadline: None,
+                },
+            )
+            .unwrap()
+            .wire_value
+        };
+
+        let ins = run("INSERT INTO items (id, name) VALUES (17, 'tea')");
+        assert_eq!(ins["lastInsertId"], json!(17));
+
+        let upd = run("UPDATE items SET name = 'coffee' WHERE id = 17");
+        assert_eq!(upd["affectedRows"], json!(1));
+        assert_eq!(upd["lastInsertId"], Value::Null);
+
+        let upd_ret = run("UPDATE items SET name = 'cocoa' WHERE id = 17 RETURNING id");
+        assert_eq!(upd_ret["rows"], json!([[17]]));
+        assert_eq!(upd_ret["lastInsertId"], Value::Null);
+
+        let ignored = run("INSERT OR IGNORE INTO items (id, name) VALUES (17, 'dup')");
+        assert_eq!(ignored["affectedRows"], json!(0));
+        assert_eq!(ignored["lastInsertId"], Value::Null);
+
+        let conflict_upd = run(
+            "INSERT INTO items (id, name) VALUES (17, 'upsert') ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        );
+        assert_eq!(conflict_upd["lastInsertId"], Value::Null);
+
+        let del = run("DELETE FROM items WHERE id = 17");
+        assert_eq!(del["affectedRows"], json!(1));
+        assert_eq!(del["lastInsertId"], Value::Null);
+
+        let ins_ret = run("INSERT INTO items (id, name) VALUES (42, 'matcha') RETURNING id");
+        assert_eq!(ins_ret["rows"], json!([[42]]));
+        assert_eq!(ins_ret["lastInsertId"], json!(42));
     }
 }

@@ -4490,3 +4490,128 @@ fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {
         );
     }
 }
+
+#[test]
+fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
+    // 1. Wrapper commands cannot bypass the indirect-launcher ban.
+    for bad in [
+        vec!["env", "cargo", "run"],
+        vec!["/usr/bin/env", "FOO=1", "npm", "run", "dev"],
+        vec!["env", "-S", "cargo run"],
+        vec!["command", "go", "run", "."],
+        vec!["sh", "-c", "cargo run --quiet"],
+    ] {
+        let b = Binding {
+            kind: "door".into(),
+            build: vec![],
+            start: bad.into_iter().map(String::from).collect(),
+            env: vec![],
+        };
+        assert_eq!(
+            validate_binding(&b).unwrap_err().to_string(),
+            "indirect-start"
+        );
+    }
+    let ok_env = Binding {
+        kind: "door".into(),
+        build: vec![],
+        start: vec!["env".into(), "python3".into(), "door.py".into()],
+        env: vec![],
+    };
+    validate_binding(&ok_env).unwrap();
+
+    // 2. bind_with_setup rejects build-relevant setup mismatch against Executor::setup()
+    //    AND rejects supplying swaps on a built executor whose build ran without setup.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert!(std::process::Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::write(root.join("prompts/shop.prompt.md"), "# Shop\n").unwrap();
+    fs::write(root.join("build.sh"), "#!/bin/sh\ncp door_src.py door.py\n").unwrap();
+    fs::write(
+        root.join("door_src.py"),
+        "# Prompt: prompts/shop.prompt.md\nimport json, sys\nfor line in sys.stdin:\n  req = json.loads(line)\n  if 'setup' in req:\n    print(json.dumps({'v':'pdd.door.v2','setup_ok':True}), flush=True)\n  else:\n    print(json.dumps({'id':req['id'],'result':'ok'}), flush=True)\n",
+    )
+    .unwrap();
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        "prompts/shop.prompt.md".into(),
+        Binding {
+            kind: "door".into(),
+            build: vec!["sh".into(), "build.sh".into()],
+            start: vec!["python3".into(), "-u".into(), "door.py".into()],
+            env: vec![],
+        },
+    );
+    let ws = Workspace::open(root, bindings).unwrap();
+    ws.approve().unwrap();
+    let found = pdd_core::discovery::discover_project(root, false).unwrap();
+    let unit = Unit::discover(
+        &found,
+        "prompts/shop.prompt.md",
+        vec!["build.sh".into()],
+        "pdd-test".into(),
+    );
+    let snap = unit.capture(root).unwrap();
+    ws.record_pass("prompts/shop.prompt.md", &snap, Origin::LocalPddBuild)
+        .unwrap();
+    let req = Required {
+        stem: "prompts/shop.prompt.md".into(),
+        snapshot: snap,
+        policy: Policy::default(),
+    };
+
+    let setup_a = DoorSetup {
+        declared_errors: vec!["OUT_OF_STOCK".into()],
+        ..Default::default()
+    };
+    let setup_b = DoorSetup {
+        declared_errors: vec!["DIFFERENT_ERROR".into()],
+        ..Default::default()
+    };
+    let exec_a = Executor::verified((ws.clone(), setup_a.clone()), vec![req.clone()]).unwrap();
+    let mut pool = DoorPool::new(DoorConfig::default(), "").unwrap();
+    assert_eq!(
+        pool.bind_with_setup("shop".into(), exec_a, setup_b)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "mismatched build-relevant setup must be rejected"
+    );
+
+    // Same build-relevant setup with runtime-only fixed_time/record refinement succeeds!
+    let exec_a2 = Executor::verified((ws.clone(), setup_a.clone()), vec![req.clone()]).unwrap();
+    let mut setup_a_timed = setup_a;
+    setup_a_timed.fixed_time = Some("2026-01-15T12:00:00Z".into());
+    setup_a_timed.record = true;
+    pool.bind_with_setup("shop".into(), exec_a2, setup_a_timed)
+        .unwrap();
+
+    // Built executor opened WITHOUT setup cannot be given build-relevant swaps at bind time!
+    let exec_no_setup = Executor::verified(ws, vec![req]).unwrap();
+    let mut pool2 = DoorPool::new(DoorConfig::default(), "").unwrap();
+    let swap_setup = DoorSetup {
+        substitutions: BTreeMap::from([(
+            "./pricing.mjs".into(),
+            Substitution {
+                kind: "prompt".into(),
+                prompt: Some("prompts/pricing.prompt.md".into()),
+                resource: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    assert_eq!(
+        pool2
+            .bind_with_setup("shop".into(), exec_no_setup, swap_setup)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "built executor opened without setup must reject bind-time swaps"
+    );
+}

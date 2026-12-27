@@ -3459,9 +3459,40 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
   const escapedCwd = structuredClone(validHandoff);
   escapedCwd.units['prompts/basket.prompt.md'].cwd = resolve(worktree, '..');
   assert.equal(sanitizeRealCodeHandoff(escapedCwd, { allowUnverified: true }), undefined);
-  const indirect = structuredClone(validHandoff);
-  indirect.units['prompts/basket.prompt.md'].program = ['cargo', 'run'];
-  assert.equal(sanitizeRealCodeHandoff(indirect, { allowUnverified: true }), undefined);
+  for (const badProg of [
+    ['cargo', 'run'],
+    ['env', 'cargo', 'run'],
+    ['/usr/bin/env', 'FOO=1', 'npm', 'run', 'start'],
+    ['env', '-S', 'cargo run'],
+    ['command', 'go', 'run', '.'],
+    ['sh', '-c', 'cargo run'],
+  ]) {
+    const indirect = structuredClone(validHandoff);
+    indirect.units['prompts/basket.prompt.md'].program = badProg;
+    assert.equal(sanitizeRealCodeHandoff(indirect, { allowUnverified: true }), undefined, `should reject ${JSON.stringify(badProg)}`);
+  }
+
+  // Symlink cwd escape inside worktree must be rejected via canonical containment.
+  const outsideDir = mkdtempSync(join(tmpdir(), 'pdd-real-code-outside-'));
+  t.after(() => rmSync(outsideDir, { recursive: true, force: true }));
+  const symlinkCwd = join(worktree, 'escape-link');
+  symlinkSync(outsideDir, symlinkCwd);
+  const symHandoff = structuredClone(validHandoff);
+  symHandoff.units['prompts/basket.prompt.md'].cwd = symlinkCwd;
+  assert.equal(sanitizeRealCodeHandoff(symHandoff, { allowUnverified: true }), undefined);
+
+  // Malformed DoorSetup (escaping file, nested __proto__ key) and files/file_hashes mismatch fail closed.
+  const badSetupFile = structuredClone(validHandoff);
+  badSetupFile.units['prompts/basket.prompt.md'].setup = { file: '../outside.mjs' };
+  assert.equal(sanitizeRealCodeHandoff(badSetupFile, { allowUnverified: true }), undefined);
+
+  const protoSetup = structuredClone(validHandoff);
+  protoSetup.units['prompts/basket.prompt.md'].setup = JSON.parse('{"imports":{"__proto__":"evil"}}');
+  assert.equal(sanitizeRealCodeHandoff(protoSetup, { allowUnverified: true }), undefined);
+
+  const mismatchFiles = structuredClone(validHandoff);
+  mismatchFiles.units['prompts/basket.prompt.md'].files.push('shop/unhashed.py');
+  assert.equal(sanitizeRealCodeHandoff(mismatchFiles, { allowUnverified: true }), undefined);
 
   // End-to-end forwarding through runtime-runner.mjs into fake client runCheck & runTry!
   const fakeClientDir = join(tmp, 'fake-client');
@@ -3480,24 +3511,31 @@ export async function runTry(input) {
 `);
 
   const runnerPath = fileURLToPath(new URL('../runtime-jit/runtime-runner.mjs', import.meta.url));
-  const runBridge = (cmd, realCodePayload) => {
+  const runBridge = (cmd, realCodePayload, { realCodeDev = false, ciEnv = undefined } = {}) => {
     const payload = {
       cwd: worktree,
       words: [],
       options: {},
       client_version: '0.2.11',
       ...(realCodePayload !== undefined ? { real_code: realCodePayload } : {}),
+      ...(realCodeDev ? { real_code_dev: true } : {}),
     };
+    const env = {
+      ...process.env,
+      PDD_RUNTIME_CLIENT_PATH: fakeClientDir,
+      PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
+      PDD_NO_BACKGROUND_REFRESH: '1',
+    };
+    if (ciEnv === undefined) {
+      delete env.CI;
+    } else {
+      env.CI = ciEnv;
+    }
     const res = spawnSync(process.execPath, [runnerPath, cmd], {
       cwd: worktree,
       encoding: 'utf8',
       timeout: 15000,
-      env: {
-        ...process.env,
-        PDD_RUNTIME_CLIENT_PATH: fakeClientDir,
-        PDD_RUNTIME_PAYLOAD: JSON.stringify(payload),
-        PDD_NO_BACKGROUND_REFRESH: '1',
-      },
+      env,
     });
     assert.equal(res.status, 0, `cmd=${cmd} stderr=${res.stderr}`);
     return JSON.parse(readFileSync(recordFile, 'utf8'));
@@ -3506,7 +3544,10 @@ export async function runTry(input) {
   assert.deepEqual(runBridge('check', validHandoff), { kind: 'check', realCode: validHandoff });
   assert.deepEqual(runBridge('try', validHandoff), { kind: 'try', realCode: validHandoff });
   assert.deepEqual(runBridge('check', unverifiedHandoff), { kind: 'check', realCode: null });
-  assert.deepEqual(runBridge('try', unverifiedHandoff), { kind: 'try', realCode: unverifiedHandoff });
+  // Unverified Try requires explicit host real_code_dev authorization and non-CI environment!
+  assert.deepEqual(runBridge('try', unverifiedHandoff), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true, ciEnv: '1' }), { kind: 'try', realCode: null });
+  assert.deepEqual(runBridge('try', unverifiedHandoff, { realCodeDev: true }), { kind: 'try', realCode: unverifiedHandoff });
   assert.deepEqual(runBridge('check', { ...validHandoff, units: {} }), { kind: 'check', realCode: null });
   assert.deepEqual(runBridge('try', undefined), { kind: 'try', realCode: null });
 });

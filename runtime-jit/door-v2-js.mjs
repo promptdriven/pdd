@@ -81,11 +81,11 @@ function isSafeErrorObject(err) {
   return true;
 }
 
-function isSystemOrRuntimeError(error) {
+function isSystemOrRuntimeError(error, effectiveCode = error?.code) {
   if (!error || typeof error !== 'object') return true;
   if (error.declared === false) return true;
-  if (!isValidErrorCode(error.code)) return true;
-  if (error.code.startsWith('door-')) return true;
+  if (!isValidErrorCode(effectiveCode)) return true;
+  if (effectiveCode.startsWith('door-')) return true;
   if (typeof error.errno === 'number' || typeof error.syscall === 'string') return true;
   if (
     typeof error.path === 'string'
@@ -96,11 +96,11 @@ function isSystemOrRuntimeError(error) {
     return true;
   }
   if (
-    error.code.startsWith('ERR_')
-    || error.code.startsWith('UV_')
-    || error.code.startsWith('EAI_')
-    || error.code.startsWith('SQLITE_')
-    || POSIX_ERRNO_CODES.has(error.code)
+    effectiveCode.startsWith('ERR_')
+    || effectiveCode.startsWith('UV_')
+    || effectiveCode.startsWith('EAI_')
+    || effectiveCode.startsWith('SQLITE_')
+    || POSIX_ERRNO_CODES.has(effectiveCode)
   ) {
     return true;
   }
@@ -242,22 +242,50 @@ function sanitizeErrorDetails(details) {
   }
 }
 
+const JS_RESERVED_WORDS = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default',
+  'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function',
+  'if', 'implements', 'import', 'in', 'instanceof', 'interface', 'let', 'new', 'null',
+  'package', 'private', 'protected', 'public', 'return', 'static', 'super', 'switch', 'this',
+  'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield',
+]);
+
+function isValidJsIdentifier(name) {
+  return typeof name === 'string'
+    && /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/.test(name)
+    && !JS_RESERVED_WORDS.has(name);
+}
+
 // Positive disclosure contract: only serialize code/message/details for explicitly declared
-// application errors (either error.declared === true or error.code listed in setup.declared_errors).
-// All other exceptions fail closed to { code: "door-application-error" } with no diagnostics.
-function sanitizeApplicationError(error, declaredErrors) {
+// application errors (mapped typed error class on this route, error.declared === true, or
+// error.code listed in route declared errors). All other exceptions fail closed to
+// { code: "door-application-error" } with no diagnostics.
+function sanitizeApplicationError(error, declaredErrors, routeErrorClasses = []) {
   if (!error || typeof error !== 'object') {
     return { code: 'door-application-error' };
   }
-  const explicitlyDeclared = error.declared === true
-    || (typeof error.code === 'string' && declaredErrors.has(error.code));
-  if (!explicitlyDeclared || isSystemOrRuntimeError(error)) {
+  let resolvedCode = null;
+  for (const [ErrorClass, mappedCode] of routeErrorClasses) {
+    if (typeof ErrorClass === 'function' && error instanceof ErrorClass) {
+      resolvedCode = mappedCode;
+      break;
+    }
+  }
+  if (resolvedCode === null) {
+    const explicitlyDeclared = error.declared === true
+      || (typeof error.code === 'string' && declaredErrors.has(error.code));
+    if (!explicitlyDeclared || typeof error.code !== 'string' || !isValidErrorCode(error.code)) {
+      return { code: 'door-application-error' };
+    }
+    resolvedCode = error.code;
+  }
+  if (isSystemOrRuntimeError(error, resolvedCode)) {
     return { code: 'door-application-error' };
   }
-  const errPayload = { code: error.code };
-  if (typeof error.message === 'string' && error.message.length > 0 && error.message !== error.code) {
+  const errPayload = { code: resolvedCode };
+  if (typeof error.message === 'string' && error.message.length > 0 && error.message !== resolvedCode) {
     const cleanMsg = truncateUtf8Bytes(error.message.replace(/\0/g, ''), MAX_ERROR_MESSAGE_BYTES);
-    if (cleanMsg.length > 0 && cleanMsg !== error.code) {
+    if (cleanMsg.length > 0 && cleanMsg !== resolvedCode) {
       errPayload.message = cleanMsg;
     }
   }
@@ -461,23 +489,26 @@ function validateDeclaredErrors(setup) {
       declared.add(code);
     }
   }
-  if (setup.modules !== undefined) {
-    requireFrame(setup.modules && typeof setup.modules === 'object' && !Array.isArray(setup.modules));
-    const modEntries = Object.entries(setup.modules);
-    requireFrame(modEntries.length <= MAX_SUBSTITUTIONS);
-    for (const [, mod] of modEntries) {
-      requireFrame(mod && typeof mod === 'object' && !Array.isArray(mod));
-      if (mod.errors !== undefined) {
-        requireFrame(mod.errors && typeof mod.errors === 'object' && !Array.isArray(mod.errors));
-        for (const code of Object.keys(mod.errors)) {
-          requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
-          requireFrame(declared.size < MAX_DECLARED_ERRORS || declared.has(code));
-          declared.add(code);
-        }
-      }
-    }
-  }
   return declared;
+}
+
+function validateOneSubstitution(sub) {
+  requireFrame(sub && typeof sub === 'object' && !Array.isArray(sub));
+  const allowedKeys = new Set(['kind', 'prompt', 'resource']);
+  for (const k of Object.keys(sub)) {
+    requireFrame(allowedKeys.has(k));
+  }
+  if (sub.kind === 'prompt') {
+    requireFrame(typeof sub.prompt === 'string' && sub.prompt.length > 0 && sub.prompt.length <= 512 && !sub.prompt.includes('\0'));
+    requireFrame(sub.resource === undefined || sub.resource === null);
+    return { kind: 'prompt', prompt: sub.prompt };
+  }
+  if (sub.kind === 'database') {
+    requireFrame(isValidIdentifier(sub.resource));
+    requireFrame(sub.prompt === undefined || sub.prompt === null);
+    return { kind: 'database', resource: sub.resource };
+  }
+  throw new ProtocolError('door-invalid-frame');
 }
 
 function validateSubstitutions(setup) {
@@ -488,24 +519,99 @@ function validateSubstitutions(setup) {
   requireFrame(entries.length <= MAX_SUBSTITUTIONS);
   for (const [specifier, sub] of entries) {
     requireFrame(typeof specifier === 'string' && specifier.length > 0 && specifier.length <= 512 && !specifier.includes('\0'));
-    requireFrame(sub && typeof sub === 'object' && !Array.isArray(sub));
-    const allowedKeys = new Set(['kind', 'prompt', 'resource']);
-    for (const k of Object.keys(sub)) {
-      requireFrame(allowedKeys.has(k));
-    }
-    if (sub.kind === 'prompt') {
-      requireFrame(typeof sub.prompt === 'string' && sub.prompt.length > 0 && sub.prompt.length <= 512 && !sub.prompt.includes('\0'));
-      requireFrame(sub.resource === undefined || sub.resource === null);
-      subs.set(specifier, { kind: 'prompt', prompt: sub.prompt });
-    } else if (sub.kind === 'database') {
-      requireFrame(isValidIdentifier(sub.resource));
-      requireFrame(sub.prompt === undefined || sub.prompt === null);
-      subs.set(specifier, { kind: 'database', resource: sub.resource });
-    } else {
-      throw new ProtocolError('door-invalid-frame');
-    }
+    subs.set(specifier, validateOneSubstitution(sub));
   }
   return subs;
+}
+
+function resolveModulesConfig(setup, realRoot) {
+  const moduleSwaps = new Map();
+  const errorSpecs = [];
+  const promptErrorCodes = new Map();
+  if (setup.modules === undefined) {
+    return { ok: true, moduleSwaps, errorSpecs, promptErrorCodes };
+  }
+  requireFrame(setup.modules && typeof setup.modules === 'object' && !Array.isArray(setup.modules));
+  const entries = Object.entries(setup.modules);
+  requireFrame(entries.length <= MAX_SUBSTITUTIONS);
+  const allowedModKeys = new Set(['file', 'operations', 'swap', 'errors']);
+  for (const [promptPath, mod] of entries) {
+    requireFrame(isSafeRelativePath(promptPath));
+    requireFrame(mod && typeof mod === 'object' && !Array.isArray(mod));
+    for (const k of Object.keys(mod)) {
+      requireFrame(allowedModKeys.has(k));
+    }
+    requireFrame(isSafeRelativePath(mod.file));
+    const cleanOps = {};
+    if (mod.operations !== undefined) {
+      requireFrame(mod.operations && typeof mod.operations === 'object' && !Array.isArray(mod.operations));
+      const opEntries = Object.entries(mod.operations);
+      requireFrame(opEntries.length <= MAX_SUBSTITUTIONS);
+      for (const [opName, params] of opEntries) {
+        requireFrame(typeof opName === 'string' && opName.length > 0 && opName.length <= 256 && !opName.includes('\0'));
+        requireFrame(Array.isArray(params) && params.length <= 64);
+        for (const p of params) {
+          requireFrame(typeof p === 'string' && p.length > 0 && p.length <= 256 && !p.includes('\0'));
+        }
+        cleanOps[opName] = [...params];
+      }
+    }
+    if (mod.swap !== undefined && mod.swap !== null) {
+      const cleanSwap = validateOneSubstitution(mod.swap);
+      const lexical = resolve(realRoot, mod.file);
+      if (!isContainedIn(realRoot, lexical)) {
+        return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+      }
+      const entry = { ...cleanSwap, operations: cleanOps };
+      moduleSwaps.set(pathToFileURL(lexical).href, entry);
+      try {
+        const realTarget = realpathSync(lexical);
+        if (!isContainedIn(realRoot, realTarget)) {
+          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+        }
+        moduleSwaps.set(pathToFileURL(realTarget).href, entry);
+      } catch {
+        // Swapped module file need not exist on disk if lexical path is contained.
+      }
+    }
+    if (mod.errors !== undefined) {
+      requireFrame(mod.errors && typeof mod.errors === 'object' && !Array.isArray(mod.errors));
+      const errEntries = Object.entries(mod.errors);
+      requireFrame(errEntries.length <= MAX_DECLARED_ERRORS);
+      const codes = new Set();
+      for (const [code, spec] of errEntries) {
+        requireFrame(isValidErrorCode(code) && !code.startsWith('door-'));
+        requireFrame(typeof spec === 'string' && spec.length > 0 && spec.length <= 1024 && !spec.includes('\0'));
+        const hashIdx = spec.indexOf('#');
+        requireFrame(hashIdx > 0 && hashIdx < spec.length - 1);
+        const errFile = spec.slice(0, hashIdx);
+        const errExport = spec.slice(hashIdx + 1);
+        requireFrame(isSafeRelativePath(errFile) && isValidJsIdentifier(errExport));
+        const lexicalErr = resolve(realRoot, errFile);
+        if (!isContainedIn(realRoot, lexicalErr)) {
+          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+        }
+        let realErr;
+        try {
+          realErr = realpathSync(lexicalErr);
+        } catch {
+          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+        }
+        if (!isContainedIn(realRoot, realErr)) {
+          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+        }
+        codes.add(code);
+        errorSpecs.push({
+          promptPath,
+          code,
+          errUrl: pathToFileURL(realErr).href,
+          errExport,
+        });
+      }
+      promptErrorCodes.set(promptPath, codes);
+    }
+  }
+  return { ok: true, moduleSwaps, errorSpecs, promptErrorCodes };
 }
 
 function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir) {
@@ -725,12 +831,37 @@ function formatForPinnedUrl(
 
 function buildSubstitutionModuleSource(sub, bridgeKeyName) {
   const keyExpr = JSON.stringify(bridgeKeyName);
+  const opLines = [];
   if (sub.kind === 'prompt') {
     const promptExpr = JSON.stringify(sub.prompt);
+    if (sub.operations && typeof sub.operations === 'object') {
+      for (const [opName, paramNames] of Object.entries(sub.operations)) {
+        if (!isValidJsIdentifier(opName) || opName === 'invoke') continue;
+        const opExpr = JSON.stringify(opName);
+        if (Array.isArray(paramNames) && paramNames.length > 0) {
+          const namesExpr = JSON.stringify(paramNames);
+          opLines.push(
+            `export function ${opName}(...args) {`,
+            `  const names = ${namesExpr};`,
+            `  const input = {};`,
+            `  for (let i = 0; i < names.length; i += 1) {`,
+            `    if (i < args.length) input[names[i]] = args[i];`,
+            `  }`,
+            `  return getPorts().invoke(promptName, ${opExpr}, input);`,
+            `}`,
+          );
+        } else {
+          opLines.push(
+            `export function ${opName}(input = {}) { return getPorts().invoke(promptName, ${opExpr}, input); }`,
+          );
+        }
+      }
+    }
     return [
       `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
       `const promptName = ${promptExpr};`,
       `export function invoke(op, input) { return getPorts().invoke(promptName, op, input); }`,
+      ...opLines,
       `const target = new Proxy({}, {`,
       `  get(_t, prop) {`,
       `    if (prop === 'then' || typeof prop !== 'string') return undefined;`,
@@ -742,6 +873,24 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName) {
     ].join('\n') + '\n';
   }
   const resourceExpr = JSON.stringify(sub.resource);
+  if (sub.operations && typeof sub.operations === 'object') {
+    for (const opName of Object.keys(sub.operations)) {
+      if (
+        !isValidJsIdentifier(opName)
+        || opName === 'resource'
+        || opName === 'execute'
+        || opName === 'localQuery'
+        || opName === 'query'
+      ) {
+        continue;
+      }
+      opLines.push(
+        `export function ${opName}(sql, params = []) {`,
+        `  return getPorts().call('sql.local_query', { resource, sql, params });`,
+        `}`,
+      );
+    }
+  }
   return [
     `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
     `export const resource = ${resourceExpr};`,
@@ -752,6 +901,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName) {
     `  return getPorts().call('sql.local_query', { resource, sql, params });`,
     `}`,
     `export const query = localQuery;`,
+    ...opLines,
     `export default { resource, execute, localQuery, query };`,
   ].join('\n') + '\n';
 }
@@ -761,11 +911,13 @@ function installModuleHooks(
   pinnedLexicalUrls,
   realRoot,
   substitutions,
+  moduleSwaps,
   bridgeKeyName,
   onHashMismatch,
 ) {
   const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
-  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0);
+  const hasModSwaps = Boolean(moduleSwaps && moduleSwaps.size > 0);
+  const needsHooks = hasPins || Boolean(realRoot) || Boolean(substitutions && substitutions.size > 0) || hasModSwaps;
   if (!needsHooks) return { ok: true, hook: null };
   if (typeof nodeModule.registerHooks !== 'function') {
     return { ok: false, hook: null };
@@ -775,6 +927,23 @@ function installModuleHooks(
     throw new ProtocolError('door-hash-mismatch');
   };
   const subPrefix = 'pdd-sub:///';
+  const modSwapPrefix = 'pdd-modswap:///';
+  const resolveCandidateFileUrl = (specifier, context) => {
+    if (specifier.startsWith('file://')) {
+      return specifier.split(/[?#]/)[0];
+    }
+    if (
+      (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/'))
+      && context.parentURL?.startsWith('file://')
+    ) {
+      try {
+        return new URL(specifier, context.parentURL).href.split(/[?#]/)[0];
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
   const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
       if (substitutions && substitutions.has(specifier)) {
@@ -783,6 +952,30 @@ function installModuleHooks(
           format: 'module',
           shortCircuit: true,
         };
+      }
+      if (hasModSwaps) {
+        const candidateUrl = resolveCandidateFileUrl(specifier, context);
+        if (candidateUrl) {
+          let matchedKey = moduleSwaps.has(candidateUrl) ? candidateUrl : null;
+          if (!matchedKey) {
+            try {
+              const realTarget = realpathSync(fileURLToPath(candidateUrl));
+              if (realRoot && isContainedIn(realRoot, realTarget)) {
+                const canonUrl = pathToFileURL(realTarget).href;
+                if (moduleSwaps.has(canonUrl)) matchedKey = canonUrl;
+              }
+            } catch {
+              // ignore non-existent path
+            }
+          }
+          if (matchedKey) {
+            return {
+              url: modSwapPrefix + encodeURIComponent(matchedKey),
+              format: 'module',
+              shortCircuit: true,
+            };
+          }
+        }
       }
       // When hash pinning is active, intercept relative/file specifiers lexically BEFORE
       // Node follows a symlink that may have been swapped on disk after setup verification.
@@ -832,6 +1025,17 @@ function installModuleHooks(
           return {
             format: 'module',
             source: buildSubstitutionModuleSource(sub, bridgeKeyName),
+            shortCircuit: true,
+          };
+        }
+      }
+      if (url.startsWith(modSwapPrefix)) {
+        const keyUrl = decodeURIComponent(url.slice(modSwapPrefix.length));
+        const modSub = moduleSwaps?.get(keyUrl);
+        if (modSub) {
+          return {
+            format: 'module',
+            source: buildSubstitutionModuleSource(modSub, bridgeKeyName),
             shortCircuit: true,
           };
         }
@@ -1042,6 +1246,9 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   let seenCall = false;
   let activeSetup = null;
   let declaredErrors = new Set();
+  let promptErrorCodes = new Map();
+  let promptErrorClasses = new Map();
+  let promptErrorByCode = new Map();
   let moduleHook = null;
   let restoreFixedClock = null;
   let hashViolation = false;
@@ -1120,7 +1327,20 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         const key = kind === 'invoke' ? 'invoke_result' : 'reply';
         requireFrame(value?.id === id);
         if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
-          const err = new Error(value.error.message ?? value.error.code);
+          const ErrorClass = kind === 'invoke' && value.error.declared !== false
+            ? promptErrorByCode.get(payload.prompt)?.get(value.error.code)
+            : undefined;
+          let err;
+          if (typeof ErrorClass === 'function') {
+            try {
+              err = new ErrorClass(value.error.message ?? value.error.code);
+            } catch {
+              err = Object.create(ErrorClass.prototype);
+              err.message = value.error.message ?? value.error.code;
+            }
+          } else {
+            err = new Error(value.error.message ?? value.error.code);
+          }
           err.code = value.error.code;
           err.declared = Boolean(value.error.declared);
           if (value.error.details !== undefined) err.details = value.error.details;
@@ -1152,7 +1372,23 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       } else if (error instanceof ProtocolError) {
         throw error;
       } else {
-        reply = { error: sanitizeApplicationError(error, declaredErrors) };
+        let routeCodes = declaredErrors;
+        let routeClasses = [];
+        if (call.prompt && activeSetup?.modules && Object.hasOwn(activeSetup.modules, call.prompt)) {
+          const modCodes = promptErrorCodes.get(call.prompt);
+          routeCodes = modCodes && modCodes.size > 0
+            ? new Set([...declaredErrors, ...modCodes])
+            : declaredErrors;
+          routeClasses = promptErrorClasses.get(call.prompt) ?? [];
+        } else if (!call.prompt && promptErrorClasses.size === 1) {
+          const [[onlyPrompt, onlyClasses]] = promptErrorClasses.entries();
+          const modCodes = promptErrorCodes.get(onlyPrompt);
+          routeCodes = modCodes && modCodes.size > 0
+            ? new Set([...declaredErrors, ...modCodes])
+            : declaredErrors;
+          routeClasses = onlyClasses;
+        }
+        reply = { error: sanitizeApplicationError(error, routeCodes, routeClasses) };
       }
     } finally {
       active = false;
@@ -1186,16 +1422,25 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           await send({ v: version, error: { code: 'door-hash-mismatch' } });
           return;
         }
+        const resolvedMods = resolveModulesConfig(setup, verified.realRoot);
+        if (!resolvedMods.ok) {
+          await send({ v: version, error: { code: 'door-hash-mismatch' } });
+          return;
+        }
         if (setup.fixed_time !== undefined && setup.fixed_time !== null) {
           requireFrame(typeof setup.fixed_time === 'string');
           restoreFixedClock = installFixedClock(setup.fixed_time);
         }
         activeSetup = setup;
+        promptErrorCodes = resolvedMods.promptErrorCodes;
+        promptErrorClasses = new Map();
+        promptErrorByCode = new Map();
         const hookRes = installModuleHooks(
           verified.pinnedSources,
           verified.pinnedLexicalUrls,
           verified.realRoot,
           substitutions,
+          resolvedMods.moduleSwaps,
           bridgeKeyName,
           () => { hashViolation = true; },
         );
@@ -1205,6 +1450,24 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         }
         moduleHook = hookRes.hook;
         try {
+          const importedErrorMods = new Map();
+          for (const spec of resolvedMods.errorSpecs) {
+            let errMod = importedErrorMods.get(spec.errUrl);
+            if (!errMod) {
+              errMod = await import(spec.errUrl);
+              importedErrorMods.set(spec.errUrl, errMod);
+            }
+            const ErrorClass = errMod?.[spec.errExport];
+            requireFrame(typeof ErrorClass === 'function');
+            if (!promptErrorClasses.has(spec.promptPath)) {
+              promptErrorClasses.set(spec.promptPath, []);
+            }
+            promptErrorClasses.get(spec.promptPath).push([ErrorClass, spec.code]);
+            if (!promptErrorByCode.has(spec.promptPath)) {
+              promptErrorByCode.set(spec.promptPath, new Map());
+            }
+            promptErrorByCode.get(spec.promptPath).set(spec.code, ErrorClass);
+          }
           await ensureModule();
         } catch (err) {
           if (hashViolation || (err instanceof ProtocolError && err.code === 'door-hash-mismatch')) {

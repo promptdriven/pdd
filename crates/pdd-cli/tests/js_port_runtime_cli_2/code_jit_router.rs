@@ -6528,34 +6528,66 @@ process.exit(0);
     assert_eq!(u["operations"], json!(["redeem"]));
     assert_eq!(u["files"], json!(["ready.py"]));
     assert_eq!(u["file_hashes"], json!({"ready.py": ready_sha}));
-    assert_eq!(u["setup"]["declared_errors"], json!(["OUT_OF_STOCK"]));
-    assert_eq!(u["setup"]["file_hashes"], json!({"ready.py": ready_sha}));
+    assert!(
+        u.get("setup").is_none(),
+        "plain target without explicit setup must not auto-synthesize setup: {u}"
+    );
 
     // 2. Mixed Check on stale Story sends `real_code` with ONLY `ready` unit!
     let check_payload = run_capture(&["test", "stale"], home.path());
     assert_eq!(check_payload["real_code"], try_payload["real_code"]);
 
-    // 3. Uncommitted dirty workspace produces deterministic `dirty:<32hex>` commit identity!
-    fs::write(repo.join("untracked.txt"), "wip\n").unwrap();
-    let dirty_payload = run_capture(&[stale_owner], home.path());
-    let dirty_commit = dirty_payload["real_code"]["commit"].as_str().unwrap();
+    // 3. Uncommitted dirty workspace changes `dirty:<32hex>` when editing a dirty prompt twice
+    //    or editing files inside an untracked subdirectory!
+    fs::create_dir_all(repo.join("scratch_dir")).unwrap();
+    fs::write(repo.join("scratch_dir/a.txt"), "v1\n").unwrap();
+    let dirty_1 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(
-        dirty_commit.starts_with("dirty:") && dirty_commit.len() <= 160,
-        "expected dirty:<sha256_prefix>, got {dirty_commit}"
+        dirty_1.starts_with("dirty:") && dirty_1.len() <= 160,
+        "expected dirty:<sha256_prefix>, got {dirty_1}"
     );
-    fs::remove_file(repo.join("untracked.txt")).unwrap();
+    fs::write(repo.join("scratch_dir/a.txt"), "v2\n").unwrap();
+    let dirty_2 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        dirty_1, dirty_2,
+        "edits inside untracked directory must change dirty commit"
+    );
+    fs::remove_dir_all(repo.join("scratch_dir")).unwrap();
 
-    // 4. --no-jit and --interpreter-only omit `real_code` completely on BOTH Check and Try!
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v3.\n").unwrap();
+    let dirty_p1 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v4.\n").unwrap();
+    let dirty_p2 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        dirty_p1, dirty_p2,
+        "successive edits to already-dirty prompt must change dirty commit"
+    );
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v2 changed.\n").unwrap();
+
+    // 4. --no-jit, --interpreter-only, and hosted diagnostic selectors (--step, --lf, --fresh) omit `real_code`!
     for args in [
         vec![stale_owner, "--no-jit"],
         vec![stale_owner, "--interpreter-only"],
         vec!["test", "stale", "--no-jit"],
         vec!["test", "stale", "--interpreter-only"],
+        vec!["test", "stale", "--step", "s1"],
     ] {
         let p = run_capture(&args, home.path());
         assert!(
             p.get("real_code").is_none(),
-            "opt-out {args:?} must omit real_code: {p}"
+            "opt-out/diagnostic {args:?} must omit real_code: {p}"
         );
     }
 
@@ -6566,6 +6598,292 @@ process.exit(0);
         assert!(
             p.get("real_code").is_none(),
             "unapproved workspace {args:?} must omit real_code: {p}"
+        );
+    }
+}
+
+#[test]
+fn real_code_handoff_verifies_cwd_pins_js_door_root_and_build_freshness() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("shop")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("bin")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap(),
+    );
+
+    let js_door_host = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-js.mjs")
+        .canonicalize()
+        .unwrap();
+
+    let py_owner = "prompts/py_sub.prompt.md";
+    let js_owner = "prompts/js_sub.prompt.md";
+    let built_owner = "prompts/built.prompt.md";
+    let stale_owner = "prompts/stale.prompt.md";
+
+    fs::write(repo.join(py_owner), "# PySub\n\nRuns inside shop cwd.\n").unwrap();
+    fs::write(
+        repo.join(js_owner),
+        "# JsSub\n\nRuns JS door with helper import.\n",
+    )
+    .unwrap();
+    fs::write(repo.join(built_owner), "# Built\n\nRuns built script.\n").unwrap();
+    fs::write(repo.join(stale_owner), "# Stale\n\nStale v1.\n").unwrap();
+
+    let shop_py = "# Prompt: prompts/py_sub.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 1}}), flush=True)\n";
+    fs::write(repo.join("shop/door.py"), shop_py).unwrap();
+    fs::write(
+        repo.join("src/helper.mjs"),
+        "export function bonus() { return 7; }\n",
+    )
+    .unwrap();
+    let js_code = "// Prompt: prompts/js_sub.prompt.md\nimport { bonus } from './helper.mjs';\nexport function calc() { return { n: bonus(), now: new Date().toISOString() }; }\n";
+    fs::write(repo.join("src/solo.mjs"), js_code).unwrap();
+    let build_sh = "#!/bin/sh\ncat > bin/app <<'EOF'\n#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 2}}), flush=True)\nEOF\nchmod +x bin/app\n";
+    fs::write(repo.join("build.sh"), build_sh).unwrap();
+    fs::write(
+        repo.join("built_src.py"),
+        "# Prompt: prompts/built.prompt.md\nVAL = 2\n",
+    )
+    .unwrap();
+    fs::write(repo.join("stale.py"), "# Prompt: prompts/stale.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 3}}), flush=True)\n").unwrap();
+
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (py_owner): {
+                        "kind": "door",
+                        "cwd": "shop",
+                        "start": ["python3", "shop/door.py"]
+                    },
+                    (js_owner): {
+                        "kind": "door",
+                        "start": ["node", js_door_host.to_string_lossy(), "src/solo.mjs"],
+                        "setup": {
+                            "file": "src/solo.mjs",
+                            "fixed_time": "2026-01-15T12:00:00Z"
+                        }
+                    },
+                    (built_owner): {
+                        "kind": "door",
+                        "build": ["sh", "build.sh"],
+                        "start": ["./bin/app"],
+                        "inputs": ["build.sh"]
+                    },
+                    (stale_owner): {
+                        "kind": "door",
+                        "start": ["python3", "stale.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (name, owner, op, check) in [
+        ("py_sub", py_owner, "go", json!(["result", "/ok", "=", 1])),
+        (
+            "js_sub",
+            js_owner,
+            "calc",
+            json!(["result", "/now", "=", "2026-01-15T12:00:00.000Z"]),
+        ),
+        ("built", built_owner, "go", json!(["result", "/ok", "=", 2])),
+        ("stale", stale_owner, "go", json!(["result", "/ok", "=", 3])),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Passes.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": owner,
+                "steps": [{"id": "s1", "op": op, "input": {}, "checks": {"ok": [check]}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // `pdd test` passes ALL targets including JS door with `target.setup.fixed_time`!
+    passed(
+        &Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+
+    fs::write(repo.join(stale_owner), "# Stale\n\nStale v2.\n").unwrap();
+
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture_file = capture_dir.path().join("payload.json");
+    let fake_runner = capture_dir.path().join("fake-runner.mjs");
+    fs::write(
+        &fake_runner,
+        r#"
+import { readFileSync, writeFileSync } from 'node:fs';
+const raw = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_STDIN === '1'
+    ? readFileSync(0, 'utf8')
+    : process.env.PDD_RUNTIME_PAYLOAD_FILE
+      ? readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+      : (process.env.PDD_RUNTIME_PAYLOAD ?? '{}');
+writeFileSync(process.env.CAPTURE_FILE, raw);
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run_capture = |args: &[&str]| -> serde_json::Value {
+        let _ = fs::remove_file(&capture_file);
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", &fake_runner)
+            .env("CAPTURE_FILE", &capture_file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        serde_json::from_str(&fs::read_to_string(&capture_file).unwrap()).unwrap()
+    };
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    let payload = run_capture(&["test", "stale"]);
+    let units = payload["real_code"]["units"].as_object().unwrap();
+
+    // 1. py_sub with `cwd: "shop"` rewrites the proved script path to canonical `<repo>/shop/door.py`
+    //    so spawning `program` inside `cwd` executes the exact pinned & proved file!
+    let py_unit = &units[py_owner];
+    assert_eq!(py_unit["cwd"], format!("{canon_repo}/shop"));
+    assert_eq!(
+        py_unit["program"],
+        json!(["python3", format!("{canon_repo}/shop/door.py")])
+    );
+    assert_eq!(py_unit["files"], json!(["shop/door.py"]));
+    assert!(py_unit["file_hashes"].get("shop/door.py").is_some());
+
+    // 2. js_sub injected `--root <worktree>`, preserved explicit setup WITHOUT auto-populating
+    //    `setup.file_hashes`, AND actually runs cleanly importing `./helper.mjs`!
+    let js_unit = &units[js_owner];
+    let js_prog: Vec<String> = serde_json::from_value(js_unit["program"].clone()).unwrap();
+    assert_eq!(
+        js_prog,
+        vec![
+            "node".to_owned(),
+            js_door_host.to_string_lossy().into_owned(),
+            "--root".to_owned(),
+            canon_repo.clone(),
+            "src/solo.mjs".to_owned(),
+        ]
+    );
+    assert_eq!(js_unit["setup"]["fixed_time"], "2026-01-15T12:00:00Z");
+    assert!(
+        js_unit["setup"].get("file_hashes").is_none(),
+        "must not auto-populate setup.file_hashes: {js_unit}"
+    );
+    let mut js_child = Command::new(&js_prog[0])
+        .args(&js_prog[1..])
+        .current_dir(js_unit["cwd"].as_str().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = js_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"v": "pdd.door.v2", "setup": js_unit["setup"]})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", json!({"v": "pdd.door.v2", "id": 1, "call": {"prompt": js_owner, "op": "calc", "input": {}}})).unwrap();
+    }
+    let js_out = js_child.wait_with_output().unwrap();
+    assert!(
+        js_out.status.success(),
+        "handed-off JS door must run cleanly: {}",
+        String::from_utf8_lossy(&js_out.stderr)
+    );
+    let js_lines: Vec<serde_json::Value> = String::from_utf8(js_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(js_lines[0], json!({"v": "pdd.door.v2", "setup_ok": true}));
+    assert_eq!(
+        js_lines[1],
+        json!({"id": 1, "result": {"n": 7, "now": "2026-01-15T12:00:00.000Z"}})
+    );
+
+    // 3. built_owner is included while warm, and OMITTED when bin/app is tampered (stale binary)!
+    assert!(
+        units.contains_key(built_owner),
+        "warm built unit should be included"
+    );
+    fs::write(repo.join("bin/app"), "#!/bin/sh\necho tampered\n").unwrap();
+    let after_tamper = run_capture(&["test", "stale"]);
+    let tamper_units = after_tamper["real_code"]["units"].as_object().unwrap();
+    assert!(
+        !tamper_units.contains_key(built_owner),
+        "stale binary mismatching build.json must be omitted fail-closed"
+    );
+
+    // 4. Symlink escape in shop/door.py -> outside file omits py_sub fail-closed!
+    #[cfg(unix)]
+    {
+        let ext_file = outside.path().join("evil.py");
+        fs::write(&ext_file, "print('evil')\n").unwrap();
+        fs::remove_file(repo.join("shop/door.py")).unwrap();
+        std::os::unix::fs::symlink(&ext_file, repo.join("shop/door.py")).unwrap();
+        let after_sym = run_capture(&["test", "stale"]);
+        let sym_units = after_sym["real_code"]["units"].as_object().unwrap();
+        assert!(
+            !sym_units.contains_key(py_owner),
+            "symlink-escaped script under cwd must be omitted fail-closed"
         );
     }
 }
