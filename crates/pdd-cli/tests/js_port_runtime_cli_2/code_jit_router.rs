@@ -628,10 +628,27 @@ console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks
     let code = run(&["code"]);
     passed(&code);
     assert!(stderr(&code).lines().any(|l| l == "local code"));
-    // --no-jit stays accepted alongside --target code and --target both on legacy command bindings.
-    let code_no_jit = run(&["code", "--no-jit"]);
-    passed(&code_no_jit);
-    assert!(stderr(&code_no_jit).lines().any(|l| l == "local code"));
+    // Forced interpretation (--no-jit / --interpreter-only) must refuse legacy local
+    // execution under --target code and --target both (code-space-jit-router.prompt.md:64-66).
+    for flag in ["--no-jit", "--interpreter-only"] {
+        let code_forced = run(&["code", flag]);
+        assert_eq!(
+            code_forced.status.code(),
+            Some(1),
+            "{}",
+            stderr(&code_forced)
+        );
+        assert!(
+            stderr(&code_forced).contains("blocked: forced"),
+            "{}",
+            stderr(&code_forced)
+        );
+        assert!(
+            !stderr(&code_forced).lines().any(|l| l == "local code"),
+            "{}",
+            stderr(&code_forced)
+        );
+    }
     let both = run(&["both"]);
     passed(&both);
     assert!(
@@ -639,13 +656,25 @@ console.log(JSON.stringify({rows:[{test:'tests/hanoi.json',state:'passed',checks
         "{}",
         stderr(&both)
     );
-    let both_no_jit = run(&["both", "--no-jit"]);
-    passed(&both_no_jit);
-    assert!(
-        stderr(&both_no_jit).contains("local code + Interpreter"),
-        "{}",
-        stderr(&both_no_jit)
-    );
+    for flag in ["--no-jit", "--interpreter-only"] {
+        let both_forced = run(&["both", flag]);
+        assert_eq!(
+            both_forced.status.code(),
+            Some(1),
+            "{}",
+            stderr(&both_forced)
+        );
+        assert!(
+            stderr(&both_forced).contains("blocked: forced"),
+            "{}",
+            stderr(&both_forced)
+        );
+        assert!(
+            !stderr(&both_forced).contains("local code + Interpreter"),
+            "{}",
+            stderr(&both_forced)
+        );
+    }
     fs::remove_file(&runner).unwrap();
     let partial = run(&["both"]);
     assert!(!partial.status.success());
@@ -2043,15 +2072,17 @@ HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
     );
 
     // 2. `--page --no-open`, `PDD_NO_BROWSER=1`, and headless Linux suppress browser launch.
-    for (args, env_pairs) in [
+    let mut no_open_cases = vec![
         (vec![owner, "--page", "--no-open"], vec![("DISPLAY", ":0")]),
         (
             vec![owner, "--page"],
             vec![("DISPLAY", ":0"), ("PDD_NO_BROWSER", "1")],
         ),
-        (vec![owner, "--page"], vec![]),
         (vec![owner, "--serve", "0"], vec![("DISPLAY", ":0")]),
-    ] {
+    ];
+    #[cfg(not(target_os = "macos"))]
+    no_open_cases.push((vec![owner, "--page"], vec![]));
+    for (args, env_pairs) in no_open_cases {
         let _ = fs::remove_file(&browser_log);
         let mut child = spawn_cli(&args, &env_pairs);
         let mut line = String::new();
@@ -2087,4 +2118,1219 @@ HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()
         stop_supervised(child);
         assert!(!browser_log.exists(), "bare --serve must not open browser");
     }
+}
+
+#[test]
+fn mixed_story_shares_sqlite_world_across_engines_rejects_stale_revision_and_reports_null_unknown_usage(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let local_owner = "prompts/local_db.prompt.md";
+    let hosted_owner = "prompts/hosted_db.prompt.md";
+    fs::write(repo.join(local_owner), "# Local DB Door\n").unwrap();
+    fs::write(repo.join(hosted_owner), "# Hosted Enrich\n").unwrap();
+    fs::write(
+        repo.join("local_db.py"),
+        r#"# Prompt: prompts/local_db.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    inp = req["call"]["input"]
+    if op == "put":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": inp["id"], "val": inp["val"]}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"stored": inp["val"]}}), flush=True)
+    elif op == "read_all":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "all", "params": {}}}}), flush=True)
+        reply = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"count": len(reply), "rows": reply}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (local_owner): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "local_db.py"],
+                        "actions": ["sql.execute"],
+                        "seed": "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL)",
+                        "statements": {
+                            "ins": "INSERT INTO items (id, val) VALUES (:id, :val)",
+                            "all": "SELECT id, val FROM items ORDER BY id"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/local_only.md"),
+        "# Local only\n\n## Acceptance criteria\n\n1. **store** Stores row.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/local_only.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [{
+                "id": "s1",
+                "op": "put",
+                "input": {"id": 1, "val": "seed"},
+                "checks": {"store": [["result", "/stored", "=", "seed"]]}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/mixed_world.md"),
+        "# Mixed world\n\n## Acceptance criteria\n\n1. **w1** Local write.\n2. **w2** Hosted reads local row and writes second row.\n3. **w3** Local reads hosted row.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/mixed_world.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {
+                    "id": "s1",
+                    "entry_path": local_owner,
+                    "op": "put",
+                    "input": {"id": 1, "val": "from_local"},
+                    "checks": {"w1": [["result", "/stored", "=", "from_local"]]}
+                },
+                {
+                    "id": "s2",
+                    "entry_path": hosted_owner,
+                    "op": "enrich",
+                    "input": {},
+                    "checks": {"w2": [["result", "/seen_local", "=", "from_local"]]}
+                },
+                {
+                    "id": "s3",
+                    "entry_path": local_owner,
+                    "op": "read_all",
+                    "input": {},
+                    "checks": {"w3": [["result", "/count", "=", 2], ["result", "/rows/1/val", "=", "from_hosted"]]}
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("world_runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+const items = payload.world?.items ?? [];
+if (payload.expected_world_revision !== 1 || items.length !== 1 || items[0].val !== 'from_local') {
+  console.error('missing shared world or revision', JSON.stringify({rev: payload.expected_world_revision, items}));
+  process.exit(5);
+}
+const mode = process.env.TEST_WORLD_MODE || 'ok';
+if (mode === 'stale_rev') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: { seen_local: items[0].val },
+    base_world_revision: 0,
+    world: { items: [...items, { id: 2, val: 'from_hosted' }] },
+    usage: { calls: 1 }
+  }));
+} else if (mode === 'no_usage') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: { seen_local: items[0].val },
+    base_world_revision: payload.expected_world_revision,
+    world: { items: [...items, { id: 2, val: 'from_hosted' }] }
+  }));
+} else {
+  console.log(JSON.stringify({
+    ok: true,
+    result: { seen_local: items[0].val },
+    base_world_revision: payload.expected_world_revision,
+    world: { items: [...items, { id: 2, val: 'from_hosted' }] },
+    usage: { calls: 1 }
+  }));
+}
+"#,
+    )
+    .unwrap();
+
+    let run_mode = |mode: &str, args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("TEST_WORLD_MODE", mode)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Approve and run mixed_world: local SQLite write -> hosted reads payload.world -> hosted updates world -> local SQLite reads hosted row!
+    passed(&run_mode(
+        "ok",
+        &["test", "local_only", "--approve-workspace"],
+    ));
+    let ok = run_mode("ok", &["test", "mixed_world", "--json"]);
+    passed(&ok);
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_json["engine"], "mixed");
+    assert_eq!(ok_json["accounting"]["total_turns"], 3);
+    assert_eq!(ok_json["accounting"]["ai_calls"], 1);
+    assert_eq!(ok_json["ai_calls"], 1);
+
+    // P2 #1: Missing hosted `usage.calls` must report `null`, never `0`.
+    let no_usage = run_mode("no_usage", &["test", "mixed_world", "--json"]);
+    passed(&no_usage);
+    let nu_json: serde_json::Value = serde_json::from_slice(&no_usage.stdout).unwrap();
+    assert_eq!(nu_json["accounting"]["total_turns"], 3);
+    assert_eq!(nu_json["accounting"]["local_ai_calls"], 0);
+    assert!(nu_json["accounting"]["ai_calls"].is_null(), "{nu_json}");
+    assert!(nu_json["ai_calls"].is_null(), "{nu_json}");
+
+    // P1 #1: Stale hosted reply revision must be rejected with `revision-mismatch`.
+    let stale = run_mode("stale_rev", &["test", "mixed_world"]);
+    assert_eq!(stale.status.code(), Some(1), "{}", stderr(&stale));
+    assert!(
+        stderr(&stale).contains("revision-mismatch"),
+        "{}",
+        stderr(&stale)
+    );
+}
+
+#[test]
+fn failed_contract_preserves_baseline_for_ci_stale_and_conflict() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner = "prompts/inc.prompt.md";
+    let fail_flag = home.path().join("fail_now");
+    fs::write(repo.join(owner), "# Inc v1\n").unwrap();
+    fs::write(
+        repo.join("inc_door.py"),
+        format!(
+            r#"# Prompt: prompts/inc.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    if os.path.exists({flag}):
+        sys.exit(1)
+    n = req["call"]["input"]["n"]
+    print(json.dumps({{"id": req["id"], "result": {{"n": n + 1}}}}), flush=True)
+"#,
+            flag = serde_json::to_string(&fail_flag.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/inc.md"),
+        "# Inc\n\n## Acceptance criteria\n\n1. **inc** Increments.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/inc.json"),
+        json!({
+            "entry_path": owner,
+            "steps": [{"id": "s1", "op": "inc", "input": {"n": 2}, "checks": {"inc": [["result", "/n", "=", 3]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "-u", "inc_door.py"]}}}}).to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Warm passing receipt at (P1, C1).
+    passed(&run(&["test", "inc", "--approve-workspace"]));
+
+    // 2. Trigger transient failure on same (P1, C1) -> records failed contract.
+    fs::write(&fail_flag, "1").unwrap();
+    let failed = run(&["test", "inc"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    let _ = fs::remove_file(&fail_flag);
+    let blocked_failed = run(&["test", "inc"]);
+    assert_eq!(
+        blocked_failed.status.code(),
+        Some(1),
+        "{}",
+        stderr(&blocked_failed)
+    );
+    assert!(
+        stderr(&blocked_failed).contains("failed-contract"),
+        "{}",
+        stderr(&blocked_failed)
+    );
+
+    // 3. Edit ONLY the prompt -> baseline must still be remembered so `--ci --no-jit` blocks `ci-stale`!
+    fs::write(repo.join(owner), "# Inc v2\n").unwrap();
+    let ci_stale = run(&["test", "--ci", "--no-jit", "inc"]);
+    assert_eq!(ci_stale.status.code(), Some(1), "{}", stderr(&ci_stale));
+    assert!(
+        stderr(&ci_stale).contains("ci-stale"),
+        "prompt edit after failure must trigger ci-stale, got: {}",
+        stderr(&ci_stale)
+    );
+
+    // 4. Also edit owned code -> baseline must detect two-sided `conflict` instead of cold verification!
+    let code_src = fs::read_to_string(repo.join("inc_door.py")).unwrap();
+    fs::write(repo.join("inc_door.py"), format!("{code_src}\n# edited\n")).unwrap();
+    let conflict = run(&["test", "inc"]);
+    assert_eq!(conflict.status.code(), Some(1), "{}", stderr(&conflict));
+    assert!(
+        stderr(&conflict).contains("conflict"),
+        "prompt+code edit after failure must trigger conflict, got: {}",
+        stderr(&conflict)
+    );
+}
+
+#[test]
+fn prompt_only_steps_never_mint_local_receipt_or_local_label() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner_a = "prompts/a.prompt.md";
+    let owner_b = "prompts/b.prompt.md";
+    let b_ran_marker = home.path().join("b_ran");
+    fs::write(repo.join(owner_a), "# A\n").unwrap();
+    fs::write(repo.join(owner_b), "# B\n").unwrap();
+    fs::write(
+        repo.join("a_door.py"),
+        r#"# Prompt: prompts/a.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"ok": "a"}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("b_door.py"),
+        format!(
+            r#"# Prompt: prompts/b.prompt.md
+import json, pathlib, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    pathlib.Path({marker}).write_text("ran")
+    print(json.dumps({{"id": req["id"], "result": {{"ok": "b"}}}}), flush=True)
+"#,
+            marker = serde_json::to_string(&b_ran_marker.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (owner_a): {"kind": "door", "start": ["python3", "-u", "a_door.py"]},
+                    (owner_b): {"kind": "door", "start": ["python3", "-u", "b_door.py"]}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/po.md"),
+        "# PO\n\n## Acceptance criteria\n\n1. **c1** A runs locally.\n2. **c2** B runs prompt-only.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/po.json"),
+        json!({
+            "entry_path": owner_a,
+            "steps": [
+                {"id": "s1", "entry_path": owner_a, "op": "go", "input": {}, "checks": {"c1": [["result", "/ok", "=", "a"]]}},
+                {"id": "s2", "entry_path": owner_b, "op": "go", "target": "prompt", "input": {}, "checks": {"c2": [["result", "/ok", "=", "b"]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("po_runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+console.log(JSON.stringify({ ok: true, result: { ok: 'b' }, usage: { calls: 1 } }));
+"#,
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["test", "po", "--approve-workspace"]);
+    passed(&out);
+    let log = stderr(&out);
+    assert!(
+        log.contains(&format!(
+            "{owner_a}: local code (verified Stories, 0 AI calls)"
+        )),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&format!("{owner_b}: local code")),
+        "unexecuted prompt-only owner B must NOT print local code label: {log}"
+    );
+    assert!(!b_ran_marker.exists(), "B code must never have run");
+
+    // Because B never ran locally, B must NOT have a passing receipt (direct --call offline fails).
+    let offline_b = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+        .args([
+            "door", "check", owner_b, "--call", "go", "--input", "{}", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(offline_b.status.code(), Some(1), "{}", stderr(&offline_b));
+    assert!(
+        !b_ran_marker.exists(),
+        "B must not be treated as ready/warm"
+    );
+}
+
+#[test]
+fn mixed_story_enforces_max_total_calls_across_hosted_steps_and_hosted_batch() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let local_owner = "prompts/local_step.prompt.md";
+    let hosted_owner = "prompts/hosted_step.prompt.md";
+    fs::write(repo.join(local_owner), "# Local\n").unwrap();
+    fs::write(repo.join(hosted_owner), "# Hosted\n").unwrap();
+    fs::write(
+        repo.join("local_step.py"),
+        r#"# Prompt: prompts/local_step.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": req["id"], "result": {"n": 1}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code": {"targets": {(local_owner): {"kind": "door", "start": ["python3", "-u", "local_step.py"]}}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/two_hosted.md"),
+        "# Two hosted\n\n## Acceptance criteria\n\n1. **c1** Local.\n2. **c2** Hosted 1.\n3. **c3** Hosted 2.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/two_hosted.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "entry_path": local_owner, "op": "go", "input": {}, "checks": {"c1": [["result", "/n", "=", 1]]}},
+                {"id": "s2", "entry_path": hosted_owner, "op": "h1", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}},
+                {"id": "s3", "entry_path": hosted_owner, "op": "h2", "input": {}, "checks": {"c3": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/one_hosted.md"),
+        "# One hosted\n\n## Acceptance criteria\n\n1. **c1** Local.\n2. **c2** Hosted 1.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/one_hosted.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "entry_path": local_owner, "op": "go", "input": {}, "checks": {"c1": [["result", "/n", "=", 1]]}},
+                {"id": "s2", "entry_path": hosted_owner, "op": "h1", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/hosted_only.md"),
+        "# Hosted only\n\n## Acceptance criteria\n\n1. **c1** Pure hosted.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/hosted_only.json"),
+        json!({
+            "entry_path": hosted_owner,
+            "steps": [{"id": "s1", "entry_path": hosted_owner, "op": "h1", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let call_log = home.path().join("calls.log");
+    let runner = home.path().join("budget_runner.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation, max_calls: payload.max_calls, max_total_calls: payload.options?.['--max-total-calls']}}) + '\n');
+if (process.argv[2] === 'call') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
+}} else {{
+  console.log(JSON.stringify({{ exit_code: 0 }}));
+}}
+"#,
+            log = serde_json::to_string(&call_log.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Approve & warm local_step.
+    passed(&run(&["test", "one_hosted", "--approve-workspace"]));
+
+    // 1. `--max-total-calls 1` on a Story with 2 hosted steps must stop after 1 hosted call!
+    let _ = fs::remove_file(&call_log);
+    let capped_steps = run(&["test", "two_hosted", "--max-total-calls", "1"]);
+    assert_eq!(
+        capped_steps.status.code(),
+        Some(1),
+        "{}",
+        stderr(&capped_steps)
+    );
+    assert!(
+        stderr(&capped_steps).contains("max-total-calls-exceeded"),
+        "{}",
+        stderr(&capped_steps)
+    );
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        logged.len(),
+        1,
+        "must stop before submitting second hosted step: {logged:?}"
+    );
+
+    // 2. Mixed Story (1 hosted call) + hosted_only Story with `--max-total-calls 1` must NOT start hosted_only!
+    let _ = fs::remove_file(&call_log);
+    let capped_batch = run(&[
+        "test",
+        "one_hosted",
+        "hosted_only",
+        "--max-total-calls",
+        "1",
+    ]);
+    assert_eq!(
+        capped_batch.status.code(),
+        Some(1),
+        "{}",
+        stderr(&capped_batch)
+    );
+    assert!(
+        stderr(&capped_batch).contains("max-total-calls-exceeded"),
+        "{}",
+        stderr(&capped_batch)
+    );
+    let logged2: Vec<serde_json::Value> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        logged2.len(),
+        1,
+        "hosted_only batch must not be dispatched when budget exhausted: {logged2:?}"
+    );
+
+    // 3. With `--max-total-calls 3`, hosted_only receives remaining budget `2` (3 - 1 = 2)!
+    let _ = fs::remove_file(&call_log);
+    let passed_batch = run(&[
+        "test",
+        "one_hosted",
+        "hosted_only",
+        "--max-total-calls",
+        "3",
+    ]);
+    passed(&passed_batch);
+    let logged3: Vec<serde_json::Value> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(logged3.len(), 2, "{logged3:?}");
+    assert_eq!(logged3[1]["cmd"], "check");
+    assert_eq!(logged3[1]["max_total_calls"], 2);
+}
+
+#[test]
+fn target_code_runs_combined_legacy_and_jit_selection() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let legacy_owner = "prompts/legacy.prompt.md";
+    let jit_owner = "prompts/jit.prompt.md";
+    let unbound_owner = "prompts/unbound.prompt.md";
+    let legacy_marker = home.path().join("legacy_ran");
+    let jit_marker = home.path().join("jit_ran");
+    fs::write(repo.join(legacy_owner), "# Legacy\n").unwrap();
+    fs::write(repo.join(jit_owner), "# JIT\n").unwrap();
+    fs::write(repo.join(unbound_owner), "# Unbound\n").unwrap();
+    fs::write(
+        repo.join("legacy.py"),
+        format!(
+            "import pathlib, sys\npathlib.Path({m}).write_text('legacy')\nprint('legacy-ok')\n",
+            m = serde_json::to_string(&legacy_marker.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("jit.py"),
+        format!(
+            "# Prompt: prompts/jit.prompt.md\nimport pathlib\npathlib.Path({m}).write_text('jit')\nprint('jit-ok')\n",
+            m = serde_json::to_string(&jit_marker.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/legacy.md"),
+        "# Legacy\n\n## Acceptance criteria\n\n1. **leg** Legacy runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/legacy.json"),
+        json!({
+            "entry_path": legacy_owner,
+            "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"leg": [["result", "/stdout", "=", "legacy-ok\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/jit.md"),
+        "# JIT\n\n## Acceptance criteria\n\n1. **jit** JIT runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/jit.json"),
+        json!({
+            "entry_path": jit_owner,
+            "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"jit": [["result", "/stdout", "=", "jit-ok\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/unbound.md"),
+        "# Unbound\n\n## Acceptance criteria\n\n1. **unb** Unbound.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/unbound.json"),
+        json!({
+            "entry_path": unbound_owner,
+            "steps": [{"id": "s1", "op": "run", "input": {}, "checks": {"unb": [["result", "/ok", "=", true]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "commands": {(legacy_owner): "python3 legacy.py"},
+                "targets": {(jit_owner): {"kind": "cli", "start": ["python3", "jit.py"]}}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Approve workspace and run combined legacy + JIT selection under `--target code`.
+    let combined = run(&[
+        "test",
+        "--target",
+        "code",
+        "--approve-workspace",
+        "legacy",
+        "jit",
+    ]);
+    passed(&combined);
+    assert!(jit_marker.exists(), "JIT Story must have executed");
+    assert!(legacy_marker.exists(), "legacy Story must have executed");
+
+    // Adding an unbound Story must still fail cleanly with `local code unavailable`.
+    let unbound = run(&["test", "--target", "code", "legacy", "jit", "unbound"]);
+    assert_eq!(unbound.status.code(), Some(1), "{}", stderr(&unbound));
+    assert!(
+        stderr(&unbound).contains("local code unavailable"),
+        "{}",
+        stderr(&unbound)
+    );
+}
+
+#[test]
+fn diagnostic_selectors_check_only_selected_units_in_ci() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests/journeys", "user_stories/journeys"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner_a = "prompts/a.prompt.md";
+    let owner_b = "prompts/b.prompt.md";
+    fs::write(repo.join(owner_a), "# A v1\n").unwrap();
+    fs::write(repo.join(owner_b), "# B v1\n").unwrap();
+    fs::write(
+        repo.join("a.py"),
+        "# Prompt: prompts/a.prompt.md\nprint('a')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("b.py"),
+        "# Prompt: prompts/b.prompt.md\nprint('b')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (owner_a): {"kind": "cli", "start": ["python3", "a.py"]},
+                    (owner_b): {"kind": "cli", "start": ["python3", "b.py"]}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ca** A runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/a.json"),
+        json!({"entry_path": owner_a, "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"ca": [["result", "/stdout", "=", "a\n"]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/b.md"),
+        "# B\n\n## Acceptance criteria\n\n1. **cb** B runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/b.json"),
+        json!({"entry_path": owner_b, "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"cb": [["result", "/stdout", "=", "b\n"]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/ab.md"),
+        "# AB\n\n## Acceptance criteria\n\n1. **ca** A.\n2. **cb** B.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/ab.json"),
+        json!({
+            "entry_path": owner_a,
+            "steps": [
+                {"id": "step-a", "entry_path": owner_a, "op": "run", "input": {"argv": []}, "checks": {"ca": [["result", "/stdout", "=", "a\n"]]}},
+                {"id": "step-b", "entry_path": owner_b, "op": "run", "input": {"argv": []}, "checks": {"cb": [["result", "/stdout", "=", "b\n"]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/journeys/j1-main.md"),
+        "# J1\n\n## Acceptance criteria\n\n1. **cj** Journey A.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/journeys/j1-main.json"),
+        json!({
+            "entry_path": owner_a,
+            "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"cj": [["result", "/stdout", "=", "a\n"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("diag_runner.mjs");
+    fs::write(&runner, "console.log(JSON.stringify({ exit_code: 0 }));\n").unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Warm both A and B, then make ONLY B stale.
+    passed(&run(&["test", "--approve-workspace"]));
+    fs::write(repo.join(owner_b), "# B v2 stale\n").unwrap();
+
+    // 1. `--step step-a` checks ONLY A (ready -> delegates to hosted runner, exit 0),
+    //    while `--step step-b` checks B (stale -> blocked `ci-stale`)!
+    passed(&run(&["test", "--ci", "ab", "--step", "step-a"]));
+    let step_b = run(&["test", "--ci", "ab", "--step", "step-b"]);
+    assert_eq!(step_b.status.code(), Some(1), "{}", stderr(&step_b));
+    assert!(stderr(&step_b).contains("ci-stale"), "{}", stderr(&step_b));
+
+    // 2. `--lf` narrows CI checks to previously failed Stories in `.pdd/cache/test/lastfailed.json`.
+    let cache_dir = repo.join(".pdd/cache/test");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let epoch = "11111111-1111-4111-8111-111111111111";
+    fs::write(
+        cache_dir.join("stories.json"),
+        json!({"schema_version": 1, "generation": 1, "epoch": epoch, "stories": {"user_stories/a.md": {"outcome": "failed"}, "user_stories/b.md": {"outcome": "passed"}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        cache_dir.join("lastfailed.json"),
+        json!({"schema_version": 1, "generation": 1, "epoch": epoch, "stories": {"user_stories/a.md": true}}).to_string(),
+    )
+    .unwrap();
+    passed(&run(&["test", "--ci", "--lf"]));
+
+    // Flip last-failed to B -> `--ci --lf` must now block with `ci-stale`.
+    fs::write(
+        cache_dir.join("stories.json"),
+        json!({"schema_version": 1, "generation": 2, "epoch": epoch, "stories": {"user_stories/b.md": {"outcome": "failed"}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        cache_dir.join("lastfailed.json"),
+        json!({"schema_version": 1, "generation": 2, "epoch": epoch, "stories": {"user_stories/b.md": true}}).to_string(),
+    )
+    .unwrap();
+    let lf_b = run(&["test", "--ci", "--lf"]);
+    assert_eq!(lf_b.status.code(), Some(1), "{}", stderr(&lf_b));
+    assert!(stderr(&lf_b).contains("ci-stale"), "{}", stderr(&lf_b));
+
+    // 3. `--journeys` and `--journeys j1` check ONLY root journey `j1-main` (owned by ready A),
+    //    not unrelated stale B!
+    passed(&run(&["test", "--ci", "--journeys"]));
+    passed(&run(&["test", "--ci", "--journeys", "j1"]));
+
+    // 4. Removing all journeys must NOT fall back to checking unrelated stale B!
+    fs::remove_file(repo.join("user_stories/journeys/j1-main.md")).unwrap();
+    fs::remove_file(repo.join("tests/journeys/j1-main.json")).unwrap();
+    passed(&run(&["test", "--ci", "--journeys"]));
+}
+
+#[test]
+fn live_local_enforces_ci_stale_guard_while_non_ci_bypasses_jit() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner = "prompts/inc.prompt.md";
+    fs::write(repo.join(owner), "# Inc v1\n").unwrap();
+    fs::write(
+        repo.join("user_stories/inc.md"),
+        "# Inc\n\n## Acceptance criteria\n\n1. **inc** Increments.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/inc.json"),
+        json!({"entry_path": owner, "steps": [{"id": "s1", "op": "run", "input": {"argv": []}, "checks": {"inc": [["result", "/stdout", "=", "ok\n"]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("inc.py"),
+        "# Prompt: prompts/inc.prompt.md\nprint('ok')\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code": {"targets": {(owner): {"kind": "cli", "start": ["python3", "inc.py"]}}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    passed(&run(&["test", "--approve-workspace"]));
+    fs::write(repo.join(owner), "# Inc v2 stale\n").unwrap();
+
+    let ci_ll = run(&["test", "--ci", "--live-local"]);
+    assert_eq!(ci_ll.status.code(), Some(1), "{}", stderr(&ci_ll));
+    assert!(
+        stderr(&ci_ll).contains("ci-stale"),
+        "CI --live-local must block stale code: {}",
+        stderr(&ci_ll)
+    );
+
+    let non_ci_ll = run(&["test", "--live-local"]);
+    assert!(
+        !stderr(&non_ci_ll).contains("ci-stale")
+            && !stderr(&non_ci_ll).contains("unsupported local options"),
+        "non-CI --live-local must bypass JIT: {}",
+        stderr(&non_ci_ll)
+    );
+}
+
+#[test]
+fn nested_door_invokes_and_local_door_json_error_envelopes() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let caller = "prompts/caller.prompt.md";
+    let callee = "prompts/callee.prompt.md";
+    fs::write(repo.join(caller), "# Caller\n").unwrap();
+    fs::write(repo.join(callee), "# Callee\n").unwrap();
+    fs::write(
+        repo.join("caller.py"),
+        format!(
+            r#"# Prompt: prompts/caller.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    inp = req["call"]["input"]
+    if op == "fail_declared":
+        print(json.dumps({{"id": i, "error": {{"code": "empty_cart", "declared": True, "message": "cart is empty"}}}}), flush=True)
+        continue
+    print(json.dumps({{"id": i, "invoke": {{"prompt": {callee}, "op": "secret_add", "input": {{"n": inp["n"]}}}}}}), flush=True)
+    nested = json.loads(next(sys.stdin))
+    print(json.dumps({{"id": i, "result": {{"total": nested["invoke_result"]["val"]}}}}), flush=True)
+"#,
+            callee = serde_json::to_string(callee).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("callee.py"),
+        r#"# Prompt: prompts/callee.prompt.md
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    n = req["call"]["input"]["n"]
+    print(json.dumps({"id": req["id"], "result": {"val": n + 10}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (caller): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "caller.py"],
+                        "errors": ["empty_cart"],
+                        "invokes": [[callee, "secret_add"]]
+                    },
+                    (callee): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "callee.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/caller.md"),
+        "# Caller\n\n## Acceptance criteria\n\n1. **c1** Calls callee via nested Door invoke.\n",
+    )
+    .unwrap();
+    // Notice callee is NOT a top-level step in `caller.json`!
+    fs::write(
+        repo.join("tests/caller.json"),
+        json!({
+            "entry_path": caller,
+            "steps": [{"id": "s1", "op": "run", "input": {"n": 5}, "checks": {"c1": [["result", "/total", "=", 15]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/callee.md"),
+        "# Callee\n\n## Acceptance criteria\n\n1. **c1** Adds 10.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/callee.json"),
+        json!({
+            "entry_path": callee,
+            "steps": [{"id": "s1", "op": "secret_add", "input": {"n": 2}, "checks": {"c1": [["result", "/val", "=", 12]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Warm all units, then run ONLY `caller` Story (callee is not a top-level step!).
+    passed(&run(&["test", "--approve-workspace"]));
+    passed(&run(&["test", "caller"]));
+
+    // 2. Direct `--call` and `door check` invoke `caller` -> nested `callee` cleanly!
+    for args in [
+        vec![caller, "--call", "run", "--input", r#"{"n":5}"#, "--json"],
+        vec![
+            "door",
+            "check",
+            caller,
+            "--call",
+            "run",
+            "--input",
+            r#"{"n":5}"#,
+            "--json",
+        ],
+    ] {
+        let out = run(&args);
+        passed(&out);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["result"]["total"], 15, "{v}");
+    }
+
+    // 3. P1 #11: Declared local Door errors emit structured `{"ok":false,"error":...}` JSON on stdout!
+    for args in [
+        vec![caller, "--call", "fail_declared", "--input", "{}", "--json"],
+        vec![
+            "door",
+            "check",
+            caller,
+            "--call",
+            "fail_declared",
+            "--input",
+            "{}",
+            "--json",
+        ],
+    ] {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected JSON on stdout for {args:?}: {e}; stderr={}",
+                stderr(&out)
+            )
+        });
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["error"]["code"], "empty_cart", "{v}");
+        assert_eq!(v["error"]["declared"], true, "{v}");
+        assert_eq!(v["engine"], "local code", "{v}");
+        assert_eq!(v["prompt_proven"], false, "{v}");
+        assert_eq!(v["transaction"], "rollback", "{v}");
+    }
+
+    // 4. Blocked `door check --no-jit --json` also emits structured `{"ok":false,"error":...}` JSON on stdout!
+    let blocked_json = run(&[
+        caller,
+        "--call",
+        "run",
+        "--input",
+        r#"{"n":1}"#,
+        "--door-check",
+        "--no-jit",
+        "--json",
+    ]);
+    assert_eq!(blocked_json.status.code(), Some(1));
+    let bv: serde_json::Value = serde_json::from_slice(&blocked_json.stdout).unwrap();
+    assert_eq!(bv["ok"], false, "{bv}");
+    assert_eq!(bv["error"]["code"], "local_door_required", "{bv}");
+
+    // 5. Stale callee blocks `pdd test --ci caller` because nested invokes are included in freshness checks!
+    fs::write(repo.join(callee), "# Callee v2 stale\n").unwrap();
+    let stale_callee = run(&["test", "--ci", "caller"]);
+    assert_eq!(
+        stale_callee.status.code(),
+        Some(1),
+        "{}",
+        stderr(&stale_callee)
+    );
+    assert!(
+        stderr(&stale_callee).contains("ci-stale"),
+        "stale nested callee must block CI: {}",
+        stderr(&stale_callee)
+    );
 }

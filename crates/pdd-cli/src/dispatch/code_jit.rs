@@ -15,15 +15,18 @@ use pdd_infra::git::git_root;
 use pdd_runtime::{
     code_jit::*,
     compiled_test::{
-        binding::{load_code_config, validate_command_spec},
+        binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeConfig},
         exact_json::ExactValue,
     },
-    run_call_captured, CallRequest,
+    run_call_captured_with_world, run_compiled_test_with_verbose, CallRequest,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    fs,
     io::{self, Read, Write},
+    path::{Path, PathBuf},
 };
 
 fn command(v: &Value) -> io::Result<Vec<String>> {
@@ -71,21 +74,227 @@ fn surface(plan: &ParsedPlan) -> &'static str {
     }
 }
 
-fn is_journey_test(test: &MatchedTest, filter: Option<&str>) -> bool {
-    let path = test.path();
-    let story_path = test.story_path().unwrap_or("");
-    let journey_shape = story_path.starts_with("user_stories/journeys/")
-        || story_path.contains("/journeys/")
-        || path.starts_with("tests/J")
-        || path.starts_with("test/J")
-        || path.contains("/journeys/");
-    if !journey_shape {
+fn is_root_journey_story(story_path: Option<&str>) -> bool {
+    let Some(sp) = story_path else {
+        return false;
+    };
+    let Some(rest) = sp.strip_prefix("user_stories/journeys/") else {
+        return false;
+    };
+    rest.ends_with(".md") && !rest.contains('/')
+}
+
+/// Mirror `selectJourneys` from `@promptdriven/runtime-client/src/runtime/product-composition.mjs`.
+/// Returns `None` when the selector is empty, invalid, or ambiguous so the hosted runner
+/// reports its standard exit-2 diagnostic without falsely checking unrelated Stories.
+fn select_journey_tests<'a>(
+    tests: &'a [MatchedTest],
+    operands: &[String],
+) -> Option<Vec<&'a MatchedTest>> {
+    if operands.len() > 1 {
+        return None;
+    }
+    let candidates: Vec<&MatchedTest> = tests
+        .iter()
+        .filter(|t| is_root_journey_story(t.story_path()))
+        .collect();
+    if operands.is_empty() {
+        return (!candidates.is_empty()).then_some(candidates);
+    }
+    let selector = operands[0].as_str();
+    let exact: Vec<&MatchedTest> = candidates
+        .iter()
+        .copied()
+        .filter(|t| t.path() == selector || t.story_path() == Some(selector))
+        .collect();
+    let matches = if !exact.is_empty() {
+        exact
+    } else {
+        let prefix_dash = format!("{selector}-");
+        let prefix_dot = format!("{selector}.");
+        candidates
+            .iter()
+            .copied()
+            .filter(|t| {
+                t.story_path()
+                    .and_then(|sp| sp.strip_prefix("user_stories/journeys/"))
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                    .is_some_and(|name| {
+                        name == selector
+                            || name.starts_with(&prefix_dash)
+                            || name.starts_with(&prefix_dot)
+                    })
+            })
+            .collect()
+    };
+    let unique_stories: BTreeSet<&str> = matches.iter().filter_map(|t| t.story_path()).collect();
+    if unique_stories.len() != 1 {
+        return None;
+    }
+    Some(matches)
+}
+
+fn read_regular_json(path: &Path, limit: u64) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > limit {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Read the runtime client's `--lf` last-failed Story set when the local test cache
+/// is valid and consistent with the repo's cache binding and invalidation markers.
+fn load_last_failed_stories(
+    root: &Path,
+    env: &BTreeMap<String, String>,
+) -> Option<BTreeSet<String>> {
+    const MAX_CACHE_BYTES: u64 = 1024 * 1024;
+    let cache_dir = root.join(".pdd").join("cache").join("test");
+    let stories_doc = read_regular_json(&cache_dir.join("stories.json"), MAX_CACHE_BYTES)?;
+    let failed_doc = read_regular_json(&cache_dir.join("lastfailed.json"), MAX_CACHE_BYTES)?;
+    if stories_doc.get("schema_version").and_then(Value::as_u64) != Some(1)
+        || failed_doc.get("schema_version").and_then(Value::as_u64) != Some(1)
+    {
+        return None;
+    }
+    let epoch = stories_doc.get("epoch").and_then(Value::as_str)?;
+    if failed_doc.get("epoch").and_then(Value::as_str) != Some(epoch) {
+        return None;
+    }
+    let generation = stories_doc.get("generation").and_then(Value::as_u64)?;
+    if failed_doc.get("generation").and_then(Value::as_u64) != Some(generation) {
+        return None;
+    }
+    let state_dir = env
+        .get("PDD_STATE_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env.get("HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".pdd").join("runtime"))
+        });
+    if let Some(state_root) = state_dir {
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let repo_key = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+        let marker_dir = state_root.join("test-cache-invalidations").join(&repo_key);
+        if marker_dir.is_dir()
+            && fs::read_dir(&marker_dir)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some())
+        {
+            return None;
+        }
+        let binding_path = state_root
+            .join("test-cache-bindings")
+            .join(format!("{repo_key}.json"));
+        if binding_path.exists() {
+            let binding = read_regular_json(&binding_path, 1024)?;
+            if binding.get("schema_version").and_then(Value::as_u64) != Some(1)
+                || binding.get("epoch").and_then(Value::as_str) != Some(epoch)
+            {
+                return None;
+            }
+        }
+    }
+    let stories_map = stories_doc.get("stories")?.as_object()?;
+    let failed_map = failed_doc.get("stories")?.as_object()?;
+    let mut out = BTreeSet::new();
+    for (story_path, flag) in failed_map {
+        if flag.as_bool() != Some(true) {
+            return None;
+        }
+        if stories_map
+            .get(story_path)
+            .and_then(|row| row.get("outcome"))
+            .and_then(Value::as_str)
+            != Some("failed")
+        {
+            return None;
+        }
+        out.insert(story_path.clone());
+    }
+    Some(out)
+}
+
+fn selected_step_owners(test: &MatchedTest, step_ids: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut owners = BTreeSet::new();
+    let Some(doc) = test.doc() else {
+        return owners;
+    };
+    let default_entry = doc.get("entry_path").and_then(Value::as_str).unwrap_or("");
+    let Some(steps) = doc.get("steps").and_then(Value::as_array) else {
+        return owners;
+    };
+    for (index, step) in steps.iter().enumerate() {
+        let id = step
+            .get("step_id")
+            .or_else(|| step.get("id"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("step-{}", index + 1));
+        if step_ids.contains(&id) {
+            let owner = step
+                .get("entry_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_entry);
+            if !owner.is_empty() {
+                owners.insert(owner.to_owned());
+            }
+        }
+    }
+    owners
+}
+
+fn story_has_prompt_only_step_for_owner(test: &MatchedTest, target_owner: &str) -> bool {
+    let prompt_only: HashSet<&str> = test
+        .prompt_only_steps()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if prompt_only.is_empty() {
         return false;
     }
-    match filter.map(str::trim).filter(|f| !f.is_empty()) {
-        None => true,
-        Some(f) => path.contains(f) || story_path.contains(f) || test.story().contains(f),
+    if let Some(doc) = test.doc() {
+        let default_entry = doc.get("entry_path").and_then(Value::as_str).unwrap_or("");
+        if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+            if !steps.is_empty() {
+                return steps.iter().enumerate().any(|(index, step)| {
+                    let id = step
+                        .get("step_id")
+                        .or_else(|| step.get("id"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("step-{}", index + 1));
+                    let owner = step
+                        .get("entry_path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(default_entry);
+                    owner == target_owner && prompt_only.contains(id.as_str())
+                });
+            }
+        }
     }
+    true
+}
+
+fn story_has_legacy_code_binding(case: &MatchedTest, legacy_config: &CodeConfig) -> bool {
+    let owners = scenario_prompts(case);
+    if owners.is_empty() {
+        return false;
+    }
+    let doc_impl = case
+        .doc()
+        .and_then(|d| d.get("interface"))
+        .and_then(Value::as_object)
+        .filter(|m| m.get("implementation").is_some_and(|v| !v.is_null()));
+    owners.iter().all(|owner| {
+        let resolved = resolve_code_binding(owner, doc_impl, legacy_config);
+        resolved.binding.is_some()
+    })
 }
 
 fn story_step_split(test: &MatchedTest, local: &BTreeMap<String, Required>) -> (bool, bool) {
@@ -141,9 +350,21 @@ fn parse_hosted_call_outcome(
     let ai_calls = parsed
         .get("usage")
         .and_then(|u| u.get("calls"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let world = parsed.get("world").map(ExactValue::from_serde);
+        .and_then(Value::as_u64);
+    let base_world_revision = parsed
+        .get("base_world_revision")
+        .or_else(|| parsed.get("expected_world_revision"))
+        .and_then(Value::as_u64);
+    let world_revision = parsed.get("world_revision").and_then(Value::as_u64);
+    let side_effect_started = parsed
+        .get("side_effect_started")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let world = parsed
+        .get("next_world")
+        .filter(|v| !v.is_null())
+        .or_else(|| parsed.get("world"))
+        .map(ExactValue::from_serde);
     let calls = parsed.get("calls").map(ExactValue::from_serde);
     let world_available = world.is_some();
     let calls_available = calls.is_some();
@@ -158,6 +379,9 @@ fn parse_hosted_call_outcome(
             world_available,
             calls_available,
             ai_calls,
+            base_world_revision,
+            world_revision,
+            side_effect_started,
         });
     }
     if exit_code == 1
@@ -188,6 +412,9 @@ fn parse_hosted_call_outcome(
                 world_available,
                 calls_available,
                 ai_calls,
+                base_world_revision,
+                world_revision,
+                side_effect_started,
             });
         }
     }
@@ -221,7 +448,18 @@ pub(super) fn check_blockers_for_selection(
     opts: &RunCliOptions<'_>,
     selected_paths: &[String],
 ) -> Option<i32> {
-    match route(plan, opts, None, Some(selected_paths), true, true) {
+    check_blockers_for_plan(plan, opts, Some(selected_paths), true)
+}
+
+/// Enforce freshness and safety blockers (such as `ci-stale`, `conflict`,
+/// `failed-contract`, or lost baseline) for a plan without executing local code.
+pub(super) fn check_blockers_for_plan(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    selected_paths: Option<&[String]>,
+    affected_scoped: bool,
+) -> Option<i32> {
+    match route(plan, opts, None, selected_paths, affected_scoped, true) {
         Ok(_) => None,
         Err(e) => {
             eprintln!("blocked: {e}");
@@ -237,16 +475,47 @@ pub(super) fn dispatch_with_selection(
     selected_paths: Option<&[String]>,
     affected_scoped: bool,
 ) -> Option<i32> {
+    let json_call = call.is_some_and(|c| c.json);
     match route(plan, opts, call, selected_paths, affected_scoped, false) {
         Ok(None)
             if plan.command_id == "door.check" || plan.options.contains_key("--door-check") =>
         {
-            eprintln!("blocked: local Door required");
+            if json_call {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": {
+                            "code": "local_door_required",
+                            "message": "blocked: local Door required",
+                        },
+                        "engine": "local code",
+                        "prompt_proven": false,
+                    })
+                );
+            } else {
+                eprintln!("blocked: local Door required");
+            }
             Some(1)
         }
         Ok(code) => code,
         Err(e) => {
-            eprintln!("blocked: {e}");
+            if json_call {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": {
+                            "code": "local_door_error",
+                            "message": e.to_string(),
+                        },
+                        "engine": "local code",
+                        "prompt_proven": false,
+                    })
+                );
+            } else {
+                eprintln!("blocked: {e}");
+            }
             Some(1)
         }
     }
@@ -273,10 +542,10 @@ fn route(
         "--reconcile-stale",
         "--stop",
         "--save-last",
-        "--live-local",
     ]
     .iter()
     .any(|s| has(s))
+        || (!check_blockers_only && has("--live-local"))
         || surface == "mcp"
             && opts
                 .env
@@ -302,11 +571,30 @@ fn route(
     // the JIT router. Legacy `code.commands` and non-`start` entries stay strictly
     // reserved for explicit `--target code` / `--target both` compiled tests.
     let mut targets = serde_json::Map::new();
-    for (k, v) in config.entries.into_iter().chain(config.targets) {
+    let mut legacy_entries = serde_json::Map::new();
+    let mut legacy_targets = serde_json::Map::new();
+    for (k, v) in config.entries {
         if is_jit_target(&v) {
             targets.insert(k, v);
+        } else {
+            legacy_entries.insert(k, v);
         }
     }
+    for (k, v) in config.targets {
+        if is_jit_target(&v) {
+            targets.insert(k, v);
+        } else {
+            legacy_targets.insert(k, v);
+        }
+    }
+    let legacy_config = CodeConfig {
+        present: config.present,
+        valid: config.valid,
+        commands: config.commands,
+        entries: legacy_entries,
+        targets: legacy_targets,
+        error: config.error,
+    };
     // Keep the complete JIT binding map for the workspace approval fingerprint.
     if surface == "mcp" && !targets.values().any(|target| target["kind"] == "mcp") {
         return Ok(None);
@@ -336,22 +624,11 @@ fn route(
             if selected_cases.is_empty() {
                 return Ok(None);
             }
-        } else if has("--journeys") && plan.operands.is_empty() {
-            let filter = plan.options.get("--journeys").and_then(|v| v.as_str());
-            selected_cases = found
-                .tests()
-                .iter()
-                .filter(|t| is_journey_test(t, filter))
-                .collect();
-            if selected_cases.is_empty() {
-                // Journeys may be declared in product/map.md over regular Stories;
-                // enforce freshness/safety blockers across discovered Stories before
-                // delegating journey resolution to the hosted runner.
-                selected_cases = found.tests().iter().collect();
-            }
-            if selected_cases.is_empty() {
+        } else if has("--journeys") {
+            let Some(cases) = select_journey_tests(found.tests(), &plan.operands) else {
                 return Ok(None);
-            }
+            };
+            selected_cases = cases;
         } else {
             selected_owned = select_tests(&found, &plan.operands);
             has_selection_error =
@@ -364,8 +641,36 @@ fn route(
                 return hosted();
             }
         }
+        if has("--lf") && !has("--cache-clear") {
+            if let Some(failed_stories) = load_last_failed_stories(&root, opts.env) {
+                let failures: Vec<&MatchedTest> = selected_cases
+                    .iter()
+                    .copied()
+                    .filter(|t| {
+                        t.story_path()
+                            .is_some_and(|story_path| failed_stories.contains(story_path))
+                    })
+                    .collect();
+                if !failures.is_empty() {
+                    selected_cases = failures;
+                }
+            }
+        }
+        let step_filter: Option<BTreeSet<String>> = if has("--step") {
+            Some(
+                super::check_options::opt_list(&plan.options, "--step")
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            None
+        };
         for t in &selected_cases {
-            for owner in scenario_prompts(t) {
+            let owners: BTreeSet<String> = match &step_filter {
+                Some(step_ids) => selected_step_owners(t, step_ids),
+                None => scenario_prompts(t),
+            };
+            for owner in owners {
                 if targets.contains_key(&owner) {
                     initial_owners.insert(owner.clone());
                     directly_requested.insert(owner);
@@ -441,6 +746,7 @@ fn route(
         ));
     }
     if !forced
+        && !check_blockers_only
         && [
             "--serve-token",
             "--serve-header",
@@ -476,7 +782,8 @@ fn route(
     let mut hosted_reasons: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut cold_expand_cases: BTreeMap<&str, &MatchedTest> = BTreeMap::new();
     let mut cold = BTreeSet::new();
-    let mut dev_outcome = None;
+    let mut dev_outcomes: BTreeMap<String, pdd_core::code_jit::reverse_sync::Outcome> =
+        BTreeMap::new();
 
     let mut queue: VecDeque<String> = initial_owners.iter().cloned().collect();
     let mut seen_owners: BTreeSet<String> = initial_owners;
@@ -500,9 +807,21 @@ fn route(
             hosted_reasons.insert(owner, d.reason);
             continue;
         }
+        // Enqueue declared nested Door callees so they undergo the same trust and
+        // freshness checks and are bound into the shared DoorPool when ready.
+        if target["kind"].as_str() == Some("door") {
+            for (callee, _) in target_invokes(target) {
+                if targets.contains_key(&callee) && seen_owners.insert(callee.clone()) {
+                    if !test {
+                        directly_requested.insert(callee.clone());
+                    }
+                    queue.push_back(callee);
+                }
+            }
+        }
         let b = workspace.binding(&owner)?;
         turn.boundary = Some(b.kind.clone());
-        if route_session_turn(State::Ready, &turn).reason == "unsupported" {
+        if !check_blockers_only && route_session_turn(State::Ready, &turn).reason == "unsupported" {
             return Err(io::Error::other("unsupported"));
         }
         let paths: Vec<String> =
@@ -636,10 +955,8 @@ fn route(
                 hosted_reasons.insert(owner, d.reason);
             }
             _ => {
-                if development.is_some()
-                    && (primary_owner.as_deref() == Some(owner.as_str()) || dev_outcome.is_none())
-                {
-                    dev_outcome = development;
+                if let Some(outcome) = development {
+                    dev_outcomes.insert(owner.clone(), outcome);
                 }
                 local.insert(owner, required);
             }
@@ -675,6 +992,7 @@ fn route(
     }
 
     let mut run_cases: Vec<&MatchedTest> = Vec::new();
+    let mut legacy_code_tests: Vec<String> = Vec::new();
     let mut hosted_only_tests: Vec<String> = Vec::new();
     for case in all_cases.values().copied() {
         let (has_local, has_hosted) = story_step_split(case, &local);
@@ -685,15 +1003,22 @@ fn route(
             run_cases.push(case);
         } else if has_local {
             run_cases.push(case);
+        } else if requested == Some("code") && story_has_legacy_code_binding(case, &legacy_config) {
+            legacy_code_tests.push(case.path().to_owned());
         } else {
             hosted_only_tests.push(case.path().to_owned());
         }
     }
+    legacy_code_tests.sort();
+    legacy_code_tests.dedup();
     hosted_only_tests.sort();
     hosted_only_tests.dedup();
 
     if !hosted_only_tests.is_empty() && (requested.is_some() || has("--offline")) {
         return Err(io::Error::other("local code unavailable"));
+    }
+    if run_cases.is_empty() && !legacy_code_tests.is_empty() && requested == Some("code") {
+        return Ok(None);
     }
     if local.is_empty() {
         for (owner, reason) in &hosted_reasons {
@@ -704,6 +1029,8 @@ fn route(
 
     let mut summary = RunSummary::default();
     let mut executed_hosted = BTreeSet::new();
+    let max_total_calls = super::check_options::opt_u64(&plan.options, "--max-total-calls");
+    let mut spent_hosted_calls: u64 = 0;
     if !run_cases.is_empty() {
         let mut executed_local = BTreeSet::new();
         let max_calls = super::check_options::opt_u64(&plan.options, "--max-calls");
@@ -739,7 +1066,25 @@ fn route(
                 }
                 Ok(())
             },
-            |_test, owner, op, input, _has_expected_error, new_session| {
+            |_test,
+             owner,
+             op,
+             input,
+             current_world,
+             expected_rev,
+             _has_expected_error,
+             new_session| {
+                let effective_max_calls = if let Some(total_cap) = max_total_calls {
+                    if spent_hosted_calls >= total_cap {
+                        return Err(io::Error::other(format!(
+                            "max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})"
+                        )));
+                    }
+                    let remaining = total_cap - spent_hosted_calls;
+                    Some(max_calls.map_or(remaining, |m| m.min(remaining)))
+                } else {
+                    max_calls
+                };
                 let req = CallRequest {
                     target: owner.to_owned(),
                     operation: op.to_owned(),
@@ -747,13 +1092,22 @@ fn route(
                     prompt: Some(owner.to_owned()),
                     fresh: false,
                     new_session,
-                    max_calls,
+                    max_calls: effective_max_calls,
                     json: true,
                     quiet: true,
                     no_repo_metadata,
                 };
-                let (code, stdout) = run_call_captured(opts.cwd, &req, opts.env);
-                parse_hosted_call_outcome(code, stdout)
+                let (code, stdout) = run_call_captured_with_world(
+                    opts.cwd,
+                    &req,
+                    (!current_world.is_null()).then_some(current_world),
+                    Some(expected_rev),
+                    opts.env,
+                );
+                let outcome = parse_hosted_call_outcome(code, stdout)?;
+                spent_hosted_calls =
+                    spent_hosted_calls.saturating_add(outcome.ai_calls.unwrap_or(1));
+                Ok(outcome)
             },
         );
         summary = match result {
@@ -773,40 +1127,47 @@ fn route(
         let ran_paths: BTreeSet<&str> = run_cases.iter().map(|t| t.path()).collect();
         let mut minted = BTreeSet::new();
         for owner in &cold {
-            let complete = found
+            let owner_stories: Vec<&MatchedTest> = found
                 .tests()
                 .iter()
                 .filter(|t| scenario_prompts(t).contains(owner))
-                .all(|t| ran_paths.contains(t.path()));
+                .collect();
+            let complete = executed_local.contains(owner)
+                && !owner_stories.is_empty()
+                && owner_stories.iter().all(|t| {
+                    ran_paths.contains(t.path()) && !story_has_prompt_only_step_for_owner(t, owner)
+                });
             if complete {
                 workspace.record_pass(owner, &local[owner].snapshot, Origin::LocalStoryRun)?;
                 minted.insert(owner.clone());
             }
         }
-        for owner in local.keys() {
+        for owner in &executed_local {
+            let Some(req_unit) = local.get(owner) else {
+                continue;
+            };
             let reason = if minted.contains(owner) {
                 "verified Stories"
             } else if cold.contains(owner) {
                 "local Stories"
-            } else if dev_outcome.is_some() && primary_owner.as_deref() == Some(owner.as_str()) {
+            } else if dev_outcomes.contains_key(owner) {
                 "unverified"
-            } else if local[owner].policy.declared_unowned {
+            } else if req_unit.policy.declared_unowned {
                 "declared-unowned"
             } else {
                 "ready"
             };
             eprintln!("{owner}: local code ({reason}, 0 AI calls)");
         }
-    } else {
+    } else if !test {
         for owner in local.keys() {
-            let reason =
-                if dev_outcome.is_some() && primary_owner.as_deref() == Some(owner.as_str()) {
-                    "unverified"
-                } else if local[owner].policy.declared_unowned {
-                    "declared-unowned"
-                } else {
-                    "ready"
-                };
+            let reason = if dev_outcomes.contains_key(owner) {
+                "unverified"
+            } else if local[owner].policy.declared_unowned {
+                "declared-unowned"
+            } else {
+                "ready"
+            };
             eprintln!("{owner}: local code ({reason}, 0 AI calls)");
         }
     }
@@ -817,19 +1178,27 @@ fn route(
     if !test {
         let primary = primary_owner.ok_or_else(|| io::Error::other("missing-binding"))?;
         let required = local
-            .remove(&primary)
-            .ok_or_else(|| io::Error::other("missing-binding"))?;
+            .get(&primary)
+            .ok_or_else(|| io::Error::other("missing-binding"))?
+            .clone();
         let owner = &required.stem;
         let target = &targets[owner];
-        let host = if let Some(outcome) = &dev_outcome {
-            Executor::development(workspace.clone(), required.clone(), outcome)?
-        } else if required.policy.declared_unowned {
-            Executor::unowned(workspace.clone(), required.clone())?
-        } else {
-            Executor::verified(workspace.clone(), vec![required.clone()])?
+        let open_direct_executor = |unit_owner: &str| -> io::Result<Executor> {
+            let unit = local
+                .get(unit_owner)
+                .ok_or_else(|| io::Error::other("missing-binding"))?
+                .clone();
+            if let Some(outcome) = dev_outcomes.get(unit_owner) {
+                Executor::development(workspace.clone(), unit, outcome)
+            } else if unit.policy.declared_unowned {
+                Executor::unowned(workspace.clone(), unit)
+            } else {
+                Executor::verified(workspace.clone(), vec![unit])
+            }
         };
         return match workspace.binding(owner)?.kind.as_str() {
             "cli" => {
+                let host = open_direct_executor(owner)?;
                 let args = plan.operands.get(1..).unwrap_or_default();
                 if has("--shell") {
                     return Ok(Some(host.shell(args)?.code().unwrap_or(1)));
@@ -843,8 +1212,12 @@ fn route(
                 io::stderr().write_all(&output.stderr)?;
                 Ok(Some(output.status.code().unwrap_or(1)))
             }
-            "mcp" => relay_mcp(host).map(Some),
+            "mcp" => {
+                let host = open_direct_executor(owner)?;
+                relay_mcp(host).map(Some)
+            }
             "http" => {
+                let host = open_direct_executor(owner)?;
                 let port = match plan.options.get("--serve") {
                     Some(v) => match v.as_str() {
                         Some(s) => s
@@ -867,29 +1240,56 @@ fn route(
             }
             "door" => {
                 let req = call.ok_or_else(|| io::Error::other("use --call OP"))?;
-                let mut pool = open_door(host, owner, [req.operation.clone()], target)?;
+                let mut pool =
+                    open_door_graph(owner, &req.operation, &targets, open_direct_executor)?;
                 let invocation = Call {
                     prompt: owner.clone(),
                     op: req.operation.clone(),
                     input: req.input.clone(),
                 };
-                let result = if has("--door-check") || plan.command_id == "door.check" {
-                    pool.door_check(invocation)?
-                } else {
-                    pool.run(invocation, false)?
-                };
+                let comparison_only = has("--door-check") || plan.command_id == "door.check";
+                let step = pool.run_step(invocation, comparison_only)?;
+                if let Some(door_err) = step.error {
+                    if req.json {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": false,
+                                "error": door_err,
+                                "engine": "local code",
+                                "prompt_proven": false,
+                                "transaction": step.transaction,
+                            })
+                        );
+                    } else {
+                        eprintln!("error: {}", door_err.code);
+                    }
+                    return Ok(Some(1));
+                }
+                let result_val = step.result.unwrap_or(Value::Null);
                 if req.json {
                     println!(
                         "{}",
-                        json!({"ok":true,"result":result.result,"engine":"local code","prompt_proven":false,"transaction":result.transaction})
+                        json!({"ok":true,"result":result_val,"engine":"local code","prompt_proven":false,"transaction":step.transaction})
                     )
                 } else {
-                    println!("{}", result.result)
+                    println!("{result_val}")
                 }
                 Ok(Some(0))
             }
             _ => Err(io::Error::other("unsupported")),
         };
+    }
+    if !legacy_code_tests.is_empty() {
+        let code = run_compiled_test_with_verbose(
+            opts.cwd,
+            &legacy_code_tests,
+            has("--json"),
+            has("--verbose"),
+            super::check_options::opt_str(&plan.options, "--ports"),
+            opts.env,
+        );
+        return Ok(Some(code));
     }
     if !hosted_only_tests.is_empty() {
         for (owner, reason) in &hosted_reasons {
@@ -902,6 +1302,13 @@ fn route(
         }
         let mut base = super::build_test_check_options(plan);
         base.affected = false;
+        if let Some(total_cap) = max_total_calls {
+            if spent_hosted_calls >= total_cap {
+                eprintln!("blocked: max-total-calls-exceeded ({spent_hosted_calls}/{total_cap})");
+                return Ok(Some(1));
+            }
+            base.max_total_calls = Some(total_cap - spent_hosted_calls);
+        }
         let ext = pdd_runtime::CheckOptionsExt {
             base,
             ..Default::default()

@@ -12,7 +12,7 @@ use pdd_core::discovery::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::{self, BufRead, Write},
     net::TcpListener,
     process::{Command, Stdio},
@@ -128,6 +128,22 @@ pub fn relay_mcp(host: Executor) -> io::Result<i32> {
     Ok(0)
 }
 
+pub fn target_invokes(target: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(invokes) = target.get("invokes").and_then(Value::as_array) {
+        for item in invokes {
+            if let Some(pair) = item.as_array().filter(|a| a.len() == 2) {
+                if let (Some(p), Some(o)) = (pair[0].as_str(), pair[1].as_str()) {
+                    out.push((p.to_owned(), o.to_owned()));
+                }
+            } else if let (Some(p), Some(o)) = (item["prompt"].as_str(), item["op"].as_str()) {
+                out.push((p.to_owned(), o.to_owned()));
+            }
+        }
+    }
+    out
+}
+
 pub fn open_door(
     host: Executor,
     prompt: &str,
@@ -138,6 +154,65 @@ pub fn open_door(
     configure_door(&mut config, prompt, operations, target)?;
     let mut pool = DoorPool::new(config, target["seed"].as_str().unwrap_or(""))?;
     pool.bind(prompt.into(), host)?;
+    Ok(pool)
+}
+
+/// Open a DoorPool for `root_prompt::root_op` along with every transitively declared
+/// nested `invokes` callee target so permitted Door-to-Door calls succeed even when
+/// the callee is not invoked directly at top level.
+pub fn open_door_graph(
+    root_prompt: &str,
+    root_op: &str,
+    targets: &serde_json::Map<String, Value>,
+    mut open: impl FnMut(&str) -> io::Result<Executor>,
+) -> io::Result<DoorPool> {
+    let mut config = DoorConfig::default();
+    let mut visited_routes: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut worklist: VecDeque<(String, String)> = VecDeque::new();
+    let mut door_owners: BTreeSet<String> = BTreeSet::new();
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+
+    visited_routes.insert((root_prompt.to_owned(), root_op.to_owned()));
+    worklist.push_back((root_prompt.to_owned(), root_op.to_owned()));
+
+    while let Some((prompt, op)) = worklist.pop_front() {
+        let Some(target) = targets.get(&prompt) else {
+            if prompt == root_prompt {
+                return Err(error("missing-binding"));
+            }
+            continue;
+        };
+        if target["kind"].as_str() != Some("door") {
+            if prompt == root_prompt {
+                return Err(error("unsupported"));
+            }
+            continue;
+        }
+        configure_door(&mut config, &prompt, [op], target)?;
+        if let Some(seed) = target["seed"].as_str().filter(|s| !s.trim().is_empty()) {
+            seeds.insert(seed.to_owned());
+        }
+        door_owners.insert(prompt);
+        for (callee_prompt, callee_op) in target_invokes(target) {
+            if targets
+                .get(&callee_prompt)
+                .is_some_and(|t| t["kind"].as_str() == Some("door"))
+                && visited_routes.insert((callee_prompt.clone(), callee_op.clone()))
+            {
+                worklist.push_back((callee_prompt, callee_op));
+            }
+        }
+    }
+
+    let joined_seed = seeds.into_iter().collect::<Vec<_>>().join(
+        ";
+",
+    );
+    let mut pool = DoorPool::new(config, &joined_seed)?;
+    for owner in door_owners {
+        let host = open(&owner)?;
+        pool.bind(owner, host)?;
+    }
     Ok(pool)
 }
 
@@ -167,16 +242,8 @@ fn configure_door(
         if let Some(errors) = target.get("errors") {
             route.errors = serde_json::from_value(errors.clone())?;
         }
-        if let Some(invokes) = target.get("invokes").and_then(Value::as_array) {
-            for item in invokes {
-                if let Some(pair) = item.as_array().filter(|a| a.len() == 2) {
-                    if let (Some(p), Some(o)) = (pair[0].as_str(), pair[1].as_str()) {
-                        route.invokes.insert((p.to_owned(), o.to_owned()));
-                    }
-                } else if let (Some(p), Some(o)) = (item["prompt"].as_str(), item["op"].as_str()) {
-                    route.invokes.insert((p.to_owned(), o.to_owned()));
-                }
-            }
+        for (p, o) in target_invokes(target) {
+            route.invokes.insert((p, o));
         }
         config.routes.insert((prompt.into(), op), route);
     }
@@ -192,14 +259,27 @@ pub struct HostedStepOutcome {
     pub calls: Option<ExactValue>,
     pub world_available: bool,
     pub calls_available: bool,
-    pub ai_calls: u64,
+    pub ai_calls: Option<u64>,
+    pub base_world_revision: Option<u64>,
+    pub world_revision: Option<u64>,
+    pub side_effect_started: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunSummary {
     pub local_turns: u64,
     pub hosted_turns: u64,
-    pub hosted_ai_calls: u64,
+    pub hosted_ai_calls: Option<u64>,
+}
+
+impl Default for RunSummary {
+    fn default() -> Self {
+        Self {
+            local_turns: 0,
+            hosted_turns: 0,
+            hosted_ai_calls: Some(0),
+        }
+    }
 }
 
 struct StepOutput {
@@ -319,6 +399,7 @@ impl Session {
         op: &str,
         input: Value,
         has_expected_error: bool,
+        expected_world_revision: u64,
         mut observed: impl FnMut(),
     ) -> io::Result<StepOutput> {
         match self {
@@ -347,13 +428,14 @@ impl Session {
                 })
             }
             Self::Door(pool) => {
-                let step = pool.run_step(
+                let step = pool.run_step_at(
                     Call {
                         prompt: owner.into(),
                         op: op.into(),
                         input,
                     },
                     false,
+                    expected_world_revision,
                 )?;
                 observed();
                 let error_exact = step
@@ -479,7 +561,7 @@ pub fn run_local_stories(
         observed,
         |_| {},
         failed,
-        |_, _, _, _, _, _| Err(error("mixed-session-unavailable")),
+        |_, _, _, _, _, _, _, _| Err(error("mixed-session-unavailable")),
     )?;
     Ok(summary.local_turns as usize)
 }
@@ -502,6 +584,8 @@ pub fn run_stories_with_hosted(
         &str,
         &str,
         &ExactValue,
+        &Value,
+        u64,
         bool,
         bool,
     ) -> io::Result<HostedStepOutcome>,
@@ -542,7 +626,9 @@ pub fn run_stories_with_hosted(
             .iter()
             .map(String::as_str)
             .collect();
-        let mut operations = BTreeMap::<&str, BTreeSet<String>>::new();
+        let mut operations = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut door_worklist: VecDeque<(String, String)> = VecDeque::new();
+        let mut visited_door_routes: BTreeSet<(String, String)> = BTreeSet::new();
         for step in steps {
             let id = step
                 .get("step_id")
@@ -557,7 +643,38 @@ pub fn run_stories_with_hosted(
                 .and_then(ExactValue::as_str)
                 .ok_or_else(|| error("missing-operation"))?;
             if is_local_owner(owner) && !prompt_only_steps.contains(id) {
-                operations.entry(owner).or_default().insert(op.into());
+                operations
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .insert(op.into());
+                if targets
+                    .get(owner)
+                    .is_some_and(|t| t["kind"].as_str() == Some("door"))
+                    && visited_door_routes.insert((owner.to_owned(), op.to_owned()))
+                {
+                    door_worklist.push_back((owner.to_owned(), op.to_owned()));
+                }
+            }
+        }
+        // Expand transitively declared Door `invokes` callees so permitted nested
+        // Door calls are registered and bound even when not top-level Story steps.
+        while let Some((caller, _op)) = door_worklist.pop_front() {
+            if let Some(target) = targets.get(&caller) {
+                for (callee, callee_op) in target_invokes(target) {
+                    if is_local_owner(&callee)
+                        && targets
+                            .get(&callee)
+                            .is_some_and(|t| t["kind"].as_str() == Some("door"))
+                    {
+                        operations
+                            .entry(callee.clone())
+                            .or_default()
+                            .insert(callee_op.clone());
+                        if visited_door_routes.insert((callee.clone(), callee_op.clone())) {
+                            door_worklist.push_back((callee, callee_op));
+                        }
+                    }
+                }
             }
         }
         let mut sessions = HashMap::new();
@@ -568,20 +685,22 @@ pub fn run_stories_with_hosted(
         };
         let mut seeds = BTreeSet::new();
         for (owner, ops) in operations {
-            let target = targets.get(owner).ok_or_else(|| error("missing-binding"))?;
-            let host = match open(owner) {
+            let target = targets
+                .get(&owner)
+                .ok_or_else(|| error("missing-binding"))?;
+            let host = match open(&owner) {
                 Ok(h) => h,
                 Err(err) => {
-                    let _ = failed(owner);
+                    let _ = failed(&owner);
                     return Err(err);
                 }
             };
             let session = match target["kind"].as_str().unwrap_or("cli") {
                 "cli" => Session::Cli(host),
                 "door" => {
-                    configure_door(&mut config, owner, ops, target)?;
-                    if let Some(seed) = target["seed"].as_str() {
-                        seeds.insert(seed);
+                    configure_door(&mut config, &owner, ops, target)?;
+                    if let Some(seed) = target["seed"].as_str().filter(|s| !s.trim().is_empty()) {
+                        seeds.insert(seed.to_owned());
                     }
                     doors.push((owner, host));
                     continue;
@@ -590,8 +709,8 @@ pub fn run_stories_with_hosted(
                     let mut client = match host.mcp() {
                         Ok(c) => c,
                         Err(err) => {
-                            observed_local(owner);
-                            let _ = failed(owner);
+                            observed_local(&owner);
+                            let _ = failed(&owner);
                             return Err(err);
                         }
                     };
@@ -601,19 +720,19 @@ pub fn run_stories_with_hosted(
                     ) {
                         Ok(v) => v,
                         Err(err) => {
-                            observed_local(owner);
-                            let _ = failed(owner);
+                            observed_local(&owner);
+                            let _ = failed(&owner);
                             return Err(err);
                         }
                     };
                     if init.get("error").is_some() {
-                        observed_local(owner);
-                        let _ = failed(owner);
+                        observed_local(&owner);
+                        let _ = failed(&owner);
                         return Err(error("initialize-failed"));
                     }
                     if let Err(err) = client.notify("notifications/initialized", json!({})) {
-                        observed_local(owner);
-                        let _ = failed(owner);
+                        observed_local(&owner);
+                        let _ = failed(&owner);
                         return Err(err);
                     }
                     Session::Mcp(client)
@@ -622,8 +741,8 @@ pub fn run_stories_with_hosted(
                     match host.http(loopback_port()?, target["ready"].as_str().unwrap_or("/")) {
                         Ok(server) => Session::Http(server),
                         Err(err) => {
-                            observed_local(owner);
-                            let _ = failed(owner);
+                            observed_local(&owner);
+                            let _ = failed(&owner);
                             return Err(err);
                         }
                     }
@@ -639,9 +758,9 @@ pub fn run_stories_with_hosted(
             let mut pool =
                 DoorPool::new(config, &seeds.into_iter().collect::<Vec<_>>().join(";\n"))?;
             for (owner, host) in doors {
-                if let Err(err) = pool.bind(owner.into(), host) {
-                    observed_local(owner);
-                    let _ = failed(owner);
+                if let Err(err) = pool.bind(owner.clone(), host) {
+                    observed_local(&owner);
+                    let _ = failed(&owner);
                     return Err(err);
                 }
             }
@@ -649,7 +768,13 @@ pub fn run_stories_with_hosted(
         };
         let mut prior = HashMap::new();
         let mut checked = false;
+        let mut session_world: Value = if let Some(Session::Door(pool)) = door.as_mut() {
+            pool.current_world()?
+        } else {
+            Value::Null
+        };
         let mut world_revision: u64 = 0;
+        let mut door_needs_sync = false;
         let mut hosted_started = false;
         for step in steps {
             let id = step
@@ -669,15 +794,29 @@ pub fn run_stories_with_hosted(
                 .ok_or_else(|| error("missing-entry"))?;
             let has_expected_error = step.has_key("expected_error");
             let step_is_local = is_local_owner(owner) && !prompt_only_steps.contains(id);
-            let (step_out, hosted_ai) = if step_is_local {
-                let session = sessions
-                    .get_mut(owner)
-                    .or(door.as_mut())
-                    .ok_or_else(|| error("missing-session"))?;
-                let out =
-                    match session.invoke(owner, op, input.to_serde(), has_expected_error, || {
-                        observed_local(owner)
-                    }) {
+            let (step_out, hosted_ai, reply_expected_revision, reply_side_effect_started) =
+                if step_is_local {
+                    let session = sessions
+                        .get_mut(owner)
+                        .or(door.as_mut())
+                        .ok_or_else(|| error("missing-session"))?;
+                    if let Session::Door(pool) = session {
+                        if door_needs_sync || pool.revision() != world_revision {
+                            pool.sync_hosted_state(
+                                (!session_world.is_null()).then_some(&session_world),
+                                world_revision,
+                            )?;
+                            door_needs_sync = false;
+                        }
+                    }
+                    let out = match session.invoke(
+                        owner,
+                        op,
+                        input.to_serde(),
+                        has_expected_error,
+                        world_revision,
+                        || observed_local(owner),
+                    ) {
                         Ok(out) => out,
                         Err(err) => {
                             // A transport, MCP tool, or Door failure ran against this local
@@ -687,36 +826,63 @@ pub fn run_stories_with_hosted(
                             return Err(err);
                         }
                     };
-                (out, 0u64)
-            } else {
-                let out =
-                    invoke_hosted(test, owner, op, &input, has_expected_error, !hosted_started)?;
-                hosted_started = true;
-                observed_hosted(owner);
-                (
-                    StepOutput {
-                        result: out.result,
-                        error: out.error,
-                        has_error: out.has_error,
-                        world: out.world,
-                        calls: out.calls,
-                        world_available: out.world_available,
-                        calls_available: out.calls_available,
-                    },
-                    out.ai_calls,
-                )
-            };
+                    (out, Some(0u64), world_revision, false)
+                } else {
+                    let out = invoke_hosted(
+                        test,
+                        owner,
+                        op,
+                        &input,
+                        &session_world,
+                        world_revision,
+                        has_expected_error,
+                        !hosted_started,
+                    )?;
+                    hosted_started = true;
+                    observed_hosted(owner);
+                    let reply_expected_revision = if let Some(base_rev) = out.base_world_revision {
+                        base_rev
+                    } else if let Some(post_rev) = out.world_revision {
+                        let expected_post = if out.has_error {
+                            world_revision
+                        } else {
+                            world_revision.saturating_add(1)
+                        };
+                        if post_rev == expected_post {
+                            world_revision
+                        } else {
+                            world_revision.wrapping_add(1)
+                        }
+                    } else {
+                        world_revision
+                    };
+                    (
+                        StepOutput {
+                            result: out.result,
+                            error: out.error,
+                            has_error: out.has_error,
+                            world: out.world,
+                            calls: out.calls,
+                            world_available: out.world_available,
+                            calls_available: out.calls_available,
+                        },
+                        out.ai_calls,
+                        reply_expected_revision,
+                        out.side_effect_started,
+                    )
+                };
+            let next_world = step_out.world.as_ref().map(ExactValue::to_serde);
             let advance = advance_session_turn(Transition {
-                world: Value::Null,
+                world: session_world.clone(),
                 world_revision,
-                expected_world_revision: world_revision,
+                expected_world_revision: reply_expected_revision,
                 outcome: if step_out.has_error {
                     Outcome::DomainError
                 } else {
                     Outcome::Returned
                 },
-                side_effect_started: false,
-                next_world: None,
+                side_effect_started: reply_side_effect_started,
+                next_world,
             });
             if !advance.accepted {
                 if step_is_local {
@@ -724,7 +890,11 @@ pub fn run_stories_with_hosted(
                 }
                 return Err(error(advance.error_code.unwrap_or("revision-mismatch")));
             }
+            session_world = advance.world;
             world_revision = advance.world_revision;
+            if !step_is_local && !step_out.has_error {
+                door_needs_sync = true;
+            }
             let grade = grade_step_checks(
                 step,
                 &StepObservation {
@@ -770,7 +940,10 @@ pub fn run_stories_with_hosted(
                 summary.local_turns += 1;
             } else {
                 summary.hosted_turns += 1;
-                summary.hosted_ai_calls = summary.hosted_ai_calls.saturating_add(hosted_ai);
+                summary.hosted_ai_calls = match (summary.hosted_ai_calls, hosted_ai) {
+                    (Some(acc), Some(n)) => Some(acc.saturating_add(n)),
+                    _ => None,
+                };
             }
         }
         if !checked {

@@ -16,8 +16,9 @@ pub(crate) mod verification;
 
 pub use call::{
     classify_plain_ui_serve, plan_headless_call, run_call, run_call_captured,
-    validate_max_calls_budget, CallRequest, HeadlessCallPlanRequest, HeadlessCallPlanResult,
-    MaxCallsBudgetResult, PlainUiServeInput, PlainUiServeMode, CHECK_MAX_CALLS, TRY_MAX_CALLS,
+    run_call_captured_with_world, validate_max_calls_budget, CallRequest, HeadlessCallPlanRequest,
+    HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput, PlainUiServeMode,
+    CHECK_MAX_CALLS, TRY_MAX_CALLS,
 };
 pub use metadata::{
     normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,

@@ -15,7 +15,7 @@ pub(super) fn opt_str<'a>(
     options.get(key).and_then(OptionValue::as_str)
 }
 
-fn opt_list(options: &BTreeMap<String, OptionValue>, key: &str) -> Vec<String> {
+pub(crate) fn opt_list(options: &BTreeMap<String, OptionValue>, key: &str) -> Vec<String> {
     match options.get(key) {
         Some(OptionValue::List(items)) => items.clone(),
         Some(OptionValue::Text(item)) => vec![item.clone()],

@@ -409,3 +409,68 @@ fn only_verified_unchanged_pairs_can_be_ready() {
         }
     }
 }
+
+#[test]
+fn failed_contract_preserves_prior_passed_baseline_across_subsequent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("owner.prompt.md"), "# Owner v1\n").unwrap();
+    fs::write(root.join("impl.py"), "x = 1\n").unwrap();
+    let unit = Unit::new(
+        Some("owner.prompt.md".into()),
+        BTreeSet::new(),
+        BTreeSet::from(["impl.py".into()]),
+        BTreeSet::new(),
+    );
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        "owner.prompt.md".into(),
+        Binding {
+            kind: "cli".into(),
+            build: vec![],
+            start: vec!["python3".into(), "impl.py".into()],
+            env: vec![],
+        },
+    );
+    let state_dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::at(root, state_dir.path(), bindings).unwrap();
+    ws.approve().unwrap();
+    let snap_v1 = unit.capture(root).unwrap();
+    ws.record_pass("owner.prompt.md", &snap_v1, Origin::LocalStoryRun)
+        .unwrap();
+
+    // Transient failure on the same bytes must NOT erase the prior passing baseline.
+    ws.record_failure("owner.prompt.md", &snap_v1).unwrap();
+    let failed_trust = ws.workspace_trust("owner.prompt.md", &snap_v1).unwrap();
+    assert_eq!(failed_trust.route, Route::Blocked);
+    assert!(failed_trust.receipt.as_ref().unwrap().failed(&snap_v1));
+
+    // Editing only the prompt after a failure must classify as Stale (not cold unknown-baseline).
+    fs::write(root.join("owner.prompt.md"), "# Owner v2\n").unwrap();
+    let snap_prompt_edit = unit.capture(root).unwrap();
+    let t_prompt = ws
+        .workspace_trust("owner.prompt.md", &snap_prompt_edit)
+        .unwrap();
+    let r_prompt = t_prompt.receipt.as_ref().expect("baseline preserved");
+    assert!(!r_prompt.failed(&snap_prompt_edit));
+    let d_prompt = classify_code_unit_freshness(
+        Some(r_prompt.baseline()),
+        Ok(&snap_prompt_edit),
+        Some(r_prompt),
+        Policy::default(),
+    );
+    assert_eq!(d_prompt.state, State::Stale);
+
+    // Editing both prompt and code after a failure must classify as Conflict.
+    fs::write(root.join("impl.py"), "x = 2\n").unwrap();
+    let snap_both = unit.capture(root).unwrap();
+    let t_both = ws.workspace_trust("owner.prompt.md", &snap_both).unwrap();
+    let r_both = t_both.receipt.as_ref().expect("baseline preserved");
+    let d_both = classify_code_unit_freshness(
+        Some(r_both.baseline()),
+        Ok(&snap_both),
+        Some(r_both),
+        Policy::default(),
+    );
+    assert_eq!(d_both.state, State::Conflict);
+}

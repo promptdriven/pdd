@@ -967,6 +967,124 @@ impl DbPool {
         }
         Ok(out)
     }
+
+    /// Replace rows in existing mounted scratch tables from an authoritative hosted
+    /// world snapshot so subsequent local Door turns observe hosted mutations.
+    pub fn apply_table_snapshots(&mut self, tables: &TableSnapshots) -> io::Result<()> {
+        self.ensure_healthy()?;
+        self.savepoint_begin("pdd_world_sync")?;
+        let mut dirty_resources = Vec::new();
+        let res = (|| -> io::Result<()> {
+            for (resource, table_map) in tables {
+                let Some(mounted) = self.dbs.get_mut(resource) else {
+                    continue;
+                };
+                let mut existing_tables = BTreeSet::new();
+                {
+                    let mut stmt = mounted
+                        .conn
+                        .prepare(
+                            "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+                        )
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    while let Some(row) =
+                        rows.next().map_err(|_| error("door-db-operation-failed"))?
+                    {
+                        let name: String =
+                            row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+                        existing_tables.insert(name);
+                    }
+                }
+                for (table, row_values) in table_map {
+                    if !existing_tables.contains(table) {
+                        continue;
+                    }
+                    let escaped_table = table.replace('"', "\"\"");
+                    let mut table_cols = BTreeSet::new();
+                    {
+                        let pragma = format!("PRAGMA table_info(\"{escaped_table}\")");
+                        let mut stmt = mounted
+                            .conn
+                            .prepare(&pragma)
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        let mut rows = stmt
+                            .query([])
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        while let Some(row) =
+                            rows.next().map_err(|_| error("door-db-operation-failed"))?
+                        {
+                            let col: String =
+                                row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+                            table_cols.insert(col);
+                        }
+                    }
+                    mounted
+                        .conn
+                        .execute(&format!("DELETE FROM \"{escaped_table}\""), [])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    for row_val in row_values {
+                        let Some(obj) = row_val.as_object() else {
+                            return Err(error("door-db-operation-failed"));
+                        };
+                        let cols: Vec<(&String, &Value)> = obj
+                            .iter()
+                            .filter(|(k, _)| table_cols.contains(*k))
+                            .collect();
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let col_list = cols
+                            .iter()
+                            .map(|(k, _)| format!("\"{}\"", k.replace('"', "\"\"")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let placeholders = (1..=cols.len())
+                            .map(|i| format!("?{i}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let insert_sql = format!(
+                            "INSERT INTO \"{escaped_table}\" ({col_list}) VALUES ({placeholders})"
+                        );
+                        let mut stmt = mounted
+                            .conn
+                            .prepare(&insert_sql)
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        for (idx, (_, v)) in cols.iter().enumerate() {
+                            let sql_v = match v {
+                                Value::Null => Sql::Null,
+                                Value::Bool(b) => Sql::Integer(i64::from(*b)),
+                                Value::String(s) => Sql::Text(s.clone()),
+                                Value::Number(n) if n.is_i64() => Sql::Integer(n.as_i64().unwrap()),
+                                Value::Number(n) if n.is_f64() => Sql::Real(n.as_f64().unwrap()),
+                                other => Sql::Text(other.to_string()),
+                            };
+                            stmt.raw_bind_parameter(idx + 1, sql_v)
+                                .map_err(|_| error("door-db-operation-failed"))?;
+                        }
+                        stmt.raw_execute()
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                    }
+                    dirty_resources.push(resource.clone());
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                for resource in dirty_resources {
+                    self.mark_dirty(&resource);
+                }
+                self.savepoint_release("pdd_world_sync")
+            }
+            Err(err) => {
+                let _ = self.savepoint_rollback("pdd_world_sync");
+                Err(err)
+            }
+        }
+    }
 }
 
 fn is_strict_rfc3339_utc_syntax(raw: &str) -> bool {

@@ -825,6 +825,11 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                     return code;
                 }
             }
+            if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only")
+            {
+                write_stderr_safe("blocked: forced\n");
+                return 1;
+            }
             let run_cwd = match ci_plan.mode {
                 AffectedCiMode::CodeAffected => real_root.as_path(),
                 AffectedCiMode::PromptOnly | AffectedCiMode::CodeFull => opts.cwd,
@@ -840,6 +845,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
         if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
             return code;
+        }
+        if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only") {
+            write_stderr_safe("blocked: forced\n");
+            return 1;
         }
         return run_compiled_test_with_verbose(
             opts.cwd,
@@ -877,6 +886,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
             return code;
         }
+        if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only") {
+            write_stderr_safe("blocked: forced\n");
+            return 1;
+        }
         let tb_opts = TargetBothOptions {
             json: has_flag(&plan.options, "--json"),
             verbose: has_flag(&plan.options, "--verbose"),
@@ -909,6 +922,14 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let mut check_opts = build_test_check_options(plan);
         check_opts.affected_base_sha = anchor;
         if live_local.enabled {
+            if let Some(code) = super::code_jit::check_blockers_for_plan(
+                plan,
+                opts,
+                selected_paths,
+                affected_scoped,
+            ) {
+                return code;
+            }
             let timeout_ms = check_opts.timeout_secs.map(|s| s.saturating_mul(1000));
             let json_flag = check_opts.json;
             let run_prompt_check = |manifest_path: &Path,

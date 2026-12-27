@@ -52,6 +52,8 @@ struct Record {
     origin: Origin,
     passed: bool,
     baseline: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_passed_baseline: Option<Snapshot>,
 }
 #[derive(Clone, Debug)]
 pub struct Receipt(Record);
@@ -63,7 +65,10 @@ impl Receipt {
         !self.0.passed && self.0.baseline == *snapshot
     }
     pub fn baseline(&self) -> &Snapshot {
-        &self.0.baseline
+        self.0
+            .prior_passed_baseline
+            .as_ref()
+            .unwrap_or(&self.0.baseline)
     }
     pub fn origin(&self) -> Origin {
         self.0.origin
@@ -284,7 +289,7 @@ impl Workspace {
         }
         let receipt = load::<Record>(&self.path(stem))?
             .filter(|r| {
-                (r.passed || r.baseline == *now)
+                (r.passed || r.baseline == *now || r.prior_passed_baseline.is_some())
                     && r.workspace == self.id
                     && r.stem == stem
                     && r.commands == self.commands
@@ -333,6 +338,24 @@ impl Workspace {
         if !grant.approved {
             return Err(io::Error::other("permission"));
         }
+        let prior_passed_baseline = if passed {
+            None
+        } else {
+            load::<Record>(&self.path(stem))?
+                .filter(|old| {
+                    old.workspace == self.id
+                        && old.stem == stem
+                        && old.commands == self.commands
+                        && old.generation == grant.generation
+                })
+                .and_then(|old| {
+                    if old.passed {
+                        Some(old.baseline)
+                    } else {
+                        old.prior_passed_baseline
+                    }
+                })
+        };
         write(
             &self.path(stem),
             &Record {
@@ -349,6 +372,7 @@ impl Workspace {
                 passed,
                 origin,
                 baseline: pinned.clone(),
+                prior_passed_baseline,
             },
         )
     }

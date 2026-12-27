@@ -448,6 +448,101 @@ impl DoorPool {
         self.revision
     }
 
+    pub fn current_world(&mut self) -> io::Result<Value> {
+        let tables = self.ensure_dbs()?.snapshot_tables()?;
+        Ok(self.world_snapshot(&tables))
+    }
+
+    /// Synchronize authoritative world state and revision from a hosted turn back
+    /// into this local DoorPool before executing the next local Door turn.
+    pub fn sync_hosted_state(&mut self, world: Option<&Value>, revision: u64) -> io::Result<()> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        if let Some(Value::Object(map)) = world {
+            if let Some(Value::Object(vals)) = map.get("values") {
+                let mut next = State {
+                    next: self.state.next,
+                    collections: self.state.collections.clone(),
+                    ..Default::default()
+                };
+                for (k, v) in vals {
+                    next.set_kv(k, v.clone())?;
+                }
+                self.state.values = next.values;
+            }
+            if let Some(Value::Object(colls)) = map.get("collections") {
+                self.state.collections.clear();
+                for (cname, cval) in colls {
+                    match cval {
+                        Value::Object(entries) => {
+                            for (k, v) in entries {
+                                self.state.put_collection(cname, k.clone(), v.clone())?;
+                            }
+                        }
+                        Value::Array(items) => {
+                            for (idx, v) in items.iter().enumerate() {
+                                self.state.put_collection(
+                                    cname,
+                                    format!("{idx:020}"),
+                                    v.clone(),
+                                )?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut snapshots: TableSnapshots = BTreeMap::new();
+            if let Some(Value::Object(dbs)) = map.get("databases") {
+                for (res, res_val) in dbs {
+                    if let Some(tbl_obj) = res_val.as_object() {
+                        let mut tbl_map = BTreeMap::new();
+                        for (tname, rows_val) in tbl_obj {
+                            if let Some(rows) = rows_val.as_array() {
+                                tbl_map.insert(tname.clone(), rows.clone());
+                            }
+                        }
+                        if !tbl_map.is_empty() {
+                            snapshots.insert(res.clone(), tbl_map);
+                        }
+                    }
+                }
+            } else if let Some(Value::Object(tbls)) = map.get("tables") {
+                let mut tbl_map = BTreeMap::new();
+                for (tname, rows_val) in tbls {
+                    if let Some(rows) = rows_val.as_array() {
+                        tbl_map.insert(tname.clone(), rows.clone());
+                    }
+                }
+                if !tbl_map.is_empty() {
+                    snapshots.insert("default".into(), tbl_map);
+                }
+            } else {
+                let mut tbl_map = BTreeMap::new();
+                for (k, v) in map {
+                    if matches!(
+                        k.as_str(),
+                        "values" | "collections" | "tables" | "databases"
+                    ) {
+                        continue;
+                    }
+                    if let Some(rows) = v.as_array() {
+                        tbl_map.insert(k.clone(), rows.clone());
+                    }
+                }
+                if !tbl_map.is_empty() {
+                    snapshots.insert("default".into(), tbl_map);
+                }
+            }
+            if !snapshots.is_empty() {
+                self.ensure_dbs()?.apply_table_snapshots(&snapshots)?;
+            }
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
     fn rollback_savepoint(&mut self, name: &str) {
         if self.dbs.as_mut().is_some_and(|dbs| {
             dbs.savepoint_rollback(name).is_err() || dbs.ensure_healthy().is_err()
@@ -534,6 +629,7 @@ impl DoorPool {
                 recording,
                 recording_bytes,
                 nested_counter: 0,
+                side_effect_started: false,
             };
             let result = turn.invoke(call);
             (
@@ -542,16 +638,12 @@ impl DoorPool {
                 turn.report,
                 turn.recording,
                 turn.recording_bytes,
+                turn.side_effect_started,
             )
         };
 
-        let (result, failed, mut report, mut recording, mut recording_bytes) = outcome;
-        let side_effect_started = report.actions.iter().any(|a| {
-            !matches!(
-                a.as_str(),
-                "key-value.get" | "clock.now" | "collection.list"
-            )
-        });
+        let (result, failed, mut report, mut recording, mut recording_bytes, side_effect_started) =
+            outcome;
         let turn_outcome = match &result {
             Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
             Err(_) => Outcome::Unknown,
@@ -574,11 +666,6 @@ impl DoorPool {
                 .expect("dbs initialized")
                 .savepoint_rollback("pdd_turn");
             self.uncertain = true;
-            if let Err(err) = result {
-                if err.to_string() == "door-timeout" {
-                    return Err(err);
-                }
-            }
             return Err(error("uncertain-effect"));
         }
         let value = match result {
@@ -752,6 +839,7 @@ impl DoorPool {
                 recording,
                 recording_bytes,
                 nested_counter: 0,
+                side_effect_started: false,
             };
             let result = turn.invoke(call);
             (
@@ -760,16 +848,11 @@ impl DoorPool {
                 turn.report,
                 turn.recording,
                 turn.recording_bytes,
+                turn.side_effect_started,
             )
         };
 
-        let (result, failed, report, mut recording, recording_bytes) = outcome;
-        let side_effect_started = report.actions.iter().any(|a| {
-            !matches!(
-                a.as_str(),
-                "key-value.get" | "clock.now" | "collection.list"
-            )
-        });
+        let (result, failed, report, mut recording, recording_bytes, side_effect_started) = outcome;
         let turn_outcome = match &result {
             Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
             Err(_) => Outcome::Unknown,
@@ -792,11 +875,6 @@ impl DoorPool {
                 .expect("dbs initialized")
                 .savepoint_rollback("pdd_turn");
             self.uncertain = true;
-            if let Err(err) = result {
-                if err.to_string() == "door-timeout" {
-                    return Err(err);
-                }
-            }
             return Err(error("uncertain-effect"));
         }
         match result {
@@ -1013,6 +1091,7 @@ struct Turn<'a> {
     recording: Option<ExecutionRecording>,
     recording_bytes: usize,
     nested_counter: u64,
+    side_effect_started: bool,
 }
 
 impl Turn<'_> {
@@ -1307,9 +1386,14 @@ impl Turn<'_> {
             "key-value.get" => self.state.values.get(key).cloned().unwrap_or_default(),
             "key-value.set" => {
                 self.state.set_kv(key, value.clone())?;
+                self.side_effect_started = true;
                 Value::Null
             }
-            "key-value.delete" => json!(self.state.delete_kv(key)),
+            "key-value.delete" => {
+                let deleted = self.state.delete_kv(key);
+                self.side_effect_started = true;
+                json!(deleted)
+            }
             "collection.list" => json!(self
                 .state
                 .collections
@@ -1320,9 +1404,14 @@ impl Turn<'_> {
             "collection.put" => {
                 self.state
                     .put_collection(collection, key.into(), value.clone())?;
+                self.side_effect_started = true;
                 Value::Null
             }
-            "collection.delete" => json!(self.state.delete_collection(collection, key)),
+            "collection.delete" => {
+                let deleted = self.state.delete_collection(collection, key);
+                self.side_effect_started = true;
+                json!(deleted)
+            }
             "collection.append" => {
                 let id = loop {
                     self.state.next += 1;
@@ -1338,6 +1427,7 @@ impl Turn<'_> {
                 };
                 self.state
                     .put_collection(collection, id.clone(), value.clone())?;
+                self.side_effect_started = true;
                 json!(id)
             }
             "clock.now" => match self.fixed_time {
@@ -1387,6 +1477,7 @@ impl Turn<'_> {
                 self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
+                    self.side_effect_started = true;
                 }
                 if self.recording.is_some() {
                     let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
@@ -1445,6 +1536,7 @@ impl Turn<'_> {
                 self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
+                    self.side_effect_started = true;
                 }
                 if self.recording.is_some() {
                     let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);

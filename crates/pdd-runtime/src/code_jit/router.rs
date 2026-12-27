@@ -157,13 +157,13 @@ pub fn advance_session_turn(mut t: Transition) -> Advance {
 #[derive(Serialize)]
 pub struct Accounting {
     pub total_turns: u64,
-    pub ai_calls: u64,
+    pub ai_calls: Option<u64>,
     pub local_ai_calls: u64,
 }
 pub fn summarize_session_accounting(
     local_turns: u64,
     hosted_turns: u64,
-    hosted_ai_calls: u64,
+    hosted_ai_calls: Option<u64>,
 ) -> Accounting {
     Accounting {
         total_turns: local_turns.saturating_add(hosted_turns),

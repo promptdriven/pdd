@@ -721,3 +721,60 @@ for line in sys.stdin:
     );
     assert_eq!(doors.revision(), 1);
 }
+
+#[test]
+fn timeout_after_write_returns_uncertain_effect_on_run_step_and_halts_pool() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys, time
+setup = json.loads(next(sys.stdin))
+assert setup["v"] == "pdd.door.v2" and "setup" in setup
+print(json.dumps(dict(v="pdd.door.v2", setup_ok=True)), flush=True)
+req = json.loads(next(sys.stdin))
+i = req["id"]
+print(json.dumps(dict(id=i, port={"op":"sql.execute","args":{"statement":"insert","params":{"amount":9}}})), flush=True)
+next(sys.stdin)
+time.sleep(5)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig {
+        timeout: Some(std::time::Duration::from_millis(150)),
+        ..Default::default()
+    };
+    cfg.statements.insert(
+        "insert".into(),
+        "INSERT INTO items(amount) VALUES(:amount)".into(),
+    );
+    cfg.routes.insert(
+        ("cart.prompt.md".into(), "save".into()),
+        DoorRoute {
+            door: "cart".into(),
+            actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+            ..Default::default()
+        },
+    );
+    let mut doors = DoorPool::new(cfg, "CREATE TABLE items(amount INTEGER)").unwrap();
+    doors.bind("cart".into(), project.exec()).unwrap();
+    assert_eq!(
+        doors
+            .run_step_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(
+        doors
+            .run_step_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(doors.revision(), 0);
+}

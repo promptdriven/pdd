@@ -893,9 +893,10 @@ export async function step(input, ports) {
     assert_eq!(step3_rec.before_tables["events"]["log"].len(), 2);
     assert_eq!(step3_rec.after_tables["events"]["log"].len(), 3);
 
-    // Distinct timeout error code: `door-timeout` (NOT `door-invalid-frame`!)
-    // Both during a call (after a DB write) and during setup!
-    let slow_call = DoorProject::new(&[
+    // Distinct timeout error code: `door-timeout` (NOT `door-invalid-frame`!) on read/pure
+    // call timeouts and setup timeouts; a timeout AFTER a write signals `uncertain-effect`
+    // and halts the pool for reconciliation (prompts/cli/code-space-jit-router.prompt.md:103).
+    let slow_read_call = DoorProject::new(&[
         "python3",
         "-u",
         "-c",
@@ -904,47 +905,80 @@ import sys, json, time
 next(sys.stdin)
 print(json.dumps({"setup_ok": True}), flush=True)
 call = json.loads(next(sys.stdin))
-# Perform a write then hang past timeout!
+print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "SELECT COUNT(*) AS n FROM log", "params": []}}}), flush=True)
+next(sys.stdin)
+time.sleep(5)
+"#,
+    ]);
+    let make_timeout_cfg = || {
+        let mut tcfg = DoorConfig {
+            local_test_mode: true,
+            timeout: Some(Duration::from_millis(150)),
+            ..Default::default()
+        };
+        tcfg.databases.insert(
+            "events".into(),
+            DatabaseResource {
+                seed:
+                    "CREATE TABLE log (seq INTEGER PRIMARY KEY, note TEXT NOT NULL, ts TEXT NOT NULL);"
+                        .into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        tcfg.routes.insert(
+            ("slow.prompt.md".into(), "hang".into()),
+            DoorRoute {
+                door: "slow".into(),
+                actions: BTreeSet::from(["sql.local_query".into()]),
+                db_grants: BTreeMap::from([(
+                    "events".into(),
+                    DbGrants {
+                        read: true,
+                        write: true,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        tcfg
+    };
+    let mut rpool = DoorPool::new(make_timeout_cfg(), "").unwrap();
+    rpool.bind("slow".into(), slow_read_call.exec()).unwrap();
+    let rerr = rpool
+        .run(
+            Call {
+                prompt: "slow.prompt.md".into(),
+                op: "hang".into(),
+                input: Value::Null,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(rerr, "door-timeout");
+    assert_ne!(rerr, "door-invalid-frame");
+
+    let slow_write_call = DoorProject::new(&[
+        "python3",
+        "-u",
+        "-c",
+        r#"
+import sys, json, time
+next(sys.stdin)
+print(json.dumps({"setup_ok": True}), flush=True)
+call = json.loads(next(sys.stdin))
+# Perform a write then hang past timeout -> uncertain-effect reconciliation signal!
 print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "INSERT INTO log (seq, note, ts) VALUES (?, ?, ?)", "params": [99, "hang", "t"]}}}), flush=True)
 next(sys.stdin)
 time.sleep(5)
 "#,
     ]);
-    let mut tcfg = DoorConfig {
-        local_test_mode: true,
-        timeout: Some(Duration::from_millis(150)),
-        ..Default::default()
-    };
-    tcfg.databases.insert(
-        "events".into(),
-        DatabaseResource {
-            seed:
-                "CREATE TABLE log (seq INTEGER PRIMARY KEY, note TEXT NOT NULL, ts TEXT NOT NULL);"
-                    .into(),
-            source_path: None,
-            grants: DbGrants {
-                read: true,
-                write: true,
-            },
-        },
-    );
-    tcfg.routes.insert(
-        ("slow.prompt.md".into(), "hang".into()),
-        DoorRoute {
-            door: "slow".into(),
-            actions: BTreeSet::from(["sql.local_query".into()]),
-            db_grants: BTreeMap::from([(
-                "events".into(),
-                DbGrants {
-                    read: true,
-                    write: true,
-                },
-            )]),
-            ..Default::default()
-        },
-    );
-    let mut tpool = DoorPool::new(tcfg, "").unwrap();
-    tpool.bind("slow".into(), slow_call.exec()).unwrap();
+    let mut tpool = DoorPool::new(make_timeout_cfg(), "").unwrap();
+    tpool.bind("slow".into(), slow_write_call.exec()).unwrap();
     let err = tpool
         .run(
             Call {
@@ -956,8 +990,22 @@ time.sleep(5)
         )
         .unwrap_err()
         .to_string();
-    assert_eq!(err, "door-timeout");
-    assert_ne!(err, "door-invalid-frame");
+    assert_eq!(err, "uncertain-effect");
+    // Pool remains halted until reconciliation.
+    assert_eq!(
+        tpool
+            .run(
+                Call {
+                    prompt: "slow.prompt.md".into(),
+                    op: "hang".into(),
+                    input: Value::Null,
+                },
+                false,
+            )
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
 
     // Timeout during setup ALSO returns door-timeout!
     let slow_setup = DoorProject::new(&[

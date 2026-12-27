@@ -199,7 +199,7 @@ fn emit_call_scope_error(err: &pdd_core::runtime_scope::RuntimeScopeError, as_js
 }
 
 pub fn run_call(cwd: &Path, req: &CallRequest, env: &BTreeMap<String, String>) -> i32 {
-    run_call_inner(cwd, req, env, false).0
+    run_call_inner(cwd, req, None, None, env, false).0
 }
 
 /// Invoke one headless Interpreter call, capturing its JSON stdout envelope instead
@@ -210,12 +210,26 @@ pub fn run_call_captured(
     req: &CallRequest,
     env: &BTreeMap<String, String>,
 ) -> (i32, Option<String>) {
-    run_call_inner(cwd, req, env, true)
+    run_call_inner(cwd, req, None, None, env, true)
+}
+
+/// Invoke one headless Interpreter call with shared session world state and
+/// optimistic world revision continuity for mixed local/hosted Stories.
+pub fn run_call_captured_with_world(
+    cwd: &Path,
+    req: &CallRequest,
+    world: Option<&Value>,
+    expected_world_revision: Option<u64>,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    run_call_inner(cwd, req, world, expected_world_revision, env, true)
 }
 
 fn run_call_inner(
     cwd: &Path,
     req: &CallRequest,
+    world: Option<&Value>,
+    expected_world_revision: Option<u64>,
     env: &BTreeMap<String, String>,
     capture: bool,
 ) -> (i32, Option<String>) {
@@ -318,6 +332,12 @@ fn run_call_inner(
     });
     if capture {
         payload["interpreter_only"] = Value::Bool(true);
+        if let Some(w) = world {
+            payload["world"] = w.clone();
+        }
+        if let Some(rev) = expected_world_revision {
+            payload["expected_world_revision"] = json!(rev);
+        }
     }
     let code = spawn_runner(&bridge, "call", cwd, &payload, json_mode, capture, false);
     let captured = slot.and_then(|s| s.lock().ok().and_then(|mut g| g.take()));

@@ -41,7 +41,7 @@ fn approved_routing_and_world_scenarios() {
                 "summarize_session_accounting" => json!(summarize_session_accounting(
                     input["local_turns"].as_u64().unwrap(),
                     input["hosted_turns"].as_u64().unwrap(),
-                    input["hosted_ai_calls"].as_u64().unwrap()
+                    input["hosted_ai_calls"].as_u64()
                 )),
                 op => panic!("{op}"),
             };
