@@ -972,3 +972,92 @@ test('round-6: symlink-swap lazy import blocked, unpinned file blocked, pinned C
     assert.match(badRes.stderr, /door-invalid-frame/);
   }
 });
+
+test('round-7: aggregate file_hashes budget, root package.json CJS/ESM format, reflective/frozen Date.now, and serveDoor clock restoration', async t => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'pdd-door-r7-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+
+  // 1. P1-06: Manifest exceeding MAX_HASHED_FILES (256) is rejected before reading.
+  const entry = join(rootDir, 'entry.mjs');
+  writeFileSync(entry, 'export function ping() { return "ok"; }\n');
+  const entryHash = createHash('sha256').update(readFileSync(entry)).digest('hex');
+  const tooMany = { 'entry.mjs': entryHash };
+  for (let i = 0; i < 260; i += 1) {
+    tooMany[`f_${i}.mjs`] = entryHash;
+  }
+  const manyRes = spawnSync(process.execPath, [host, '--root', rootDir, entry], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: JSON.stringify({ v: 'pdd.door.v2', setup: { file: 'entry.mjs', file_hashes: tooMany } }) + '\n',
+  });
+  assert.equal(manyRes.status, 0, manyRes.stderr);
+  assert.deepEqual(JSON.parse(manyRes.stdout.trim()), {
+    v: 'pdd.door.v2',
+    error: { code: 'door-hash-mismatch' },
+  });
+
+  // 2. P2-01: Root-level package.json `"type": "module"` governs pinned .js entry at root.
+  const pkgRoot = join(rootDir, 'esm_root');
+  mkdirSync(pkgRoot, { recursive: true });
+  writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ type: 'module' }));
+  const rootJs = join(pkgRoot, 'mod.js');
+  writeFileSync(rootJs, 'export function greet(x) { return `hi:${x.name}`; }\n');
+  const rootJsHash = createHash('sha256').update(readFileSync(rootJs)).digest('hex');
+  const rootJsRes = spawnSync(process.execPath, [host, '--root', pkgRoot, rootJs], {
+    cwd: pkgRoot,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { file: 'mod.js', file_hashes: { 'mod.js': rootJsHash } } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'mod.prompt.md', op: 'greet', input: { name: 'pdd' } } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(rootJsRes.status, 0, rootJsRes.stderr);
+  assert.deepEqual(rootJsRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: 'hi:pdd' },
+  ]);
+
+  // 3. P2-02: Reflective descriptor access and Object.freeze(Date) preserve fixed Date.now.
+  const clockMod = join(rootDir, 'clock_reflect.mjs');
+  writeFileSync(clockMod, `
+    export function checkClock() {
+      const descNow = Object.getOwnPropertyDescriptor(Date, 'now').value();
+      Object.freeze(Date);
+      const frozenNow = Date.now();
+      return { descNow, frozenNow };
+    }
+  `);
+  const fixedIso = '2026-05-01T00:00:00Z';
+  const expectedMs = Date.parse(fixedIso);
+  const clkRes = spawnSync(process.execPath, [host, '--root', rootDir, clockMod], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 5000,
+    input: [
+      { v: 'pdd.door.v2', setup: { fixed_time: fixedIso } },
+      { v: 'pdd.door.v2', id: 1, call: { prompt: 'clk.prompt.md', op: 'checkClock', input: {} } },
+    ].map(x => JSON.stringify(x) + '\n').join(''),
+  });
+  assert.equal(clkRes.status, 0, clkRes.stderr);
+  assert.deepEqual(clkRes.stdout.trim().split('\n').map(x => JSON.parse(x)), [
+    { v: 'pdd.door.v2', setup_ok: true },
+    { id: 1, result: { descNow: expectedMs, frozenNow: expectedMs } },
+  ]);
+
+  // 4. P2-03: Embedded serveDoor() restores Date / Date.now / Intl after completion.
+  const { pathToFileURL } = await import('node:url');
+  const { serveDoor } = await import(pathToFileURL(host).href);
+  const origDateRef = globalThis.Date;
+  const beforeYear = new Date().getUTCFullYear();
+  const out = [];
+  async function* oneTurn() {
+    yield Buffer.from(JSON.stringify({ v: 'pdd.door.v2', setup: { fixed_time: '2020-02-02T00:00:00Z' } }) + '\n');
+    yield Buffer.from(JSON.stringify({ v: 'pdd.door.v2', id: 1, call: { op: 'now', input: {} } }) + '\n');
+  }
+  await serveDoor({ now: () => new Date().toISOString() }, oneTurn(), async line => out.push(JSON.parse(line)));
+  assert.equal(out[1].result, '2020-02-02T00:00:00.000Z');
+  assert.equal(globalThis.Date, origDateRef, 'globalThis.Date must be restored after serveDoor');
+  assert.equal(new Date().getUTCFullYear(), beforeYear, 'real clock must be restored after serveDoor');
+});

@@ -6,11 +6,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -18,7 +19,9 @@ use tempfile::TempDir;
 
 const MAX_WIRE_FRAME_BYTES: usize = 262_144;
 const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
 const TEARDOWN_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 pub(super) fn error(reason: &str) -> io::Error {
@@ -154,7 +157,14 @@ pub struct Executor {
 }
 impl Executor {
     pub fn verified(workspace: Workspace, units: Vec<Required>) -> io::Result<Self> {
-        Self::open(workspace, units, Use::Verified)
+        Self::open_with_timeout(workspace, units, Use::Verified, DEFAULT_BUILD_TIMEOUT)
+    }
+    pub fn verified_with_build_timeout(
+        workspace: Workspace,
+        units: Vec<Required>,
+        build_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::open_with_timeout(workspace, units, Use::Verified, build_timeout)
     }
     pub fn stories(workspace: Workspace, unit: Required) -> io::Result<Self> {
         Self::open(workspace, vec![unit], Use::Stories)
@@ -176,6 +186,14 @@ impl Executor {
         Self::open(workspace, vec![unit], Use::Development)
     }
     fn open(workspace: Workspace, units: Vec<Required>, usage: Use) -> io::Result<Self> {
+        Self::open_with_timeout(workspace, units, usage, DEFAULT_BUILD_TIMEOUT)
+    }
+    fn open_with_timeout(
+        workspace: Workspace,
+        units: Vec<Required>,
+        usage: Use,
+        build_timeout: Duration,
+    ) -> io::Result<Self> {
         let first = units.first().ok_or_else(|| error("missing-binding"))?;
         let binding = workspace.binding(&first.stem)?;
         validate(binding)?;
@@ -195,7 +213,7 @@ impl Executor {
             scratch,
         };
         host.check()?;
-        host.artifact = host.build()?;
+        host.artifact = host.build_with_timeout(build_timeout)?;
         host.check()?;
         Ok(host)
     }
@@ -350,11 +368,12 @@ impl Executor {
         });
         cmd
     }
-    fn build(&self) -> io::Result<Option<String>> {
+    pub fn build_with_timeout(&self, timeout: Duration) -> io::Result<Option<String>> {
         let build = &self.binding().build;
         if build.is_empty() {
             return self.artifact_digest();
         }
+        let deadline = Instant::now() + timeout;
         let first = &self.units[0];
         let dir = self.workspace.build_dir(&first.stem);
         fs::create_dir_all(&dir)?;
@@ -364,7 +383,18 @@ impl Executor {
             .read(true)
             .write(true)
             .open(dir.join("lock"))?;
-        lock.lock()?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(error("build-timeout"));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::Error(err)) => return Err(err),
+            }
+        }
         self.check()?;
         let proofs: Vec<_> = self
             .units
@@ -380,14 +410,22 @@ impl Executor {
             }
         }
         fs::write(&marker, "")?;
-        if !self
-            .command(build, true)
-            .stdin(Stdio::null())
+        let mut cmd = self.command(build, true);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
+            .stderr(Stdio::null());
+        let mut proc = Process::spawn(&mut cmd)?;
+        let status = loop {
+            if proc.has_exited()? {
+                break proc.reap_exited()?;
+            }
+            if Instant::now() >= deadline {
+                drop(proc);
+                return Err(error("build-timeout"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
             return Err(error("build-failed"));
         }
         self.check()?;
@@ -576,20 +614,30 @@ impl Executor {
             .build()
             .map_err(io::Error::other)?;
         let mut cmd = self.start("http")?;
+        // Refuse to adopt a pre-existing unrelated listener already occupying the port.
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return Err(error("http-port-in-use"));
+        }
         cmd.env("PORT", port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let child = Process::spawn(&mut cmd)?;
-        let mut http = Http {
-            child,
+        let http = Http {
+            child: Mutex::new(child),
             host: self,
             client,
             base: format!("http://127.0.0.1:{port}"),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if http.child.has_exited()? {
+            if http
+                .child
+                .lock()
+                .map_err(|_| error("http-not-ready"))?
+                .has_exited()?
+            {
                 break;
             }
             if http
@@ -606,7 +654,11 @@ impl Executor {
     }
 }
 
-fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+fn read_bounded_with_code<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    limit_code: &str,
+) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -615,10 +667,14 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Vec<u8>>
             return Ok(out);
         }
         if out.len().saturating_add(n) > max_bytes {
-            return Err(error("cli-output-limit"));
+            return Err(error(limit_code));
         }
         out.extend_from_slice(&chunk[..n]);
     }
+}
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_bounded_with_code(reader, max_bytes, "cli-output-limit")
 }
 
 #[cfg(windows)]
@@ -1017,7 +1073,7 @@ impl Drop for Process {
 }
 
 pub struct Http {
-    child: Process,
+    child: Mutex<Process>,
     host: Executor,
     client: Client,
     base: String,
@@ -1031,16 +1087,25 @@ impl Http {
         Ok(format!("{}{path}", self.base))
     }
     pub fn request(&self, path: &str, body: Option<&Value>) -> io::Result<Value> {
+        if self
+            .child
+            .lock()
+            .map_err(|_| error("http-exited"))?
+            .has_exited()?
+        {
+            return Err(error("http-exited"));
+        }
         let url = self.url(path)?;
         let request = match body {
             Some(v) => self.client.post(url).json(v),
             None => self.client.get(url),
         };
-        request
+        let resp = request
             .send()
             .and_then(|r| r.error_for_status())
-            .and_then(|r| r.json())
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        let bytes = read_bounded_with_code(resp, MAX_HTTP_RESPONSE_BYTES, "http-response-limit")?;
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
     }
     pub fn load(&self, state: &Value) -> io::Result<Value> {
         self.request("/state.load", Some(state))

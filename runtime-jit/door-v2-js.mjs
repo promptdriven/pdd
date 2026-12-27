@@ -16,6 +16,9 @@ const limit = 256 * 1024;
 const MAX_ERROR_MESSAGE_BYTES = 1024;
 const MAX_ERROR_DETAILS_BYTES = 32 * 1024;
 const MAX_HASHED_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_HASHED_FILES = 256;
+const MAX_TOTAL_HASHED_BYTES = 32 * 1024 * 1024;
+const MAX_PACKAGE_JSON_BYTES = 256 * 1024;
 const MAX_JSON_DEPTH = 64;
 const MAX_DECLARED_ERRORS = 256;
 const MAX_SUBSTITUTIONS = 256;
@@ -295,6 +298,19 @@ function installFixedClock(isoString) {
   const fixedMs = parseStrictUtcRfc3339(isoString, RealDate);
   requireFrame(Number.isFinite(fixedMs));
   const fixedNow = () => fixedMs;
+  const origDateDesc = Object.getOwnPropertyDescriptor(globalThis, 'Date');
+  const origCtorDesc = Object.getOwnPropertyDescriptor(RealDate.prototype, 'constructor');
+  const origNowDesc = Object.getOwnPropertyDescriptor(RealDate, 'now');
+  // Define `now` consistently on the target constructor so reflective descriptor access
+  // and Object.freeze(Date) preserve proxy invariants and observe the same fixed clock.
+  if (origNowDesc?.configurable) {
+    Object.defineProperty(RealDate, 'now', {
+      value: fixedNow,
+      writable: Boolean(origNowDesc.writable),
+      enumerable: Boolean(origNowDesc.enumerable),
+      configurable: true,
+    });
+  }
   const FixedDate = new Proxy(RealDate, {
     apply() {
       return new RealDate(fixedMs).toString();
@@ -317,13 +333,14 @@ function installFixedClock(isoString) {
   });
   globalThis.Date = FixedDate;
   const intlProto = globalThis.Intl?.DateTimeFormat?.prototype;
+  const origFormatDesc = intlProto ? Object.getOwnPropertyDescriptor(intlProto, 'format') : undefined;
+  const origPartsDesc = intlProto ? Object.getOwnPropertyDescriptor(intlProto, 'formatToParts') : undefined;
   if (intlProto) {
-    const formatDesc = Object.getOwnPropertyDescriptor(intlProto, 'format');
-    if (typeof formatDesc?.get === 'function') {
-      const origFormatGet = formatDesc.get;
+    if (typeof origFormatDesc?.get === 'function') {
+      const origFormatGet = origFormatDesc.get;
       Object.defineProperty(intlProto, 'format', {
         configurable: true,
-        enumerable: Boolean(formatDesc.enumerable),
+        enumerable: Boolean(origFormatDesc.enumerable),
         get() {
           const bound = origFormatGet.call(this);
           return function format(date) {
@@ -331,23 +348,22 @@ function installFixedClock(isoString) {
           };
         },
       });
-    } else if (typeof formatDesc?.value === 'function') {
-      const origFormat = formatDesc.value;
+    } else if (typeof origFormatDesc?.value === 'function') {
+      const origFormat = origFormatDesc.value;
       Object.defineProperty(intlProto, 'format', {
         configurable: true,
-        enumerable: Boolean(formatDesc.enumerable),
+        enumerable: Boolean(origFormatDesc.enumerable),
         writable: true,
         value: function format(date) {
           return origFormat.call(this, arguments.length === 0 || date === undefined ? fixedMs : date);
         },
       });
     }
-    const partsDesc = Object.getOwnPropertyDescriptor(intlProto, 'formatToParts');
-    if (typeof partsDesc?.value === 'function') {
-      const origFormatToParts = partsDesc.value;
+    if (typeof origPartsDesc?.value === 'function') {
+      const origFormatToParts = origPartsDesc.value;
       Object.defineProperty(intlProto, 'formatToParts', {
         configurable: true,
-        enumerable: Boolean(partsDesc.enumerable),
+        enumerable: Boolean(origPartsDesc.enumerable),
         writable: true,
         value: function formatToParts(date) {
           return origFormatToParts.call(
@@ -358,6 +374,26 @@ function installFixedClock(isoString) {
       });
     }
   }
+  return () => {
+    try {
+      if (origDateDesc) Object.defineProperty(globalThis, 'Date', origDateDesc);
+      else globalThis.Date = RealDate;
+    } catch {}
+    try {
+      if (origCtorDesc) Object.defineProperty(RealDate.prototype, 'constructor', origCtorDesc);
+    } catch {}
+    try {
+      if (origNowDesc) Object.defineProperty(RealDate, 'now', origNowDesc);
+    } catch {}
+    if (intlProto) {
+      try {
+        if (origFormatDesc) Object.defineProperty(intlProto, 'format', origFormatDesc);
+      } catch {}
+      try {
+        if (origPartsDesc) Object.defineProperty(intlProto, 'formatToParts', origPartsDesc);
+      } catch {}
+    }
+  };
 }
 
 function isSafeRelativePath(relPath) {
@@ -519,35 +555,56 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
   }
 
   const pinnedSources = new Map();
+  const pinnedHashes = new Map();
   const pinnedLexicalUrls = new Map();
   if (hashEntries !== null) {
+    if (hashEntries.length > MAX_HASHED_FILES) return { ok: false, pinnedSources: null };
     const verifiedCanonical = new Set();
+    let totalPinnedBytes = 0;
     for (const [relPath, expected] of hashEntries) {
       if (!isSafeRelativePath(relPath)) return { ok: false, pinnedSources: null };
+      const expectedLower = expected.toLowerCase();
       const lexical = resolve(realRoot, relPath);
       if (!isContainedIn(realRoot, lexical)) return { ok: false, pinnedSources: null };
       let realTarget;
       try {
         realTarget = realpathSync(lexical);
+      } catch {
+        return { ok: false, pinnedSources: null };
+      }
+      if (!isContainedIn(realRoot, realTarget)) return { ok: false, pinnedSources: null };
+      const canonUrl = pathToFileURL(realTarget).href;
+      if (pinnedHashes.has(canonUrl)) {
+        if (pinnedHashes.get(canonUrl) !== expectedLower) return { ok: false, pinnedSources: null };
+        pinnedLexicalUrls.set(pathToFileURL(lexical).href, canonUrl);
+        continue;
+      }
+      let bytes;
+      try {
         const st = statSync(realTarget);
-        if (!st.isFile() || st.size > MAX_HASHED_FILE_BYTES) {
+        if (
+          !st.isFile()
+          || st.size > MAX_HASHED_FILE_BYTES
+          || totalPinnedBytes + st.size > MAX_TOTAL_HASHED_BYTES
+        ) {
+          return { ok: false, pinnedSources: null };
+        }
+        bytes = readFileSync(realTarget);
+        if (
+          bytes.length > MAX_HASHED_FILE_BYTES
+          || totalPinnedBytes + bytes.length > MAX_TOTAL_HASHED_BYTES
+        ) {
           return { ok: false, pinnedSources: null };
         }
       } catch {
         return { ok: false, pinnedSources: null };
       }
-      if (!isContainedIn(realRoot, realTarget)) return { ok: false, pinnedSources: null };
-      let bytes;
-      try {
-        bytes = readFileSync(realTarget);
-      } catch {
-        return { ok: false, pinnedSources: null };
-      }
       const actual = createHash('sha256').update(bytes).digest('hex');
-      if (actual !== expected.toLowerCase()) return { ok: false, pinnedSources: null };
+      if (actual !== expectedLower) return { ok: false, pinnedSources: null };
+      totalPinnedBytes += bytes.length;
       verifiedCanonical.add(realTarget);
-      const canonUrl = pathToFileURL(realTarget).href;
       pinnedSources.set(canonUrl, bytes);
+      pinnedHashes.set(canonUrl, actual);
       pinnedLexicalUrls.set(pathToFileURL(lexical).href, canonUrl);
       pinnedLexicalUrls.set(canonUrl, canonUrl);
     }
@@ -561,13 +618,29 @@ function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonic
   return { ok: true, pinnedSources, pinnedLexicalUrls, realRoot };
 }
 
-function nearestPackageType(filePath, realRoot) {
+function nearestPackageType(filePath, realRoot, pinnedSources = null) {
   let cur = dirname(filePath);
   for (let depth = 0; depth < 64; depth += 1) {
-    if (realRoot && !isContainedIn(realRoot, cur)) break;
+    if (realRoot && cur !== realRoot && !isContainedIn(realRoot, cur)) break;
     const pkgPath = resolve(cur, 'package.json');
     try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      const pkgUrl = pathToFileURL(pkgPath).href;
+      let raw;
+      if (pinnedSources?.has(pkgUrl)) {
+        raw = pinnedSources.get(pkgUrl).toString('utf8');
+      } else {
+        const realPkg = realpathSync(pkgPath);
+        if (realRoot && !isContainedIn(realRoot, realPkg)) {
+          const parent = dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+          continue;
+        }
+        const st = statSync(realPkg);
+        if (!st.isFile() || st.size > MAX_PACKAGE_JSON_BYTES) break;
+        raw = readFileSync(realPkg, 'utf8');
+      }
+      const pkg = JSON.parse(raw);
       if (pkg && typeof pkg === 'object') {
         if (pkg.type === 'module') return 'module';
         if (pkg.type === 'commonjs') return 'commonjs';
@@ -600,7 +673,13 @@ function detectJsFormatFromSource(sourceBytes) {
   }
 }
 
-function formatForPinnedUrl(cleanUrl, hintedFormat, sourceBytes = null, realRoot = null) {
+function formatForPinnedUrl(
+  cleanUrl,
+  hintedFormat,
+  sourceBytes = null,
+  realRoot = null,
+  pinnedSources = null,
+) {
   if (SUPPORTED_MODULE_FORMATS.has(hintedFormat)) {
     return hintedFormat;
   }
@@ -611,7 +690,7 @@ function formatForPinnedUrl(cleanUrl, hintedFormat, sourceBytes = null, realRoot
   if (cleanUrl.endsWith('.json')) return 'json';
   if (cleanUrl.endsWith('.js')) {
     try {
-      const pkgType = nearestPackageType(fileURLToPath(cleanUrl), realRoot);
+      const pkgType = nearestPackageType(fileURLToPath(cleanUrl), realRoot, pinnedSources);
       if (pkgType) return pkgType;
     } catch {
       // Fall through to syntax detection on verified bytes.
@@ -713,7 +792,7 @@ function installModuleHooks(
           }
           return {
             url: canonUrl,
-            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot),
+            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
             shortCircuit: true,
           };
         }
@@ -747,7 +826,7 @@ function installModuleHooks(
         if (pinnedSources.has(lookupUrl)) {
           const bytes = pinnedSources.get(lookupUrl);
           return {
-            format: formatForPinnedUrl(lookupUrl, context.format, bytes, realRoot),
+            format: formatForPinnedUrl(lookupUrl, context.format, bytes, realRoot, pinnedSources),
             source: bytes,
             shortCircuit: true,
           };
@@ -926,6 +1005,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   let activeSetup = null;
   let declaredErrors = new Set();
   let moduleHook = null;
+  let restoreFixedClock = null;
   let hashViolation = false;
   let loadedModule = typeof moduleOrLoader === 'function' ? null : moduleOrLoader;
   const rawModulePath = options.rawModulePath ?? null;
@@ -984,7 +1064,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         }
         if (setup.fixed_time !== undefined && setup.fixed_time !== null) {
           requireFrame(typeof setup.fixed_time === 'string');
-          installFixedClock(setup.fixed_time);
+          restoreFixedClock = installFixedClock(setup.fixed_time);
         }
         activeSetup = setup;
         const hookRes = installModuleHooks(
@@ -1086,6 +1166,9 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
     }
   } finally {
     delete globalThis[bridgeSym];
+    if (typeof restoreFixedClock === 'function') {
+      restoreFixedClock();
+    }
     if (moduleHook && typeof moduleHook.deregister === 'function') {
       moduleHook.deregister();
     }

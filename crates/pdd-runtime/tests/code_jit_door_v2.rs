@@ -175,10 +175,10 @@ export async function checkout(input, ports) {
                 },
             ),
         ]),
-        file_hashes: BTreeMap::from([
+        file_hashes: Some(BTreeMap::from([
             ("src/cart.mjs".into(), sha256_file(&cart_path)),
             ("src/tax.mjs".into(), sha256_file(&tax_path)),
-        ]),
+        ])),
         fixed_time: None, // inherits from DoorConfig
         record: false,
         declared_errors: Vec::new(),
@@ -215,6 +215,8 @@ export async function checkout(input, ports) {
     let mut bad_setup = setup;
     bad_setup
         .file_hashes
+        .as_mut()
+        .unwrap()
         .insert("src/tax.mjs".into(), "0".repeat(64));
     let mut cfg2 = DoorConfig::default();
     cfg2.routes.insert(
@@ -1980,11 +1982,11 @@ export async function fast_sql(_input, ports) {
             ..Default::default()
         },
         DoorSetup {
-            file_hashes: BTreeMap::from([("/etc/passwd".into(), "a".repeat(64))]),
+            file_hashes: Some(BTreeMap::from([("/etc/passwd".into(), "a".repeat(64))])),
             ..Default::default()
         },
         DoorSetup {
-            file_hashes: BTreeMap::from([("../secret.mjs".into(), "a".repeat(64))]),
+            file_hashes: Some(BTreeMap::from([("../secret.mjs".into(), "a".repeat(64))])),
             ..Default::default()
         },
     ] {
@@ -2393,7 +2395,10 @@ export async function ping(input, ports) {
             exec,
             DoorSetup {
                 file: Some("src/rel_app.mjs".into()),
-                file_hashes: BTreeMap::from([("src/rel_app.mjs".into(), sha256_file(&app_file))]),
+                file_hashes: Some(BTreeMap::from([(
+                    "src/rel_app.mjs".into(),
+                    sha256_file(&app_file),
+                )])),
                 ..Default::default()
             },
         )
@@ -2986,6 +2991,7 @@ export async function execNamed(input, ports) {
             seed: "PRAGMA foreign_keys = OFF;
                    CREATE TABLE secrets (val TEXT);
                    INSERT INTO secrets VALUES ('top-secret');
+                   CREATE TABLE logs (id INTEGER PRIMARY KEY, note TEXT);
                    CREATE TABLE parents (id INTEGER PRIMARY KEY);
                    INSERT INTO parents VALUES (1);
                    CREATE TABLE items (
@@ -3047,17 +3053,33 @@ export async function execNamed(input, ports) {
         .unwrap();
     assert_eq!(ok_named.result["affectedRows"], json!(1));
 
+    // Blind INSERT via sql.local_query succeeds on write-only resource.
     let ok_local = pool
         .run(
             Call {
                 prompt: "wo.prompt.md".into(),
                 op: "execLocal".into(),
-                input: json!({"sql": "UPDATE items SET note = ? WHERE id = ?", "params": ["local-ok", 1]}),
+                input: json!({"sql": "INSERT INTO logs (id, note) VALUES (?, ?)", "params": [2, "blind-insert"]}),
             },
             false,
         )
         .unwrap();
     assert_eq!(ok_local.result["affectedRows"], json!(1));
+
+    // Conditional WHERE-predicate UPDATE via sql.local_query is denied on write-only resource
+    // (prevents 1-bit-per-query exfiltration of hidden columns through affectedRows).
+    let err_where_probe = pool
+        .run(
+            Call {
+                prompt: "wo.prompt.md".into(),
+                op: "execLocal".into(),
+                input: json!({"sql": "UPDATE items SET note = note WHERE note LIKE ?", "params": ["u%"]}),
+            },
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(err_where_probe.to_string(), "door-sql-grant-denied");
+    pool.bind("wo".into(), proj.exec()).unwrap();
 
     // Subquery exfiltration fails at authorizer on BOTH sql.local_query and named sql.execute!
     let err_local_sub = pool
@@ -3298,7 +3320,10 @@ export async function checkout(input) {
         cart_proj.exec(),
         DoorSetup {
             file: Some("cart_sub.mjs".into()),
-            file_hashes: BTreeMap::from([("cart_sub.mjs".into(), sha256_file(&cart_mod))]),
+            file_hashes: Some(BTreeMap::from([(
+                "cart_sub.mjs".into(),
+                sha256_file(&cart_mod),
+            )])),
             substitutions: BTreeMap::from([
                 (
                     "./tax".into(),
@@ -3705,4 +3730,287 @@ fn round6_setup_only_fixed_time_seeds_lazily_and_public_contract_fields_populate
         .collect();
     let berr = bpool.run_case(steps, false).unwrap_err();
     assert_eq!(berr.to_string(), "door-result-limit");
+}
+
+#[test]
+fn round7_empty_file_hashes_explicit_undeclared_error_and_http_build_hardening() {
+    let dir = tempdir().unwrap();
+
+    // 1. P1-01: Explicitly empty `file_hashes: {}` survives DoorSetup serde and fails closed.
+    let parsed: DoorSetup = serde_json::from_str(r#"{"file_hashes":{}}"#).unwrap();
+    assert_eq!(parsed.file_hashes, Some(BTreeMap::new()));
+    let re_ser = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(re_ser["file_hashes"], json!({}));
+
+    let noop_mod = dir.path().join("noop.mjs");
+    fs::write(&noop_mod, "export function ok() { return 1; }\n").unwrap();
+    let noop_proj = js_door(&noop_mod);
+    let mut hcfg = DoorConfig::default();
+    hcfg.routes.insert(
+        ("noop.prompt.md".into(), "ok".into()),
+        DoorRoute {
+            door: "noop".into(),
+            ..Default::default()
+        },
+    );
+    let mut hpool = DoorPool::new(hcfg, "").unwrap();
+    assert_eq!(
+        hpool
+            .bind_with_setup("noop".into(), noop_proj.exec(), parsed)
+            .unwrap_err()
+            .to_string(),
+        "door-hash-mismatch"
+    );
+
+    // 2. P1-04 + Opus P2 #4: Explicit `declared: false` on a route-declared error code stays
+    //    terminal (cannot be promoted to recoverable), and an undeclared nested failure cannot
+    //    be masked by the parent throwing its own declared error.
+    let child_py = dir.path().join("explicit_undecl_child.py");
+    fs::write(
+        &child_py,
+        r#"
+import json, sys
+for line in sys.stdin:
+    f = json.loads(line)
+    if "setup" in f:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    print(json.dumps({"id": f["id"], "error": {"code": "OUT_OF_STOCK", "declared": False}}), flush=True)
+"#,
+    )
+    .unwrap();
+    let parent_mod = dir.path().join("mask_parent.mjs");
+    fs::write(
+        &parent_mod,
+        r#"
+        export async function maskTest(_input, ports) {
+          try {
+            await ports.invoke('child.prompt.md', 'fail', {});
+            return { ok: true };
+          } catch {
+            const e = new Error('masked');
+            e.code = 'PARENT_DECLARED';
+            throw e;
+          }
+        }
+        "#,
+    )
+    .unwrap();
+    let p_proj = js_door(&parent_mod);
+    let c_proj = DoorProject::new(&["python3", child_py.to_str().unwrap()]);
+    let mut ecfg = DoorConfig::default();
+    ecfg.routes.insert(
+        ("parent.prompt.md".into(), "maskTest".into()),
+        DoorRoute {
+            door: "parent".into(),
+            invokes: BTreeSet::from([("child.prompt.md".into(), "fail".into())]),
+            errors: BTreeSet::from(["PARENT_DECLARED".into()]),
+            ..Default::default()
+        },
+    );
+    ecfg.routes.insert(
+        ("child.prompt.md".into(), "fail".into()),
+        DoorRoute {
+            door: "child".into(),
+            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
+            ..Default::default()
+        },
+    );
+    let mut epool = DoorPool::new(ecfg, "").unwrap();
+    epool.bind("parent".into(), p_proj.exec()).unwrap();
+    epool.bind("child".into(), c_proj.exec()).unwrap();
+    let err = epool
+        .run(
+            Call {
+                prompt: "parent.prompt.md".into(),
+                op: "maskTest".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap_err();
+    epool.shutdown();
+    assert_eq!(
+        err.to_string(),
+        "door-application-error",
+        "explicit declared:false must remain terminal and not be masked by parent declared error"
+    );
+
+    // 3. P1-09: HTTP refuses to adopt a pre-existing unrelated listener already occupying the port.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let sleep_script = dir.path().join("sleep_http.mjs");
+    fs::write(&sleep_script, "setTimeout(() => {}, 30000);\n").unwrap();
+    let http_root = tempdir().unwrap();
+    let http_state = tempdir().unwrap();
+    fs::write(http_root.path().join("app.prompt.md"), "http").unwrap();
+    fs::write(http_root.path().join("source"), "v1").unwrap();
+    let hb = Binding {
+        kind: "http".into(),
+        start: vec!["node".into(), sleep_script.to_str().unwrap().into()],
+        build: vec![],
+        env: vec![],
+    };
+    fs::write(
+        http_root.path().join("pdd.json"),
+        serde_json::to_vec(&hb).unwrap(),
+    )
+    .unwrap();
+    let hws = Workspace::at(
+        http_root.path(),
+        http_state.path(),
+        BTreeMap::from([("unit".into(), hb)]),
+    )
+    .unwrap();
+    let hunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let hsnap = hunit.capture(http_root.path()).unwrap();
+    hws.record_pass("unit", &hsnap, Origin::LocalPddBuild)
+        .unwrap();
+    let hexec = Executor::verified(
+        hws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: hsnap,
+            policy: Policy::default(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        hexec
+            .http(occupied_port, "/ready")
+            .err()
+            .unwrap()
+            .to_string(),
+        "http-port-in-use"
+    );
+    drop(occupied);
+
+    // 4. P1-10: Oversized HTTP JSON response is rejected with http-response-limit.
+    let big_http_script = dir.path().join("big_http.mjs");
+    fs::write(
+        &big_http_script,
+        r#"
+        import http from 'node:http';
+        const port = Number(process.env.PORT);
+        const srv = http.createServer((req, res) => {
+          if (req.url === '/ready') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"ok":true}');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.write('{"blob":"');
+          const chunk = 'a'.repeat(65536);
+          for (let i = 0; i < 80; i++) res.write(chunk); // > 5 MiB > 4 MiB cap
+          res.end('"}');
+        });
+        srv.listen(port, '127.0.0.1');
+        "#,
+    )
+    .unwrap();
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let big_root = tempdir().unwrap();
+    let big_state = tempdir().unwrap();
+    fs::write(big_root.path().join("app.prompt.md"), "http").unwrap();
+    fs::write(big_root.path().join("source"), "v1").unwrap();
+    let bb = Binding {
+        kind: "http".into(),
+        start: vec!["node".into(), big_http_script.to_str().unwrap().into()],
+        build: vec![],
+        env: vec![],
+    };
+    fs::write(
+        big_root.path().join("pdd.json"),
+        serde_json::to_vec(&bb).unwrap(),
+    )
+    .unwrap();
+    let bws = Workspace::at(
+        big_root.path(),
+        big_state.path(),
+        BTreeMap::from([("unit".into(), bb)]),
+    )
+    .unwrap();
+    let bunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let bsnap = bunit.capture(big_root.path()).unwrap();
+    bws.record_pass("unit", &bsnap, Origin::LocalPddBuild)
+        .unwrap();
+    let bexec = Executor::verified(
+        bws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: bsnap,
+            policy: Policy::default(),
+        }],
+    )
+    .unwrap();
+    let http = bexec.http(free_port, "/ready").unwrap();
+    let resp_err = http.request("/big", None).unwrap_err();
+    assert_eq!(resp_err.to_string(), "http-response-limit");
+    drop(http);
+
+    // 5. P1-08: Stalled build times out via build_with_timeout and cleans up child process.
+    let b_root = tempdir().unwrap();
+    let b_state = tempdir().unwrap();
+    fs::write(b_root.path().join("app.prompt.md"), "cli").unwrap();
+    fs::write(b_root.path().join("source"), "v1").unwrap();
+    let slow_b = Binding {
+        kind: "cli".into(),
+        start: vec!["node".into(), "-e".into(), "process.exit(0)".into()],
+        build: vec![
+            "node".into(),
+            "-e".into(),
+            "setTimeout(() => {}, 60000)".into(),
+        ],
+        env: vec![],
+    };
+    fs::write(
+        b_root.path().join("pdd.json"),
+        serde_json::to_vec(&slow_b).unwrap(),
+    )
+    .unwrap();
+    let sws = Workspace::at(
+        b_root.path(),
+        b_state.path(),
+        BTreeMap::from([("unit".into(), slow_b)]),
+    )
+    .unwrap();
+    let sunit = Unit::new(
+        Some("app.prompt.md".into()),
+        Default::default(),
+        ["source".into()].into(),
+        ["pdd.json".into()].into(),
+    );
+    let ssnap = sunit.capture(b_root.path()).unwrap();
+    sws.record_pass("unit", &ssnap, Origin::LocalPddBuild)
+        .unwrap();
+    let start_build = std::time::Instant::now();
+    let b_err = Executor::verified_with_build_timeout(
+        sws,
+        vec![Required {
+            stem: "unit".into(),
+            snapshot: ssnap,
+            policy: Policy::default(),
+        }],
+        Duration::from_millis(400),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(b_err.to_string(), "build-timeout");
+    assert!(
+        start_build.elapsed() < Duration::from_secs(5),
+        "stalled build must abort and kill child promptly"
+    );
 }

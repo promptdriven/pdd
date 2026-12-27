@@ -53,8 +53,8 @@ pub struct DoorSetup {
     pub imports: BTreeMap<String, String>,
     #[serde(default)]
     pub substitutions: BTreeMap<String, Substitution>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hashes: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_time: Option<String>,
     #[serde(default)]
@@ -465,6 +465,11 @@ impl DoorPool {
             Ok(Ok(val)) => val,
             Ok(Err(door_err)) => {
                 let _ = dbs.savepoint_rollback("pdd_turn");
+                // An earlier undeclared nested failure is terminal and cannot be masked
+                // by the caller throwing its own declared error.
+                if let Some(code) = failed {
+                    return Err(error(&code));
+                }
                 return Err(error(&door_err.code));
             }
             Err(err) => {
@@ -1368,11 +1373,10 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
         .and_then(Value::as_str)
         .filter(|s| is_valid_error_code(s))
         .ok_or_else(|| error("door-invalid-frame"))?;
-    if let Some(d) = obj.get("declared") {
-        if !d.is_boolean() {
-            return Err(error("door-invalid-frame"));
-        }
-    }
+    let explicit_declared = match obj.get("declared") {
+        None => None,
+        Some(d) => Some(d.as_bool().ok_or_else(|| error("door-invalid-frame"))?),
+    };
     let message = match obj.get("message") {
         None => None,
         Some(v) => {
@@ -1387,7 +1391,10 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
     if code == "door-hash-mismatch" {
         return Err(error("door-hash-mismatch"));
     }
-    if route.errors.contains(code) {
+    // Honor explicit `declared: false` as terminal and never treat host-reserved `door-*`
+    // codes as recoverable domain errors.
+    if explicit_declared != Some(false) && !code.starts_with("door-") && route.errors.contains(code)
+    {
         Ok(DoorError {
             code: code.to_owned(),
             declared: true,
@@ -1418,12 +1425,17 @@ fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::
             }
         }
     }
-    for (path, hash) in &setup.file_hashes {
-        if !is_safe_relative_path(path)
-            || hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(error("door-invalid-setup"));
+    if let Some(hashes) = &setup.file_hashes {
+        if hashes.is_empty() {
+            return Err(error("door-hash-mismatch"));
+        }
+        for (path, hash) in hashes {
+            if !is_safe_relative_path(path)
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(error("door-invalid-setup"));
+            }
         }
     }
     for (spec, sub) in &setup.substitutions {

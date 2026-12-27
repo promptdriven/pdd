@@ -38,6 +38,7 @@ const MAX_TEMP_DB_PAGES: i64 = 1_024; // ~4 MiB cap on temp B-tree materializati
 const MAX_SQL_WORKING_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RETURNING_WORKING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FK_CHECK_ROWS: usize = 10_000;
+const MAX_FK_CHECK_BYTES: usize = 1024 * 1024;
 const CLOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
@@ -47,7 +48,7 @@ thread_local! {
     static LAST_SQL_PEAK_MEM_DELTA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-type FkViolation = (String, Option<i64>, String, i64);
+type FkViolation = (Arc<str>, Option<i64>, Arc<str>, i64, [u8; 32]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,33 +219,156 @@ fn has_any_fk_violation(conn: &Connection, deadline: Instant) -> io::Result<bool
     Ok(found)
 }
 
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn fk_child_columns(
+    conn: &Connection,
+    table: &str,
+    fkid: i64,
+    cache: &mut BTreeMap<(String, i64), Vec<String>>,
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Vec<String>> {
+    let cache_key = (table.to_owned(), fkid);
+    if let Some(cols) = cache.get(&cache_key) {
+        return Ok(cols.clone());
+    }
+    let sql = format!("PRAGMA main.foreign_key_list({})", quote_sql_ident(table));
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let mut cols: Vec<(i64, String)> = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?
+    {
+        let id: i64 = row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+        if id == fkid {
+            let seq: i64 = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+            let from_col: String = row.get(3).map_err(|_| error("door-db-operation-failed"))?;
+            cols.push((seq, from_col));
+        }
+    }
+    cols.sort_by_key(|(seq, _)| *seq);
+    let ordered: Vec<String> = cols.into_iter().map(|(_, c)| c).collect();
+    cache.insert(cache_key, ordered.clone());
+    Ok(ordered)
+}
+
+fn hash_fk_row_values(
+    conn: &Connection,
+    table: &str,
+    rowid: i64,
+    cols: &[String],
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<[u8; 32]> {
+    if cols.is_empty() {
+        return Err(error("door-db-operation-failed"));
+    }
+    let select_list = cols
+        .iter()
+        .map(|c| format!("quote({})", quote_sql_ident(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT {select_list} FROM main.{} WHERE rowid = ?1",
+        quote_sql_ident(table)
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let mut rows = stmt
+        .query([rowid])
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?;
+    let Some(row) = rows
+        .next()
+        .map_err(|e| map_deadline_err(e, timed_out, deadline))?
+    else {
+        return Err(error("door-db-operation-failed"));
+    };
+    let mut hasher = Sha256::new();
+    for i in 0..cols.len() {
+        let q: String = row.get(i).map_err(|_| error("door-db-operation-failed"))?;
+        hasher.update((q.len() as u64).to_le_bytes());
+        hasher.update(q.as_bytes());
+    }
+    Ok(hasher.finalize().into())
+}
+
 fn collect_fk_violations(
     conn: &Connection,
     deadline: Instant,
+    remaining_bytes: &mut usize,
 ) -> io::Result<BTreeMap<FkViolation, usize>> {
     let guard = SqlDeadlineGuard::start(conn, deadline)?;
     let timed_out = guard.timed_out_flag();
-    let mut stmt = conn
-        .prepare("PRAGMA foreign_key_check")
-        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
-    let mut out: BTreeMap<FkViolation, usize> = BTreeMap::new();
-    let mut count = 0usize;
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
-    {
-        count += 1;
-        if count > MAX_FK_CHECK_ROWS {
+    type RawFkRow = (Arc<str>, Option<i64>, Arc<str>, i64);
+    let mut raw_rows: Vec<RawFkRow> = Vec::new();
+    let mut interned: BTreeMap<String, Arc<str>> = BTreeMap::new();
+    let charge = |rem: &mut usize, cost: usize| -> io::Result<()> {
+        if cost > *rem {
             return Err(error("door-db-operation-failed"));
         }
-        let table: String = row.get(0).map_err(|_| error("door-db-operation-failed"))?;
-        let rowid: Option<i64> = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
-        let parent: String = row.get(2).map_err(|_| error("door-db-operation-failed"))?;
-        let fkid: i64 = row.get(3).map_err(|_| error("door-db-operation-failed"))?;
-        *out.entry((table, rowid, parent, fkid)).or_insert(0) += 1;
+        *rem -= cost;
+        Ok(())
+    };
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?;
+        let mut count = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| map_deadline_err(e, &timed_out, deadline))?
+        {
+            count += 1;
+            if count > MAX_FK_CHECK_ROWS {
+                return Err(error("door-db-operation-failed"));
+            }
+            let table_raw: String = row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+            let rowid: Option<i64> = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+            let parent_raw: String = row.get(2).map_err(|_| error("door-db-operation-failed"))?;
+            let fkid: i64 = row.get(3).map_err(|_| error("door-db-operation-failed"))?;
+            let table = if let Some(s) = interned.get(&table_raw) {
+                Arc::clone(s)
+            } else {
+                charge(remaining_bytes, table_raw.len().saturating_add(48))?;
+                let arc: Arc<str> = Arc::from(table_raw.as_str());
+                interned.insert(table_raw, Arc::clone(&arc));
+                arc
+            };
+            let parent = if let Some(s) = interned.get(&parent_raw) {
+                Arc::clone(s)
+            } else {
+                charge(remaining_bytes, parent_raw.len().saturating_add(48))?;
+                let arc: Arc<str> = Arc::from(parent_raw.as_str());
+                interned.insert(parent_raw, Arc::clone(&arc));
+                arc
+            };
+            charge(remaining_bytes, 96)?;
+            raw_rows.push((table, rowid, parent, fkid));
+        }
+    }
+    let mut col_cache: BTreeMap<(String, i64), Vec<String>> = BTreeMap::new();
+    let mut out: BTreeMap<FkViolation, usize> = BTreeMap::new();
+    for (table, rowid, parent, fkid) in raw_rows {
+        let val_hash = if let Some(rid) = rowid {
+            let cols = fk_child_columns(conn, &table, fkid, &mut col_cache, &timed_out, deadline)?;
+            hash_fk_row_values(conn, &table, rid, &cols, &timed_out, deadline)?
+        } else {
+            [0u8; 32]
+        };
+        *out.entry((table, rowid, parent, fkid, val_hash))
+            .or_insert(0) += 1;
     }
     if guard.is_timed_out() {
         return Err(error("door-timeout"));
@@ -523,9 +647,11 @@ impl DbPool {
             self.dirty_dbs.clear();
             self.pre_tx_fk_violations.clear();
             let check_deadline = Instant::now() + self.timeout;
+            let mut fk_budget = MAX_FK_CHECK_BYTES;
             for (res_name, mounted) in &self.dbs {
                 if !mounted.preexisting_fk_clean {
-                    let baseline = collect_fk_violations(&mounted.conn, check_deadline)?;
+                    let baseline =
+                        collect_fk_violations(&mounted.conn, check_deadline, &mut fk_budget)?;
                     self.pre_tx_fk_violations.insert(res_name.clone(), baseline);
                 }
             }
@@ -573,6 +699,7 @@ impl DbPool {
         // `PRAGMA foreign_key_check` on every dirty DB so even transactions that repair one
         // pre-existing orphan while introducing a new violation are caught reliably.
         if depth == 1 {
+            let mut fk_budget = MAX_FK_CHECK_BYTES;
             for (res_name, mounted) in &self.dbs {
                 let count = match deferred_fk_count(&mounted.conn) {
                     Ok(c) => c,
@@ -593,19 +720,21 @@ impl DbPool {
                     let fk_violation = if mounted.preexisting_fk_clean {
                         has_any_fk_violation(&mounted.conn, deadline)
                     } else {
-                        collect_fk_violations(&mounted.conn, deadline).map(|current| {
-                            let baseline = self.pre_tx_fk_violations.get(res_name);
-                            current.iter().any(|(key, &cur_count)| {
-                                // WITHOUT ROWID tables report NULL rowid in PRAGMA foreign_key_check,
-                                // making violation identity ambiguous across mutations: fail closed!
-                                if key.1.is_none() {
-                                    return true;
-                                }
-                                let base_count =
-                                    baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
-                                cur_count > base_count
-                            })
-                        })
+                        collect_fk_violations(&mounted.conn, deadline, &mut fk_budget).map(
+                            |current| {
+                                let baseline = self.pre_tx_fk_violations.get(res_name);
+                                current.iter().any(|(key, &cur_count)| {
+                                    // WITHOUT ROWID tables report NULL rowid in PRAGMA foreign_key_check,
+                                    // making violation identity ambiguous across mutations: fail closed!
+                                    if key.1.is_none() {
+                                        return true;
+                                    }
+                                    let base_count =
+                                        baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
+                                    cur_count > base_count
+                                })
+                            },
+                        )
                     };
                     match fk_violation {
                         Ok(false) => {}
@@ -1108,6 +1237,24 @@ fn open_isolated_db(
         Arc::clone(&active_deadline),
     )?;
     if !res.seed.trim().is_empty() {
+        // Confine seed SQL to the isolated scratch database: block ATTACH/DETACH,
+        // load_extension, and security-weakening PRAGMAs (while permitting foreign_keys
+        // toggling needed for cyclic/orphan seed fixtures).
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Function { function_name }
+                if function_name.eq_ignore_ascii_case("load_extension") =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::Pragma { pragma_name, .. }
+                if !pragma_name.eq_ignore_ascii_case("foreign_keys") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let _seed_auth_guard = AuthorizerGuard(&conn);
         let seed_deadline = Instant::now() + timeout;
         let _dl_guard = ActiveDeadlineGuard::set(&active_deadline, seed_deadline);
         let guard = SqlDeadlineGuard::start(&conn, seed_deadline)?;
@@ -1122,7 +1269,7 @@ fn open_isolated_db(
         }
     }
     // Re-assert and verify defense-in-depth schema, FK, memory, and page-count bounds after seed
-    // so seed SQL cannot disable foreign keys or raise limits.
+    // so seed SQL cannot disable foreign keys, attach external files, or raise limits.
     let current_pages: i64 = conn
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(|_| error("door-db-operation-failed"))?;
@@ -1130,11 +1277,11 @@ fn open_isolated_db(
         .saturating_add(MAX_EXTRA_DB_PAGES)
         .max(max_pages);
     conn.execute_batch(&format!(
-        "PRAGMA trusted_schema = OFF;
+        "PRAGMA journal_mode = WAL;
+         PRAGMA trusted_schema = OFF;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -4096;
-         PRAGMA temp_store = FILE;
          PRAGMA max_page_count = {post_max_pages};
          PRAGMA temp.max_page_count = {MAX_TEMP_DB_PAGES};"
     ))
@@ -1145,7 +1292,31 @@ fn open_isolated_db(
     let trusted_schema: i64 = conn
         .pragma_query_value(None, "trusted_schema", |row| row.get(0))
         .map_err(|_| error("door-db-operation-failed"))?;
-    if fk_enabled != 1 || trusted_schema != 0 || !conn.is_autocommit() {
+    let journal_mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .map_err(|_| error("door-db-operation-failed"))?;
+    let attached_non_main: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA database_list")
+            .map_err(|_| error("door-db-operation-failed"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|_| error("door-db-operation-failed"))?;
+        let mut bad = false;
+        while let Some(row) = rows.next().map_err(|_| error("door-db-operation-failed"))? {
+            let db_name: String = row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+            if !db_name.eq_ignore_ascii_case("main") && !db_name.eq_ignore_ascii_case("temp") {
+                bad = true;
+            }
+        }
+        bad
+    };
+    if fk_enabled != 1
+        || trusted_schema != 0
+        || !journal_mode.eq_ignore_ascii_case("wal")
+        || attached_non_main
+        || !conn.is_autocommit()
+    {
         return Err(error("door-db-operation-failed"));
     }
     let fk_check_deadline = Instant::now() + timeout;
@@ -1575,79 +1746,93 @@ pub(super) fn execute_sql(
         let grant_flag = Arc::clone(&denied_grant);
         let allow_read = grants.read;
         let allow_write = grants.write;
-        db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
-            // Restrict transactional SQL to the `main` schema (blocking TEMP DDL, ATTACH,
-            // PRAGMA, SAVEPOINT, and transactions) so multi-DB recovery & snapshots cover 100%.
-            AuthAction::Attach { .. }
-            | AuthAction::Detach { .. }
-            | AuthAction::Pragma { .. }
-            | AuthAction::Transaction { .. }
-            | AuthAction::Savepoint { .. }
-            | AuthAction::CreateVtable { .. }
-            | AuthAction::DropVtable { .. }
-            | AuthAction::CreateTempTable { .. }
-            | AuthAction::CreateTempIndex { .. }
-            | AuthAction::CreateTempView { .. }
-            | AuthAction::CreateTempTrigger { .. }
-            | AuthAction::DropTempTable { .. }
-            | AuthAction::DropTempIndex { .. }
-            | AuthAction::DropTempView { .. }
-            | AuthAction::DropTempTrigger { .. }
-            | AuthAction::Analyze { .. }
-            | AuthAction::Reindex { .. }
-            | AuthAction::Unknown { .. } => {
-                admin_flag.store(true, Ordering::Release);
-                Authorization::Deny
-            }
-            AuthAction::Function { function_name }
-                if function_name.eq_ignore_ascii_case("load_extension") =>
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            // Confine all runtime statements strictly to the mounted `main` schema.
+            if ctx
+                .database_name
+                .is_some_and(|db_name| !db_name.eq_ignore_ascii_case("main"))
             {
                 admin_flag.store(true, Ordering::Release);
-                Authorization::Deny
+                return Authorization::Deny;
             }
-            AuthAction::Insert { .. }
-            | AuthAction::Update { .. }
-            | AuthAction::Delete { .. }
-            | AuthAction::CreateTable { .. }
-            | AuthAction::CreateIndex { .. }
-            | AuthAction::CreateView { .. }
-            | AuthAction::CreateTrigger { .. }
-            | AuthAction::DropTable { .. }
-            | AuthAction::DropIndex { .. }
-            | AuthAction::DropView { .. }
-            | AuthAction::DropTrigger { .. }
-            | AuthAction::AlterTable { .. } => {
-                if allow_write {
-                    Authorization::Allow
-                } else {
-                    grant_flag.store(true, Ordering::Release);
+            match ctx.action {
+                // Restrict transactional SQL to the `main` schema (blocking TEMP DDL, ATTACH,
+                // PRAGMA, SAVEPOINT, and transactions) so multi-DB recovery & snapshots cover 100%.
+                AuthAction::Attach { .. }
+                | AuthAction::Detach { .. }
+                | AuthAction::Pragma { .. }
+                | AuthAction::Transaction { .. }
+                | AuthAction::Savepoint { .. }
+                | AuthAction::CreateVtable { .. }
+                | AuthAction::DropVtable { .. }
+                | AuthAction::CreateTempTable { .. }
+                | AuthAction::CreateTempIndex { .. }
+                | AuthAction::CreateTempView { .. }
+                | AuthAction::CreateTempTrigger { .. }
+                | AuthAction::DropTempTable { .. }
+                | AuthAction::DropTempIndex { .. }
+                | AuthAction::DropTempView { .. }
+                | AuthAction::DropTempTrigger { .. }
+                | AuthAction::Analyze { .. }
+                | AuthAction::Reindex { .. }
+                | AuthAction::Unknown { .. } => {
+                    admin_flag.store(true, Ordering::Release);
                     Authorization::Deny
                 }
-            }
-            // Enforce read grants directly at the SQLite authorizer layer: write-only
-            // grants cannot execute SELECT, subqueries, INSERT ... SELECT, UPDATE ... FROM,
-            // or recursive CTEs, while ordinary single-table UPDATE/DELETE predicates and
-            // foreign-key checks remain permitted without returning rows.
-            AuthAction::Select | AuthAction::Recursive => {
-                if allow_read {
-                    Authorization::Allow
-                } else {
-                    grant_flag.store(true, Ordering::Release);
+                AuthAction::Function { function_name }
+                    if function_name.eq_ignore_ascii_case("load_extension") =>
+                {
+                    admin_flag.store(true, Ordering::Release);
                     Authorization::Deny
                 }
-            }
-            AuthAction::Read { .. } => {
-                if allow_read || allow_write {
-                    Authorization::Allow
-                } else {
-                    grant_flag.store(true, Ordering::Release);
+                AuthAction::Insert { .. }
+                | AuthAction::Update { .. }
+                | AuthAction::Delete { .. }
+                | AuthAction::CreateTable { .. }
+                | AuthAction::CreateIndex { .. }
+                | AuthAction::CreateView { .. }
+                | AuthAction::CreateTrigger { .. }
+                | AuthAction::DropTable { .. }
+                | AuthAction::DropIndex { .. }
+                | AuthAction::DropView { .. }
+                | AuthAction::DropTrigger { .. }
+                | AuthAction::AlterTable { .. } => {
+                    if allow_write {
+                        Authorization::Allow
+                    } else {
+                        grant_flag.store(true, Ordering::Release);
+                        Authorization::Deny
+                    }
+                }
+                // Enforce read grants directly at the SQLite authorizer layer: write-only
+                // grants cannot execute SELECT, subqueries, INSERT ... SELECT, UPDATE ... FROM,
+                // or recursive CTEs, while ordinary single-table UPDATE/DELETE predicates and
+                // foreign-key checks remain permitted without returning rows.
+                AuthAction::Select | AuthAction::Recursive => {
+                    if allow_read {
+                        Authorization::Allow
+                    } else {
+                        grant_flag.store(true, Ordering::Release);
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Read { .. } => {
+                    // Trusted host statement templates (`sql.execute`) may reference columns
+                    // in single-table DML predicates on write-only grants. Arbitrary local SQL
+                    // (`sql.local_query`) requires a read grant to read any column (preventing
+                    // WHERE-predicate exfiltration through affectedRows).
+                    if allow_read || (allow_write && !local_query) {
+                        Authorization::Allow
+                    } else {
+                        grant_flag.store(true, Ordering::Release);
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Function { .. } => Authorization::Allow,
+                _ => {
+                    admin_flag.store(true, Ordering::Release);
                     Authorization::Deny
                 }
-            }
-            AuthAction::Function { .. } => Authorization::Allow,
-            _ => {
-                admin_flag.store(true, Ordering::Release);
-                Authorization::Deny
             }
         }));
     }
@@ -1826,6 +2011,15 @@ pub(super) fn execute_sql(
     };
 
     let names: Vec<_> = stmt.column_names().into_iter().map(String::from).collect();
+    // Reject duplicate result column names instead of silently discarding earlier values.
+    {
+        let mut seen_cols: BTreeSet<&str> = BTreeSet::new();
+        for col in &names {
+            if !seen_cols.insert(col.as_str()) {
+                return Err(invalid_action());
+            }
+        }
+    }
     let mut result = vec![];
     let mut approx_bytes: usize = 64;
     {
@@ -2619,5 +2813,97 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn round7_seed_attach_blocked_changed_orphan_value_caught_and_duplicate_columns_rejected() {
+        // P1-02: Seed SQL attempting ATTACH DATABASE is rejected at initialization.
+        let mut bad_res = BTreeMap::new();
+        bad_res.insert(
+            "bad".into(),
+            DatabaseResource {
+                seed: "ATTACH DATABASE ':memory:' AS ext; CREATE TABLE ext.x (id INT);".into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        assert_eq!(
+            DbPool::open(&bad_res, "", None, None, Duration::from_secs(5))
+                .err()
+                .unwrap()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+
+        // P1-05: Two pre-existing orphans; repairing row 2 while altering row 1's invalid FK
+        // value from 999 -> 888 MUST be caught and rolled back!
+        let mut fk_res = BTreeMap::new();
+        fk_res.insert(
+            "app".into(),
+            DatabaseResource {
+                seed: "PRAGMA foreign_keys = OFF;
+                       CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                       INSERT INTO parents VALUES (1);
+                       CREATE TABLE children (
+                         id INTEGER PRIMARY KEY,
+                         parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                       );
+                       INSERT INTO children VALUES (1, 999), (2, 999);
+                       PRAGMA foreign_keys = ON;"
+                    .into(),
+                source_path: None,
+                grants: DbGrants {
+                    read: true,
+                    write: true,
+                },
+            },
+        );
+        let mut pool = DbPool::open(&fk_res, "", None, None, Duration::from_secs(5)).unwrap();
+        pool.savepoint_begin("tx_mutate_orphan").unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("UPDATE children SET parent_id = 888 WHERE id = 1", [])
+            .unwrap();
+        pool.dbs["app"]
+            .conn
+            .execute("UPDATE children SET parent_id = 1 WHERE id = 2", [])
+            .unwrap();
+        pool.mark_dirty("app");
+        assert_eq!(
+            pool.savepoint_release("tx_mutate_orphan")
+                .unwrap_err()
+                .to_string(),
+            "door-db-operation-failed"
+        );
+        let p1: i64 = pool.dbs["app"]
+            .conn
+            .query_row("SELECT parent_id FROM children WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(p1, 999, "altered orphan must be rolled back");
+
+        // P2-08: Duplicate result column names are rejected instead of silently overwritten.
+        let rw = DbGrants {
+            read: true,
+            write: true,
+        };
+        let dup_err = execute_sql(
+            &pool.dbs["app"].conn,
+            "SELECT 1 AS dup, 2 AS dup",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.to_string(), "door-invalid-action");
     }
 }
