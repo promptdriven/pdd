@@ -148,6 +148,23 @@ pub struct CaseReport {
     pub transaction: &'static str,
 }
 
+/// Rich outcome of a single Door step execution, including declared domain errors,
+/// post-turn world state (committed or rolled-back), and observed port/nested calls.
+#[derive(Debug, Serialize)]
+pub struct DoorStepResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DoorError>,
+    pub invoked: Vec<Target>,
+    pub actions: Vec<String>,
+    pub transaction: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<ExecutionRecording>,
+    pub world: Value,
+    pub calls: Value,
+}
+
 pub struct DoorPool {
     dbs: DbPool,
     config: DoorConfig,
@@ -225,6 +242,212 @@ impl DoorPool {
 
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
         self.run_at(call, comparison_only, self.revision)
+    }
+
+    pub fn run_step(&mut self, call: Call, comparison_only: bool) -> io::Result<DoorStepResult> {
+        self.run_step_at(call, comparison_only, self.revision)
+    }
+
+    fn world_snapshot(&self, tables: &TableSnapshots) -> Value {
+        let mut root = serde_json::Map::new();
+        let default_tables = tables.get("default").cloned().unwrap_or_default();
+        for (table, rows) in &default_tables {
+            root.insert(table.clone(), Value::Array(rows.clone()));
+        }
+        let mut collections = serde_json::Map::new();
+        for (name, entries) in &self.state.collections {
+            let items: Vec<Value> = entries.values().cloned().collect();
+            collections.insert(name.clone(), Value::Array(items.clone()));
+            root.entry(name.clone()).or_insert(Value::Array(items));
+        }
+        for (k, v) in &self.state.values {
+            root.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        root.insert(
+            "values".into(),
+            serde_json::to_value(&self.state.values).unwrap_or_else(|_| json!({})),
+        );
+        root.insert("collections".into(), Value::Object(collections));
+        root.insert(
+            "tables".into(),
+            serde_json::to_value(&default_tables).unwrap_or_else(|_| json!({})),
+        );
+        root.insert(
+            "databases".into(),
+            serde_json::to_value(tables).unwrap_or_else(|_| json!({})),
+        );
+        Value::Object(root)
+    }
+
+    pub fn run_step_at(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+    ) -> io::Result<DoorStepResult> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        if self.revision != expected_world_revision || self.revision == u64::MAX {
+            return Err(error("revision-mismatch"));
+        }
+        let owner = call.prompt.clone();
+        let route_actions = self
+            .config
+            .routes
+            .get(&(call.prompt.clone(), call.op.clone()))
+            .map(|r| r.actions.clone())
+            .unwrap_or_default();
+        let before_tables = if self.config.record {
+            Some(self.dbs.snapshot_tables()?)
+        } else {
+            None
+        };
+        self.dbs.savepoint_begin("pdd_turn")?;
+        let mut staged = self.state.clone();
+        let recording = before_tables.map(|bt| ExecutionRecording {
+            before_tables: bt,
+            ..Default::default()
+        });
+        let outcome = {
+            let mut turn = Turn {
+                dbs: &self.dbs,
+                config: &self.config,
+                setups: &self.setups,
+                doors: &mut self.doors,
+                sequence: &mut self.sequence,
+                state: &mut staged,
+                stack: vec![],
+                frames: 0,
+                failed: None,
+                report: Check::default(),
+                recording,
+                nested_counter: 0,
+            };
+            let result = turn.invoke(call);
+            (result, turn.failed, turn.report, turn.recording)
+        };
+
+        let (result, failed, report, mut recording) = outcome;
+        let side_effect_started = report.actions.iter().any(|a| {
+            !matches!(
+                a.as_str(),
+                "key-value.get" | "clock.now" | "collection.list"
+            )
+        });
+        let turn_outcome = match &result {
+            Err(_) => Outcome::Unknown,
+            Ok(Err(_)) => Outcome::DomainError,
+            Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
+            Ok(Ok(_)) => Outcome::Returned,
+        };
+        let advance = advance_session_turn(Transition {
+            world: Value::Null,
+            world_revision: self.revision,
+            expected_world_revision,
+            outcome: turn_outcome,
+            side_effect_started,
+            next_world: None,
+        });
+        if advance.error_code == Some("uncertain-effect") {
+            let _ = self.dbs.savepoint_rollback("pdd_turn");
+            self.uncertain = true;
+            if let Err(err) = result {
+                if err.to_string() == "door-timeout" {
+                    return Err(err);
+                }
+            }
+            return Err(error("uncertain-effect"));
+        }
+        match result {
+            Ok(Ok(val)) => {
+                if let Some(code) = failed {
+                    self.rollback_savepoint("pdd_turn");
+                    return Err(error(&code));
+                }
+                if let Some(code) = advance.error_code {
+                    self.rollback_savepoint("pdd_turn");
+                    return Err(error(code));
+                }
+                let after_tables = match self.dbs.snapshot_tables() {
+                    Ok(tables) => tables,
+                    Err(err) => {
+                        self.rollback_savepoint("pdd_turn");
+                        return Err(err);
+                    }
+                };
+                if let Some(rec) = recording.as_mut() {
+                    rec.after_tables = after_tables.clone();
+                }
+                let transaction = if comparison_only {
+                    if let Err(err) = self.dbs.savepoint_rollback("pdd_turn") {
+                        self.uncertain = true;
+                        return Err(err);
+                    }
+                    "rollback"
+                } else {
+                    if let Err(err) = self.dbs.savepoint_release("pdd_turn") {
+                        self.uncertain = true;
+                        return Err(err);
+                    }
+                    self.state = staged;
+                    self.revision = advance.world_revision;
+                    "retain"
+                };
+                let effective_tables = if comparison_only {
+                    self.dbs.snapshot_tables()?
+                } else {
+                    after_tables
+                };
+                let world = self.world_snapshot(&effective_tables);
+                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
+                Ok(DoorStepResult {
+                    result: Some(val),
+                    error: None,
+                    invoked: report.invoked,
+                    actions: report.actions,
+                    transaction,
+                    recording,
+                    world,
+                    calls,
+                })
+            }
+            Ok(Err(door_err)) => {
+                if let Err(err) = self.dbs.savepoint_rollback("pdd_turn") {
+                    self.uncertain = true;
+                    return Err(err);
+                }
+                if !door_err.declared {
+                    return Err(error(&door_err.code));
+                }
+                if let Some(code) = failed {
+                    return Err(error(&code));
+                }
+                if let Some(code) = advance.error_code {
+                    return Err(error(code));
+                }
+                let after_tables = self.dbs.snapshot_tables()?;
+                if let Some(rec) = recording.as_mut() {
+                    rec.after_tables = after_tables.clone();
+                }
+                let world = self.world_snapshot(&after_tables);
+                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
+                Ok(DoorStepResult {
+                    result: None,
+                    error: Some(door_err),
+                    invoked: report.invoked,
+                    actions: report.actions,
+                    transaction: "rollback",
+                    recording,
+                    world,
+                    calls,
+                })
+            }
+            Err(err) => {
+                self.rollback_savepoint("pdd_turn");
+                Err(err)
+            }
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -789,6 +1012,88 @@ impl Turn<'_> {
         self.report.actions.push(op.into());
         Ok(result)
     }
+}
+
+fn prompt_stem(path: &str) -> &str {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    base.strip_suffix(".prompt.md").unwrap_or(base)
+}
+
+fn action_resource_key(stem: &str, action: &str) -> String {
+    if let Some((a, b)) = action.split_once('.') {
+        format!("{stem}-{a}-{b}")
+    } else {
+        format!("{stem}-{action}")
+    }
+}
+
+fn build_door_calls(
+    owner: &str,
+    route_actions: &BTreeSet<String>,
+    report: &Check,
+    recording: Option<&ExecutionRecording>,
+) -> Value {
+    const STANDARD_ACTIONS: &[&str] = &[
+        "sql.execute",
+        "sql.local_query",
+        "key-value.get",
+        "key-value.set",
+        "key-value.delete",
+        "collection.list",
+        "collection.put",
+        "collection.delete",
+        "collection.append",
+        "clock.now",
+        "compute",
+    ];
+    let stem = prompt_stem(owner);
+    let mut actions = BTreeMap::<String, u64>::new();
+    let mut resources = BTreeMap::<String, u64>::new();
+    let mut statements = BTreeMap::<String, u64>::new();
+    let mut internal = BTreeMap::<String, u64>::new();
+    for action in STANDARD_ACTIONS
+        .iter()
+        .copied()
+        .chain(route_actions.iter().map(String::as_str))
+    {
+        actions.entry(action.to_owned()).or_insert(0);
+        resources
+            .entry(action_resource_key(stem, action))
+            .or_insert(0);
+    }
+    for action in &report.actions {
+        *actions.entry(action.clone()).or_insert(0) += 1;
+        *resources
+            .entry(action_resource_key(stem, action))
+            .or_insert(0) += 1;
+    }
+    if let Some(rec) = recording {
+        for db_call in &rec.db_calls {
+            if let Some(stmt) = &db_call.statement {
+                *statements.entry(stmt.clone()).or_insert(0) += 1;
+                *resources.entry(format!("{stem}-sql-{stmt}")).or_insert(0) += 1;
+            }
+        }
+    }
+    for (nested_prompt, nested_op) in &report.invoked {
+        let nested_stem = prompt_stem(nested_prompt);
+        *internal.entry(nested_stem.to_owned()).or_insert(0) += 1;
+        *internal
+            .entry(format!("{nested_stem}.{nested_op}"))
+            .or_insert(0) += 1;
+        *resources
+            .entry(format!("{stem}-{nested_stem}-{nested_op}"))
+            .or_insert(0) += 1;
+    }
+    let mut obj = serde_json::Map::new();
+    for (act, cnt) in &actions {
+        obj.insert(act.clone(), json!(cnt));
+    }
+    obj.insert("actions".into(), json!(actions));
+    obj.insert("resources".into(), json!(resources));
+    obj.insert("statements".into(), json!(statements));
+    obj.insert("internal".into(), json!(internal));
+    Value::Object(obj)
 }
 
 fn exact_keys(map: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {

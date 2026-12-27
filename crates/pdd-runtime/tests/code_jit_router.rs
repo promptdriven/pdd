@@ -85,3 +85,25 @@ fn only_a_known_return_at_the_pinned_revision_can_commit() {
         }
     }
 }
+
+#[test]
+fn browser_open_policy_respects_flags_env_and_headless_linux() {
+    use std::collections::BTreeMap;
+    let with_display = BTreeMap::from([("DISPLAY".to_string(), ":0".to_string())]);
+    assert!(should_open_browser(false, Some(&with_display)));
+    assert!(!should_open_browser(true, Some(&with_display)));
+
+    let no_browser = BTreeMap::from([
+        ("DISPLAY".to_string(), ":0".to_string()),
+        ("PDD_NO_BROWSER".to_string(), "1".to_string()),
+    ]);
+    assert!(!should_open_browser(false, Some(&no_browser)));
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let headless = BTreeMap::new();
+        assert!(!should_open_browser(false, Some(&headless)));
+        let wayland = BTreeMap::from([("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string())]);
+        assert!(should_open_browser(false, Some(&wayland)));
+    }
+}

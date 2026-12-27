@@ -787,6 +787,28 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 AffectedCiMode::CodeAffected => ci_plan.selected_code_scenarios,
                 AffectedCiMode::CodeFull => plan.operands.clone(),
             };
+            let ci_active = has_flag(&plan.options, "--ci")
+                || opts
+                    .env
+                    .get("CI")
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if ci_plan.mode == AffectedCiMode::PromptOnly && ci_active {
+                let prompt_affected = select_tests_affected_by_paths(
+                    &real_root,
+                    &found,
+                    found.tests(),
+                    &changed,
+                    None,
+                    None,
+                );
+                if !prompt_affected.is_empty() {
+                    if let Some(code) =
+                        super::code_jit::check_blockers_for_selection(plan, opts, &prompt_affected)
+                    {
+                        return code;
+                    }
+                }
+            }
             if ci_plan.mode != AffectedCiMode::PromptOnly
                 && !(ci_plan.mode == AffectedCiMode::CodeAffected && words.is_empty())
             {
@@ -794,7 +816,18 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
                 scoped.options.remove("--affected");
                 scoped.options.remove("--base");
                 scoped.operands = words.clone();
-                if let Some(code) = super::code_jit::dispatch(&scoped, opts, None) {
+                let selected_slice = if ci_plan.mode == AffectedCiMode::CodeAffected {
+                    Some(words.as_slice())
+                } else {
+                    None
+                };
+                if let Some(code) = super::code_jit::dispatch_with_selection(
+                    &scoped,
+                    opts,
+                    None,
+                    selected_slice,
+                    true,
+                ) {
                     return code;
                 }
             }
@@ -878,7 +911,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         }
     }
 
-    let run_hosted = |anchor| {
+    let run_hosted = |anchor, selected_paths: Option<&[String]>, affected_scoped: bool| {
         let mut check_opts = build_test_check_options(plan);
         check_opts.affected_base_sha = anchor;
         if live_local.enabled {
@@ -927,7 +960,13 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             skip_auto_reconcile: false,
             suppress_stdout: false,
         };
-        if let Some(code) = super::code_jit::dispatch(plan, opts, None) {
+        if let Some(code) = super::code_jit::dispatch_with_selection(
+            plan,
+            opts,
+            None,
+            selected_paths,
+            affected_scoped,
+        ) {
             return code;
         }
         let exit_code = run_check_ext(opts.cwd, &plan.operands, &ext, opts.env);
@@ -940,7 +979,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         let preview = has_flag(&plan.options, "--files");
         let Some(root) = git_root(opts.cwd) else {
             if !preview && explicit_base.is_none() {
-                return run_hosted(None);
+                return run_hosted(None, None, true);
             }
             write_stderr_safe("No Git project root is available.\n");
             return 2;
@@ -1040,7 +1079,11 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             return code;
         }
         if !preview {
-            return run_hosted(explicit_base.and(base_anchor));
+            return run_hosted(
+                explicit_base.and(base_anchor),
+                Some(selected_paths.as_slice()),
+                true,
+            );
         }
         if let Some(ref warning) = include_res.warning {
             write_stderr_safe(&format!("Warning: {warning}\n"));
@@ -1087,7 +1130,7 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
         return 0;
     }
 
-    run_hosted(None)
+    run_hosted(None, None, false)
 }
 
 /// Read-only single-request lookup for `pdd test --request <UUID>` (0 AI calls, never submits work).

@@ -3,7 +3,7 @@
 use super::{executor::error, *};
 use crate::compiled_test::{
     checks::{resolve_step_input_refs, PriorStepOutcome, StepObservation},
-    exact_json::ExactValue,
+    exact_json::{BigInt, ExactValue},
     grade_step_checks,
 };
 use pdd_core::discovery::{
@@ -12,9 +12,11 @@ use pdd_core::discovery::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, BufRead, Write},
     net::TcpListener,
+    process::{Command, Stdio},
+    thread,
 };
 
 pub fn loopback_port() -> io::Result<u16> {
@@ -22,11 +24,88 @@ pub fn loopback_port() -> io::Result<u16> {
 }
 
 pub fn serve_http(host: Executor, port: u16, ready: &str) -> io::Result<i32> {
+    serve_http_with_options(host, port, ready, false, None)
+}
+
+pub fn serve_http_with_options(
+    host: Executor,
+    port: u16,
+    ready: &str,
+    open_browser: bool,
+    env: Option<&BTreeMap<String, String>>,
+) -> io::Result<i32> {
     let port = if port == 0 { loopback_port()? } else { port };
     let server = host.http(port, ready)?;
-    println!("http://127.0.0.1:{port}");
+    let url = format!("http://127.0.0.1:{port}");
+    println!("{url}");
     io::stdout().flush()?;
+    if open_browser {
+        let _ = launch_browser(&url, env);
+    }
     server.wait()
+}
+
+fn lookup_env(env: Option<&BTreeMap<String, String>>, key: &str) -> Option<String> {
+    match env {
+        Some(map) => map.get(key).cloned(),
+        None => std::env::var(key).ok(),
+    }
+}
+
+pub fn should_open_browser(no_open: bool, env: Option<&BTreeMap<String, String>>) -> bool {
+    if no_open {
+        return false;
+    }
+    if lookup_env(env, "PDD_NO_BROWSER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let display = lookup_env(env, "DISPLAY").unwrap_or_default();
+        let wayland = lookup_env(env, "WAYLAND_DISPLAY").unwrap_or_default();
+        if display.trim().is_empty() && wayland.trim().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+fn launch_browser(url: &str, env: Option<&BTreeMap<String, String>>) -> io::Result<()> {
+    if !should_open_browser(false, env) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/c", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    if let Some(map) = env {
+        cmd.env_clear().envs(map);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
 }
 
 pub fn relay_mcp(host: Executor) -> io::Result<i32> {
@@ -88,9 +167,49 @@ fn configure_door(
         if let Some(errors) = target.get("errors") {
             route.errors = serde_json::from_value(errors.clone())?;
         }
+        if let Some(invokes) = target.get("invokes").and_then(Value::as_array) {
+            for item in invokes {
+                if let Some(pair) = item.as_array().filter(|a| a.len() == 2) {
+                    if let (Some(p), Some(o)) = (pair[0].as_str(), pair[1].as_str()) {
+                        route.invokes.insert((p.to_owned(), o.to_owned()));
+                    }
+                } else if let (Some(p), Some(o)) = (item["prompt"].as_str(), item["op"].as_str()) {
+                    route.invokes.insert((p.to_owned(), o.to_owned()));
+                }
+            }
+        }
         config.routes.insert((prompt.into(), op), route);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct HostedStepOutcome {
+    pub result: Option<ExactValue>,
+    pub error: Option<ExactValue>,
+    pub has_error: bool,
+    pub world: Option<ExactValue>,
+    pub calls: Option<ExactValue>,
+    pub world_available: bool,
+    pub calls_available: bool,
+    pub ai_calls: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RunSummary {
+    pub local_turns: u64,
+    pub hosted_turns: u64,
+    pub hosted_ai_calls: u64,
+}
+
+struct StepOutput {
+    result: Option<ExactValue>,
+    error: Option<ExactValue>,
+    has_error: bool,
+    world: Option<ExactValue>,
+    calls: Option<ExactValue>,
+    world_available: bool,
+    calls_available: bool,
 }
 
 enum Session {
@@ -99,14 +218,109 @@ enum Session {
     Mcp(Mcp),
     Door(DoorPool),
 }
+
+fn mcp_error_value(reply: &Value) -> ExactValue {
+    if let Some(err_obj) = reply.get("error").and_then(Value::as_object) {
+        let code = err_obj
+            .get("code")
+            .map(|c| {
+                c.as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| c.to_string())
+            })
+            .unwrap_or_else(|| "tool-error".to_string());
+        let message = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("MCP error")
+            .to_string();
+        let mut entries = vec![
+            ("code".to_string(), ExactValue::String(code)),
+            ("message".to_string(), ExactValue::String(message)),
+        ];
+        if let Some(data) = err_obj.get("data") {
+            entries.push(("data".to_string(), ExactValue::from_serde(data)));
+        }
+        return ExactValue::Object(entries);
+    }
+    let result = &reply["result"];
+    let text = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let code = result
+        .get("structuredContent")
+        .and_then(|s| s.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool-error");
+    let message = result
+        .get("structuredContent")
+        .and_then(|s| s.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if text.is_empty() {
+            "MCP tool returned isError: true"
+        } else {
+            text
+        });
+    ExactValue::Object(vec![
+        ("code".to_string(), ExactValue::String(code.to_string())),
+        (
+            "message".to_string(),
+            ExactValue::String(message.to_string()),
+        ),
+    ])
+}
+
+fn http_error_value(status: u16, body: &Value) -> ExactValue {
+    if let Some(err_val) = body.get("error") {
+        if err_val.is_object() {
+            return ExactValue::from_serde(err_val);
+        }
+        if let Some(code) = err_val.as_str() {
+            let msg = body.get("message").and_then(Value::as_str).unwrap_or(code);
+            return ExactValue::Object(vec![
+                ("code".to_string(), ExactValue::String(code.to_string())),
+                ("message".to_string(), ExactValue::String(msg.to_string())),
+                (
+                    "status".to_string(),
+                    ExactValue::Int(BigInt::from_i64(status as i64)),
+                ),
+            ]);
+        }
+    }
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| status.to_string());
+    let msg = body
+        .get("message")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    ExactValue::Object(vec![
+        ("code".to_string(), ExactValue::String(code)),
+        ("message".to_string(), ExactValue::String(msg)),
+        (
+            "status".to_string(),
+            ExactValue::Int(BigInt::from_i64(status as i64)),
+        ),
+    ])
+}
+
 impl Session {
     fn invoke(
         &mut self,
         owner: &str,
         op: &str,
         input: Value,
-        observed: impl FnOnce(),
-    ) -> io::Result<Value> {
+        has_expected_error: bool,
+        mut observed: impl FnMut(),
+    ) -> io::Result<StepOutput> {
         match self {
             Self::Cli(host) => {
                 let args: Vec<String> =
@@ -116,34 +330,133 @@ impl Session {
                     Some(v) => v.as_str().ok_or_else(|| error("invalid-stdin"))?,
                 };
                 let out = host.cli(&args, stdin.as_bytes())?;
-                Ok(
-                    json!({"stdout":String::from_utf8_lossy(&out.stdout),"stderr":String::from_utf8_lossy(&out.stderr),"exit_code":out.status.code()}),
-                )
+                observed();
+                let val = json!({
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                    "exit_code": out.status.code(),
+                });
+                Ok(StepOutput {
+                    result: Some(ExactValue::from_serde(&val)),
+                    error: None,
+                    has_error: false,
+                    world: None,
+                    calls: None,
+                    world_available: false,
+                    calls_available: false,
+                })
             }
-            Self::Door(pool) => Ok(pool
-                .run(
+            Self::Door(pool) => {
+                let step = pool.run_step(
                     Call {
                         prompt: owner.into(),
                         op: op.into(),
                         input,
                     },
                     false,
-                )?
-                .result),
+                )?;
+                observed();
+                let error_exact = step
+                    .error
+                    .as_ref()
+                    .map(|e| ExactValue::from_serde(&json!(e)));
+                let result_exact = step.result.as_ref().map(ExactValue::from_serde);
+                Ok(StepOutput {
+                    result: result_exact,
+                    error: error_exact,
+                    has_error: step.error.is_some(),
+                    world: Some(ExactValue::from_serde(&step.world)),
+                    calls: Some(ExactValue::from_serde(&step.calls)),
+                    world_available: true,
+                    calls_available: true,
+                })
+            }
             Self::Mcp(client) => {
                 let reply = client.request("tools/call", json!({"name":op,"arguments":input}))?;
+                observed();
                 if reply.get("error").is_some() || reply["result"]["isError"] == true {
-                    // An error reply still confirms that the tool ran.
-                    observed();
+                    if has_expected_error {
+                        return Ok(StepOutput {
+                            result: None,
+                            error: Some(mcp_error_value(&reply)),
+                            has_error: true,
+                            world: None,
+                            calls: None,
+                            world_available: false,
+                            calls_available: false,
+                        });
+                    }
                     return Err(error("tool-error"));
                 }
-                Ok(reply["result"]
+                let val = reply["result"]
                     .get("structuredContent")
-                    .unwrap_or(&reply["result"])
-                    .clone())
+                    .unwrap_or(&reply["result"]);
+                Ok(StepOutput {
+                    result: Some(ExactValue::from_serde(val)),
+                    error: None,
+                    has_error: false,
+                    world: None,
+                    calls: None,
+                    world_available: false,
+                    calls_available: false,
+                })
             }
-            Self::Http(server) => server.request(&format!("/{op}"), Some(&input)),
-        }.inspect(|_| observed())
+            Self::Http(server) => {
+                if has_expected_error {
+                    let (status, body) = server.request_raw(&format!("/{op}"), Some(&input))?;
+                    observed();
+                    if status >= 400 {
+                        return Ok(StepOutput {
+                            result: None,
+                            error: Some(http_error_value(status, &body)),
+                            has_error: true,
+                            world: None,
+                            calls: None,
+                            world_available: false,
+                            calls_available: false,
+                        });
+                    }
+                    return Ok(StepOutput {
+                        result: Some(ExactValue::from_serde(&body)),
+                        error: None,
+                        has_error: false,
+                        world: None,
+                        calls: None,
+                        world_available: false,
+                        calls_available: false,
+                    });
+                }
+                let val = server.request(&format!("/{op}"), Some(&input))?;
+                observed();
+                Ok(StepOutput {
+                    result: Some(ExactValue::from_serde(&val)),
+                    error: None,
+                    has_error: false,
+                    world: None,
+                    calls: None,
+                    world_available: false,
+                    calls_available: false,
+                })
+            }
+        }
+    }
+}
+
+fn expected_error_matches(step: &ExactValue, error_val: Option<&ExactValue>) -> bool {
+    let Some(want) = step
+        .get("expected_error")
+        .and_then(ExactValue::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    match error_val {
+        Some(ExactValue::String(actual)) => actual == want,
+        Some(obj) => obj
+            .get("code")
+            .and_then(ExactValue::as_str)
+            .is_some_and(|actual| actual == want),
+        None => false,
     }
 }
 
@@ -153,10 +466,46 @@ pub fn run_local_stories(
     found: &DiscoveredProject,
     tests: &[&MatchedTest],
     targets: &serde_json::Map<String, Value>,
-    mut open: impl FnMut(&str) -> io::Result<Executor>,
-    mut observed: impl FnMut(&str),
-    mut failed: impl FnMut(&str) -> io::Result<()>,
+    open: impl FnMut(&str) -> io::Result<Executor>,
+    observed: impl FnMut(&str),
+    failed: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<usize> {
+    let summary = run_stories_with_hosted(
+        found,
+        tests,
+        targets,
+        |_| true,
+        open,
+        observed,
+        |_| {},
+        failed,
+        |_, _, _, _, _, _| Err(error("mixed-session-unavailable")),
+    )?;
+    Ok(summary.local_turns as usize)
+}
+
+/// Execute Stories whose steps may run locally, on the hosted Interpreter, or a mix
+/// of both within a single Story while preserving `$step_result` chaining, session
+/// revision continuity, world/calls/error grading, and contract failure invalidation.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stories_with_hosted(
+    found: &DiscoveredProject,
+    tests: &[&MatchedTest],
+    targets: &serde_json::Map<String, Value>,
+    mut is_local_owner: impl FnMut(&str) -> bool,
+    mut open: impl FnMut(&str) -> io::Result<Executor>,
+    mut observed_local: impl FnMut(&str),
+    mut observed_hosted: impl FnMut(&str),
+    mut failed: impl FnMut(&str) -> io::Result<()>,
+    mut invoke_hosted: impl FnMut(
+        &MatchedTest,
+        &str,
+        &str,
+        &ExactValue,
+        bool,
+        bool,
+    ) -> io::Result<HostedStepOutcome>,
+) -> io::Result<RunSummary> {
     if tests.is_empty() {
         return Err(error("missing-local-stories"));
     }
@@ -168,7 +517,7 @@ pub fn run_local_stories(
             explicit_file: false,
         },
     );
-    let mut turns = 0;
+    let mut summary = RunSummary::default();
     for test in tests {
         let file = stories
             .files
@@ -188,11 +537,17 @@ pub fn run_local_stories(
             .and_then(ExactValue::as_array)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| error("missing-steps"))?;
-        if !test.prompt_only_steps().is_empty() {
-            return Err(error("mixed-session-unavailable"));
-        }
+        let prompt_only_steps: HashSet<&str> = test
+            .prompt_only_steps()
+            .iter()
+            .map(String::as_str)
+            .collect();
         let mut operations = BTreeMap::<&str, BTreeSet<String>>::new();
         for step in steps {
+            let id = step
+                .get("step_id")
+                .and_then(ExactValue::as_str)
+                .ok_or_else(|| error("missing-step-id"))?;
             let owner = step
                 .get("entry_path")
                 .and_then(ExactValue::as_str)
@@ -201,15 +556,26 @@ pub fn run_local_stories(
                 .get("operation")
                 .and_then(ExactValue::as_str)
                 .ok_or_else(|| error("missing-operation"))?;
-            operations.entry(owner).or_default().insert(op.into());
+            if is_local_owner(owner) && !prompt_only_steps.contains(id) {
+                operations.entry(owner).or_default().insert(op.into());
+            }
         }
         let mut sessions = HashMap::new();
         let mut doors = Vec::new();
-        let mut config = DoorConfig::default();
+        let mut config = DoorConfig {
+            record: true,
+            ..DoorConfig::default()
+        };
         let mut seeds = BTreeSet::new();
         for (owner, ops) in operations {
             let target = targets.get(owner).ok_or_else(|| error("missing-binding"))?;
-            let host = open(owner)?;
+            let host = match open(owner) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = failed(owner);
+                    return Err(err);
+                }
+            };
             let session = match target["kind"].as_str().unwrap_or("cli") {
                 "cli" => Session::Cli(host),
                 "door" => {
@@ -221,17 +587,47 @@ pub fn run_local_stories(
                     continue;
                 }
                 "mcp" => {
-                    let mut client = host.mcp()?;
-                    let init=client.request("initialize",json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pdd","version":env!("CARGO_PKG_VERSION")}}))?;
+                    let mut client = match host.mcp() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            observed_local(owner);
+                            let _ = failed(owner);
+                            return Err(err);
+                        }
+                    };
+                    let init = match client.request(
+                        "initialize",
+                        json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pdd","version":env!("CARGO_PKG_VERSION")}}),
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            observed_local(owner);
+                            let _ = failed(owner);
+                            return Err(err);
+                        }
+                    };
                     if init.get("error").is_some() {
+                        observed_local(owner);
+                        let _ = failed(owner);
                         return Err(error("initialize-failed"));
                     }
-                    client.notify("notifications/initialized", json!({}))?;
+                    if let Err(err) = client.notify("notifications/initialized", json!({})) {
+                        observed_local(owner);
+                        let _ = failed(owner);
+                        return Err(err);
+                    }
                     Session::Mcp(client)
                 }
-                "http" => Session::Http(
-                    host.http(loopback_port()?, target["ready"].as_str().unwrap_or("/"))?,
-                ),
+                "http" => {
+                    match host.http(loopback_port()?, target["ready"].as_str().unwrap_or("/")) {
+                        Ok(server) => Session::Http(server),
+                        Err(err) => {
+                            observed_local(owner);
+                            let _ = failed(owner);
+                            return Err(err);
+                        }
+                    }
+                }
                 _ => return Err(error("unsupported")),
             };
             sessions.insert(owner, session);
@@ -243,12 +639,18 @@ pub fn run_local_stories(
             let mut pool =
                 DoorPool::new(config, &seeds.into_iter().collect::<Vec<_>>().join(";\n"))?;
             for (owner, host) in doors {
-                pool.bind(owner.into(), host)?
+                if let Err(err) = pool.bind(owner.into(), host) {
+                    observed_local(owner);
+                    let _ = failed(owner);
+                    return Err(err);
+                }
             }
             Some(Session::Door(pool))
         };
         let mut prior = HashMap::new();
         let mut checked = false;
+        let mut world_revision: u64 = 0;
+        let mut hosted_started = false;
         for step in steps {
             let id = step
                 .get("step_id")
@@ -265,44 +667,115 @@ pub fn run_local_stories(
                 .get("entry_path")
                 .and_then(ExactValue::as_str)
                 .ok_or_else(|| error("missing-entry"))?;
-            let session = sessions
-                .get_mut(owner)
-                .or(door.as_mut())
-                .ok_or_else(|| error("missing-session"))?;
-            let result =
-                ExactValue::from_serde(
-                    &session.invoke(owner, op, input.to_serde(), || observed(owner))?,
-                );
+            let has_expected_error = step.has_key("expected_error");
+            let step_is_local = is_local_owner(owner) && !prompt_only_steps.contains(id);
+            let (step_out, hosted_ai) = if step_is_local {
+                let session = sessions
+                    .get_mut(owner)
+                    .or(door.as_mut())
+                    .ok_or_else(|| error("missing-session"))?;
+                let out =
+                    match session.invoke(owner, op, input.to_serde(), has_expected_error, || {
+                        observed_local(owner)
+                    }) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            // A transport, MCP tool, or Door failure ran against this local
+                            // binding and must invalidate any warm passing receipt.
+                            observed_local(owner);
+                            let _ = failed(owner);
+                            return Err(err);
+                        }
+                    };
+                (out, 0u64)
+            } else {
+                let out =
+                    invoke_hosted(test, owner, op, &input, has_expected_error, !hosted_started)?;
+                hosted_started = true;
+                observed_hosted(owner);
+                (
+                    StepOutput {
+                        result: out.result,
+                        error: out.error,
+                        has_error: out.has_error,
+                        world: out.world,
+                        calls: out.calls,
+                        world_available: out.world_available,
+                        calls_available: out.calls_available,
+                    },
+                    out.ai_calls,
+                )
+            };
+            let advance = advance_session_turn(Transition {
+                world: Value::Null,
+                world_revision,
+                expected_world_revision: world_revision,
+                outcome: if step_out.has_error {
+                    Outcome::DomainError
+                } else {
+                    Outcome::Returned
+                },
+                side_effect_started: false,
+                next_world: None,
+            });
+            if !advance.accepted {
+                if step_is_local {
+                    let _ = failed(owner);
+                }
+                return Err(error(advance.error_code.unwrap_or("revision-mismatch")));
+            }
+            world_revision = advance.world_revision;
             let grade = grade_step_checks(
                 step,
                 &StepObservation {
-                    result: Some(&result),
-                    error: None,
-                    has_error: false,
+                    result: step_out.result.as_ref(),
+                    error: step_out.error.as_ref(),
+                    has_error: step_out.has_error,
                     input: &input,
-                    world: None,
-                    calls: None,
-                    world_available: false,
-                    calls_available: false,
+                    world: step_out.world.as_ref(),
+                    calls: step_out.calls.as_ref(),
+                    world_available: step_out.world_available,
+                    calls_available: step_out.calls_available,
                 },
             );
-            if grade.get("status").and_then(ExactValue::as_str) != Some("passed") {
-                failed(owner)?;
+            let error_code_ok =
+                !has_expected_error || expected_error_matches(step, step_out.error.as_ref());
+            if grade.get("status").and_then(ExactValue::as_str) != Some("passed") || !error_code_ok
+            {
+                if step_is_local {
+                    failed(owner)?;
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("failed-contract {} {id}", test.path()),
                 ));
             }
-            checked |= step
-                .get("checks")
-                .and_then(ExactValue::as_array)
-                .is_some_and(|a| !a.is_empty());
-            prior.insert(id.into(), PriorStepOutcome::Result(result));
-            turns += 1;
+            checked |= has_expected_error
+                || step
+                    .get("checks")
+                    .and_then(ExactValue::as_array)
+                    .is_some_and(|a| !a.is_empty());
+            if step_out.has_error {
+                prior.insert(
+                    id.into(),
+                    PriorStepOutcome::Error(step_out.error.unwrap_or(ExactValue::Null)),
+                );
+            } else {
+                prior.insert(
+                    id.into(),
+                    PriorStepOutcome::Result(step_out.result.unwrap_or(ExactValue::Null)),
+                );
+            }
+            if step_is_local {
+                summary.local_turns += 1;
+            } else {
+                summary.hosted_turns += 1;
+                summary.hosted_ai_calls = summary.hosted_ai_calls.saturating_add(hosted_ai);
+            }
         }
         if !checked {
             return Err(error("missing-checks"));
         }
     }
-    Ok(turns)
+    Ok(summary)
 }

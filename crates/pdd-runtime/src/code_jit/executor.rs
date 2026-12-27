@@ -471,6 +471,18 @@ impl Http {
             .and_then(|r| r.json())
             .map_err(io::Error::other)
     }
+    pub fn request_raw(&self, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
+        let url = self.url(path)?;
+        let request = match body {
+            Some(v) => self.client.post(url).json(v),
+            None => self.client.get(url),
+        };
+        let resp = request.send().map_err(io::Error::other)?;
+        let status = resp.status().as_u16();
+        let text = resp.text().map_err(io::Error::other)?;
+        let body_val = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok((status, body_val))
+    }
     pub fn load(&self, state: &Value) -> io::Result<Value> {
         self.request("/state.load", Some(state))
     }
