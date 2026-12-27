@@ -2331,5 +2331,71 @@ mod tests {
             redact_secrets(&prefixed_url1, &url_prefix_secret),
             prefixed_url1
         );
+
+        // Stray apostrophes earlier on the line, JSON-escaped Bearer/Basic tokens, spaced escaped
+        // JSON query values, shell-glued `sig=` / `%74oken=` params, control-char splitting, and
+        // origin-only known secrets followed by paths must all redact cleanly and stay idempotent.
+        for (input, expected) in [
+            (
+                "Can't authenticate: password='my secret phrase'",
+                "Can't authenticate: password=[redacted]",
+            ),
+            (
+                r#"reason="can't connect" password='.demo-4388'"#,
+                r#"reason="can't connect" password=[redacted]"#,
+            ),
+            (
+                r#"{'msg': "can't connect", 'password': 'pass phrase'}"#,
+                r#"{'msg': "can't connect", 'password=[redacted]}"#,
+            ),
+            (
+                r#"echo "can't connect" && mysql --password='correct horse battery staple'"#,
+                r#"echo "can't connect" && mysql --password=[redacted]"#,
+            ),
+            (
+                r#"{"message":"Bearer \"opaque_demo\""}"#,
+                r#"{"message":"[redacted]"}"#,
+            ),
+            (
+                r#"{"message":"Basic \"dGVzdDpwYXNz\""}"#,
+                r#"{"message":"[redacted]"}"#,
+            ),
+            (
+                r#"{"url":"https://ex.invalid/?note=\"two words\"&%74oken=demo1&sig=demo2"}"#,
+                r#"{"url":"https://ex.invalid/?note=\"two words\"&%74oken=[redacted]&sig=[redacted]"}"#,
+            ),
+            (
+                r#"curl "https://ex.invalid/?sig="abc123def other"#,
+                r#"curl "https://ex.invalid/?sig=[redacted] other"#,
+            ),
+            (
+                "curl 'https://ex.invalid/?%74oken='abc123def other",
+                "curl 'https://ex.invalid/?%74oken=[redacted] other",
+            ),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert_eq!(p1, expected, "pass1 mismatch for {input}");
+            let p2 = redact_secrets(&p1, &[]);
+            assert_eq!(p2, expected, "pass2 must be idempotent for {input}");
+        }
+
+        // Control-character removal must never assemble an unredacted known secret.
+        let ctrl_secret = vec!["opaque_demo".to_string()];
+        let ctrl_out = redact_secrets("opaque\u{0008}_demo", &ctrl_secret);
+        assert_eq!(ctrl_out, "[redacted]");
+        assert_eq!(redact_secrets(&ctrl_out, &ctrl_secret), "[redacted]");
+
+        // Known secret matching only the URL origin (`https://ex.invalid`) followed by a path
+        // must keep `?authorization=... connection refused` strictly idempotent across passes.
+        let origin_secret = vec!["https://ex.invalid".to_string()];
+        let origin_p1 = redact_secrets(
+            "https://ex.invalid/v1?authorization=demo connection refused",
+            &origin_secret,
+        );
+        assert_eq!(
+            origin_p1,
+            "[redacted]/v1?authorization=[redacted] connection refused"
+        );
+        assert_eq!(redact_secrets(&origin_p1, &origin_secret), origin_p1);
     }
 }

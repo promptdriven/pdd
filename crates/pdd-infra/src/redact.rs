@@ -378,14 +378,35 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
             }
             if ch == '"' && !in_interior_squote {
                 if double_quoted {
-                    // Ignore JSON-escaped `"` (odd number of preceding backslashes) so
-                    // `"url":"https://ex.invalid/?token="abc""` stays in one URL span.
+                    // Ignore JSON-escaped `\"` (odd number of preceding backslashes) and track
+                    // spaced interior escaped quotes (`?note=\"two words\"&sig=demo2`) so
+                    // subsequent sensitive query params stay inside the URL span.
                     let backslashes = value[scheme_end..pos]
                         .bytes()
                         .rev()
                         .take_while(|&b| b == b'\\')
                         .count();
                     if backslashes % 2 == 1 {
+                        if in_interior_dquote {
+                            in_interior_dquote = false;
+                        } else if pos >= scheme_end + 2
+                            && value[scheme_end..pos - 1].ends_with('=')
+                            && value[pos + 1..line_end].contains("\\\"")
+                        {
+                            in_interior_dquote = true;
+                        }
+                        continue;
+                    }
+                    // Shell-glued continuation right after `=` (`curl "https://.../?sig="abc123`):
+                    // keep the glued value inside the URL span so `sig` / `%74oken` also redact.
+                    let prev_ch = value[scheme_end..pos].chars().next_back();
+                    let next_ch = value[pos + 1..line_end].chars().next();
+                    let next_is_boundary = next_ch.is_none()
+                        || next_ch.is_some_and(|n| {
+                            n.is_whitespace()
+                                || matches!(n, ',' | ';' | ')' | ']' | '}' | '>' | ':' | '.')
+                        });
+                    if prev_ch == Some('=') && !next_is_boundary {
                         continue;
                     }
                     url_end = pos;
@@ -415,6 +436,18 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
                 continue;
             }
             if single_quoted {
+                // Shell-glued continuation right after `=` (`curl 'https://.../?sig='abc123`):
+                // keep the glued value inside the URL span so `sig` / `%74oken` also redact.
+                let prev_ch = value[scheme_end..pos].chars().next_back();
+                let next_ch = value[pos + 1..line_end].chars().next();
+                let next_is_boundary = next_ch.is_none()
+                    || next_ch.is_some_and(|n| {
+                        n.is_whitespace()
+                            || matches!(n, ',' | ';' | ')' | ']' | '}' | '>' | ':' | '.')
+                    });
+                if prev_ch == Some('=') && !next_is_boundary {
+                    continue;
+                }
                 url_end = pos;
                 break;
             }
@@ -623,9 +656,10 @@ fn prev_is_url_param_delim(value: &str, key_start: usize) -> bool {
         .map_or(0, |(i, c)| i + c.len_utf8());
     let token = &prefix[token_start..];
     token.contains("://")
-        || token.contains(&format!("{PLACEHOLDER}?"))
-        || token.ends_with(&format!("{PLACEHOLDER}&"))
-        || token.ends_with(&format!("{PLACEHOLDER}#"))
+        || (token.contains(PLACEHOLDER)
+            && (matches!(prefix.chars().next_back(), Some('?' | '&'))
+                || token.contains(&format!("{PLACEHOLDER}/"))
+                || token.ends_with(&format!("{PLACEHOLDER}#"))))
 }
 
 /// If `pos` sits inside the userinfo section (before `@`) of any detected URL authority,
@@ -659,19 +693,50 @@ fn url_userinfo_at_pos(value: &str, url_spans: &[(usize, usize)], pos: usize) ->
     None
 }
 
-fn count_unescaped_quotes_on_line(value: &str, byte_pos: usize, quote: char) -> usize {
-    let prefix = &value[..byte_pos];
-    let line_start = prefix.rfind(['\r', '\n']).map_or(0, |i| i + 1);
+/// Counts unescaped occurrences of `quote` within the single non-whitespace token immediately
+/// preceding `val_start` (starting at the last whitespace or outer container delimiter before
+/// `key_start`). Scoping to the current token ensures unrelated apostrophes earlier on the line
+/// (such as `Can't authenticate:` or `reason="can't connect"`) never invert quote parity.
+fn count_unescaped_quotes_in_token(
+    value: &str,
+    key_start: usize,
+    val_start: usize,
+    quote: char,
+) -> usize {
+    let token_start = value[..key_start]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, '{' | '[' | '(' | ',' | ';' | '<' | '>'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let slice = &value[token_start..val_start];
+    let chars: Vec<char> = slice.chars().collect();
     let mut count = 0usize;
     let mut escaped = false;
-    for ch in value[line_start..byte_pos].chars() {
+    let mut in_dquote = false;
+    for (idx, &ch) in chars.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote == '"' {
+        if ch == '\\' && (quote == '"' || in_dquote) {
             escaped = true;
             continue;
+        }
+        if quote == '\'' {
+            if ch == '"' {
+                in_dquote = !in_dquote;
+                continue;
+            }
+            if in_dquote {
+                continue;
+            }
+            if ch == '\'' {
+                let prev_alnum = idx > 0 && chars[idx - 1].is_alphanumeric();
+                let next_alnum = idx + 1 < chars.len() && chars[idx + 1].is_alphanumeric();
+                if prev_alnum && next_alnum {
+                    continue;
+                }
+            }
         }
         if ch == quote {
             count += 1;
@@ -759,17 +824,20 @@ fn collect_token_pattern_spans(
     }
 
     let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;})<>]+))"#)
+        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:\\"([^"\\\r\n]+)\\"|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;})<>]+))"#)
             .expect("valid regex")
     });
     for caps in bearer_re.captures_iter(value) {
         if let (Some(full), Some(arg)) = (
             caps.get(0),
-            caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)),
+            caps.get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .or_else(|| caps.get(4)),
         ) {
             if !is_auth_scheme_prose_word(arg.as_str()) && !arg.as_str().contains(PLACEHOLDER) {
                 let mut end = full.end();
-                if caps.get(3).is_some() {
+                if caps.get(4).is_some() {
                     while end > arg.start()
                         && value[..end].ends_with(']')
                         && !value[arg.start()..end].contains('[')
@@ -821,7 +889,7 @@ fn collect_token_pattern_spans(
             .next()
             .filter(|&c| c == '"' || c == '\'')
         {
-            if count_unescaped_quotes_on_line(value, val_start, q) % 2 == 1 {
+            if count_unescaped_quotes_in_token(value, key.start(), val_start, q) % 2 == 1 {
                 let after_q = &value[val_start + q.len_utf8()..];
                 let next_ch = after_q.chars().next();
                 let ends_enclosing_token = next_ch.is_none()
@@ -984,15 +1052,17 @@ fn redact_once_with_known_secrets(value: &str, known: &[String]) -> (String, boo
     let had_strip = spans
         .iter()
         .any(|&(_, _, repl)| repl == RedactReplacement::Strip);
-    let out = apply_merged_redaction_spans(value, spans);
-    (strip_disallowed_control_chars(&out), had_strip)
+    let merged = apply_merged_redaction_spans(value, spans);
+    let cleaned = strip_disallowed_control_chars(&merged);
+    let had_deletion = had_strip || cleaned.len() != merged.len();
+    (cleaned, had_deletion)
 }
 
 fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
-    let (out, had_strip) = redact_once_with_known_secrets(value, known);
-    if had_strip && out != value {
-        // Stripping URL userinfo joins the scheme and host/path; re-check once so removing
-        // `alice:pw@` can never emit an assembled known secret verbatim.
+    let (out, had_deletion) = redact_once_with_known_secrets(value, known);
+    if had_deletion && out != value {
+        // Stripping URL userinfo or disallowed control chars can join previously separated
+        // substrings; re-check once so neither deletion can emit an assembled secret verbatim.
         return redact_once_with_known_secrets(&out, known).0;
     }
     out
