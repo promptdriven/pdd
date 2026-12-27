@@ -1163,7 +1163,7 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
         assert_eq!(notices.lock().unwrap().len(), 1);
         assert_eq!(invalidated_leases.lock().unwrap().len(), 1);
 
-        // Telemetry 204 and direct passthrough MUST stay completely unblocked after latch!
+        // Clearcut telemetry stub (200 OK per #4393) and direct passthrough MUST stay unblocked!
         let tel = client
             .post("https://play.googleapis.com/log")
             .header(AUTHORIZATION, format!("Bearer {PLACEHOLDER}"))
@@ -1171,7 +1171,7 @@ fn live_proxy_concurrent_buffered_and_streaming_403_latches_once_and_blocks_subs
             .send()
             .await
             .unwrap();
-        assert_eq!(tel.status(), StatusCode::NO_CONTENT);
+        assert_eq!(tel.status(), StatusCode::OK);
 
         let direct = client
             .post("https://daily-cloudcode-pa.googleapis.com/v1internal:directOk")

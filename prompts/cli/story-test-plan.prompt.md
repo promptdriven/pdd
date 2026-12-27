@@ -5,7 +5,7 @@ Links each Story promise to the checks that exercise it and reports which promis
 Several files can exercise the same Story. Reading all companions together lets a developer run one file at a time while keeping missing evidence visible.
 
 **In short**
-- Starts when `pdd lint`, `pdd test`, or `pdd migrate` reads the selected Story tests.
+- Starts when `pdd lint` or `pdd test` reads the selected Story tests.
 - Uses one snapshot of the repository and makes zero file writes or network calls.
 - Reports unresolved names and missing exact checks before they can count as evidence.
 
@@ -42,7 +42,7 @@ A caller supplies Story text and scenario documents keyed by repository-relative
 
 Names identify promises within one Story and match literally. Reordering criteria changes the display order and preserves each check’s link. Report a duplicate name as `duplicate-criterion` and a dangling check as `unknown-criterion` with its source. Report a missing exact check as `unchecked-criteria` with the affected name. Ambiguous filenames retain the existing pairing refusal.
 
-Valid older numbered Short JSON, long v1, and legacy scoped files keep their existing criterion links and participate in the same union. Report one non-blocking warning `Run pdd migrate to switch to named criteria` per invocation using any such input. During this transition, preserve existing legacy exemption behavior. Report the gap if conversion to named criteria would remove its only coverage.
+Valid older numbered Short JSON, long v1, and legacy scoped files keep their existing criterion links and participate in the same union. Report one non-blocking warning `Switch Story criteria and tests to named criteria` per invocation using any such input. During this transition, preserve existing legacy exemption behavior.
 
 ### `summarize`
 

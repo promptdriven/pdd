@@ -8,7 +8,6 @@ mod operations;
 pub mod preflight;
 pub mod scenario_cmds;
 pub mod slice_plan;
-pub mod story_migrate;
 pub mod story_plan;
 
 pub use affected_ci::{

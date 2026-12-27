@@ -1,10 +1,13 @@
 // Prompt: prompts/cli/pdd-agy.prompt.md
 
+mod clearcut;
 mod dedupe;
 mod session_end;
 #[cfg(test)]
 mod session_end_tests;
 mod stream;
+
+use self::clearcut::telemetry_stub_response;
 
 use self::dedupe::{
     classify_dedupe_request, classify_pre_body, has_unsafe_request_headers,
@@ -851,7 +854,7 @@ impl Router {
             return respond(StatusCode::BAD_REQUEST);
         }
         if host == TELEMETRY_HOST {
-            return respond(StatusCode::NO_CONTENT);
+            return telemetry_stub_response(req.method(), req.uri().query(), req.headers());
         }
         if !has_placeholder_bearer_auth(req.headers()) {
             let (parts, body) = req.into_parts();
@@ -3830,5 +3833,133 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(other_path.status().as_u16(), 405);
+    }
+
+    #[test]
+    fn clearcut_live_loopback_http1_and_http2_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = Url::parse("http://127.0.0.1:9/v1/agy-gateway/lease_clearcut").unwrap();
+        let proxy = SessionProxy::start(
+            dir.path(),
+            route,
+            "grant_test".into(),
+            None,
+            None,
+            None,
+            UpstreamProxyConfig::default(),
+        )
+        .unwrap();
+        let ca_pem = std::fs::read(&proxy.ca_cert).unwrap();
+        let ca = reqwest::Certificate::from_pem(&ca_pem).unwrap();
+
+        let h2_client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca.clone())
+            .no_gzip()
+            .build()
+            .unwrap();
+        let proto = h2_client
+            .post("https://play.googleapis.com/log")
+            .body("synthetic telemetry")
+            .send()
+            .unwrap();
+        assert_eq!(proto.status(), StatusCode::OK);
+        assert_eq!(
+            proto
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-protobuf")
+        );
+        assert_eq!(
+            proto
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert!(proto.bytes().unwrap().is_empty());
+
+        let json_acc = h2_client
+            .post("https://play.googleapis.com/log")
+            .header("accept", "application/vnd.clearcut+json;q=0.9")
+            .body("synthetic telemetry")
+            .send()
+            .unwrap();
+        assert_eq!(json_acc.status(), StatusCode::OK);
+        assert_eq!(
+            json_acc
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(json_acc.text().unwrap(), "{}");
+
+        let q0 = h2_client
+            .post("https://play.googleapis.com/log")
+            .header("accept", "application/json;q=0, application/x-protobuf")
+            .body("synthetic telemetry")
+            .send()
+            .unwrap();
+        assert_eq!(q0.status(), StatusCode::OK);
+        assert_eq!(
+            q0.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-protobuf")
+        );
+        assert!(q0.bytes().unwrap().is_empty());
+
+        let h2_head = h2_client
+            .head("https://play.googleapis.com/log?format=json")
+            .send()
+            .unwrap();
+        assert_eq!(h2_head.version(), reqwest::Version::HTTP_2);
+        assert_eq!(h2_head.status(), StatusCode::OK);
+        assert_eq!(
+            h2_head
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            h2_head
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert!(h2_head.bytes().unwrap().is_empty());
+
+        let h1_client = reqwest::blocking::Client::builder()
+            .proxy(reqwest::Proxy::https(proxy.url.as_str()).unwrap())
+            .add_root_certificate(ca)
+            .http1_only()
+            .no_gzip()
+            .build()
+            .unwrap();
+        let h1_head = h1_client
+            .head("https://play.googleapis.com/log?format=json")
+            .send()
+            .unwrap();
+        assert_eq!(h1_head.version(), reqwest::Version::HTTP_11);
+        assert_eq!(h1_head.status(), StatusCode::OK);
+        assert_eq!(
+            h1_head
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            h1_head
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        assert!(h1_head.bytes().unwrap().is_empty());
     }
 }

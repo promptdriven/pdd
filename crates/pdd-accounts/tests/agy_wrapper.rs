@@ -1041,7 +1041,16 @@ fn proxy_child() {
         .body("synthetic telemetry")
         .send()
         .unwrap();
-    assert_eq!(telemetry.status().as_u16(), 204);
+    assert_eq!(telemetry.status().as_u16(), 200);
+    assert_eq!(telemetry.text().unwrap(), "");
+    let telemetry_json = client
+        .post("https://play.googleapis.com/log?format=json")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(telemetry_json.status().as_u16(), 200);
+    assert_eq!(telemetry_json.text().unwrap(), "{}");
     let mut stream = client
         .post("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")
         .bearer_auth("pdd-agy-placeholder")

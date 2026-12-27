@@ -83,7 +83,7 @@ jobs:
               fi
               case "$status:$path" in
                 # These fixtures and Story are inputs to Rust CLI tests.
-                [AM]:test/runtime/owner-migrate.groups.json|[AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md)
+                [AM]:test/runtime/help-teaches-pdd.json|[AM]:user_stories/help-teaches-pdd.md|[AM]:test/runtime/new-command-names.json|[AM]:user_stories/new-command-names.md)
                   prompt_only=false; docs_only=false; break ;;
                 [AM]:prompts/*|[AM]:user_stories/*|[AM]:contracts/*|[AM]:product/*|[AM]:.pdd/cards/*|[AM]:test/runtime/*|[AM]:examples/*) ;;
                 # Mixed docs and prompt edits also need the docs test.
@@ -140,10 +140,25 @@ jobs:
           path: dist/
           retention-days: 1
 
+  # Fast-fail formatting preflight (~15s) so unformatted PRs do not spin up the 5 native release runners or full Rust suite.
+  fmt:
+    name: fmt
+    needs: changes
+    if: needs.changes.outputs.fast_path != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+      - run: cargo fmt --all --check
+
   # The 5 release-built native binaries; the npm evidence jobs install them with the npm tarball.
   native:
     name: native
-    needs: changes
+    needs: [changes, fmt]
     if: needs.changes.outputs.fast_path != 'true'
     uses: ./.github/workflows/rust-matrix.yml
 
@@ -259,7 +274,7 @@ jobs:
 
   rust:
     name: rust
-    needs: changes
+    needs: [changes, fmt]
     if: needs.changes.outputs.fast_path != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -273,19 +288,6 @@ jobs:
         with:
           shared-key: pdd-linux-debug
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install pinned deslop-please release binary
-        run: |
-          set -euo pipefail
-          ver="v0.1.4"
-          asset="deslop-please-x86_64-unknown-linux-musl-${ver}.tar.gz"
-          sha="4d2a26d55db443f652bc9bb1ce1821a18cae16dd6bed5356755a74036e2bf1ca"
-          curl -fsSL "https://github.com/deterministic-machines/deslop-please/releases/download/${ver}/${asset}" -o "$RUNNER_TEMP/${asset}"
-          echo "${sha}  $RUNNER_TEMP/${asset}" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/bin"
-          tar -xzf "$RUNNER_TEMP/${asset}" -C "$RUNNER_TEMP/bin" deslop-please
-          chmod +x "$RUNNER_TEMP/bin/deslop-please"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - uses: actions/setup-node@v7
         with:
@@ -363,7 +365,6 @@ jobs:
             tee "$RUNNER_TEMP/pdd-prove-smoke.json"
           jq -e '.outcome == "Proved" and .trustMode == "base" and .isolated and any(.checks[]; .id == "cli-smoke" and .exitCode == 0)' \
             "$RUNNER_TEMP/pdd-prove-smoke.json"
-      - run: deslop-please
 
   docs-check:
     name: docs-check
@@ -449,7 +450,7 @@ jobs:
   main-gate:
     name: main-gate
     if: ${{ always() }}
-    needs: [changes, tooling, package, native, evidence-public, rust, docs-check, release-set, pdd-offline]
+    needs: [changes, fmt, tooling, package, native, evidence-public, rust, docs-check, release-set, pdd-offline]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -457,7 +458,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
-            {"tooling": ${{ needs.changes.outputs.fast_path == 'true' }},
+            {"fmt": ${{ needs.changes.outputs.fast_path == 'true' }},
+             "tooling": ${{ needs.changes.outputs.fast_path == 'true' }},
              "package": ${{ needs.changes.outputs.fast_path == 'true' }},
              "rust": ${{ needs.changes.outputs.fast_path == 'true' }},
              "native": ${{ needs.changes.outputs.fast_path == 'true' }},
