@@ -504,6 +504,7 @@ pub(super) fn run_codex_exec_with_failover(
             Some(session.grant_token()),
             refresh_url.as_deref(),
         );
+        super::session::remove_herdr_reporting_env(&mut child_env);
         if let Some(proxy) = catalog_proxy.as_ref() {
             ensure_loopback_no_proxy(&mut child_env);
             if let Some(ca_path) = proxy.ca_cert_path() {

@@ -244,10 +244,12 @@ pub(super) fn host_load_average() -> Option<f64> {
 
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("sysctl")
-            .args(["-n", "vm.loadavg"])
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("sysctl");
+        cmd.args(["-n", "vm.loadavg"]);
+        for key in pdd_accounts::core::types::HERDR_PANE_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
         }

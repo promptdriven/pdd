@@ -268,22 +268,310 @@ pub(super) fn should_sweep_session_dir(
     }
 }
 
-pub(super) fn conversation_id(args: &[String]) -> Option<&str> {
-    let mut iter = args.iter().take_while(|arg| arg.as_str() != "--");
-    while let Some(arg) = iter.next() {
-        if matches!(arg.as_str(), "--conversation" | "--resume" | "-r") {
-            if let Some(next) = iter.next() {
-                if !next.is_empty() {
-                    return Some(next.as_str());
-                }
+const AGY_NON_INTERACTIVE_SUBCOMMANDS: [&str; 6] = [
+    "acp",
+    "models",
+    "mic-serve",
+    "remote-control",
+    "server",
+    "install",
+];
+
+fn agy_flag_key(token: &str) -> Option<&str> {
+    if let Some(rest) = token.strip_prefix("--") {
+        (rest.len() > 1).then_some(rest)
+    } else if let Some(rest) = token.strip_prefix('-') {
+        (!rest.is_empty()).then_some(rest)
+    } else {
+        None
+    }
+}
+
+fn is_agy_value_taking_flag(token: &str) -> bool {
+    matches!(
+        agy_flag_key(token),
+        Some(
+            "model"
+                | "m"
+                | "effort"
+                | "agent"
+                | "mode"
+                | "project"
+                | "settings"
+                | "log-file"
+                | "add-dir"
+                | "input-format"
+                | "output-format"
+                | "json-schema"
+                | "hub-port"
+                | "print-timeout"
+                | "i"
+                | "prompt-interactive"
+                | "conversation"
+                | "resume"
+                | "r"
+        )
+    )
+}
+
+fn is_agy_print_value_flag(token: &str) -> bool {
+    matches!(agy_flag_key(token), Some("p" | "print" | "prompt"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AgyHerdrResumeMode {
+    DisabledEphemeral,
+    ExplicitId,
+    ContinueWorkspace,
+    WatchIndex,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AgyHerdrResumeDecision<'a> {
+    pub(super) mode: AgyHerdrResumeMode,
+    pub(super) conversation_id: Option<&'a str>,
+    pub(super) continue_latest: bool,
+}
+
+fn token_is_ephemeral_or_non_interactive_agy(token: &str) -> bool {
+    if matches!(
+        agy_flag_key(token),
+        Some(
+            "p" | "print"
+                | "prompt"
+                | "input-format"
+                | "output-format"
+                | "print-timeout"
+                | "no-session-persistence"
+        )
+    ) {
+        return true;
+    }
+    if let Some((name, value)) = token.split_once('=') {
+        match agy_flag_key(name) {
+            Some("p" | "print" | "prompt" | "input-format" | "output-format" | "print-timeout") => {
+                return true
             }
+            Some("no-session-persistence") if value != "false" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn classify_agy_herdr_resume(args: &[String]) -> AgyHerdrResumeDecision<'_> {
+    let mut saw_continue = false;
+    let mut saw_positional = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = args[i].as_str();
+        if token == "--" {
+            break;
+        }
+        if token_is_ephemeral_or_non_interactive_agy(token) {
+            return AgyHerdrResumeDecision {
+                mode: AgyHerdrResumeMode::DisabledEphemeral,
+                conversation_id: None,
+                continue_latest: false,
+            };
+        }
+        if matches!(agy_flag_key(token), Some("continue" | "c")) {
+            saw_continue = true;
+            i += 1;
+            continue;
+        }
+        if let Some((name, val)) = token.split_once('=') {
+            if matches!(agy_flag_key(name), Some("continue" | "c")) {
+                if val == "true" {
+                    saw_continue = true;
+                } else if val == "false" {
+                    saw_continue = false;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if is_agy_value_taking_flag(token) {
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if !saw_positional && !token.starts_with('-') {
+            saw_positional = true;
+            if AGY_NON_INTERACTIVE_SUBCOMMANDS.contains(&token) {
+                return AgyHerdrResumeDecision {
+                    mode: AgyHerdrResumeMode::DisabledEphemeral,
+                    conversation_id: None,
+                    continue_latest: false,
+                };
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(id) = conversation_id(args) {
+        return AgyHerdrResumeDecision {
+            mode: AgyHerdrResumeMode::ExplicitId,
+            conversation_id: Some(id),
+            continue_latest: false,
+        };
+    }
+    if saw_continue {
+        return AgyHerdrResumeDecision {
+            mode: AgyHerdrResumeMode::ContinueWorkspace,
+            conversation_id: None,
+            continue_latest: true,
+        };
+    }
+    AgyHerdrResumeDecision {
+        mode: AgyHerdrResumeMode::WatchIndex,
+        conversation_id: None,
+        continue_latest: false,
+    }
+}
+
+pub(super) fn conversation_id(args: &[String]) -> Option<&str> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(agy_flag_key(arg), Some("conversation" | "resume" | "r")) {
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                if !next.is_empty() {
+                    return Some(next);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
             continue;
         }
         if let Some((name, id)) = arg.split_once('=') {
-            if matches!(name, "--conversation" | "--resume" | "-r") && !id.is_empty() {
+            if matches!(agy_flag_key(name), Some("conversation" | "resume" | "r")) && !id.is_empty()
+            {
                 return Some(id);
             }
+            i += 1;
+            continue;
         }
+        if is_agy_value_taking_flag(arg) || is_agy_print_value_flag(arg) {
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if next == "--" {
+                    break;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn classify_agy_herdr_resume_excludes_ephemeral_and_recognizes_continue() {
+        for args in [
+            sv(&["-p", "hello"]),
+            sv(&["-p=hello"]),
+            sv(&["--print", "hello"]),
+            sv(&["--print=hello"]),
+            sv(&["--prompt", "hello"]),
+            sv(&["--prompt=hello"]),
+            sv(&["--no-session-persistence"]),
+            sv(&["--no-session-persistence=true"]),
+            sv(&["--conversation", "conv-1", "-p", "hello"]),
+            sv(&["--continue", "--no-session-persistence"]),
+            sv(&["--input-format", "text", "--output-format", "stream-json"]),
+            sv(&["--output-format=json"]),
+            sv(&["--print-timeout", "30s"]),
+            sv(&["--no-session-persistence=FALSE"]),
+            sv(&["-print", "summarize"]),
+            sv(&["-prompt=summarize"]),
+            sv(&["-input-format", "text"]),
+            sv(&["-output-format=json"]),
+            sv(&["-print-timeout=10s"]),
+            sv(&["-no-session-persistence"]),
+            sv(&["acp"]),
+            sv(&["models"]),
+            sv(&["mic-serve"]),
+            sv(&["remote-control", "status"]),
+            sv(&["server", "status"]),
+            sv(&["install"]),
+            sv(&["--model", "gemini", "acp"]),
+            sv(&["-model", "gemini", "models"]),
+        ] {
+            let d = classify_agy_herdr_resume(&args);
+            assert_eq!(d.mode, AgyHerdrResumeMode::DisabledEphemeral, "{args:?}");
+            assert_eq!(d.conversation_id, None);
+            assert!(!d.continue_latest);
+        }
+
+        for args in [
+            sv(&["--continue"]),
+            sv(&["-continue"]),
+            sv(&["-c"]),
+            sv(&["--continue=true"]),
+            sv(&["-continue=true"]),
+            sv(&["-c=true"]),
+            sv(&["--continue=false", "--continue=true"]),
+            sv(&["--model", "gemini", "-c"]),
+            sv(&["-model", "gemini", "-continue"]),
+        ] {
+            let d = classify_agy_herdr_resume(&args);
+            assert_eq!(d.mode, AgyHerdrResumeMode::ContinueWorkspace, "{args:?}");
+            assert_eq!(d.conversation_id, None);
+            assert!(d.continue_latest);
+        }
+
+        let explicit_args = sv(&["--continue", "-r", "conv-7"]);
+        let explicit = classify_agy_herdr_resume(&explicit_args);
+        assert_eq!(explicit.mode, AgyHerdrResumeMode::ExplicitId);
+        assert_eq!(explicit.conversation_id, Some("conv-7"));
+        assert!(!explicit.continue_latest);
+        let single_dash_resume_args = sv(&["-resume", "conv-8"]);
+        let single_dash_resume = classify_agy_herdr_resume(&single_dash_resume_args);
+        assert_eq!(single_dash_resume.mode, AgyHerdrResumeMode::ExplicitId);
+        assert_eq!(single_dash_resume.conversation_id, Some("conv-8"));
+        let single_dash_conv_args = sv(&["-conversation=conv-9"]);
+        let single_dash_conv = classify_agy_herdr_resume(&single_dash_conv_args);
+        assert_eq!(single_dash_conv.mode, AgyHerdrResumeMode::ExplicitId);
+        assert_eq!(single_dash_conv.conversation_id, Some("conv-9"));
+
+        for args in [
+            sv(&[]),
+            sv(&["-i", "-p"]),
+            sv(&["--model", "-c"]),
+            sv(&["--c"]),
+            sv(&["--p", "hi"]),
+            sv(&["--r", "conv-7"]),
+            sv(&["--continue=false"]),
+            sv(&["--continue", "--continue=false"]),
+            sv(&["--no-session-persistence=false"]),
+            sv(&["--", "-p", "--continue"]),
+            sv(&["-i", "acp"]),
+            sv(&["--", "acp"]),
+        ] {
+            let d = classify_agy_herdr_resume(&args);
+            assert_eq!(d.mode, AgyHerdrResumeMode::WatchIndex, "{args:?}");
+            assert_eq!(d.conversation_id, None);
+            assert!(!d.continue_latest);
+        }
+    }
 }

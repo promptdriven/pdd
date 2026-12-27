@@ -232,6 +232,87 @@
           ["calls", "http.accounts_request", "=", 0]
         ]
       }
+    },
+    {
+      "id": "whoami-pane-owner-beats-ephemeral-paneless-child",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.whoami",
+        "operands": [],
+        "options": { "--json": true },
+        "cwd": "/work",
+        "env": {
+          "HERDR_PANE_ID": "pane-7",
+          "PDD_ACTIVE_SEAT": "seat-B",
+          "PDD_ACTIVE_ACCOUNT_OWNER": "bob"
+        },
+        "live_sessions": [
+          {
+            "provider": "agy",
+            "account_id": "acc-agy-A",
+            "label": "seat-A",
+            "owner_login": "alice",
+            "pid": 4101,
+            "herdr_pane": "pane-7",
+            "mode": "shared"
+          },
+          {
+            "provider": "claude",
+            "account_id": "acc-cl-B",
+            "label": "seat-B",
+            "owner_login": "bob",
+            "pid": 4102,
+            "herdr_pane": null,
+            "mode": "shared"
+          }
+        ]
+      },
+      "checks": {
+        "whoami-and-current-report-active-seats-offline": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "accounts_cloud.list", "=", 0],
+          ["calls", "http.accounts_request", "=", 0],
+          ["result", "/message#json:/current_pane/provider", "=", "agy"],
+          ["result", "/message#json:/current_pane/seat", "=", "seat-A"],
+          ["result", "/message#json:/current_pane/pid", "=", 4101],
+          ["result", "/message#json:/current_pane/herdr_pane", "=", "pane-7"]
+        ]
+      }
+    },
+    {
+      "id": "whoami-plain-terminal-never-claims-herdr-pane",
+      "op": "run_accounts_cli",
+      "input": {
+        "command_id": "accounts.whoami",
+        "operands": [],
+        "options": { "--json": true },
+        "cwd": "/work",
+        "env": {
+          "PDD_ACTIVE_SEAT": "seat-A",
+          "PDD_ACTIVE_ACCOUNT_OWNER": "alice"
+        },
+        "live_sessions": [
+          {
+            "provider": "claude",
+            "account_id": "acc-cl-A",
+            "label": "seat-A",
+            "owner_login": "alice",
+            "pid": 4103,
+            "herdr_pane": "pane-9",
+            "mode": "shared"
+          }
+        ]
+      },
+      "checks": {
+        "whoami-and-current-report-active-seats-offline": [
+          ["result", "/exit_code", "=", 0],
+          ["calls", "accounts_cloud.list", "=", 0],
+          ["calls", "http.accounts_request", "=", 0],
+          ["result", "/message#json:/current_pane/seat", "=", "seat-A"],
+          ["result", "/message#json:/current_pane/pid", "=", null],
+          ["result", "/message#json:/current_pane/herdr_pane", "=", null]
+        ]
+      }
     }
   ]
 }

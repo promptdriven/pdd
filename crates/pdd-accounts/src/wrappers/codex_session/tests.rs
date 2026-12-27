@@ -24,6 +24,25 @@ fn codex_late_heartbeat_cannot_refresh_or_invalidate_a_replacement() {
 }
 
 #[test]
+fn write_codex_pid_record_with_herdr_records_pane_id_even_when_hooks_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    fs::create_dir_all(&pids).unwrap();
+    write_codex_pid_record_with_herdr(
+        &pids,
+        4242,
+        1_700_000_000_000,
+        Some("lse_codex_1"),
+        false,
+        Some("pane-malformed-hooks"),
+    )
+    .unwrap();
+    let rec: Value = serde_json::from_str(&fs::read_to_string(pids.join("4242")).unwrap()).unwrap();
+    assert_eq!(rec["herdr_pane_id"], "pane-malformed-hooks");
+    assert!(rec.get("herdr").is_none());
+}
+
+#[test]
 fn codex_pid_lease_matching_distinguishes_lease_holders_and_legacy_files() {
     let temp = tempfile::tempdir().unwrap();
     let pids = temp.path().join("pids");
@@ -231,4 +250,82 @@ fn build_clean_codex_child_env_preserves_openai_api_key_and_strips_other_codex_k
         cleaned.get("CODEX_CONNECTORS_TOKEN").map(String::as_str),
         Some("pddg_lse_1_tok")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn activate_stable_herdr_hooks_handles_malformed_and_upgrades_legacy_personal_hooks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user_codex = tmp.path().join("user-codex");
+    let runtime_dir = tmp.path().join("runtime-codex");
+    fs::create_dir_all(&user_codex).unwrap();
+    fs::create_dir_all(runtime_dir.join("pids")).unwrap();
+    let user_hooks = user_codex.join("hooks.json");
+
+    let mk_session = || CodexRuntimeSession {
+        pinned: false,
+        runtime_dir: runtime_dir.clone(),
+        user_codex_home: user_codex.clone(),
+        user_config_path: user_codex.join("config.toml"),
+        pid: std::process::id(),
+        lease_id: Some("lse_hook_test".to_string()),
+        account_id: Some("acc_hook_test".to_string()),
+        label: Some("hook-seat".to_string()),
+        owner_login: Some("alice".to_string()),
+        is_owner: Some(true),
+        auto_rotate: true,
+        seat_scoped_ids: false,
+        native_backend_api: false,
+        grant_token: "pddg_test".to_string(),
+        reused: false,
+        expires_at: None,
+        backend_api_url: "https://api.invalid".to_string(),
+        plan_type: Some("pro".to_string()),
+        is_paid_credits: false,
+        preferred_unavailable_fallback: None,
+    };
+
+    // 1. Malformed personal hooks.json: activation returns false, personal file stays untouched,
+    //    AND `herdr_pane_id` is STILL recorded in `pids/<pid>` for `pdd accounts whoami`.
+    fs::write(&user_hooks, b"{not valid json").unwrap();
+    let session = mk_session();
+    assert!(!activate_stable_herdr_hooks(
+        &session,
+        Some("pane-malformed")
+    ));
+    assert_eq!(fs::read(&user_hooks).unwrap(), b"{not valid json");
+    let pid_rec: Value = serde_json::from_slice(
+        &fs::read(runtime_dir.join("pids").join(session.pid().to_string())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pid_rec["herdr_pane_id"], "pane-malformed");
+    assert!(pid_rec.get("herdr").is_none());
+
+    // 2. Legacy personal PDD Herdr hook: upgraded in-memory in `<runtime>/hooks.json` so
+    //    wrapper-PID ancestry check is enforced, while personal hooks.json stays untouched!
+    let legacy_json = json!({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{"type": "command", "command": "'/legacy/pdd' codex --pdd-herdr-session-start &"}]
+            }]
+        }
+    })
+    .to_string();
+    fs::write(&user_hooks, &legacy_json).unwrap();
+    assert!(activate_stable_herdr_hooks(&session, Some("pane-legacy")));
+    assert_eq!(
+        fs::read_to_string(&user_hooks).unwrap(),
+        legacy_json,
+        "personal hooks.json must never be mutated"
+    );
+    let rt_hooks: Value =
+        serde_json::from_slice(&fs::read(runtime_dir.join("hooks.json")).unwrap()).unwrap();
+    let upgraded_cmd = rt_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        upgraded_cmd.contains("PDD_HERDR_HOOK_ANCESTORS"),
+        "runtime overlay must upgrade legacy PDD hook to current ancestry-checking command: {upgraded_cmd}"
+    );
+    deactivate_stable_herdr_hooks(&session);
 }
