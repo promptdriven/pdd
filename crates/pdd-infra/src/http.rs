@@ -2275,5 +2275,61 @@ mod tests {
             "[redacted]?authorization=[redacted] connection refused"
         );
         assert_eq!(redact_secrets(&prefix_p1, &url_prefix_secret), prefix_p1);
+
+        // Shell-glued quotes, relative quoted URLs with empty params, JSON-escaped quoted query
+        // values, OData doubled apostrophes, and quoted standalone Bearer/Basic tokens must all
+        // redact completely on Pass 1 and stay strictly idempotent on Pass 2.
+        for (input, expected) in [
+            (
+                r#"curl "https://api.example.invalid/v1?token="abc123def other"#,
+                r#"curl "https://api.example.invalid/v1?token=[redacted] other"#,
+            ),
+            (
+                "curl 'https://api.example.invalid/v1?token='abc123def other",
+                "curl 'https://api.example.invalid/v1?token=[redacted] other",
+            ),
+            (
+                r#"GET "/v1/accounts?token=" password="fixture-pw" failed"#,
+                r#"GET "/v1/accounts?token=" password=[redacted] failed"#,
+            ),
+            (
+                r#"{"url":"https://ex.invalid/?token=\"abc\""}"#,
+                r#"{"url":"https://ex.invalid/?token=[redacted]"}"#,
+            ),
+            (
+                "https://ex.invalid/v1?$filter=startswith(name,'O''Brien')&%74oken=s1&sig=s2",
+                "https://ex.invalid/v1?$filter=startswith(name,'O''Brien')&%74oken=[redacted]&sig=[redacted]",
+            ),
+            (r#"Bearer "opaque_demo""#, "[redacted]"),
+            ("Basic 'dGVzdDpwYXNz'", "[redacted]"),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert_eq!(p1, expected, "pass1 mismatch for {input}");
+            let p2 = redact_secrets(&p1, &[]);
+            assert_eq!(p2, expected, "pass2 must be idempotent for {input}");
+        }
+
+        // Stripping URL userinfo must never reconstruct and emit an unredacted known secret.
+        let hook_secret = vec!["https://hooks.example.invalid/incoming/opaque_demo".to_string()];
+        let stripped_hook = redact_secrets(
+            "https://alice:pw@hooks.example.invalid/incoming/opaque_demo",
+            &hook_secret,
+        );
+        assert_eq!(stripped_hook, "[redacted]");
+        assert_eq!(redact_secrets(&stripped_hook, &hook_secret), "[redacted]");
+
+        // Prefixed `url=...` with a known URL prefix secret must keep `?authorization=...` idempotent.
+        let prefixed_url1 = redact_secrets(
+            "url=https://ex.invalid/v1?authorization=demo connection refused",
+            &url_prefix_secret,
+        );
+        assert_eq!(
+            prefixed_url1,
+            "url=[redacted]?authorization=[redacted] connection refused"
+        );
+        assert_eq!(
+            redact_secrets(&prefixed_url1, &url_prefix_secret),
+            prefixed_url1
+        );
     }
 }
