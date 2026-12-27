@@ -144,6 +144,17 @@ pub struct RealCodeHandoff {
     pub units: BTreeMap<String, RealCodeUnit>,
 }
 
+fn is_lowercase_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_handoff_commit(commit: &str) -> bool {
+    if let Some(rest) = commit.strip_prefix("dirty:") {
+        return rest.len() == 32 && is_lowercase_hex(rest);
+    }
+    (commit.len() == 40 || commit.len() == 64) && is_lowercase_hex(commit)
+}
+
 fn is_safe_handoff_rel_path(path: &str) -> bool {
     if path.is_empty()
         || path.len() > 1024
@@ -168,7 +179,7 @@ impl RealCodeHandoff {
         if self.schema_version != REAL_CODE_HANDOFF_SCHEMA_VERSION {
             return false;
         }
-        if self.commit.is_empty() || self.commit.len() > 160 || self.commit.contains('\0') {
+        if !is_valid_handoff_commit(&self.commit) {
             return false;
         }
         if self.worktree.is_empty()
@@ -2189,9 +2200,20 @@ mod payload_file_tests {
         bad_schema.schema_version = "pdd.real-code-handoff.v2".into();
         assert!(!bad_schema.is_valid(true));
 
-        let mut long_commit = good.clone();
-        long_commit.commit = "x".repeat(161);
-        assert!(!long_commit.is_valid(true));
+        for bad_commit in [
+            "main",
+            "x".repeat(161).as_str(),
+            "dirty:short",
+            "dirty:0123456789ABCDEF0123456789ABCDEF",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+        ] {
+            let mut c = good.clone();
+            c.commit = bad_commit.to_owned();
+            assert!(!c.is_valid(true), "must reject invalid commit {bad_commit}");
+        }
+        let mut dirty_ok = good.clone();
+        dirty_ok.commit = format!("dirty:{}", "b".repeat(32));
+        assert!(dirty_ok.is_valid(true));
 
         let mut empty_units = good.clone();
         empty_units.units.clear();

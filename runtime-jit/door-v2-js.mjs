@@ -265,10 +265,23 @@ function sanitizeApplicationError(error, declaredErrors, routeErrorClasses = [])
     return { code: 'door-application-error' };
   }
   let resolvedCode = null;
-  for (const [ErrorClass, mappedCode] of routeErrorClasses) {
-    if (typeof ErrorClass === 'function' && error instanceof ErrorClass) {
-      resolvedCode = mappedCode;
-      break;
+  if (typeof error.code === 'string') {
+    for (const [ErrorClass, mappedCode] of routeErrorClasses) {
+      if (mappedCode === error.code && typeof ErrorClass === 'function' && error instanceof ErrorClass) {
+        resolvedCode = mappedCode;
+        break;
+      }
+    }
+  }
+  if (resolvedCode === null) {
+    const matches = routeErrorClasses.filter(
+      ([ErrorClass]) => typeof ErrorClass === 'function' && error instanceof ErrorClass,
+    );
+    if (matches.length > 0) {
+      const mostDerived = matches.find(([cls]) => !matches.some(
+        ([other]) => other !== cls && other.prototype instanceof cls,
+      ));
+      resolvedCode = (mostDerived ?? matches[0])[1];
     }
   }
   if (resolvedCode === null) {
@@ -526,10 +539,11 @@ function validateSubstitutions(setup) {
 
 function resolveModulesConfig(setup, realRoot) {
   const moduleSwaps = new Map();
+  const moduleFileMap = new Map();
   const errorSpecs = [];
   const promptErrorCodes = new Map();
   if (setup.modules === undefined) {
-    return { ok: true, moduleSwaps, errorSpecs, promptErrorCodes };
+    return { ok: true, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
   }
   requireFrame(setup.modules && typeof setup.modules === 'object' && !Array.isArray(setup.modules));
   const entries = Object.entries(setup.modules);
@@ -556,23 +570,34 @@ function resolveModulesConfig(setup, realRoot) {
         cleanOps[opName] = [...params];
       }
     }
+    const lexical = resolve(realRoot, mod.file);
+    if (!isContainedIn(realRoot, lexical)) {
+      return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
+    }
     if (mod.swap !== undefined && mod.swap !== null) {
       const cleanSwap = validateOneSubstitution(mod.swap);
-      const lexical = resolve(realRoot, mod.file);
-      if (!isContainedIn(realRoot, lexical)) {
-        return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
-      }
-      const entry = { ...cleanSwap, operations: cleanOps };
+      const entry = { ...cleanSwap, operations: cleanOps, errorReexports: [] };
       moduleSwaps.set(pathToFileURL(lexical).href, entry);
       try {
         const realTarget = realpathSync(lexical);
         if (!isContainedIn(realRoot, realTarget)) {
-          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+          return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
         }
         moduleSwaps.set(pathToFileURL(realTarget).href, entry);
       } catch {
         // Swapped module file need not exist on disk if lexical path is contained.
       }
+    } else {
+      let realMod;
+      try {
+        realMod = realpathSync(lexical);
+      } catch {
+        return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
+      }
+      if (!isContainedIn(realRoot, realMod)) {
+        return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
+      }
+      moduleFileMap.set(promptPath, pathToFileURL(realMod).href);
     }
     if (mod.errors !== undefined) {
       requireFrame(mod.errors && typeof mod.errors === 'object' && !Array.isArray(mod.errors));
@@ -589,16 +614,16 @@ function resolveModulesConfig(setup, realRoot) {
         requireFrame(isSafeRelativePath(errFile) && isValidJsIdentifier(errExport));
         const lexicalErr = resolve(realRoot, errFile);
         if (!isContainedIn(realRoot, lexicalErr)) {
-          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+          return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
         }
         let realErr;
         try {
           realErr = realpathSync(lexicalErr);
         } catch {
-          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+          return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
         }
         if (!isContainedIn(realRoot, realErr)) {
-          return { ok: false, moduleSwaps, errorSpecs, promptErrorCodes };
+          return { ok: false, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
         }
         codes.add(code);
         errorSpecs.push({
@@ -611,7 +636,13 @@ function resolveModulesConfig(setup, realRoot) {
       promptErrorCodes.set(promptPath, codes);
     }
   }
-  return { ok: true, moduleSwaps, errorSpecs, promptErrorCodes };
+  for (const spec of errorSpecs) {
+    const swapEntry = moduleSwaps.get(spec.errUrl);
+    if (swapEntry && !swapEntry.errorReexports.some(e => e.errExport === spec.errExport)) {
+      swapEntry.errorReexports.push({ errUrl: spec.errUrl, errExport: spec.errExport });
+    }
+  }
+  return { ok: true, moduleSwaps, moduleFileMap, errorSpecs, promptErrorCodes };
 }
 
 function verifySetupPathsAndHashes(setup, defaultBaseDir, rawModulePath, canonicalModulePath, explicitBaseDir) {
@@ -829,80 +860,116 @@ function formatForPinnedUrl(
   return 'module';
 }
 
-function buildSubstitutionModuleSource(sub, bridgeKeyName) {
+function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
+  const ns = randomBytes(4).toString('hex');
+  const getPortsVar = `__pdd_${ns}_getPorts`;
+  const promptVar = `__pdd_${ns}_prompt`;
+  const resourceVar = `__pdd_${ns}_resource`;
+  const targetVar = `__pdd_${ns}_target`;
+  const invokeVar = `__pdd_${ns}_invoke`;
+  const executeVar = `__pdd_${ns}_execute`;
+  const localQueryVar = `__pdd_${ns}_localQuery`;
   const keyExpr = JSON.stringify(bridgeKeyName);
+  const reexportLines = [];
+  const reservedExports = new Set();
+  if (Array.isArray(sub.errorReexports) && noswapToken) {
+    for (let i = 0; i < sub.errorReexports.length; i += 1) {
+      const { errUrl, errExport } = sub.errorReexports[i];
+      if (!isValidJsIdentifier(errExport) || reservedExports.has(errExport)) continue;
+      reservedExports.add(errExport);
+      const localMod = `__pdd_${ns}_errmod_${i}`;
+      const localErr = `__pdd_${ns}_err_${i}`;
+      const importUrl = JSON.stringify(`${errUrl}?pdd_noswap=${noswapToken}`);
+      const exportKey = JSON.stringify(errExport);
+      reexportLines.push(
+        `import * as ${localMod} from ${importUrl};`,
+        `const ${localErr} = ${localMod}[${exportKey}] ?? ${localMod}.default?.[${exportKey}];`,
+        `export { ${localErr} as ${errExport} };`,
+      );
+    }
+  }
   const opLines = [];
   if (sub.kind === 'prompt') {
     const promptExpr = JSON.stringify(sub.prompt);
+    const hasCustomInvoke = sub.operations && Object.hasOwn(sub.operations, 'invoke');
     if (sub.operations && typeof sub.operations === 'object') {
+      let opIdx = 0;
       for (const [opName, paramNames] of Object.entries(sub.operations)) {
-        if (!isValidJsIdentifier(opName) || opName === 'invoke') continue;
+        if (!isValidJsIdentifier(opName) || reservedExports.has(opName)) continue;
+        reservedExports.add(opName);
+        const fnVar = `__pdd_${ns}_op_${opIdx}`;
+        opIdx += 1;
         const opExpr = JSON.stringify(opName);
         if (Array.isArray(paramNames) && paramNames.length > 0) {
           const namesExpr = JSON.stringify(paramNames);
           opLines.push(
-            `export function ${opName}(...args) {`,
+            `function ${fnVar}(...args) {`,
             `  const names = ${namesExpr};`,
             `  const input = {};`,
             `  for (let i = 0; i < names.length; i += 1) {`,
             `    if (i < args.length) input[names[i]] = args[i];`,
             `  }`,
-            `  return getPorts().invoke(promptName, ${opExpr}, input);`,
+            `  return ${getPortsVar}().invoke(${promptVar}, ${opExpr}, input);`,
             `}`,
+            `export { ${fnVar} as ${opName} };`,
           );
         } else {
           opLines.push(
-            `export function ${opName}(input = {}) { return getPorts().invoke(promptName, ${opExpr}, input); }`,
+            `function ${fnVar}(input = {}) { return ${getPortsVar}().invoke(${promptVar}, ${opExpr}, input); }`,
+            `export { ${fnVar} as ${opName} };`,
           );
         }
       }
     }
     return [
-      `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
-      `const promptName = ${promptExpr};`,
-      `export function invoke(op, input) { return getPorts().invoke(promptName, op, input); }`,
+      ...reexportLines,
+      `const ${getPortsVar} = () => globalThis[Symbol.for(${keyExpr})]();`,
+      `const ${promptVar} = ${promptExpr};`,
+      `function ${invokeVar}(op, input) { return ${getPortsVar}().invoke(${promptVar}, op, input); }`,
+      ...(hasCustomInvoke || reservedExports.has('invoke') ? [] : [`export { ${invokeVar} as invoke };`]),
       ...opLines,
-      `const target = new Proxy({}, {`,
+      `const ${targetVar} = new Proxy({}, {`,
       `  get(_t, prop) {`,
       `    if (prop === 'then' || typeof prop !== 'string') return undefined;`,
-      `    if (prop === 'invoke') return invoke;`,
-      `    return input => getPorts().invoke(promptName, prop, input);`,
+      `    if (prop === 'invoke') return ${invokeVar};`,
+      `    return input => ${getPortsVar}().invoke(${promptVar}, prop, input);`,
       `  },`,
       `});`,
-      `export default target;`,
+      `export default ${targetVar};`,
     ].join('\n') + '\n';
   }
   const resourceExpr = JSON.stringify(sub.resource);
+  const builtinNames = new Set(['resource', 'execute', 'localQuery', 'query']);
   if (sub.operations && typeof sub.operations === 'object') {
+    let opIdx = 0;
     for (const opName of Object.keys(sub.operations)) {
-      if (
-        !isValidJsIdentifier(opName)
-        || opName === 'resource'
-        || opName === 'execute'
-        || opName === 'localQuery'
-        || opName === 'query'
-      ) {
+      if (!isValidJsIdentifier(opName) || builtinNames.has(opName) || reservedExports.has(opName)) {
         continue;
       }
+      reservedExports.add(opName);
+      const fnVar = `__pdd_${ns}_dbop_${opIdx}`;
+      opIdx += 1;
       opLines.push(
-        `export function ${opName}(sql, params = []) {`,
-        `  return getPorts().call('sql.local_query', { resource, sql, params });`,
+        `function ${fnVar}(sql, params = []) {`,
+        `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
         `}`,
+        `export { ${fnVar} as ${opName} };`,
       );
     }
   }
   return [
-    `const getPorts = () => globalThis[Symbol.for(${keyExpr})]();`,
-    `export const resource = ${resourceExpr};`,
-    `export function execute(statement, params = []) {`,
-    `  return getPorts().call('sql.execute', { resource, statement, params });`,
+    ...reexportLines,
+    `const ${getPortsVar} = () => globalThis[Symbol.for(${keyExpr})]();`,
+    `const ${resourceVar} = ${resourceExpr};`,
+    `function ${executeVar}(statement, params = []) {`,
+    `  return ${getPortsVar}().call('sql.execute', { resource: ${resourceVar}, statement, params });`,
     `}`,
-    `export function localQuery(sql, params = []) {`,
-    `  return getPorts().call('sql.local_query', { resource, sql, params });`,
+    `function ${localQueryVar}(sql, params = []) {`,
+    `  return ${getPortsVar}().call('sql.local_query', { resource: ${resourceVar}, sql, params });`,
     `}`,
-    `export const query = localQuery;`,
+    `export { ${resourceVar} as resource, ${executeVar} as execute, ${localQueryVar} as localQuery, ${localQueryVar} as query };`,
     ...opLines,
-    `export default { resource, execute, localQuery, query };`,
+    `export default { resource: ${resourceVar}, execute: ${executeVar}, localQuery: ${localQueryVar}, query: ${localQueryVar} };`,
   ].join('\n') + '\n';
 }
 
@@ -913,6 +980,7 @@ function installModuleHooks(
   substitutions,
   moduleSwaps,
   bridgeKeyName,
+  noswapToken,
   onHashMismatch,
 ) {
   const hasPins = Boolean(pinnedSources && pinnedSources.size > 0);
@@ -928,6 +996,7 @@ function installModuleHooks(
   };
   const subPrefix = 'pdd-sub:///';
   const modSwapPrefix = 'pdd-modswap:///';
+  const noswapSuffix = noswapToken ? `?pdd_noswap=${noswapToken}` : null;
   const resolveCandidateFileUrl = (specifier, context) => {
     if (specifier.startsWith('file://')) {
       return specifier.split(/[?#]/)[0];
@@ -944,8 +1013,49 @@ function installModuleHooks(
     }
     return null;
   };
+  const matchSwappedUrl = candidateUrl => {
+    if (!candidateUrl) return null;
+    if (moduleSwaps.has(candidateUrl)) return candidateUrl;
+    try {
+      const realTarget = realpathSync(fileURLToPath(candidateUrl));
+      if (realRoot && isContainedIn(realRoot, realTarget)) {
+        const canonUrl = pathToFileURL(realTarget).href;
+        if (moduleSwaps.has(canonUrl)) return canonUrl;
+      }
+    } catch {
+      // ignore non-existent path
+    }
+    return null;
+  };
   const hook = nodeModule.registerHooks({
     resolve(specifier, context, nextResolve) {
+      if (noswapSuffix && specifier.endsWith(noswapSuffix)) {
+        const bare = specifier.slice(0, -noswapSuffix.length);
+        if (hasPins && pinnedLexicalUrls && pinnedLexicalUrls.has(bare)) {
+          const canonUrl = pinnedLexicalUrls.get(bare);
+          let liveCanon = null;
+          try {
+            liveCanon = pathToFileURL(realpathSync(fileURLToPath(bare))).href;
+          } catch {
+            liveCanon = canonUrl;
+          }
+          if (liveCanon !== canonUrl) {
+            failHash();
+          }
+          return {
+            url: canonUrl + noswapSuffix,
+            format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
+            shortCircuit: true,
+          };
+        }
+        const resolved = nextResolve(bare, context);
+        const cleanUrl = resolved.url.split(/[?#]/)[0];
+        return {
+          ...resolved,
+          url: cleanUrl + noswapSuffix,
+          shortCircuit: true,
+        };
+      }
       if (substitutions && substitutions.has(specifier)) {
         return {
           url: subPrefix + encodeURIComponent(specifier),
@@ -955,44 +1065,19 @@ function installModuleHooks(
       }
       if (hasModSwaps) {
         const candidateUrl = resolveCandidateFileUrl(specifier, context);
-        if (candidateUrl) {
-          let matchedKey = moduleSwaps.has(candidateUrl) ? candidateUrl : null;
-          if (!matchedKey) {
-            try {
-              const realTarget = realpathSync(fileURLToPath(candidateUrl));
-              if (realRoot && isContainedIn(realRoot, realTarget)) {
-                const canonUrl = pathToFileURL(realTarget).href;
-                if (moduleSwaps.has(canonUrl)) matchedKey = canonUrl;
-              }
-            } catch {
-              // ignore non-existent path
-            }
-          }
-          if (matchedKey) {
-            return {
-              url: modSwapPrefix + encodeURIComponent(matchedKey),
-              format: 'module',
-              shortCircuit: true,
-            };
-          }
+        const matchedKey = matchSwappedUrl(candidateUrl);
+        if (matchedKey) {
+          return {
+            url: modSwapPrefix + encodeURIComponent(matchedKey),
+            format: 'module',
+            shortCircuit: true,
+          };
         }
       }
       // When hash pinning is active, intercept relative/file specifiers lexically BEFORE
       // Node follows a symlink that may have been swapped on disk after setup verification.
       if (hasPins && pinnedLexicalUrls) {
-        let candidateUrl = null;
-        if (specifier.startsWith('file://')) {
-          candidateUrl = specifier.split(/[?#]/)[0];
-        } else if (
-          (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/'))
-          && context.parentURL?.startsWith('file://')
-        ) {
-          try {
-            candidateUrl = new URL(specifier, context.parentURL).href.split(/[?#]/)[0];
-          } catch {
-            candidateUrl = null;
-          }
-        }
+        const candidateUrl = resolveCandidateFileUrl(specifier, context);
         if (candidateUrl && pinnedLexicalUrls.has(candidateUrl)) {
           const canonUrl = pinnedLexicalUrls.get(candidateUrl);
           // Verify the path was not swapped to a different symlink target after setup.
@@ -1015,7 +1100,21 @@ function installModuleHooks(
           };
         }
       }
-      return nextResolve(specifier, context);
+      const resolved = nextResolve(specifier, context);
+      // Match module swaps AFTER Node resolution too so extensionless require('./pricing'),
+      // package #imports, and package self-references cannot bypass a swap.
+      if (hasModSwaps && resolved?.url?.startsWith('file://')) {
+        const cleanResolved = resolved.url.split(/[?#]/)[0];
+        const matchedKey = matchSwappedUrl(cleanResolved);
+        if (matchedKey) {
+          return {
+            url: modSwapPrefix + encodeURIComponent(matchedKey),
+            format: 'module',
+            shortCircuit: true,
+          };
+        }
+      }
+      return resolved;
     },
     load(url, context, nextLoad) {
       if (url.startsWith(subPrefix)) {
@@ -1024,7 +1123,7 @@ function installModuleHooks(
         if (sub) {
           return {
             format: 'module',
-            source: buildSubstitutionModuleSource(sub, bridgeKeyName),
+            source: buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken),
             shortCircuit: true,
           };
         }
@@ -1035,7 +1134,7 @@ function installModuleHooks(
         if (modSub) {
           return {
             format: 'module',
-            source: buildSubstitutionModuleSource(modSub, bridgeKeyName),
+            source: buildSubstitutionModuleSource(modSub, bridgeKeyName, noswapToken),
             shortCircuit: true,
           };
         }
@@ -1249,6 +1348,9 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
   let promptErrorCodes = new Map();
   let promptErrorClasses = new Map();
   let promptErrorByCode = new Map();
+  let moduleFileMap = new Map();
+  const loadedModulesByPrompt = new Map();
+  const noswapToken = randomBytes(12).toString('hex');
   let moduleHook = null;
   let restoreFixedClock = null;
   let hashViolation = false;
@@ -1294,13 +1396,38 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
     requireFrame(seenSetup);
     requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
     seenCall = true;
-    const module = await ensureModule();
     const { id, call } = frame;
     requireFrame(Number.isSafeInteger(id) && id > previous);
     previous = id;
     requireFrame(shape(call, 'op', 'input') || (shape(call, 'prompt', 'op', 'input')
       && typeof call.prompt === 'string' && call.prompt.length > 0 && call.prompt.length <= 512));
     requireFrame(typeof call.op === 'string' && call.op.length > 0 && call.op.length <= 128);
+    const hasConfiguredModules = Boolean(
+      activeSetup?.modules && Object.keys(activeSetup.modules).length > 0,
+    );
+    let module;
+    if (hasConfiguredModules) {
+      if (!call.prompt || !moduleFileMap.has(call.prompt)) {
+        await send({ id, error: { code: 'door-application-error' } });
+        return;
+      }
+      module = loadedModulesByPrompt.get(call.prompt);
+      if (!module) {
+        try {
+          module = await import(moduleFileMap.get(call.prompt));
+          loadedModulesByPrompt.set(call.prompt, module);
+        } catch (err) {
+          if (hashViolation || (err instanceof ProtocolError && err.code === 'door-hash-mismatch')) {
+            hashViolation = true;
+            await send({ id, error: { code: 'door-hash-mismatch', declared: false } });
+            return;
+          }
+          throw err;
+        }
+      }
+    } else {
+      module = await ensureModule();
+    }
     let active = true;
     let tail = Promise.resolve();
     let broken = false;
@@ -1432,6 +1559,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           restoreFixedClock = installFixedClock(setup.fixed_time);
         }
         activeSetup = setup;
+        moduleFileMap = resolvedMods.moduleFileMap;
         promptErrorCodes = resolvedMods.promptErrorCodes;
         promptErrorClasses = new Map();
         promptErrorByCode = new Map();
@@ -1442,6 +1570,7 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
           substitutions,
           resolvedMods.moduleSwaps,
           bridgeKeyName,
+          noswapToken,
           () => { hashViolation = true; },
         );
         if (!hookRes.ok) {
@@ -1452,12 +1581,15 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         try {
           const importedErrorMods = new Map();
           for (const spec of resolvedMods.errorSpecs) {
-            let errMod = importedErrorMods.get(spec.errUrl);
+            const importUrl = resolvedMods.moduleSwaps.has(spec.errUrl)
+              ? `${spec.errUrl}?pdd_noswap=${noswapToken}`
+              : spec.errUrl;
+            let errMod = importedErrorMods.get(importUrl);
             if (!errMod) {
-              errMod = await import(spec.errUrl);
-              importedErrorMods.set(spec.errUrl, errMod);
+              errMod = await import(importUrl);
+              importedErrorMods.set(importUrl, errMod);
             }
-            const ErrorClass = errMod?.[spec.errExport];
+            const ErrorClass = errMod?.[spec.errExport] ?? errMod?.default?.[spec.errExport];
             requireFrame(typeof ErrorClass === 'function');
             if (!promptErrorClasses.has(spec.promptPath)) {
               promptErrorClasses.set(spec.promptPath, []);

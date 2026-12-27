@@ -52,6 +52,7 @@ const FORBIDDEN_HANDOFF_KEYS = new Set(['__proto__', 'constructor', 'prototype']
 const HANDOFF_DB_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 const HANDOFF_ERROR_CODE_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HANDOFF_RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+const HANDOFF_COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|dirty:[0-9a-f]{32})$/;
 
 function isCiEnv(env) {
   const raw = String(env?.CI ?? '').trim().toLowerCase();
@@ -128,7 +129,7 @@ function isIndirectLauncher(program, depth = 0) {
         const arg = program[idx];
         if (typeof arg !== 'string') return true;
         if (arg === '--') { idx += 1; break; }
-        if (arg === '-S' || arg === '--split-string') {
+        if (arg === '--split-string') {
           const splitVal = program[idx + 1];
           if (typeof splitVal !== 'string') return true;
           const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 2)];
@@ -138,6 +139,17 @@ function isIndirectLauncher(program, depth = 0) {
           const splitVal = arg.slice('--split-string='.length);
           const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 1)];
           return isIndirectLauncher(expanded, depth + 1);
+        }
+        if (arg.startsWith('-') && !arg.startsWith('--')) {
+          const sPos = arg.indexOf('S', 1);
+          if (sPos !== -1) {
+            const attached = arg.slice(sPos + 1);
+            const splitVal = attached.length > 0 ? attached : program[idx + 1];
+            if (typeof splitVal !== 'string') return true;
+            const restStart = attached.length > 0 ? idx + 1 : idx + 2;
+            const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(restStart)];
+            return isIndirectLauncher(expanded, depth + 1);
+          }
         }
         if (['-u', '--unset', '-C', '--chdir', '-P', '-a', '--argv0'].includes(arg)) {
           idx += 2;
@@ -228,10 +240,19 @@ function isIndirectLauncher(program, depth = 0) {
     for (let i = 1; i < eff.length; i += 1) {
       const arg = eff[i];
       if (arg === '--') break;
-      if (arg === '-c' || (/^-[A-Za-z]+$/.test(arg) && arg.includes('c'))) {
-        return shellScriptHasIndirectLauncher(eff[i + 1]);
+      if (/^[+-][A-Za-z]+$/.test(arg)) {
+        const flags = arg.slice(1);
+        const hasC = arg.startsWith('-') && flags.includes('c');
+        const takesOptArg = flags.includes('o') || flags.includes('O');
+        if (hasC) {
+          const scriptIdx = takesOptArg ? i + 2 : i + 1;
+          return shellScriptHasIndirectLauncher(eff[scriptIdx]);
+        }
+        if (takesOptArg) i += 1;
+        continue;
       }
-      if (!arg.startsWith('-')) break;
+      if (arg.startsWith('--')) continue;
+      break;
     }
   }
   return false;
@@ -466,7 +487,7 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
     if (FORBIDDEN_HANDOFF_KEYS.has(k) || !allowedTop.has(k)) return undefined;
   }
   if (raw.schema_version !== REAL_CODE_HANDOFF_SCHEMA_VERSION) return undefined;
-  if (typeof raw.commit !== 'string' || raw.commit.length === 0 || raw.commit.length > 160 || raw.commit.includes('\0')) {
+  if (typeof raw.commit !== 'string' || !HANDOFF_COMMIT_RE.test(raw.commit)) {
     return undefined;
   }
   if (

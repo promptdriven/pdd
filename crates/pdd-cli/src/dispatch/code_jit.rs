@@ -1198,12 +1198,8 @@ fn route(
         }
         let paths: Vec<String> =
             serde_json::from_value(target.get("inputs").cloned().unwrap_or(json!([])))?;
-        let mut unit = Unit::discover(
-            &found,
-            &owner,
-            paths,
-            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
-        );
+        let toolchain = unit_toolchain_id(target)?;
+        let mut unit = Unit::discover(&found, &owner, paths, toolchain);
         let unowned = unit.owned().is_empty() && target["unowned"] == true;
         if unowned {
             unit = unit.with_unowned_sources(serde_json::from_value(target["sources"].clone())?);
@@ -2273,7 +2269,7 @@ fn is_safe_handoff_rel_path(path: &str) -> bool {
 }
 
 fn sha256_file_contained(canon_root: &Path, rel: &str) -> Option<String> {
-    const MAX_HANDOFF_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_HANDOFF_HASH_FILE_BYTES: u64 = 64 * 1024 * 1024;
     if !is_safe_handoff_rel_path(rel) {
         return None;
     }
@@ -2425,11 +2421,22 @@ fn parse_target_door_setup(target: &Value) -> io::Result<Option<DoorSetup>> {
             .map(String::from);
     }
     validate_door_setup(&setup, None)?;
-    if setup == DoorSetup::default() {
-        Ok(None)
-    } else {
+    // Preserve explicit `"setup": {}` so adapters awaiting a setup frame still receive it.
+    if has_explicit_setup || setup != DoorSetup::default() {
         Ok(Some(setup))
+    } else {
+        Ok(None)
     }
+}
+
+fn unit_toolchain_id(target: &Value) -> io::Result<String> {
+    let base = format!("pdd-{}", env!("CARGO_PKG_VERSION"));
+    if let Some(setup) = parse_target_door_setup(target)? {
+        let bytes = serde_json::to_vec(&setup).map_err(io::Error::other)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        return Ok(format!("{base}#setup:{}", &digest[..16]));
+    }
+    Ok(base)
 }
 
 fn open_executor_with_setup(workspace: &Workspace, target: &Value) -> io::Result<Opening> {
@@ -2439,56 +2446,142 @@ fn open_executor_with_setup(workspace: &Workspace, target: &Value) -> io::Result
     }
 }
 
-fn hash_dirty_workspace_path(hasher: &mut Sha256, canon_root: &Path, rel: &[u8]) {
-    const MAX_FULL_HASH_BYTES: u64 = 16 * 1024 * 1024;
-    hasher.update(b"path\0");
-    hasher.update(rel);
-    hasher.update(b"\0");
-    let Ok(rel_str) = std::str::from_utf8(rel) else {
-        hasher.update(b"nonutf8\0");
-        return;
-    };
-    if !is_safe_handoff_rel_path(rel_str) {
-        hasher.update(b"unsafe\0");
-        return;
+fn hash_dirty_dir_recursive(
+    hasher: &mut Sha256,
+    dir: &Path,
+    env: &BTreeMap<String, String>,
+    depth: usize,
+) -> io::Result<()> {
+    if depth > 32 {
+        return Err(io::Error::other("dirty-dir-depth"));
     }
-    let full = canon_root.join(rel_str);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
-        hasher.update(b"missing\0");
-        return;
-    };
-    if meta.file_type().is_symlink() {
-        hasher.update(b"symlink\0");
-        if let Ok(target) = fs::read_link(&full) {
-            hasher.update(target.to_string_lossy().as_bytes());
+    hasher.update(b"dir-begin\0");
+    if dir.join(".git").exists() {
+        let mut head_cmd = std::process::Command::new("git");
+        head_cmd
+            .current_dir(dir)
+            .args(["rev-parse", "--verify", "HEAD"]);
+        if let Some(path) = env.get("PATH") {
+            head_cmd.env("PATH", path);
+        }
+        let head_out = head_cmd.output()?;
+        hasher.update(b"nested-head\0");
+        if head_out.status.success() {
+            hasher.update(&head_out.stdout);
         }
         hasher.update(b"\0");
-    } else if meta.is_file() {
-        let len = meta.len();
-        hasher.update(b"file\0");
-        hasher.update(len.to_le_bytes());
-        if let Ok(mut file) = fs::File::open(&full) {
-            if len <= MAX_FULL_HASH_BYTES {
-                let _ = io::copy(&mut file, hasher);
-            } else {
-                use std::io::{Seek, SeekFrom};
-                let mut buf = vec![0u8; 65_536];
-                if let Ok(n) = file.read(&mut buf) {
-                    hasher.update(&buf[..n]);
-                }
-                if file.seek(SeekFrom::End(-65_536)).is_ok() {
-                    if let Ok(n) = file.read(&mut buf) {
-                        hasher.update(&buf[..n]);
-                    }
+
+        let mut st_cmd = std::process::Command::new("git");
+        st_cmd
+            .current_dir(dir)
+            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+        if let Some(path) = env.get("PATH") {
+            st_cmd.env("PATH", path);
+        }
+        let st_out = st_cmd.output()?;
+        if !st_out.status.success() {
+            return Err(io::Error::other("nested-git-status-failed"));
+        }
+        hasher.update(b"nested-status\0");
+        hasher.update(&st_out.stdout);
+        hasher.update(b"\0");
+        let mut entries = st_out.stdout.split(|&b| b == 0);
+        while let Some(entry) = entries.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let x = entry[0];
+            let y = entry[1];
+            let path_bytes = &entry[3..];
+            hash_dirty_workspace_path(hasher, dir, path_bytes, env, depth + 1)?;
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                if let Some(orig) = entries.next() {
+                    hasher.update(b"orig\0");
+                    hasher.update(orig);
+                    hasher.update(b"\0");
                 }
             }
         }
+        hasher.update(b"dir-end\0");
+        return Ok(());
+    }
+    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        children.push((name, entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, child) in children {
+        hasher.update(b"child\0");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        let meta = fs::symlink_metadata(&child)?;
+        if meta.file_type().is_symlink() {
+            hasher.update(b"symlink\0");
+            let target = fs::read_link(&child)?;
+            hasher.update(target.to_string_lossy().as_bytes());
+            hasher.update(b"\0");
+        } else if meta.is_file() {
+            hasher.update(b"file\0");
+            hasher.update(meta.len().to_le_bytes());
+            let mut file = fs::File::open(&child)?;
+            io::copy(&mut file, hasher)?;
+            hasher.update(b"\0");
+        } else if meta.is_dir() {
+            hash_dirty_dir_recursive(hasher, &child, env, depth + 1)?;
+        } else {
+            return Err(io::Error::other("dirty-special-file"));
+        }
+    }
+    hasher.update(b"dir-end\0");
+    Ok(())
+}
+
+fn hash_dirty_workspace_path(
+    hasher: &mut Sha256,
+    base_dir: &Path,
+    rel: &[u8],
+    env: &BTreeMap<String, String>,
+    depth: usize,
+) -> io::Result<()> {
+    hasher.update(b"path\0");
+    hasher.update(rel);
+    hasher.update(b"\0");
+    let rel_str = std::str::from_utf8(rel).map_err(|_| io::Error::other("dirty-nonutf8"))?;
+    let trimmed = rel_str.trim_end_matches('/');
+    if !is_safe_handoff_rel_path(trimmed) {
+        return Err(io::Error::other("dirty-unsafe-path"));
+    }
+    let full = base_dir.join(trimmed);
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            hasher.update(b"missing\0");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        hasher.update(b"symlink\0");
+        let target = fs::read_link(&full)?;
+        hasher.update(target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    } else if meta.is_file() {
+        hasher.update(b"file\0");
+        hasher.update(meta.len().to_le_bytes());
+        let mut file = fs::File::open(&full)?;
+        io::copy(&mut file, hasher)?;
         hasher.update(b"\0");
     } else if meta.is_dir() {
-        hasher.update(b"dir\0");
+        hash_dirty_dir_recursive(hasher, &full, env, depth + 1)?;
     } else {
-        hasher.update(b"other\0");
+        return Err(io::Error::other("dirty-special-file"));
     }
+    Ok(())
 }
 
 fn resolve_handoff_commit(
@@ -2496,7 +2589,7 @@ fn resolve_handoff_commit(
     units: &BTreeMap<String, pdd_runtime::RealCodeUnit>,
     unit_digests: &BTreeMap<String, (String, String)>,
     env: &BTreeMap<String, String>,
-) -> String {
+) -> Option<String> {
     let mut git_head = std::process::Command::new("git");
     git_head
         .current_dir(canon_root)
@@ -2509,7 +2602,7 @@ fn resolve_handoff_commit(
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
     let mut git_status = std::process::Command::new("git");
     git_status.current_dir(canon_root).args([
@@ -2529,12 +2622,12 @@ fn resolve_handoff_commit(
 
     if let (Some(ref sha), Some(ref st)) = (&head, &status_bytes) {
         if st.is_empty() {
-            return sha.to_ascii_lowercase();
+            return Some(sha.to_ascii_lowercase());
         }
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"dirty-v2\0");
+    hasher.update(b"dirty-v3\0");
     hasher.update(head.as_deref().unwrap_or("no-head").as_bytes());
     hasher.update(b"\0");
     if let Some(st) = status_bytes.as_deref() {
@@ -2548,7 +2641,7 @@ fn resolve_handoff_commit(
             let x = entry[0];
             let y = entry[1];
             let path_bytes = &entry[3..];
-            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes);
+            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes, env, 0).ok()?;
             if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
                 if let Some(orig) = entries.next() {
                     hasher.update(b"orig\0");
@@ -2583,14 +2676,13 @@ fn resolve_handoff_commit(
             hasher.update(b"\0");
         }
         if let Some(setup) = &unit.setup {
-            if let Ok(setup_bytes) = serde_json::to_vec(setup) {
-                hasher.update(&setup_bytes);
-                hasher.update(b"\0");
-            }
+            let setup_bytes = serde_json::to_vec(setup).ok()?;
+            hasher.update(&setup_bytes);
+            hasher.update(b"\0");
         }
     }
     let digest = hex::encode(hasher.finalize());
-    format!("dirty:{}", &digest[..32])
+    Some(format!("dirty:{}", &digest[..32]))
 }
 
 /// Builds the host-to-client `RealCodeHandoff` payload for a mixed Check or Try run.
@@ -2682,12 +2774,10 @@ pub(crate) fn real_code_handoff(
         ) else {
             continue;
         };
-        let mut unit = Unit::discover(
-            &found,
-            owner,
-            paths,
-            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
-        );
+        let Ok(toolchain) = unit_toolchain_id(target) else {
+            continue;
+        };
+        let mut unit = Unit::discover(&found, owner, paths, toolchain);
         let unowned = unit.owned().is_empty() && target["unowned"] == true;
         if unowned {
             let Ok(sources) = serde_json::from_value::<BTreeSet<String>>(target["sources"].clone())
@@ -2819,12 +2909,47 @@ pub(crate) fn real_code_handoff(
         for start_file in start_files {
             file_set.insert(start_file);
         }
+        let mut setup_pin_mismatch = false;
         if let Some(s) = &setup {
+            if let Some(sf) = s.file.as_deref() {
+                if !is_safe_handoff_rel_path(sf) {
+                    continue;
+                }
+                file_set.insert(sf.replace('\\', "/"));
+            }
             for m in s.modules.values() {
-                if m.swap.is_none() && is_safe_handoff_rel_path(&m.file) {
+                if m.swap.is_none() {
+                    if !is_safe_handoff_rel_path(&m.file) {
+                        setup_pin_mismatch = true;
+                        break;
+                    }
                     file_set.insert(m.file.replace('\\', "/"));
                 }
+                for target_type in m.errors.values() {
+                    if let Some((err_file, _)) = target_type.split_once('#') {
+                        if !is_safe_handoff_rel_path(err_file) {
+                            setup_pin_mismatch = true;
+                            break;
+                        }
+                        file_set.insert(err_file.replace('\\', "/"));
+                    }
+                }
+                if setup_pin_mismatch {
+                    break;
+                }
             }
+            if let Some(explicit_hashes) = &s.file_hashes {
+                for fp in explicit_hashes.keys() {
+                    if !is_safe_handoff_rel_path(fp) {
+                        setup_pin_mismatch = true;
+                        break;
+                    }
+                    file_set.insert(fp.replace('\\', "/"));
+                }
+            }
+        }
+        if setup_pin_mismatch {
+            continue;
         }
 
         let files: Vec<String> = file_set.into_iter().collect();
@@ -2843,6 +2968,17 @@ pub(crate) fn real_code_handoff(
         }
         if hash_failed {
             continue;
+        }
+        if let Some(explicit_hashes) = setup.as_ref().and_then(|s| s.file_hashes.as_ref()) {
+            let pins_match = explicit_hashes.iter().all(|(fp, expected)| {
+                let norm = fp.replace('\\', "/");
+                file_hashes
+                    .get(&norm)
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+            if !pins_match {
+                continue;
+            }
         }
         let operations = collect_unit_operations(&canon_root, owner, target, &found);
 
@@ -2870,7 +3006,7 @@ pub(crate) fn real_code_handoff(
     if units.is_empty() {
         return None;
     }
-    let commit = resolve_handoff_commit(&canon_root, &units, &unit_digests, opts.env);
+    let commit = resolve_handoff_commit(&canon_root, &units, &unit_digests, opts.env)?;
     let handoff = pdd_runtime::RealCodeHandoff {
         schema_version: pdd_runtime::REAL_CODE_HANDOFF_SCHEMA_VERSION.to_owned(),
         commit,

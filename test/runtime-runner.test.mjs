@@ -3450,7 +3450,16 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
   assert.deepEqual(sanitizeRealCodeHandoff(validHandoff, { allowUnverified: false }), validHandoff);
   assert.equal(sanitizeRealCodeHandoff(undefined), undefined);
   assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, schema_version: 'bad' }), undefined);
-  assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, commit: 'x'.repeat(161) }), undefined);
+  for (const badCommit of [
+    'main',
+    'x'.repeat(161),
+    'dirty:short',
+    'dirty:0123456789ABCDEF0123456789ABCDEF',
+    '0123456789ABCDEF0123456789ABCDEF01234567',
+  ]) {
+    assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, commit: badCommit }), undefined, `reject ${badCommit}`);
+  }
+  assert.ok(sanitizeRealCodeHandoff({ ...validHandoff, commit: 'dirty:' + 'b'.repeat(32) }));
   assert.equal(sanitizeRealCodeHandoff({ ...validHandoff, units: {} }), undefined);
   const unverifiedHandoff = structuredClone(validHandoff);
   unverifiedHandoff.units['prompts/basket.prompt.md'].state = 'unverified';
@@ -3464,8 +3473,11 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
     ['env', 'cargo', 'run'],
     ['/usr/bin/env', 'FOO=1', 'npm', 'run', 'start'],
     ['env', '-S', 'cargo run'],
+    ['env', '-vS', 'cargo run'],
+    ['env', '-Scargo run'],
     ['command', 'go', 'run', '.'],
     ['sh', '-c', 'cargo run'],
+    ['bash', '-euo', 'pipefail', '-c', 'cargo run'],
   ]) {
     const indirect = structuredClone(validHandoff);
     indirect.units['prompts/basket.prompt.md'].program = badProg;

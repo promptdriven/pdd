@@ -4498,8 +4498,11 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
         vec!["env", "cargo", "run"],
         vec!["/usr/bin/env", "FOO=1", "npm", "run", "dev"],
         vec!["env", "-S", "cargo run"],
+        vec!["env", "-vS", "cargo run"],
+        vec!["env", "-Scargo run"],
         vec!["command", "go", "run", "."],
         vec!["sh", "-c", "cargo run --quiet"],
+        vec!["bash", "-euo", "pipefail", "-c", "cargo run"],
     ] {
         let b = Binding {
             kind: "door".into(),
@@ -4532,10 +4535,14 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
         .success());
     fs::create_dir_all(root.join("prompts")).unwrap();
     fs::write(root.join("prompts/shop.prompt.md"), "# Shop\n").unwrap();
-    fs::write(root.join("build.sh"), "#!/bin/sh\ncp door_src.py door.py\n").unwrap();
+    fs::write(
+        root.join("build.sh"),
+        "#!/bin/sh\ntail -n +2 door_src.py > door.py\n",
+    )
+    .unwrap();
     fs::write(
         root.join("door_src.py"),
-        "# Prompt: prompts/shop.prompt.md\nimport json, sys\nfor line in sys.stdin:\n  req = json.loads(line)\n  if 'setup' in req:\n    print(json.dumps({'v':'pdd.door.v2','setup_ok':True}), flush=True)\n  else:\n    print(json.dumps({'id':req['id'],'result':'ok'}), flush=True)\n",
+        "# Prompt: prompts/shop.prompt.md\nimport json, os, sys\nfor line in sys.stdin:\n  req = json.loads(line)\n  if 'setup' in req:\n    print(json.dumps({'v':'pdd.door.v2','setup_ok':True}), flush=True)\n  else:\n    with open(os.environ['PDD_DOOR_SETUP']) as f:\n      disk = json.load(f)\n    print(json.dumps({'id':req['id'],'result':{'fixed_time': disk.get('fixed_time'), 'record': disk.get('record')}}), flush=True)\n",
     )
     .unwrap();
     let mut bindings = BTreeMap::new();
@@ -4584,13 +4591,36 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
         "mismatched build-relevant setup must be rejected"
     );
 
-    // Same build-relevant setup with runtime-only fixed_time/record refinement succeeds!
+    // Same build-relevant setup with runtime-only fixed_time/record refinement succeeds
+    // AND updates PDD_DOOR_SETUP on disk before spawning so the child sees matching setup!
+    let mut timed_cfg = DoorConfig::default();
+    timed_cfg.routes.insert(
+        ("prompts/shop.prompt.md".into(), "check_setup".into()),
+        DoorRoute {
+            door: "shop".into(),
+            ..Default::default()
+        },
+    );
+    let mut pool_timed = DoorPool::new(timed_cfg, "").unwrap();
     let exec_a2 = Executor::verified((ws.clone(), setup_a.clone()), vec![req.clone()]).unwrap();
     let mut setup_a_timed = setup_a;
     setup_a_timed.fixed_time = Some("2026-01-15T12:00:00Z".into());
     setup_a_timed.record = true;
-    pool.bind_with_setup("shop".into(), exec_a2, setup_a_timed)
+    pool_timed
+        .bind_with_setup("shop".into(), exec_a2, setup_a_timed)
         .unwrap();
+    let check_disk = pool_timed
+        .run(
+            Call {
+                prompt: "prompts/shop.prompt.md".into(),
+                op: "check_setup".into(),
+                input: json!({}),
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(check_disk.result["fixed_time"], "2026-01-15T12:00:00Z");
+    assert_eq!(check_disk.result["record"], true);
 
     // Built executor opened WITHOUT setup cannot be given build-relevant swaps at bind time!
     let exec_no_setup = Executor::verified(ws, vec![req]).unwrap();

@@ -75,23 +75,32 @@ fn is_indirect_launcher_slice(slice: &[String]) -> bool {
             if arg == "--" {
                 break;
             }
-            if arg == "-c"
-                || (arg.starts_with('-')
-                    && !arg.starts_with("--")
-                    && arg.chars().skip(1).all(|c| c.is_ascii_alphabetic())
-                    && arg.contains('c'))
-            {
-                if let Some(script) = slice.get(idx + 1) {
-                    if shell_script_has_indirect_launcher(script) {
-                        return true;
+            let is_short_opts = (arg.starts_with('-') || arg.starts_with('+'))
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic());
+            if is_short_opts {
+                let flags = &arg[1..];
+                let has_c = arg.starts_with('-') && flags.contains('c');
+                let takes_opt_arg = flags.contains('o') || flags.contains('O');
+                if has_c {
+                    // If the same cluster also carried `-o`/`-O`, skip its option-name arg first.
+                    let script_idx = if takes_opt_arg { idx + 2 } else { idx + 1 };
+                    if let Some(script) = slice.get(script_idx) {
+                        if shell_script_has_indirect_launcher(script) {
+                            return true;
+                        }
                     }
+                    break;
                 }
-                break;
+                idx += if takes_opt_arg { 2 } else { 1 };
+                continue;
             }
-            if !arg.starts_with('-') {
-                break;
+            if arg.starts_with("--") {
+                idx += 1;
+                continue;
             }
-            idx += 1;
+            break;
         }
     }
     false
@@ -136,7 +145,7 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if arg == "-S" || arg == "--split-string" {
+                    if arg == "--split-string" {
                         let Some(split_val) = args.get(idx + 1) else {
                             return Err(error("indirect-start"));
                         };
@@ -156,6 +165,26 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         expanded.extend_from_slice(&args[idx + 1..]);
                         validate_start_tokens(&expanded)?;
                         return Ok(idx);
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                        if let Some(s_pos) = short.find('S') {
+                            let attached = &short[s_pos + 1..];
+                            let (split_val, rest_start) = if !attached.is_empty() {
+                                (attached, idx + 1)
+                            } else {
+                                let Some(next_val) = args.get(idx + 1) else {
+                                    return Err(error("indirect-start"));
+                                };
+                                (next_val.as_str(), idx + 2)
+                            };
+                            let mut expanded: Vec<String> = split_val
+                                .split_ascii_whitespace()
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            expanded.extend_from_slice(&args[rest_start..]);
+                            validate_start_tokens(&expanded)?;
+                            return Ok(idx);
+                        }
                     }
                     if matches!(
                         arg.as_str(),
@@ -518,6 +547,14 @@ impl Executor {
     }
     pub fn setup(&self) -> Option<&DoorSetup> {
         self.setup.as_ref()
+    }
+    pub(super) fn update_runtime_setup(&mut self, setup: &DoorSetup) -> io::Result<()> {
+        let path = self.scratch.path().join("door-setup.json");
+        fs::write(&path, serde_json::to_vec(setup)?)?;
+        self.env
+            .insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
+        self.setup = Some(setup.clone());
+        Ok(())
     }
     pub(super) fn has_build(&self) -> bool {
         !self.binding().build.is_empty()
@@ -1047,11 +1084,13 @@ pub fn resolve_handoff_program(
     binding: &Binding,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
     validate(binding)?;
-    if binding
-        .start
-        .iter()
-        .any(|a| a == "-S" || a == "--split-string" || a.starts_with("--split-string="))
-        && program_stem(&binding.start[0]) == "env"
+    if program_stem(&binding.start[0]) == "env"
+        && binding.start.iter().skip(1).any(|a| {
+            a == "--split-string"
+                || a.starts_with("--split-string=")
+                || a.strip_prefix('-')
+                    .is_some_and(|s| !s.starts_with('-') && s.contains('S'))
+        })
     {
         return Err(error("permission"));
     }

@@ -422,7 +422,7 @@ impl DoorPool {
     pub fn bind_with_setup(
         &mut self,
         name: String,
-        executor: Executor,
+        mut executor: Executor,
         setup: DoorSetup,
     ) -> io::Result<()> {
         validate_setup(&setup, self.fixed_time.as_deref())?;
@@ -456,6 +456,18 @@ impl DoorPool {
         } else {
             None
         };
+        // Write the effective runtime setup (with inherited fixed_time / record) to PDD_DOOR_SETUP
+        // before spawning so the child sees identical setup on disk and on the wire.
+        let effective_setup = DoorSetup {
+            fixed_time: setup
+                .fixed_time
+                .clone()
+                .or_else(|| staged_clock.as_ref().map(|(ts, _)| ts.clone()))
+                .or_else(|| self.fixed_time.clone()),
+            record: setup.record || self.config.record,
+            ..setup.clone()
+        };
+        executor.update_runtime_setup(&effective_setup)?;
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
         if let Some((ts, new_dbs)) = staged_clock {
             self.dbs = Some(new_dbs);

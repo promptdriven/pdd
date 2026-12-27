@@ -2047,11 +2047,11 @@ pub(super) fn execute_sql(
 
     let denied_admin = Arc::new(AtomicBool::new(false));
     let denied_grant = Arc::new(AtomicBool::new(false));
-    let saw_top_level_insert = Arc::new(AtomicBool::new(false));
+    let top_level_insert_tables = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     {
         let admin_flag = Arc::clone(&denied_admin);
         let grant_flag = Arc::clone(&denied_grant);
-        let insert_flag = Arc::clone(&saw_top_level_insert);
+        let insert_tables = Arc::clone(&top_level_insert_tables);
         let allow_read = grants.read;
         let allow_write = grants.write;
         db.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -2093,10 +2093,12 @@ pub(super) fn execute_sql(
                     admin_flag.store(true, Ordering::Release);
                     Authorization::Deny
                 }
-                AuthAction::Insert { .. } => {
+                AuthAction::Insert { table_name } => {
                     if allow_write {
                         if ctx.accessor.is_none() {
-                            insert_flag.store(true, Ordering::Release);
+                            if let Ok(mut tables) = insert_tables.lock() {
+                                tables.insert(table_name.to_ascii_lowercase());
+                            }
                         }
                         Authorization::Allow
                     } else {
@@ -2290,26 +2292,38 @@ pub(super) fn execute_sql(
         return Err(error("door-timeout"));
     }
 
-    // Track whether the current statement actually inserted a row (SQLite retains
-    // sqlite3_last_insert_rowid() across UPDATE/DELETE/ignored INSERTs), and for
+    // Track whether the current statement actually inserted a row into one of the
+    // top-level INSERT target tables (SQLite retains sqlite3_last_insert_rowid() across
+    // UPDATE/DELETE/ignored INSERTs and restores it after trigger inserts), and for
     // write statements returning rows (INSERT/UPDATE/DELETE ... RETURNING), bound
     // SQLite's pre-row-1 materialization directly via update_hook at MAX_SQL_ROWS.
     let did_insert = Arc::new(AtomicBool::new(false));
+    let last_inserted_rowid = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let _update_guard = if is_write {
         let modified = Arc::new(AtomicUsize::new(0));
         let limit_flag = Arc::clone(&returning_limit_hit);
         let insert_flag = Arc::clone(&did_insert);
+        let rowid_slot = Arc::clone(&last_inserted_rowid);
+        let insert_tables = top_level_insert_tables
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
         let enforce_row_limit = returns_rows;
         let interrupt = db.get_interrupt_handle();
-        db.update_hook(Some(move |action: Action, _: &str, _: &str, _: i64| {
-            if action == Action::SQLITE_INSERT {
-                insert_flag.store(true, Ordering::Release);
-            }
-            if enforce_row_limit && modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
-                limit_flag.store(true, Ordering::Release);
-                interrupt.interrupt();
-            }
-        }));
+        db.update_hook(Some(
+            move |action: Action, _: &str, table_name: &str, rowid: i64| {
+                if action == Action::SQLITE_INSERT
+                    && insert_tables.contains(&table_name.to_ascii_lowercase())
+                {
+                    rowid_slot.store(rowid, Ordering::Release);
+                    insert_flag.store(true, Ordering::Release);
+                }
+                if enforce_row_limit && modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
+                    limit_flag.store(true, Ordering::Release);
+                    interrupt.interrupt();
+                }
+            },
+        ));
         Some(UpdateHookGuard(db))
     } else {
         None
@@ -2322,11 +2336,8 @@ pub(super) fn execute_sql(
         }
         // SQLite leaves sqlite3_changes() stale on DDL; report 0 for non-DML statements.
         let affected = if is_ddl { 0 } else { raw_affected };
-        let last_insert_id = (is_write
-            && !is_ddl
-            && saw_top_level_insert.load(Ordering::Acquire)
-            && did_insert.load(Ordering::Acquire))
-        .then(|| db.last_insert_rowid());
+        let last_insert_id = (is_write && !is_ddl && did_insert.load(Ordering::Acquire))
+            .then(|| last_inserted_rowid.load(Ordering::Acquire));
         let wire_value = if local_query {
             json!({
                 "columns": [],
@@ -2419,10 +2430,8 @@ pub(super) fn execute_sql(
     let row_count = result.len();
     let affected_rows = (is_write && !is_ddl).then(|| db.changes() as usize);
     let wire_value = if local_query {
-        let last_insert_id = (affected_rows.is_some()
-            && saw_top_level_insert.load(Ordering::Acquire)
-            && did_insert.load(Ordering::Acquire))
-        .then(|| db.last_insert_rowid());
+        let last_insert_id = (affected_rows.is_some() && did_insert.load(Ordering::Acquire))
+            .then(|| last_inserted_rowid.load(Ordering::Acquire));
         json!({
             "columns": names.clone(),
             "rows": result.clone(),
@@ -3331,7 +3340,7 @@ mod tests {
         dbs.insert(
             "app".into(),
             DatabaseResource {
-                seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);".into(),
+                seed: "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL); CREATE TRIGGER trg_items_upd AFTER UPDATE ON items BEGIN INSERT INTO audit(item_id) VALUES (NEW.id); END;".into(),
                 source_path: None,
                 grants: DbGrants {
                     read: true,
@@ -3388,5 +3397,20 @@ mod tests {
         let ins_ret = run("INSERT INTO items (id, name) VALUES (42, 'matcha') RETURNING id");
         assert_eq!(ins_ret["rows"], json!([[42]]));
         assert_eq!(ins_ret["lastInsertId"], json!(42));
+
+        // AFTER UPDATE trigger inserting into audit must not cause an UPSERT conflict update
+        // to report an earlier insert's row ID!
+        let re_ins = run("INSERT INTO items (id, name) VALUES (17, 'tea')");
+        assert_eq!(re_ins["lastInsertId"], json!(17));
+        let re_ins2 = run("INSERT INTO items (id, name) VALUES (55, 'oolong')");
+        assert_eq!(re_ins2["lastInsertId"], json!(55));
+        let upsert_with_trg = run(
+            "INSERT INTO items (id, name) VALUES (17, 'earl-grey') ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+        );
+        assert_eq!(
+            upsert_with_trg["lastInsertId"],
+            Value::Null,
+            "UPSERT conflict update firing an AFTER UPDATE audit-insert trigger must report null"
+        );
     }
 }
