@@ -18,7 +18,8 @@ use pdd_runtime::{
         binding::{load_code_config, resolve_code_binding, validate_command_spec, CodeConfig},
         exact_json::ExactValue,
     },
-    run_call_captured_with_world, run_compiled_test_with_verbose, CallRequest,
+    run_call_captured_with_world, run_compiled_test_captured, run_compiled_test_with_verbose,
+    CallRequest,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -315,6 +316,15 @@ fn redact_json_secrets(val: &mut Value, secrets: &[String]) {
         Value::String(s) => {
             *s = redact_str_secrets(s, secrets);
         }
+        Value::Bool(b) => {
+            let rendered = if *b { "true" } else { "false" };
+            if secrets
+                .iter()
+                .any(|sec| !sec.is_empty() && sec.eq_ignore_ascii_case(rendered))
+            {
+                *val = Value::String("[REDACTED]".into());
+            }
+        }
         Value::Number(n) => {
             let rendered = n.to_string();
             if secrets.iter().any(|sec| {
@@ -348,6 +358,12 @@ fn json_contains_secret(val: &Value, secrets: &[String]) -> bool {
     }
     match val {
         Value::String(s) => secrets.iter().any(|sec| !sec.is_empty() && s.contains(sec)),
+        Value::Bool(b) => {
+            let rendered = if *b { "true" } else { "false" };
+            secrets
+                .iter()
+                .any(|sec| !sec.is_empty() && sec.eq_ignore_ascii_case(rendered))
+        }
         Value::Number(n) => {
             let rendered = n.to_string();
             secrets.iter().any(|sec| {
@@ -433,10 +449,17 @@ fn parse_hosted_call_outcome(
         .get("usage")
         .and_then(|u| u.get("calls"))
         .and_then(Value::as_u64);
-    let base_world_revision = parsed
-        .get("base_world_revision")
-        .or_else(|| parsed.get("expected_world_revision"))
+    let raw_base_rev = parsed.get("base_world_revision").and_then(Value::as_u64);
+    let raw_expected_rev = parsed
+        .get("expected_world_revision")
         .and_then(Value::as_u64);
+    // If both revision fields are present and contradict each other, force a mismatch.
+    if let (Some(a), Some(b)) = (raw_base_rev, raw_expected_rev) {
+        if a != b {
+            return Err(io::Error::other("revision-mismatch"));
+        }
+    }
+    let base_world_revision = raw_base_rev.or(raw_expected_rev);
     let world_revision = parsed.get("world_revision").and_then(Value::as_u64);
     let side_effect_started = parsed
         .get("side_effect_started")
@@ -451,7 +474,12 @@ fn parse_hosted_call_outcome(
     let world_available = world.is_some();
     let calls_available = calls.is_some();
     let explicit_unknown = parsed.get("outcome").and_then(Value::as_str) == Some("unknown");
-    if exit_code == 0 && parsed.get("ok") == Some(&Value::Bool(true)) && !explicit_unknown {
+    let has_non_null_error = parsed.get("error").is_some_and(|e| !e.is_null());
+    if exit_code == 0
+        && parsed.get("ok") == Some(&Value::Bool(true))
+        && !explicit_unknown
+        && !has_non_null_error
+    {
         let result = parsed.get("result").cloned().unwrap_or(Value::Null);
         return Ok(HostedStepOutcome {
             result: Some(ExactValue::from_serde(&result)),
@@ -468,9 +496,10 @@ fn parse_hosted_call_outcome(
             outcome: Outcome::Returned,
         });
     }
-    if exit_code == 1
-        && parsed.get("ok") == Some(&Value::Bool(false))
-        && parsed.get("error").is_some_and(|e| !e.is_null())
+    if has_non_null_error
+        && (explicit_unknown
+            || side_effect_started
+            || (exit_code == 1 && parsed.get("ok") == Some(&Value::Bool(false))))
     {
         let err_val = &parsed["error"];
         let err_code = err_val
@@ -584,6 +613,21 @@ pub(super) fn check_blockers_for_plan(
     match route(plan, opts, None, selected_paths, affected_scoped, true) {
         Ok(_) => None,
         Err(e) => {
+            if plan.options.contains_key("--json") {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "engine": "blocked",
+                        "error": {
+                            "code": "blocked",
+                            "message": e.to_string(),
+                        },
+                        "prompt_proven": false,
+                        "exit_code": 1,
+                    })
+                );
+            }
             eprintln!("blocked: {e}");
             Some(1)
         }
@@ -598,6 +642,7 @@ pub(super) fn dispatch_with_selection(
     affected_scoped: bool,
 ) -> Option<i32> {
     let json_call = call.is_some_and(|c| c.json);
+    let json_out = json_call || plan.options.contains_key("--json");
     match route(plan, opts, call, selected_paths, affected_scoped, false) {
         Ok(None)
             if plan.command_id == "door.check" || plan.options.contains_key("--door-check") =>
@@ -635,6 +680,21 @@ pub(super) fn dispatch_with_selection(
                         "prompt_proven": false,
                     })
                 );
+            } else if json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "engine": "blocked",
+                        "error": {
+                            "code": "blocked",
+                            "message": e.to_string(),
+                        },
+                        "prompt_proven": false,
+                        "exit_code": 1,
+                    })
+                );
+                eprintln!("blocked: {e}");
             } else {
                 eprintln!("blocked: {e}");
             }
@@ -731,7 +791,8 @@ fn route(
     if surface == "mcp" && !targets.values().any(|target| target["kind"] == "mcp") {
         return Ok(None);
     }
-    if targets.is_empty() {
+    let has_stored_trust = Workspace::has_stored_state(&root);
+    if targets.is_empty() && !has_stored_trust {
         if requested.is_some() || has("--jit") || hosted_selector {
             return Ok(None);
         }
@@ -743,6 +804,7 @@ fn route(
     let mut has_selection_error = false;
     let mut primary_owner: Option<String> = None;
     let mut initial_owners: BTreeSet<String> = BTreeSet::new();
+    let mut unbound_selected_owners: BTreeSet<String> = BTreeSet::new();
     let mut directly_requested: BTreeSet<String> = BTreeSet::new();
     let selected_owned;
     if test {
@@ -806,6 +868,8 @@ fn route(
                 if targets.contains_key(&owner) {
                     initial_owners.insert(owner.clone());
                     directly_requested.insert(owner);
+                } else if has_stored_trust {
+                    unbound_selected_owners.insert(owner);
                 }
             }
         }
@@ -844,7 +908,7 @@ fn route(
             initial_owners.insert(owner.into());
             directly_requested.insert(owner.into());
         } else {
-            let selected = select_tests(&found, &[word]);
+            let selected = select_tests(&found, std::slice::from_ref(&word));
             let owners: BTreeSet<_> = selected
                 .selected()
                 .iter()
@@ -857,10 +921,17 @@ fn route(
                 primary_owner = Some(owner.clone());
                 initial_owners.insert(owner.clone());
                 directly_requested.insert(owner.clone());
+            } else if has_stored_trust {
+                if owner.ends_with(".prompt.md") && root.join(owner).is_file() {
+                    unbound_selected_owners.insert(owner.into());
+                }
+                for o in owners {
+                    unbound_selected_owners.insert(o);
+                }
             }
         }
     }
-    if initial_owners.is_empty() {
+    if initial_owners.is_empty() && unbound_selected_owners.is_empty() {
         if requested.is_some() || has("--jit") || hosted_selector {
             return Ok(None);
         }
@@ -910,6 +981,88 @@ fn route(
             .get("CI")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let dev = has("--dev") && !ci && !test;
+    // Enforce stored freshness/conflict/lost-baseline guards for selected prompts whose
+    // `start` binding was removed from `pdd.json`, so deleting a target cannot bypass CI guards.
+    for owner in &unbound_selected_owners {
+        let unit = Unit::discover(
+            &found,
+            owner,
+            Vec::new(),
+            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+        );
+        let Ok(initial_snapshot) = unit.capture(&root) else {
+            continue;
+        };
+        let trust = workspace.inspect_stored_trust(owner, &initial_snapshot)?;
+        let history = workspace.history(owner)?;
+        let receipt = trust.receipt.as_ref();
+        let baseline = receipt
+            .map(Receipt::baseline)
+            .or(trust.prior_baseline.as_ref());
+        if baseline.is_none() && !trust.lost_baseline && history.is_none() {
+            continue;
+        }
+        // Re-evaluate against the baseline's tracked input paths so removing a binding
+        // from `pdd.json` still classifies stale/conflict accurately while flagging any
+        // tracked file deleted from disk as `unknown`.
+        let (snapshot_res, effective_snapshot) = if let Some(base) = baseline {
+            let full_unit = Unit::discover(
+                &found,
+                owner,
+                base.unit().inputs().to_vec(),
+                format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+            );
+            match full_unit.capture(&root) {
+                Ok(snap) => (Ok(snap.clone()), snap),
+                Err(d) => (Err(d), initial_snapshot),
+            }
+        } else {
+            (Ok(initial_snapshot.clone()), initial_snapshot)
+        };
+        let mut turn = Turn {
+            surface: surface.into(),
+            ci,
+            dev,
+            no_jit: forced || hosted_selector,
+            ..Default::default()
+        };
+        let mut state = if baseline.is_some() {
+            classify_code_unit_freshness(
+                baseline,
+                snapshot_res.as_ref().map_err(|d| d.clone()),
+                receipt,
+                Policy::default(),
+            )
+            .state
+        } else {
+            State::PromptOnly
+        };
+        let snapshot = effective_snapshot;
+        if receipt.is_some_and(|r| r.failed(&snapshot)) {
+            turn.failed = true;
+        } else if trust.lost_baseline {
+            state = State::MissingOrUnknown;
+        } else if let Some(h) = history.as_ref() {
+            if h.phase == Phase::Blocked || h.failure.is_some() {
+                turn.failed = true;
+                state = h.state;
+            } else if h.phase == Phase::Conflict {
+                state = State::Conflict;
+            } else if h.phase == Phase::Held {
+                state = State::MissingOrUnknown;
+            }
+        }
+        let d = route_session_turn(state, &turn);
+        if d.route == "blocked" {
+            return Err(io::Error::other(d.reason));
+        }
+    }
+    if initial_owners.is_empty() {
+        if requested.is_some() || has("--jit") || hosted_selector {
+            return Ok(None);
+        }
+        return hosted();
+    }
     let mut local = BTreeMap::new();
     let mut hosted_reasons: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut cold_expand_cases: BTreeMap<&str, &MatchedTest> = BTreeMap::new();
@@ -1037,9 +1190,13 @@ fn route(
             turn.failed = true;
         } else if trust.route == Route::Interpreter {
             turn.trust = Some("new".into());
-            // Preserve `Stale` and `Conflict` derived from the prior baseline so
-            // changing `pdd.json` commands cannot mask CI stale-code or conflict guards.
-            if !matches!(state, State::Stale | State::Conflict) {
+            // Preserve `Stale`, `Conflict`, and real missing-input `MissingOrUnknown`
+            // derived from a prior baseline (but NOT cold `unknown-baseline` on a brand-new
+            // unapproved unit) so an unapproved `pdd.json` change cannot mask CI stale-code,
+            // conflict, or deleted-tracked-input guards.
+            if !matches!(state, State::Stale | State::Conflict)
+                && !(state == State::MissingOrUnknown && decision.reason != "unknown-baseline")
+            {
                 state = State::Unverified;
             }
             if !hosted_selector {
@@ -1676,6 +1833,38 @@ fn route(
         };
     }
     if !legacy_code_tests.is_empty() {
+        if has("--json") && (summary.local_turns > 0 || summary.hosted_turns > 0) {
+            let (code, captured) = run_compiled_test_captured(
+                opts.cwd,
+                &legacy_code_tests,
+                super::check_options::opt_str(&plan.options, "--ports"),
+                opts.env,
+            );
+            let legacy_json: Option<Value> = captured
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw.trim()).ok());
+            let engine = if summary.hosted_turns > 0 {
+                "mixed"
+            } else {
+                "local code"
+            };
+            println!(
+                "{}",
+                json!({
+                    "engine": engine,
+                    "accounting": summarize_session_accounting(
+                        summary.local_turns,
+                        summary.hosted_turns,
+                        summary.hosted_ai_calls
+                    ),
+                    "ai_calls": summary.hosted_ai_calls,
+                    "prompt_proven": false,
+                    "legacy": legacy_json,
+                    "exit_code": code
+                })
+            );
+            return Ok(Some(code));
+        }
         let code = run_compiled_test_with_verbose(
             opts.cwd,
             &legacy_code_tests,
@@ -1710,14 +1899,49 @@ fn route(
             let hosted_json: Option<Value> = captured
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw.trim()).ok());
+            let story_step_count = |test_path: &str| -> u64 {
+                all_cases
+                    .get(test_path)
+                    .and_then(|t| fs::read_to_string(root.join(t.path())).ok())
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|doc| {
+                        doc.get("steps")
+                            .and_then(Value::as_array)
+                            .map(|s| s.len() as u64)
+                    })
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1)
+            };
             let completed_hosted_turns = match &hosted_json {
                 Some(v) => v
                     .get("rows")
                     .and_then(Value::as_array)
-                    .map(|rows| rows.len() as u64)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|row| {
+                                matches!(
+                                    row.get("state").and_then(Value::as_str),
+                                    Some("passed" | "failed")
+                                )
+                            })
+                            .map(|row| {
+                                row.get("steps")
+                                    .and_then(Value::as_array)
+                                    .map(|s| s.len() as u64)
+                                    .or_else(|| row.get("turns").and_then(Value::as_u64))
+                                    .or_else(|| {
+                                        row.get("test")
+                                            .and_then(Value::as_str)
+                                            .map(story_step_count)
+                                    })
+                                    .filter(|&n| n > 0)
+                                    .unwrap_or(1)
+                            })
+                            .sum()
+                    })
                     .unwrap_or_else(|| {
                         if code == 0 {
-                            hosted_only_tests.len() as u64
+                            hosted_only_tests.iter().map(|p| story_step_count(p)).sum()
                         } else {
                             0
                         }

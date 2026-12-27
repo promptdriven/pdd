@@ -513,9 +513,14 @@ impl DoorPool {
                     }
                 }
             }
+            let current_tables = self.ensure_dbs()?.snapshot_tables()?;
             let mut snapshots: TableSnapshots = BTreeMap::new();
+            // Collect non-default named databases directly from `world.databases`.
             if let Some(Value::Object(dbs)) = map.get("databases") {
                 for (res, res_val) in dbs {
+                    if res == "default" {
+                        continue;
+                    }
                     if let Some(tbl_obj) = res_val.as_object() {
                         let mut tbl_map = BTreeMap::new();
                         for (tname, rows_val) in tbl_obj {
@@ -528,32 +533,76 @@ impl DoorPool {
                         }
                     }
                 }
-            } else if let Some(Value::Object(tbls)) = map.get("tables") {
-                let mut tbl_map = BTreeMap::new();
-                for (tname, rows_val) in tbls {
+            }
+            // For the `"default"` database, the outgoing world snapshot exposes three
+            // aliases (`databases.default.<table>`, `tables.<table>`, and top-level `<table>`).
+            // A hosted handler may mutate only one alias while leaving echoed aliases untouched.
+            // Reconcile across all present aliases by preferring any alias that actually changed
+            // relative to `current_tables["default"]`, and failing closed on conflicting mutations.
+            let mut default_candidates: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+            if let Some(tbl_obj) = map
+                .get("databases")
+                .and_then(Value::as_object)
+                .and_then(|dbs| dbs.get("default"))
+                .and_then(Value::as_object)
+            {
+                for (tname, rows_val) in tbl_obj {
                     if let Some(rows) = rows_val.as_array() {
-                        tbl_map.insert(tname.clone(), rows.clone());
+                        default_candidates
+                            .entry(tname.clone())
+                            .or_default()
+                            .push(rows.clone());
                     }
                 }
-                if !tbl_map.is_empty() {
-                    snapshots.insert("default".into(), tbl_map);
-                }
-            } else {
-                let mut tbl_map = BTreeMap::new();
-                for (k, v) in map {
-                    if matches!(
-                        k.as_str(),
-                        "values" | "collections" | "collection_entries" | "tables" | "databases"
-                    ) {
-                        continue;
-                    }
-                    if let Some(rows) = v.as_array() {
-                        tbl_map.insert(k.clone(), rows.clone());
+            }
+            if let Some(tbl_obj) = map.get("tables").and_then(Value::as_object) {
+                for (tname, rows_val) in tbl_obj {
+                    if let Some(rows) = rows_val.as_array() {
+                        default_candidates
+                            .entry(tname.clone())
+                            .or_default()
+                            .push(rows.clone());
                     }
                 }
-                if !tbl_map.is_empty() {
-                    snapshots.insert("default".into(), tbl_map);
+            }
+            let current_default = current_tables.get("default");
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) {
+                    continue;
                 }
+                if let Some(rows) = v.as_array() {
+                    if current_default.is_some_and(|m| m.contains_key(k))
+                        || (!map.contains_key("databases") && !map.contains_key("tables"))
+                    {
+                        default_candidates
+                            .entry(k.clone())
+                            .or_default()
+                            .push(rows.clone());
+                    }
+                }
+            }
+            let mut default_tbl_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for (tname, candidates) in default_candidates {
+                let cur = current_default.and_then(|m| m.get(&tname));
+                let mutated: Vec<&Vec<Value>> = candidates
+                    .iter()
+                    .filter(|cand| cur.is_none_or(|existing| existing != *cand))
+                    .collect();
+                let chosen = if mutated.is_empty() {
+                    candidates[0].clone()
+                } else {
+                    if mutated.iter().any(|m| *m != mutated[0]) {
+                        return Err(error("door-db-operation-failed"));
+                    }
+                    mutated[0].clone()
+                };
+                default_tbl_map.insert(tname, chosen);
+            }
+            if !default_tbl_map.is_empty() {
+                snapshots.insert("default".into(), default_tbl_map);
             }
             let mounted_default_tables: BTreeSet<String> = self
                 .ensure_dbs()?

@@ -979,3 +979,88 @@ for line in sys.stdin:
     assert_eq!(pool.revision(), 3);
     assert_eq!(pool.current_world().unwrap()["disk"], "B");
 }
+
+#[test]
+fn hosted_sync_reconciles_alias_mutation_and_rejects_malformed_row_columns() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1, "val": "one"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "list":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "all", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO items (id, val) VALUES (:id, :val)".into(),
+    );
+    cfg.statements
+        .insert("all".into(), "SELECT id, val FROM items ORDER BY id".into());
+    for op in ["seed", "list"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+
+    let mut alias_mut = snap.clone();
+    alias_mut["items"] = json!([{"id": 1, "val": "one"}, {"id": 2, "val": "two"}]);
+    pool.sync_hosted_state(Some(&alias_mut), 2).unwrap();
+    let res = pool
+        .run_step_at(call("list", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(
+        res.result.as_ref().unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let bad = json!({"items": [{"wrong": 1}]});
+    assert!(pool.sync_hosted_state(Some(&bad), 4).is_err());
+    assert_eq!(pool.revision(), 3);
+    let after = pool
+        .run_step_at(call("list", Value::Null), false, 3)
+        .unwrap();
+    assert_eq!(
+        after.result.as_ref().unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}

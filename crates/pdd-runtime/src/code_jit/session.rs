@@ -756,10 +756,17 @@ pub fn run_stories_with_hosted(
         };
         let mut prior = HashMap::new();
         let mut checked = false;
+        let authored_initial_world = doc
+            .get("initial_world")
+            .filter(|v| !matches!(v, ExactValue::Null))
+            .map(ExactValue::to_serde);
         let mut session_world: Value = if let Some(Session::Door(pool)) = door.as_mut() {
+            if let Some(init_w) = authored_initial_world.as_ref() {
+                pool.sync_hosted_state(Some(init_w), 0)?;
+            }
             pool.current_world()?
         } else {
-            Value::Null
+            authored_initial_world.unwrap_or(Value::Null)
         };
         let mut world_revision: u64 = 0;
         let mut door_needs_world_sync = false;
@@ -840,10 +847,6 @@ pub fn run_stories_with_hosted(
                 )?;
                 hosted_started = true;
                 observed_hosted(owner);
-                let has_non_null_world = out
-                    .world
-                    .as_ref()
-                    .is_some_and(|w| !matches!(w, ExactValue::Null));
                 let expected_post = if matches!(out.outcome, Outcome::Returned) {
                     world_revision.saturating_add(1)
                 } else {
@@ -866,12 +869,10 @@ pub fn run_stories_with_hosted(
                         }
                     }
                     (None, None) => {
-                        // Publishing a world mutation requires explicit starting-revision proof.
-                        if has_non_null_world {
-                            world_revision.wrapping_add(1)
-                        } else {
-                            world_revision
-                        }
+                        // Every hosted reply in a mixed session must carry explicit
+                        // revision evidence (`base_world_revision`, `expected_world_revision`,
+                        // or `world_revision`) so delayed replies cannot advance later turns.
+                        world_revision.wrapping_add(1)
                     }
                 };
                 (

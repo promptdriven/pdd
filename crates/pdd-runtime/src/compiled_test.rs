@@ -1536,6 +1536,45 @@ pub fn run_compiled_test_with_verbose(
     )
 }
 
+/// Run compiled `--target code` tests and return `(exit_code, Option<json_report>)`
+/// without printing JSON stdout directly, allowing combined legacy+JIT `--json` output.
+pub fn run_compiled_test_captured(
+    cwd: &Path,
+    words: &[String],
+    ports: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let opts = CodeTestOptions {
+        ports: ports.map(String::from),
+        ..CodeTestOptions::default()
+    };
+    let exec = execute_code_test(cwd, words, &opts, env, true);
+    if let Some(err) = exec.error {
+        write_stderr_safe(&format!("{err}\n"));
+        return (exec.exit, None);
+    }
+    if exec.executed {
+        write_stderr_safe("local code\n");
+    }
+    if exec.legacy_criteria {
+        write_stderr_safe(&format!("Warning: {NAMED_CRITERIA_WARNING}\n"));
+    }
+    let (Some(report), Some(repo_root)) = (exec.report, exec.root) else {
+        write_stderr_safe("The code run did not produce a report.\n");
+        return (1, None);
+    };
+    let pretty = format!("{}\n", stringify_exact_json_pretty(&report, 2));
+    if !write_local_report(&repo_root, &["code-test", "latest.json"], &pretty) {
+        return (1, None);
+    }
+    if exec.exit == 0 {
+        if let Some(verification) = exec.verification {
+            verification.save_passed(VerificationScope::Code, &checked_scenarios(&report));
+        }
+    }
+    (exec.exit, Some(stringify_exact_json(&report)))
+}
+
 pub fn run_compiled_test_with_options(
     cwd: &Path,
     words: &[String],

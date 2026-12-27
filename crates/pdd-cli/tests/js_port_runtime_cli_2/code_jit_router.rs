@@ -1537,6 +1537,7 @@ console.log(JSON.stringify({{
   result: {{ doubled: payload.input.n * 2 }},
   prompt: payload.prompt,
   operation: payload.operation,
+  base_world_revision: payload.expected_world_revision,
   usage: {{ calls: 1 }}
 }}));
 "#,
@@ -2520,7 +2521,9 @@ for line in sys.stdin:
     fs::write(
         &runner,
         r#"
-console.log(JSON.stringify({ ok: true, result: { ok: 'b' }, usage: { calls: 1 } }));
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+console.log(JSON.stringify({ ok: true, result: { ok: 'b' }, base_world_revision: payload.expected_world_revision, usage: { calls: 1 } }));
 "#,
     )
     .unwrap();
@@ -2668,7 +2671,7 @@ import fs from 'node:fs';
 const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
 fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation, max_calls: payload.max_calls, max_total_calls: payload.options?.['--max-total-calls']}}) + '\n');
 if (process.argv[2] === 'call') {{
-  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, base_world_revision: payload.expected_world_revision, usage: {{ calls: 1 }} }}));
 }} else {{
   console.log(JSON.stringify({{ exit_code: 0 }}));
 }}
@@ -3627,6 +3630,8 @@ const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOA
 fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation, fresh: payload.fresh}}) + '\n');
 const mode = process.env.R3_MODE || 'pure';
 if (mode === 'pure') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, base_world_revision: payload.expected_world_revision, usage: {{ calls: 1 }} }}));
+}} else if (mode === 'pure_no_rev') {{
   console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
 }} else if (mode === 'world_no_rev') {{
   console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, world: {{ x: 1 }}, usage: {{ calls: 1 }} }}));
@@ -3636,7 +3641,7 @@ if (mode === 'pure') {{
   console.log(JSON.stringify({{ ok: false, error: {{ code: 'uncertain-effect', message: 'lost write' }}, side_effect_started: true }}));
   process.exit(1);
 }} else if (mode === 'no_usage') {{
-  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }} }}));
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, base_world_revision: payload.expected_world_revision }}));
 }}
 "#,
             log = serde_json::to_string(&hosted_log.display().to_string()).unwrap()
@@ -3969,7 +3974,7 @@ import fs from 'node:fs';
 const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
 fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation}}) + '\n');
 if (process.argv[2] === 'call') {{
-  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, base_world_revision: payload.expected_world_revision, usage: {{ calls: 1 }} }}));
 }} else {{
   console.log(JSON.stringify({{ exit_code: 0 }}));
 }}
@@ -4627,4 +4632,325 @@ console.log(JSON.stringify({{ exit_code: 0, rows: [{{ state: 'passed' }}] }}));
     assert_eq!(mcp_lines[1]["result"]["second"], true);
     assert_eq!(mcp_lines[2]["id"], 1);
     assert_eq!(mcp_lines[2]["result"]["first"], true);
+}
+
+#[test]
+fn round6_failed_reapproval_baseline_removed_binding_missing_input_initial_world_bool_secret_envelope_and_mcp_crash(
+) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+
+    let unit_p = "prompts/item.prompt.md";
+    let hosted_p = "prompts/hosted.prompt.md";
+    let mcp_p = "prompts/crash_mcp.prompt.md";
+    fs::write(repo.join(unit_p), "# Item v1\n").unwrap();
+    fs::write(repo.join(hosted_p), "# Hosted\n").unwrap();
+    fs::write(repo.join(mcp_p), "# Crash MCP\n").unwrap();
+    fs::write(repo.join("helper.py"), "X = 1\n").unwrap();
+    fs::write(repo.join("crash_mcp.py"), "import sys; sys.exit(7)\n").unwrap();
+    fs::write(
+        repo.join("item.py"),
+        r#"# Prompt: prompts/item.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fail_now")):
+        print(json.dumps({"id": i, "result": {"ok": False}}), flush=True)
+        continue
+    if op == "read_init":
+        print(json.dumps({"id": i, "port": {"op": "key-value.get", "args": {"key": "disk"}}}), flush=True)
+        kv = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"disk": kv}}), flush=True)
+        continue
+    if op == "bool_sec":
+        v = os.environ.get("SECRET_BOOL", "true").lower() == "true"
+        print(json.dumps({"id": i, "result": {"flag": v}}), flush=True)
+        continue
+    print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let write_cfg = |include_item: bool, include_helper: bool, extra_env: Option<&str>| {
+        let mut envs = vec!["SECRET_BOOL"];
+        if let Some(e) = extra_env {
+            envs.push(e);
+        }
+        let mut targets = serde_json::Map::new();
+        if include_item {
+            let mut item = json!({
+                "kind": "door",
+                "start": ["python3", "-u", "item.py"],
+                "actions": ["key-value.get"],
+                "env": envs
+            });
+            if include_helper {
+                item["inputs"] = json!(["helper.py"]);
+            }
+            targets.insert(unit_p.into(), item);
+        }
+        targets.insert(
+            mcp_p.into(),
+            json!({
+                "kind": "mcp",
+                "unowned": true,
+                "sources": ["crash_mcp.py"],
+                "start": ["python3", "-u", "crash_mcp.py"]
+            }),
+        );
+        fs::write(
+            repo.join("pdd.json"),
+            json!({"code": {"targets": targets}}).to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg(true, true, None);
+
+    fs::write(
+        repo.join("user_stories/item.md"),
+        "# Item\n\n## Acceptance criteria\n\n1. **c1** Ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/item.json"),
+        json!({"entry_path": unit_p, "steps": [{"id": "s1", "op": "ping", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/init_w.md"),
+        "# Init world\n\n## Acceptance criteria\n\n1. **c1** Sees disk A.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/init_w.json"),
+        json!({
+            "entry_path": unit_p,
+            "initial_world": {"values": {"disk": "A"}},
+            "steps": [{"id": "s1", "op": "read_init", "input": {}, "checks": {"c1": [["result", "/disk", "=", "A"]]}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/bool_mix.md"),
+        "# Bool mix\n\n## Acceptance criteria\n\n1. **c1** Local.\n2. **c2** Hosted.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/bool_mix.json"),
+        json!({
+            "entry_path": unit_p,
+            "steps": [
+                {"id": "s1", "entry_path": unit_p, "op": "bool_sec", "input": {}, "checks": {"c1": [["result", "/flag", "=", true]]}},
+                {"id": "s2", "entry_path": hosted_p, "op": "echo", "input": {"f": {"$step_result": {"step_id": "s1", "path": "/flag"}}}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/mix_env.md"),
+        "# Mix env\n\n## Acceptance criteria\n\n1. **c1** Local.\n2. **c2** Hosted.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/mix_env.json"),
+        json!({
+            "entry_path": unit_p,
+            "steps": [
+                {"id": "s1", "entry_path": unit_p, "op": "ping", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}},
+                {"id": "s2", "entry_path": hosted_p, "op": "echo", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/hosted_batch.md"),
+        "# Hosted batch\n\n## Acceptance criteria\n\n1. **c1** Ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/hosted_batch.json"),
+        json!({"entry_path": hosted_p, "steps": [{"id": "s1", "op": "a", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}}]}).to_string(),
+    )
+    .unwrap();
+
+    let runner = home.path().join("r6_runner.mjs");
+    fs::write(
+        &runner,
+        r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+const mode = process.env.R6_MODE || 'ok';
+if (process.argv[2] === 'call') {
+  if (mode === 'pure_no_rev') {
+    console.log(JSON.stringify({ ok: true, result: { ok: true }, usage: { calls: 1 } }));
+  } else if (mode === 'contradict_expected') {
+    console.log(JSON.stringify({ ok: true, result: { ok: true }, base_world_revision: payload.expected_world_revision, expected_world_revision: 99, usage: { calls: 1 } }));
+  } else if (mode === 'ok_true_uncertain') {
+    console.log(JSON.stringify({ ok: true, side_effect_started: true, error: { code: 'uncertain-effect' } }));
+  } else {
+    console.log(JSON.stringify({ ok: true, result: { ok: true }, base_world_revision: payload.expected_world_revision, usage: { calls: 1 } }));
+  }
+} else {
+  if (mode === 'refused_row') {
+    console.log(JSON.stringify({ exit_code: 4, rows: [{ test: 'tests/hosted_batch.json', state: 'refused' }] }));
+    process.exit(4);
+  }
+  console.log(JSON.stringify({ exit_code: 0, rows: [{ test: 'tests/hosted_batch.json', state: 'passed' }] }));
+}
+"#,
+    )
+    .unwrap();
+
+    let run = |mode: &str, bool_sec: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("R6_MODE", mode)
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .args(args);
+        if let Some(s) = bool_sec {
+            cmd.env("SECRET_BOOL", s);
+        }
+        cmd.output().unwrap()
+    };
+
+    passed(&run("ok", None, &["test", "--approve-workspace", "item"]));
+
+    // 1. R5 P2 #4: Crashing MCP server exiting 7 with client stdin still open MUST return exit 7 (not 0)!
+    let mut mcp_child = Command::new(BIN)
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", test_path())
+        .args(["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_stdin_open = mcp_child.stdin.take();
+    let mcp_status = mcp_child.wait().unwrap();
+    assert_eq!(
+        mcp_status.code(),
+        Some(7),
+        "MCP crash must propagate exit 7"
+    );
+
+    // 2. R5 P1 #4: Warm run of `init_w` sees authored `initial_world` KV state `"disk": "A"`!
+    passed(&run("ok", None, &["test", "init_w"]));
+
+    // 3. R5 P1 #9: Boolean secret (`true`) blocked in mixed hosted input AND redacted in direct Door JSON!
+    let bool_leak = run("ok", Some("true"), &["test", "bool_mix"]);
+    assert_eq!(bool_leak.status.code(), Some(1));
+    assert!(
+        stderr(&bool_leak).contains("local-secret-leak-blocked"),
+        "{}",
+        stderr(&bool_leak)
+    );
+    let bool_door = run(
+        "ok",
+        Some("true"),
+        &["door", "check", unit_p, "--call", "bool_sec", "--json"],
+    );
+    passed(&bool_door);
+    let bool_door_json: serde_json::Value = serde_json::from_slice(&bool_door.stdout).unwrap();
+    assert_eq!(bool_door_json["result"]["flag"], "[REDACTED]");
+
+    // 4. R5 P1 #7 & #8: Missing revision on pure reply, contradictory expected_world_revision,
+    //    AND `{"ok":true,"side_effect_started":true,"error":{"code":"uncertain-effect"}}` MUST fail!
+    for (mode, expect_err) in [
+        ("pure_no_rev", "revision-mismatch"),
+        ("contradict_expected", "revision-mismatch"),
+        ("ok_true_uncertain", "uncertain-effect"),
+    ] {
+        let out = run(mode, None, &["test", "mix_env"]);
+        assert_eq!(out.status.code(), Some(1), "{mode}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(expect_err),
+            "{mode}: {}",
+            stderr(&out)
+        );
+    }
+
+    // 5. R5 P2 #2: Mixed JSON with refused hosted row (`state: "refused"`, exit 4) does NOT count as executed!
+    let refused_mix = run(
+        "refused_row",
+        None,
+        &["test", "--json", "item", "hosted_batch"],
+    );
+    assert_eq!(refused_mix.status.code(), Some(4));
+    let refused_json: serde_json::Value = serde_json::from_slice(&refused_mix.stdout).unwrap();
+    assert_eq!(refused_json["engine"], "local code");
+    assert_eq!(refused_json["accounting"]["total_turns"], 1);
+
+    // 6. R5 P1 #1: Failed run AFTER command re-approval MUST preserve prior passing baseline!
+    write_cfg(true, true, Some("LANG"));
+    fs::write(repo.join("fail_now"), "1").unwrap();
+    let fail_reapprove = run("ok", None, &["test", "--approve-workspace", "item"]);
+    assert_eq!(fail_reapprove.status.code(), Some(1));
+    fs::remove_file(repo.join("fail_now")).unwrap();
+    fs::write(repo.join(unit_p), "# Item v2 stale\n").unwrap();
+    // R5 P2 #1: Blocked `pdd test --ci --no-jit --json` emits structured JSON on stdout!
+    let ci_json_out = run("ok", None, &["test", "--ci", "--no-jit", "--json", "item"]);
+    assert_eq!(
+        ci_json_out.status.code(),
+        Some(1),
+        "{}",
+        stderr(&ci_json_out)
+    );
+    assert!(
+        stderr(&ci_json_out).contains("ci-stale"),
+        "{}",
+        stderr(&ci_json_out)
+    );
+    let ci_json: serde_json::Value =
+        serde_json::from_slice(&ci_json_out.stdout).expect("blocked --json must write stdout JSON");
+    assert_eq!(ci_json["ok"], false);
+    assert_eq!(ci_json["engine"], "blocked");
+
+    // 7. R5 P1 #2: Removing `item` binding from `pdd.json` MUST NOT bypass `ci-stale`!
+    write_cfg(false, false, None);
+    let removed_ci = run("ok", None, &["test", "--ci", "--no-jit", "item"]);
+    assert_eq!(removed_ci.status.code(), Some(1), "{}", stderr(&removed_ci));
+    assert!(
+        stderr(&removed_ci).contains("ci-stale"),
+        "{}",
+        stderr(&removed_ci)
+    );
+
+    // 8. R5 P1 #3: Restore item prompt + binding, re-warm, then delete tracked `helper.py` AND
+    //    remove it from `inputs` in `pdd.json` -> unapproved command change MUST NOT hide `unknown`!
+    fs::write(repo.join(unit_p), "# Item v1\n").unwrap();
+    write_cfg(true, true, None);
+    passed(&run("ok", None, &["test", "--approve-workspace", "item"]));
+    fs::remove_file(repo.join("helper.py")).unwrap();
+    write_cfg(true, false, None);
+    let vanished = run("ok", None, &["test", "--no-jit", "item"]);
+    assert_eq!(vanished.status.code(), Some(1), "{}", stderr(&vanished));
+    assert!(
+        stderr(&vanished).contains("unknown"),
+        "vanished tracked input must block unknown even before approval: {}",
+        stderr(&vanished)
+    );
 }

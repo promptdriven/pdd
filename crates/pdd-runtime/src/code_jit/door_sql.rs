@@ -1127,13 +1127,10 @@ impl DbPool {
                         let Some(obj) = row_val.as_object() else {
                             return Err(error("door-db-operation-failed"));
                         };
-                        let cols: Vec<(&String, &Value)> = obj
-                            .iter()
-                            .filter(|(k, _)| table_cols.contains(*k))
-                            .collect();
-                        if cols.is_empty() {
-                            continue;
+                        if obj.is_empty() || obj.keys().any(|k| !table_cols.contains(k)) {
+                            return Err(error("door-db-operation-failed"));
                         }
+                        let cols: Vec<(&String, &Value)> = obj.iter().collect();
                         let col_list = cols
                             .iter()
                             .map(|(k, _)| format!("\"{}\"", k.replace('"', "\"\"")))

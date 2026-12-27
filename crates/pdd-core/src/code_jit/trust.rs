@@ -137,6 +137,28 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 }
 
 impl Workspace {
+    /// Read-only check whether this workspace already has stored trust state on disk
+    /// (without creating directories), so removing every binding from `pdd.json` still
+    /// triggers stored freshness/conflict/lost-baseline checks without touching fresh repos.
+    pub fn has_stored_state(root: &Path) -> bool {
+        let Ok(canon) = root.canonicalize() else {
+            return false;
+        };
+        let Some(home) = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|p| p.join(".local/state")))
+        else {
+            return false;
+        };
+        let path = home.join("pdd/code-jit/trust.json");
+        let Ok(Some(grants)) = load::<Grants>(&path) else {
+            return false;
+        };
+        let id = digest(canon.as_os_str().as_encoded_bytes());
+        grants.contains_key(&id)
+    }
+
     pub fn open(root: &Path, bindings: BTreeMap<String, Binding>) -> io::Result<Self> {
         let home = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -401,13 +423,11 @@ impl Workspace {
         let prior_passed_baseline = if passed {
             None
         } else {
+            // Preserve the last passing baseline even across command re-approvals
+            // (`commands` / `generation` changes) so a failed run after re-approval
+            // cannot erase freshness or conflict baselines.
             load::<Record>(&self.path(stem))?
-                .filter(|old| {
-                    old.workspace == self.id
-                        && old.stem == stem
-                        && old.commands == self.commands
-                        && old.generation == grant.generation
-                })
+                .filter(|old| old.workspace == self.id && old.stem == stem)
                 .and_then(|old| {
                     if old.passed {
                         Some(old.baseline)

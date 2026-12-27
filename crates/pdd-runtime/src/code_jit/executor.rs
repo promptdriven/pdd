@@ -1572,6 +1572,10 @@ impl Mcp {
                         Err(mpsc::TryRecvError::Disconnected) => {
                             stdin_eof = true;
                             if pending_ids.is_empty() {
+                                if self.wire.process.has_exited().unwrap_or(false) {
+                                    let status = self.wire.process.reap_exited()?;
+                                    return Ok(status.code().unwrap_or(1));
+                                }
                                 return Ok(0);
                             }
                             eof_deadline = Some(Instant::now() + self.wire.timeout());
@@ -1610,6 +1614,20 @@ impl Mcp {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if !pending_ids.is_empty() {
                             return Err(error("door-invalid-frame"));
+                        }
+                        let wait_deadline = Instant::now() + Duration::from_millis(200);
+                        while Instant::now() < wait_deadline {
+                            if self.wire.process.has_exited().unwrap_or(false) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if self.wire.process.has_exited().unwrap_or(false) {
+                            let status = self.wire.process.reap_exited()?;
+                            return Ok(status.code().unwrap_or(1));
+                        }
+                        if !stdin_eof {
+                            return Err(error("mcp-closed"));
                         }
                         return Ok(0);
                     }
