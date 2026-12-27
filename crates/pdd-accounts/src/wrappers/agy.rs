@@ -792,17 +792,28 @@ fn fetch_agy_accounts_fail_open(cwd: &Path, env: &BTreeMap<String, String>) -> O
         .and_then(|listed| listed["accounts"].as_array().cloned())
 }
 
+fn read_json_checked<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, io::Error> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn clear_shared_group_checked(root: &Path, group: Uuid) -> bool {
     let shared_path = root.join("shared.json");
-    if !read_json::<SharedGroup>(&shared_path).is_some_and(|current| current.group == group) {
+    let Ok(shared) = read_json_checked::<SharedGroup>(&shared_path) else {
+        return false;
+    };
+    if !shared.is_some_and(|current| current.group == group) {
         return true;
     }
     match fs::remove_file(&shared_path) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => {
-            !read_json::<SharedGroup>(&shared_path).is_some_and(|current| current.group == group)
-        }
+        Err(_) => false,
     }
 }
 
@@ -813,7 +824,7 @@ fn invalidate_lease_file_checked(lease_path: &Path) -> bool {
     match fs::remove_file(lease_path) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => read_json::<Lease>(lease_path).is_none_or(|lease| lease.invalidated),
+        Err(_) => false,
     }
 }
 
@@ -824,7 +835,9 @@ fn invalidate_lease_on_disk_once(
     failed_id: &str,
     clear_shared: bool,
 ) -> bool {
-    let membership = read_json::<Membership>(&session.join("membership.json"));
+    let Ok(membership) = read_json_checked::<Membership>(&session.join("membership.json")) else {
+        return false;
+    };
     if !failed_id.is_empty()
         && membership
             .as_ref()
@@ -835,9 +848,10 @@ fn invalidate_lease_on_disk_once(
     }
     let group = membership.map(|m| m.group).unwrap_or(initial_group);
     let lease_path = group_dir(root, group).join("lease.json");
-    if !failed_id.is_empty()
-        && read_json::<Lease>(&lease_path).is_some_and(|lease| lease.id.trim() != failed_id)
-    {
+    let Ok(lease) = read_json_checked::<Lease>(&lease_path) else {
+        return false;
+    };
+    if !failed_id.is_empty() && lease.as_ref().is_some_and(|l| l.id.trim() != failed_id) {
         return true;
     }
     let shared_ok = if clear_shared {
@@ -845,7 +859,11 @@ fn invalidate_lease_on_disk_once(
     } else {
         true
     };
-    let lease_ok = invalidate_lease_file_checked(&lease_path);
+    let lease_ok = if lease.is_some() {
+        invalidate_lease_file_checked(&lease_path)
+    } else {
+        true
+    };
     shared_ok && lease_ok
 }
 
@@ -877,9 +895,8 @@ fn run_disk_invalidation_with_retry(
             std::thread::sleep(RETRY_BACKOFF);
         }
     }
-    // Bounded fail-closed fallback if the runtime lock itself remained unavailable: still enforce
-    // the exact membership/lease_id fence before touching any files, and report false if failed.
-    invalidate_lease_on_disk_once(root, session, initial_group, failed_id, clear_shared)
+    // Never mutate shared.json or lease.json outside the runtime lock; propagate failure.
+    false
 }
 
 fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
@@ -2234,27 +2251,48 @@ mod session_end_callback_tests {
         .unwrap();
         write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
 
-        // Make both runtime root and lease dir read-only so lock acquisition, write, and unlink fail.
-        fs::set_permissions(&gdir, fs::Permissions::from_mode(0o500)).unwrap();
+        // Make ONLY runtime root read-only so runtime lock acquisition fails while `gdir` remains
+        // writable: invalidator MUST NOT touch `lease.json` outside the lock and must return false!
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
 
         let inv = lease_invalidator(root.clone(), session.clone(), group);
         let ok_ro = inv("lse_ro_1");
 
-        // Restore permissions so tempdir cleanup and retry verification succeed.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&gdir, fs::Permissions::from_mode(0o700)).unwrap();
 
         if unsafe { libc::geteuid() } != 0 {
             assert!(
                 !ok_ro,
-                "lease_invalidator must propagate false when lock/write/unlink all fail"
+                "lease_invalidator must propagate false when runtime lock cannot be acquired"
             );
             assert!(
                 root.join("shared.json").exists(),
-                "shared.json remained on disk while read-only"
+                "shared.json must not be modified outside the runtime lock"
+            );
+            assert!(
+                !read_json::<Lease>(&lease_path).unwrap().invalidated,
+                "lease.json must not be modified outside the runtime lock"
             );
         }
+
+        // Corrupt membership.json must fail closed (`false`) instead of falling back to initial_group.
+        fs::write(session.join("membership.json"), "{not-valid-json").unwrap();
+        assert!(
+            !inv("lse_ro_1"),
+            "corrupt membership.json must return false rather than falsely reporting success"
+        );
+        assert!(root.join("shared.json").exists());
+
+        // Restore valid membership.json -> locked retry succeeds cleanly!
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "lse_ro_1".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
         assert!(inv("lse_ro_1"));
         assert!(!root.join("shared.json").exists());
         assert!(read_json::<Lease>(&lease_path).unwrap().invalidated);
