@@ -1,0 +1,1527 @@
+// Prompt: prompts/cli/code-space-jit.prompt.md
+
+use super::{
+    door_sql::{
+        execute_sql, identifier, invalid_action, parse_fixed_time, validate_database_configs,
+        DatabaseResource, DbGrants, DbPool, SqlExecOptions, TableSnapshots,
+    },
+    executor::{error, Executor, Wire},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const MAX_SESSION_STATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TURN_RECORDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CASE_RECORDING_BYTES: usize = 16 * 1024 * 1024;
+
+pub type Target = (String, String);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub prompt: String,
+    pub op: String,
+    pub input: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Substitution {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoorSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
+    #[serde(default)]
+    pub params: Vec<String>,
+    #[serde(default)]
+    pub imports: BTreeMap<String, String>,
+    #[serde(default)]
+    pub substitutions: BTreeMap<String, Substitution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hashes: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_time: Option<String>,
+    #[serde(default)]
+    pub record: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoorError {
+    pub code: String,
+    pub declared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedCall {
+    pub prompt: String,
+    pub op: String,
+    pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DoorError>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedDbCall {
+    pub resource: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    pub sql: String,
+    pub params: Value,
+    pub rows: Vec<Value>,
+    pub row_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affected_rows: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionRecording {
+    pub calls: Vec<RecordedCall>,
+    pub db_calls: Vec<RecordedDbCall>,
+    pub before_tables: TableSnapshots,
+    pub after_tables: TableSnapshots,
+}
+
+#[derive(Clone, Default)]
+pub struct DoorRoute {
+    pub door: String,
+    pub invokes: BTreeSet<Target>,
+    pub actions: BTreeSet<String>,
+    pub errors: BTreeSet<String>,
+    /// Per-resource SQL read/write grants for this route. When empty, only the `"default"`
+    /// database is accessible under its own resource grants (for single-DB compatibility).
+    pub db_grants: BTreeMap<String, DbGrants>,
+}
+
+#[derive(Default)]
+pub struct DoorConfig {
+    pub routes: BTreeMap<Target, DoorRoute>,
+    /// Trusted host statements only. The wire can name a statement, never provide SQL.
+    pub statements: BTreeMap<String, String>,
+    pub compute: BTreeMap<String, fn(&Value) -> io::Result<Value>>,
+    /// Per-door startup setup metadata sent once before the first call.
+    pub setups: BTreeMap<String, DoorSetup>,
+    /// Named isolated test databases mounted for this Host session.
+    pub databases: BTreeMap<String, DatabaseResource>,
+    /// Local-test mode flag required to enable `sql.local_query`.
+    pub local_test_mode: bool,
+    /// Optional RFC 3339 UTC fixed timestamp applied to setup, `clock.now`, and SQLite clocks.
+    pub fixed_time: Option<String>,
+    /// Opt-in detailed capture recording (nested calls, DB calls, before/after tables).
+    pub record: bool,
+    /// Optional per-frame read/write timeout override (defaults to 5 seconds).
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Check {
+    pub result: Value,
+    pub invoked: Vec<Target>,
+    pub actions: Vec<String>,
+    pub transaction: &'static str,
+    pub setup_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<String>,
+    pub recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<ExecutionRecording>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaseReport {
+    pub steps: Vec<Check>,
+    pub transaction: &'static str,
+    pub persistent_process: bool,
+}
+
+pub struct DoorPool {
+    dbs: Option<DbPool>,
+    seed: String,
+    config: DoorConfig,
+    fixed_time: Option<String>,
+    has_executed: bool,
+    setups: BTreeMap<String, DoorSetup>,
+    doors: BTreeMap<String, Wire>,
+    sequence: u64,
+    state: State,
+}
+
+#[derive(Default, Clone)]
+struct State {
+    values: BTreeMap<String, Value>,
+    collections: BTreeMap<String, BTreeMap<String, Value>>,
+    next: u64,
+    approx_bytes: usize,
+}
+
+impl State {
+    fn value_bytes(val: &Value) -> usize {
+        fn walk(v: &Value) -> usize {
+            match v {
+                Value::Null | Value::Bool(_) | Value::Number(_) => 32,
+                Value::String(s) => 32usize.saturating_add(s.len()),
+                Value::Array(items) => items
+                    .iter()
+                    .fold(48usize, |acc, it| acc.saturating_add(walk(it))),
+                Value::Object(map) => map.iter().fold(64usize, |acc, (k, val)| {
+                    acc.saturating_add(48)
+                        .saturating_add(k.len())
+                        .saturating_add(walk(val))
+                }),
+            }
+        }
+        walk(val)
+    }
+
+    fn set_kv(&mut self, key: &str, value: Value) -> io::Result<()> {
+        let new_bytes = key.len().saturating_add(Self::value_bytes(&value));
+        let old_bytes = self
+            .values
+            .get(key)
+            .map_or(0, |v| key.len().saturating_add(Self::value_bytes(v)));
+        let next_total = self
+            .approx_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_SESSION_STATE_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.values.insert(key.into(), value);
+        self.approx_bytes = next_total;
+        Ok(())
+    }
+
+    fn delete_kv(&mut self, key: &str) -> bool {
+        if let Some(old) = self.values.remove(key) {
+            let old_bytes = key.len().saturating_add(Self::value_bytes(&old));
+            self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn put_collection(&mut self, collection: &str, key: String, value: Value) -> io::Result<()> {
+        let new_bytes = collection
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(Self::value_bytes(&value));
+        let old_bytes = self
+            .collections
+            .get(collection)
+            .and_then(|c| c.get(&key))
+            .map_or(0, |v| {
+                collection
+                    .len()
+                    .saturating_add(key.len())
+                    .saturating_add(Self::value_bytes(v))
+            });
+        let next_total = self
+            .approx_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_SESSION_STATE_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.collections
+            .entry(collection.into())
+            .or_default()
+            .insert(key, value);
+        self.approx_bytes = next_total;
+        Ok(())
+    }
+
+    fn delete_collection(&mut self, collection: &str, key: &str) -> bool {
+        let Some(map) = self.collections.get_mut(collection) else {
+            return false;
+        };
+        let Some(old) = map.remove(key) else {
+            return false;
+        };
+        let empty = map.is_empty();
+        if empty {
+            self.collections.remove(collection);
+        }
+        let old_bytes = collection
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(Self::value_bytes(&old));
+        self.approx_bytes = self.approx_bytes.saturating_sub(old_bytes);
+        true
+    }
+}
+
+impl DoorPool {
+    pub fn new(config: DoorConfig, seed: &str) -> io::Result<Self> {
+        let mut effective_fixed_time = config.fixed_time.clone();
+        if let Some(raw) = effective_fixed_time.as_deref() {
+            parse_fixed_time(raw)?;
+        }
+        for setup in config.setups.values() {
+            validate_setup(setup, effective_fixed_time.as_deref())?;
+            if effective_fixed_time.is_none() {
+                if let Some(ts) = setup.fixed_time.as_deref() {
+                    effective_fixed_time = Some(ts.to_owned());
+                }
+            }
+        }
+        validate_database_configs(&config.databases)?;
+        let timeout = config.timeout.unwrap_or(Duration::from_secs(5));
+        // When fixed_time is already known (or no custom DB/seed needs deferred clock binding),
+        // open databases eagerly; otherwise defer seeding until bind_with_setup or first run
+        // so a setup-only fixed_time binds the SQLite clock BEFORE seed SQL executes.
+        let dbs = if let Some(raw) = effective_fixed_time.as_deref() {
+            let dt = parse_fixed_time(raw)?;
+            Some(DbPool::open(
+                &config.databases,
+                seed,
+                Some(dt),
+                Some(raw),
+                timeout,
+            )?)
+        } else if config.databases.is_empty() && seed.is_empty() {
+            Some(DbPool::open(&config.databases, seed, None, None, timeout)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            dbs,
+            seed: seed.to_owned(),
+            config,
+            fixed_time: effective_fixed_time,
+            has_executed: false,
+            setups: BTreeMap::new(),
+            doors: BTreeMap::new(),
+            sequence: 0,
+            state: State::default(),
+        })
+    }
+
+    fn timeout(&self) -> Duration {
+        self.config.timeout.unwrap_or(Duration::from_secs(5))
+    }
+
+    fn ensure_dbs(&mut self) -> io::Result<&mut DbPool> {
+        if self.dbs.is_none() {
+            let dt = match self.fixed_time.as_deref() {
+                Some(raw) => Some(parse_fixed_time(raw)?),
+                None => None,
+            };
+            let opened = DbPool::open(
+                &self.config.databases,
+                &self.seed,
+                dt,
+                self.fixed_time.as_deref(),
+                self.timeout(),
+            )?;
+            self.dbs = Some(opened);
+        }
+        Ok(self.dbs.as_mut().expect("dbs initialized"))
+    }
+
+    fn record_enabled(&self) -> bool {
+        self.config.record
+            || self.setups.values().any(|s| s.record)
+            || self
+                .config
+                .setups
+                .iter()
+                .any(|(name, s)| !self.setups.contains_key(name) && s.record)
+    }
+
+    pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
+        let wire = Wire::with_timeout(executor, "door", self.timeout())?;
+        self.setups.remove(&name);
+        self.doors.insert(name, wire);
+        Ok(())
+    }
+
+    pub fn bind_with_setup(
+        &mut self,
+        name: String,
+        executor: Executor,
+        setup: DoorSetup,
+    ) -> io::Result<()> {
+        validate_setup(&setup, self.fixed_time.as_deref())?;
+        // Stage DB clock re-seeding and child process startup BEFORE mutating pool state so
+        // a failed bind never leaves stale setup or clock configuration behind. Never allow
+        // introducing a fixed clock after any turn has executed (would wipe retained DB state).
+        let staged_clock = if let Some(ts) = setup.fixed_time.as_deref() {
+            if self.fixed_time.is_none() {
+                if self.has_executed || self.doors.values().any(Wire::is_setup_done) {
+                    return Err(error("door-invalid-setup"));
+                }
+                let dt = parse_fixed_time(ts)?;
+                let new_dbs = DbPool::open(
+                    &self.config.databases,
+                    &self.seed,
+                    Some(dt),
+                    Some(ts),
+                    self.timeout(),
+                )?;
+                Some((ts.to_owned(), new_dbs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let wire = Wire::with_timeout(executor, "door", self.timeout())?;
+        if let Some((ts, new_dbs)) = staged_clock {
+            self.dbs = Some(new_dbs);
+            self.fixed_time = Some(ts);
+        }
+        self.setups.insert(name.clone(), setup);
+        self.doors.insert(name, wire);
+        Ok(())
+    }
+
+    pub fn door_pid(&self, name: &str) -> Option<u32> {
+        self.doors.get(name).map(Wire::pid)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.doors.clear();
+        self.setups.clear();
+    }
+
+    pub fn door_check(&mut self, call: Call) -> io::Result<Check> {
+        self.run(call, true)
+    }
+
+    pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+        self.ensure_dbs()?.ensure_healthy()?;
+        self.has_executed = true;
+        let record_enabled = self.record_enabled();
+        let mut recording_bytes = 0usize;
+        let before_tables = if record_enabled {
+            let bt = self
+                .dbs
+                .as_ref()
+                .expect("dbs initialized")
+                .snapshot_tables()?;
+            let bt_bytes = estimate_snapshots_bytes(&bt, MAX_TURN_RECORDING_BYTES)
+                .ok_or_else(|| error("door-result-limit"))?;
+            recording_bytes = recording_bytes.saturating_add(bt_bytes);
+            Some(bt)
+        } else {
+            None
+        };
+        self.dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .savepoint_begin("pdd_turn")?;
+        let mut staged = self.state.clone();
+        let recording = before_tables.map(|bt| ExecutionRecording {
+            before_tables: bt,
+            ..Default::default()
+        });
+        let outcome = {
+            let mut turn = Turn {
+                dbs: self.dbs.as_mut().expect("dbs initialized"),
+                config: &self.config,
+                fixed_time: self.fixed_time.as_deref(),
+                record_enabled,
+                setups: &self.setups,
+                doors: &mut self.doors,
+                sequence: &mut self.sequence,
+                state: &mut staged,
+                stack: vec![],
+                frames: 0,
+                failed: None,
+                report: Check::default(),
+                recording,
+                recording_bytes,
+                nested_counter: 0,
+            };
+            let result = turn.invoke(call);
+            (
+                result,
+                turn.failed,
+                turn.report,
+                turn.recording,
+                turn.recording_bytes,
+            )
+        };
+
+        let (result, failed, mut report, mut recording, mut recording_bytes) = outcome;
+        let dbs = self.dbs.as_mut().expect("dbs initialized");
+        let value = match result {
+            Ok(Ok(val)) => val,
+            Ok(Err(door_err)) => {
+                let _ = dbs.savepoint_rollback("pdd_turn");
+                // An earlier undeclared nested failure is terminal and cannot be masked
+                // by the caller throwing its own declared error.
+                if let Some(code) = failed {
+                    return Err(error(&code));
+                }
+                return Err(error(&door_err.code));
+            }
+            Err(err) => {
+                let _ = dbs.savepoint_rollback("pdd_turn");
+                return Err(err);
+            }
+        };
+        if let Some(code) = failed {
+            let _ = dbs.savepoint_rollback("pdd_turn");
+            return Err(error(&code));
+        }
+
+        if let Some(rec) = recording.as_mut() {
+            let after_tables = match dbs.snapshot_tables() {
+                Ok(tables) => tables,
+                Err(err) => {
+                    let _ = dbs.savepoint_rollback("pdd_turn");
+                    return Err(err);
+                }
+            };
+            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
+            let Some(after_bytes) = estimate_snapshots_bytes(&after_tables, rem) else {
+                let _ = dbs.savepoint_rollback("pdd_turn");
+                return Err(error("door-result-limit"));
+            };
+            recording_bytes = recording_bytes.saturating_add(after_bytes);
+            let _ = recording_bytes;
+            rec.after_tables = after_tables;
+        }
+        report.result = value;
+        report.clock = self.fixed_time.clone();
+        report.recorded = record_enabled;
+        report.recording = recording;
+
+        if comparison_only {
+            let validation = dbs.validate_outermost_constraints();
+            dbs.savepoint_rollback("pdd_turn")?;
+            validation?;
+            report.transaction = "rollback";
+        } else {
+            dbs.savepoint_release("pdd_turn")?;
+            self.state = staged;
+            report.transaction = "retain";
+        }
+        Ok(report)
+    }
+
+    /// Run sequential steps of a case against the same persistent door processes.
+    /// Sends `setup` once per door process, preserves in-memory module state and
+    /// intermediate database/state mutations across steps, and always tears down all
+    /// door child processes cleanly before returning (including on every error path).
+    pub fn run_case(&mut self, steps: Vec<Call>, comparison_only: bool) -> io::Result<CaseReport> {
+        let res = self.run_case_inner(steps, comparison_only);
+        self.shutdown();
+        res
+    }
+
+    fn run_case_inner(
+        &mut self,
+        steps: Vec<Call>,
+        comparison_only: bool,
+    ) -> io::Result<CaseReport> {
+        self.ensure_dbs()?.ensure_healthy()?;
+        self.has_executed = true;
+        let initial_state = self.state.clone();
+        self.dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .savepoint_begin("pdd_case")?;
+        let mut reports = Vec::with_capacity(steps.len());
+        let mut case_report_bytes = 0usize;
+        for step in steps {
+            match self.run(step, false) {
+                Ok(check) => {
+                    let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_report_bytes);
+                    let Some(step_bytes) = estimate_check_bytes(&check, rem) else {
+                        let _ = self
+                            .dbs
+                            .as_mut()
+                            .expect("dbs initialized")
+                            .savepoint_rollback("pdd_case");
+                        self.state = initial_state;
+                        return Err(error("door-result-limit"));
+                    };
+                    case_report_bytes = case_report_bytes.saturating_add(step_bytes);
+                    reports.push(check);
+                }
+                Err(err) => {
+                    let _ = self
+                        .dbs
+                        .as_mut()
+                        .expect("dbs initialized")
+                        .savepoint_rollback("pdd_case");
+                    self.state = initial_state;
+                    return Err(err);
+                }
+            }
+        }
+        let dbs = self.dbs.as_mut().expect("dbs initialized");
+        let transaction = if comparison_only {
+            self.state = initial_state;
+            let validation = dbs.validate_outermost_constraints();
+            dbs.savepoint_rollback("pdd_case")?;
+            validation?;
+            "rollback"
+        } else {
+            if let Err(err) = dbs.savepoint_release("pdd_case") {
+                self.state = initial_state;
+                return Err(err);
+            }
+            "retain"
+        };
+        let persistent_process = reports.len() >= 2;
+        Ok(CaseReport {
+            steps: reports,
+            transaction,
+            persistent_process,
+        })
+    }
+}
+
+type Reply = Result<Value, DoorError>;
+
+struct Turn<'a> {
+    failed: Option<String>,
+    dbs: &'a mut DbPool,
+    config: &'a DoorConfig,
+    fixed_time: Option<&'a str>,
+    record_enabled: bool,
+    setups: &'a BTreeMap<String, DoorSetup>,
+    doors: &'a mut BTreeMap<String, Wire>,
+    sequence: &'a mut u64,
+    state: &'a mut State,
+    stack: Vec<Target>,
+    frames: usize,
+    report: Check,
+    recording: Option<ExecutionRecording>,
+    recording_bytes: usize,
+    nested_counter: u64,
+}
+
+impl Turn<'_> {
+    fn charge_recording(&mut self, bytes: usize) -> io::Result<()> {
+        let next = self.recording_bytes.saturating_add(bytes);
+        if next > MAX_TURN_RECORDING_BYTES {
+            return Err(error("door-result-limit"));
+        }
+        self.recording_bytes = next;
+        Ok(())
+    }
+    fn ensure_setup(&mut self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
+        if wire.is_setup_done() {
+            return Ok(());
+        }
+        let mut setup = self
+            .setups
+            .get(door_name)
+            .or_else(|| self.config.setups.get(door_name))
+            .cloned()
+            .unwrap_or_default();
+        if setup.fixed_time.is_none() {
+            setup.fixed_time = self.fixed_time.map(str::to_owned);
+        }
+        if !setup.record {
+            setup.record = self.record_enabled;
+        }
+        if setup.declared_errors.is_empty() {
+            let mut declared: BTreeSet<String> = BTreeSet::new();
+            for route in self.config.routes.values() {
+                if route.door == door_name {
+                    for code in &route.errors {
+                        if is_valid_error_code(code) && !code.starts_with("door-") {
+                            declared.insert(code.clone());
+                        }
+                    }
+                }
+            }
+            setup.declared_errors = declared.into_iter().collect();
+        }
+        validate_setup(&setup, self.fixed_time)?;
+        let deadline = Instant::now() + wire.timeout();
+        wire.send_until(json!({"v": "pdd.door.v2", "setup": setup}), deadline)?;
+        let ack = wire.read_until(deadline)?;
+        validate_setup_ack(&ack)?;
+        wire.mark_setup_done();
+        self.report.setup_sent = true;
+        Ok(())
+    }
+
+    fn invoke(&mut self, call: Call) -> io::Result<Reply> {
+        let target = (call.prompt.clone(), call.op.clone());
+        if self.stack.contains(&target) {
+            return Err(error("door-cycle"));
+        }
+        if self.stack.len() > 8 {
+            return Err(error("door-depth-limit"));
+        }
+        let route = self
+            .config
+            .routes
+            .get(&target)
+            .ok_or_else(|| error("door-invoke-denied"))?
+            .clone();
+        // An active channel cannot consume another call until its final reply.
+        let mut wire = self
+            .doors
+            .remove(&route.door)
+            .ok_or_else(|| error("door-transport-busy"))?;
+        self.stack.push(target);
+        let result = self
+            .ensure_setup(&route.door, &mut wire)
+            .and_then(|()| self.exchange(&mut wire, &route, call));
+        self.stack.pop();
+        // Never reuse a channel left waiting for an intermediate response or broken on setup/timeout.
+        if result.is_ok() {
+            self.doors.insert(route.door, wire);
+        }
+        result
+    }
+
+    fn exchange(&mut self, wire: &mut Wire, route: &DoorRoute, call: Call) -> io::Result<Reply> {
+        *self.sequence += 1;
+        let id = *self.sequence;
+        if id > 9_007_199_254_740_991 {
+            return Err(error("door-id-limit"));
+        }
+        let mut deadline = Instant::now() + wire.timeout();
+        wire.send_until(
+            json!({"v": "pdd.door.v2", "id": id, "call": call}),
+            deadline,
+        )?;
+        loop {
+            self.frames += 1;
+            if self.frames > 256 {
+                return Err(error("door-frame-limit"));
+            }
+            let frame = wire.read_until(deadline)?;
+            if frame["id"].as_u64() != Some(id) || frame.as_object().is_none_or(|m| m.len() != 2) {
+                return Err(error("door-invalid-frame"));
+            }
+            if let Some(result) = frame.get("result") {
+                return Ok(Ok(result.clone()));
+            }
+            if let Some(failure) = frame.get("error") {
+                let door_err = parse_door_error(failure, route)?;
+                return Ok(Err(door_err));
+            }
+            if let Some(invoke) = frame.get("invoke") {
+                let nested: Call = serde_json::from_value(invoke.clone())
+                    .map_err(|_| error("door-invalid-frame"))?;
+                let target = (nested.prompt.clone(), nested.op.clone());
+                if self.stack.contains(&target) {
+                    return Err(error("door-cycle"));
+                }
+                if !route.invokes.contains(&target) {
+                    return Err(error("door-invoke-denied"));
+                }
+                self.report.invoked.push(target);
+                self.nested_counter += 1;
+                let sp = format!("pdd_nested_{}", self.nested_counter);
+                let saved_state = self.state.clone();
+                self.dbs.savepoint_begin(&sp)?;
+                let nested_input = nested.input.clone();
+                let nested_prompt = nested.prompt.clone();
+                let nested_op = nested.op.clone();
+                match self.invoke(nested) {
+                    Ok(Ok(result)) => {
+                        self.dbs.savepoint_release(&sp)?;
+                        if self.recording.is_some() {
+                            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                            let cost = estimate_recorded_call_bytes(
+                                &nested_prompt,
+                                &nested_op,
+                                &nested_input,
+                                Some(&result),
+                                None,
+                                rem,
+                            )
+                            .ok_or_else(|| error("door-result-limit"))?;
+                            self.charge_recording(cost)?;
+                            if let Some(rec) = self.recording.as_mut() {
+                                rec.calls.push(RecordedCall {
+                                    prompt: nested_prompt,
+                                    op: nested_op,
+                                    input: nested_input,
+                                    output: Some(result.clone()),
+                                    error: None,
+                                });
+                            }
+                        }
+                        deadline = Instant::now() + wire.timeout();
+                        wire.send_until(json!({"id": id, "invoke_result": result}), deadline)?;
+                    }
+                    Ok(Err(door_err)) => {
+                        self.dbs.savepoint_rollback(&sp)?;
+                        *self.state = saved_state;
+                        if self.recording.is_some() {
+                            let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                            let cost = estimate_recorded_call_bytes(
+                                &nested_prompt,
+                                &nested_op,
+                                &nested_input,
+                                None,
+                                Some(&door_err),
+                                rem,
+                            )
+                            .ok_or_else(|| error("door-result-limit"))?;
+                            self.charge_recording(cost)?;
+                            if let Some(rec) = self.recording.as_mut() {
+                                rec.calls.push(RecordedCall {
+                                    prompt: nested_prompt,
+                                    op: nested_op,
+                                    input: nested_input,
+                                    output: None,
+                                    error: Some(door_err.clone()),
+                                });
+                            }
+                        }
+                        deadline = Instant::now() + wire.timeout();
+                        if door_err.declared {
+                            self.report.declared_error = Some(door_err.code.clone());
+                            wire.send_until(json!({"id": id, "error": door_err}), deadline)?;
+                        } else {
+                            self.failed = Some(door_err.code.clone());
+                            wire.send_until(
+                                json!({
+                                    "id": id,
+                                    "error": {"code": door_err.code, "declared": false}
+                                }),
+                                deadline,
+                            )?;
+                        }
+                    }
+                    Err(err) => {
+                        // Preserve the original nested error (e.g. `door-timeout`) even if SQLite
+                        // auto-rolled back the savepoint during interruption.
+                        let _ = self.dbs.savepoint_rollback(&sp);
+                        *self.state = saved_state;
+                        return Err(err);
+                    }
+                }
+            } else if let Some(action) = frame.get("port") {
+                let result = self.port(route, action)?;
+                deadline = Instant::now() + wire.timeout();
+                wire.send_until(json!({"id": id, "reply": result}), deadline)?;
+            } else {
+                return Err(error("door-invalid-frame"));
+            }
+        }
+    }
+
+    fn resolve_db(
+        &self,
+        route: &DoorRoute,
+        resource: &str,
+    ) -> io::Result<(&super::door_sql::MountedDb, DbGrants)> {
+        self.dbs.ensure_healthy()?;
+        let mounted = self
+            .dbs
+            .dbs
+            .get(resource)
+            .ok_or_else(|| error("door-resource-denied"))?;
+        let grants = if let Some(route_grant) = route.db_grants.get(resource) {
+            DbGrants {
+                read: route_grant.read && mounted.grants.read,
+                write: route_grant.write && mounted.grants.write,
+            }
+        } else if route.db_grants.is_empty() && resource == "default" {
+            mounted.grants
+        } else {
+            return Err(error("door-resource-denied"));
+        };
+        Ok((mounted, grants))
+    }
+
+    fn port(&mut self, route: &DoorRoute, action: &Value) -> io::Result<Value> {
+        let op = action["op"].as_str().ok_or_else(invalid_action)?;
+        let args = &action["args"];
+        let args_obj = args.as_object().ok_or_else(invalid_action)?;
+        if action.as_object().is_none_or(|m| m.len() != 2) {
+            return Err(invalid_action());
+        }
+
+        let valid_shape = match op {
+            "key-value.get" | "key-value.delete" => exact_keys(args_obj, &["key"]),
+            "key-value.set" => exact_keys(args_obj, &["key", "value"]),
+            "collection.list" => exact_keys(args_obj, &["collection"]),
+            "collection.put" => exact_keys(args_obj, &["collection", "key", "value"]),
+            "collection.delete" => exact_keys(args_obj, &["collection", "key"]),
+            "collection.append" => exact_keys(args_obj, &["collection", "value"]),
+            "clock.now" => args_obj.is_empty(),
+            "compute" => exact_keys(args_obj, &["name", "input"]),
+            "sql.execute" => {
+                exact_keys(args_obj, &["statement", "params"])
+                    || exact_keys(args_obj, &["resource", "statement", "params"])
+            }
+            "sql.local_query" => exact_keys(args_obj, &["resource", "sql", "params"]),
+            _ => false,
+        };
+        if !valid_shape {
+            return Err(invalid_action());
+        }
+
+        let text = |key: &str| {
+            args[key]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\0'))
+                .ok_or_else(invalid_action)
+        };
+
+        if op == "sql.local_query" && !self.config.local_test_mode {
+            return Err(error("door-local-test-only"));
+        }
+        if !route.actions.contains(op) {
+            return Err(error("door-action-denied"));
+        }
+
+        let key = if args_obj.contains_key("key") {
+            text("key")?
+        } else {
+            ""
+        };
+        let collection = if args_obj.contains_key("collection") {
+            text("collection")?
+        } else {
+            ""
+        };
+
+        let value = &args["value"];
+        let result = match op {
+            "key-value.get" => self.state.values.get(key).cloned().unwrap_or_default(),
+            "key-value.set" => {
+                self.state.set_kv(key, value.clone())?;
+                Value::Null
+            }
+            "key-value.delete" => json!(self.state.delete_kv(key)),
+            "collection.list" => json!(self
+                .state
+                .collections
+                .get(collection)
+                .into_iter()
+                .flat_map(|c| c.values())
+                .collect::<Vec<_>>()),
+            "collection.put" => {
+                self.state
+                    .put_collection(collection, key.into(), value.clone())?;
+                Value::Null
+            }
+            "collection.delete" => json!(self.state.delete_collection(collection, key)),
+            "collection.append" => {
+                let id = loop {
+                    self.state.next += 1;
+                    let candidate = format!("{:020}", self.state.next);
+                    let exists = self
+                        .state
+                        .collections
+                        .get(collection)
+                        .is_some_and(|items| items.contains_key(&candidate));
+                    if !exists {
+                        break candidate;
+                    }
+                };
+                self.state
+                    .put_collection(collection, id.clone(), value.clone())?;
+                json!(id)
+            }
+            "clock.now" => match self.fixed_time {
+                Some(ts) => json!(ts),
+                None => json!(chrono::Utc::now().to_rfc3339()),
+            },
+            "compute" => {
+                let compute_name = identifier(text("name")?)?;
+                self.config
+                    .compute
+                    .get(compute_name)
+                    .ok_or_else(|| error("door-action-denied"))?(&args["input"])?
+            }
+            "sql.execute" => {
+                let resource = if args_obj.contains_key("resource") {
+                    identifier(text("resource")?)?
+                } else {
+                    "default"
+                };
+                let name = identifier(text("statement")?)?;
+                let params = &args["params"];
+                if !params.is_array() && !params.is_object() {
+                    return Err(invalid_action());
+                }
+                let sql = self
+                    .config
+                    .statements
+                    .get(name)
+                    .ok_or_else(|| error("door-statement-denied"))?
+                    .clone();
+                let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
+                let exec = {
+                    let (mounted, grants) = self.resolve_db(route, resource)?;
+                    execute_sql(
+                        &mounted.conn,
+                        &sql,
+                        params,
+                        SqlExecOptions {
+                            grants,
+                            enforce_single_stmt: true,
+                            local_query: false,
+                            timeout,
+                            active_deadline: Some(std::sync::Arc::clone(&mounted.active_deadline)),
+                        },
+                    )?
+                };
+                self.report.resource = Some(resource.to_owned());
+                if exec.did_write {
+                    self.dbs.mark_dirty(resource);
+                }
+                if self.recording.is_some() {
+                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                    let cost = estimate_recorded_db_call_bytes(
+                        resource,
+                        "sql.execute",
+                        Some(name),
+                        &sql,
+                        params,
+                        &exec.rows,
+                        rem,
+                    )
+                    .ok_or_else(|| error("door-result-limit"))?;
+                    self.charge_recording(cost)?;
+                    if let Some(rec) = self.recording.as_mut() {
+                        rec.db_calls.push(RecordedDbCall {
+                            resource: resource.to_owned(),
+                            action: "sql.execute".into(),
+                            statement: Some(name.to_owned()),
+                            sql,
+                            params: params.clone(),
+                            row_count: exec.rows.len(),
+                            rows: exec.rows,
+                            affected_rows: exec.affected_rows,
+                        });
+                    }
+                }
+                exec.wire_value
+            }
+            "sql.local_query" => {
+                let resource = identifier(text("resource")?)?;
+                let sql = args["sql"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 32 * 1024 && !s.contains('\0'))
+                    .ok_or_else(invalid_action)?;
+                let params = &args["params"];
+                if !params.is_array() && !params.is_object() {
+                    return Err(invalid_action());
+                }
+                let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
+                let exec = {
+                    let (mounted, grants) = self.resolve_db(route, resource)?;
+                    execute_sql(
+                        &mounted.conn,
+                        sql,
+                        params,
+                        SqlExecOptions {
+                            grants,
+                            enforce_single_stmt: true,
+                            local_query: true,
+                            timeout,
+                            active_deadline: Some(std::sync::Arc::clone(&mounted.active_deadline)),
+                        },
+                    )?
+                };
+                self.report.resource = Some(resource.to_owned());
+                if exec.did_write {
+                    self.dbs.mark_dirty(resource);
+                }
+                if self.recording.is_some() {
+                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
+                    let cost = estimate_recorded_db_call_bytes(
+                        resource,
+                        "sql.local_query",
+                        None,
+                        sql,
+                        params,
+                        &exec.rows,
+                        rem,
+                    )
+                    .ok_or_else(|| error("door-result-limit"))?;
+                    self.charge_recording(cost)?;
+                    if let Some(rec) = self.recording.as_mut() {
+                        rec.db_calls.push(RecordedDbCall {
+                            resource: resource.to_owned(),
+                            action: "sql.local_query".into(),
+                            statement: None,
+                            sql: sql.to_owned(),
+                            params: params.clone(),
+                            row_count: exec.rows.len(),
+                            rows: exec.rows,
+                            affected_rows: exec.affected_rows,
+                        });
+                    }
+                }
+                exec.wire_value
+            }
+            _ => return Err(invalid_action()),
+        };
+        self.report.actions.push(op.into());
+        Ok(result)
+    }
+}
+
+fn json_escaped_str_bytes(s: &str, max_remaining: usize) -> Option<usize> {
+    let mut used = 2usize; // surrounding quotes
+    if used > max_remaining {
+        return None;
+    }
+    for &b in s.as_bytes() {
+        let add = match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+        used = used.checked_add(add)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    Some(used)
+}
+
+fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
+    fn walk(val: &Value, rem: &mut usize) -> Option<()> {
+        let charge = |n: usize, rem: &mut usize| -> Option<()> {
+            if n > *rem {
+                None
+            } else {
+                *rem -= n;
+                Some(())
+            }
+        };
+        match val {
+            Value::Null => charge(4, rem),
+            Value::Bool(b) => charge(if *b { 4 } else { 5 }, rem),
+            Value::Number(n) => charge(n.to_string().len(), rem),
+            Value::String(s) => {
+                let n = json_escaped_str_bytes(s, *rem)?;
+                *rem -= n;
+                Some(())
+            }
+            Value::Array(items) => {
+                charge(2, rem)?;
+                for item in items {
+                    charge(1, rem)?;
+                    walk(item, rem)?;
+                }
+                Some(())
+            }
+            Value::Object(map) => {
+                charge(2, rem)?;
+                for (k, v) in map {
+                    let kn = json_escaped_str_bytes(k, *rem)?;
+                    *rem -= kn;
+                    charge(2, rem)?; // : and ,
+                    walk(v, rem)?;
+                }
+                Some(())
+            }
+        }
+    }
+    let mut rem = max_remaining;
+    walk(val, &mut rem)?;
+    Some(max_remaining - rem)
+}
+
+fn estimate_snapshots_bytes(snaps: &TableSnapshots, max_remaining: usize) -> Option<usize> {
+    let mut used = 2usize;
+    if used > max_remaining {
+        return None;
+    }
+    for (res, tables) in snaps {
+        let rbytes = json_escaped_str_bytes(res, max_remaining.saturating_sub(used))?;
+        used = used.checked_add(rbytes.saturating_add(4))?;
+        if used > max_remaining {
+            return None;
+        }
+        for (table, rows) in tables {
+            let tbytes = json_escaped_str_bytes(table, max_remaining.saturating_sub(used))?;
+            used = used.checked_add(tbytes.saturating_add(4))?;
+            if used > max_remaining {
+                return None;
+            }
+            for row in rows {
+                let row_bytes = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
+                used = used.checked_add(row_bytes.saturating_add(1))?;
+                if used > max_remaining {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(used)
+}
+
+fn estimate_recorded_call_bytes(
+    prompt: &str,
+    op: &str,
+    input: &Value,
+    output: Option<&Value>,
+    err: Option<&DoorError>,
+    max_remaining: usize,
+) -> Option<usize> {
+    let mut used = 64usize;
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(json_escaped_str_bytes(prompt, max_remaining - used)?)?;
+    used = used.checked_add(json_escaped_str_bytes(
+        op,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    used = used.checked_add(bounded_json_bytes(input, max_remaining - used)?)?;
+    if let Some(out) = output {
+        used = used.checked_add(bounded_json_bytes(out, max_remaining.saturating_sub(used))?)?;
+    }
+    if let Some(e) = err {
+        used = used.checked_add(32)?;
+        if used > max_remaining {
+            return None;
+        }
+        used = used.checked_add(json_escaped_str_bytes(&e.code, max_remaining - used)?)?;
+        if let Some(msg) = &e.message {
+            used = used.checked_add(json_escaped_str_bytes(
+                msg,
+                max_remaining.saturating_sub(used),
+            )?)?;
+        }
+        if let Some(details) = &e.details {
+            used = used.checked_add(bounded_json_bytes(
+                details,
+                max_remaining.saturating_sub(used),
+            )?)?;
+        }
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_recorded_db_call_bytes(
+    resource: &str,
+    action: &str,
+    statement: Option<&str>,
+    sql: &str,
+    params: &Value,
+    rows: &[Value],
+    max_remaining: usize,
+) -> Option<usize> {
+    let mut used = 96usize;
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(json_escaped_str_bytes(resource, max_remaining - used)?)?;
+    used = used.checked_add(json_escaped_str_bytes(
+        action,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    if let Some(st) = statement {
+        used = used.checked_add(json_escaped_str_bytes(
+            st,
+            max_remaining.saturating_sub(used),
+        )?)?;
+    }
+    used = used.checked_add(json_escaped_str_bytes(
+        sql,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    used = used.checked_add(bounded_json_bytes(params, max_remaining - used)?)?;
+    for row in rows {
+        let rb = bounded_json_bytes(row, max_remaining.saturating_sub(used))?;
+        used = used.checked_add(rb.saturating_add(1))?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_check_bytes(check: &Check, max_remaining: usize) -> Option<usize> {
+    let mut used = 128usize;
+    if used > max_remaining {
+        return None;
+    }
+    used = used.checked_add(bounded_json_bytes(&check.result, max_remaining - used)?)?;
+    for (p, op) in &check.invoked {
+        used = used.checked_add(json_escaped_str_bytes(
+            p,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(json_escaped_str_bytes(
+            op,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(4)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    for a in &check.actions {
+        used = used.checked_add(json_escaped_str_bytes(
+            a,
+            max_remaining.saturating_sub(used),
+        )?)?;
+        used = used.checked_add(1)?;
+        if used > max_remaining {
+            return None;
+        }
+    }
+    for opt in [
+        check.clock.as_deref(),
+        check.resource.as_deref(),
+        check.declared_error.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        used = used.checked_add(json_escaped_str_bytes(
+            opt,
+            max_remaining.saturating_sub(used),
+        )?)?;
+    }
+    if let Some(rec) = &check.recording {
+        used = used.checked_add(estimate_recording_bytes(
+            rec,
+            max_remaining.saturating_sub(used),
+        )?)?;
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn estimate_recording_bytes(rec: &ExecutionRecording, max_remaining: usize) -> Option<usize> {
+    let mut used = estimate_snapshots_bytes(&rec.before_tables, max_remaining)?;
+    used = used.checked_add(estimate_snapshots_bytes(
+        &rec.after_tables,
+        max_remaining.saturating_sub(used),
+    )?)?;
+    for call in &rec.calls {
+        let cb = estimate_recorded_call_bytes(
+            &call.prompt,
+            &call.op,
+            &call.input,
+            call.output.as_ref(),
+            call.error.as_ref(),
+            max_remaining.saturating_sub(used),
+        )?;
+        used = used.checked_add(cb)?;
+    }
+    for db_call in &rec.db_calls {
+        let db = estimate_recorded_db_call_bytes(
+            &db_call.resource,
+            &db_call.action,
+            db_call.statement.as_deref(),
+            &db_call.sql,
+            &db_call.params,
+            &db_call.rows,
+            max_remaining.saturating_sub(used),
+        )?;
+        used = used.checked_add(db)?;
+    }
+    (used <= max_remaining).then_some(used)
+}
+
+fn exact_keys(map: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {
+    map.len() == expected.len() && expected.iter().all(|k| map.contains_key(*k))
+}
+
+fn is_valid_error_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 128
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.contains('\0')
+        || Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError> {
+    let obj = failure
+        .as_object()
+        .ok_or_else(|| error("door-invalid-frame"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "code" | "message" | "details" | "declared") {
+            return Err(error("door-invalid-frame"));
+        }
+    }
+    let code = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_error_code(s))
+        .ok_or_else(|| error("door-invalid-frame"))?;
+    let explicit_declared = match obj.get("declared") {
+        None => None,
+        Some(d) => Some(d.as_bool().ok_or_else(|| error("door-invalid-frame"))?),
+    };
+    let message = match obj.get("message") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| error("door-invalid-frame"))?;
+            if s.len() > 1024 {
+                return Err(error("door-invalid-frame"));
+            }
+            Some(s.to_owned())
+        }
+    };
+    let details = obj.get("details").cloned();
+    if code == "door-hash-mismatch" {
+        return Err(error("door-hash-mismatch"));
+    }
+    // Honor explicit `declared: false` as terminal and never treat host-reserved `door-*`
+    // codes as recoverable domain errors.
+    if explicit_declared != Some(false) && !code.starts_with("door-") && route.errors.contains(code)
+    {
+        Ok(DoorError {
+            code: code.to_owned(),
+            declared: true,
+            message,
+            details,
+        })
+    } else {
+        Ok(DoorError {
+            code: "door-application-error".into(),
+            declared: false,
+            message: None,
+            details: None,
+        })
+    }
+}
+
+fn validate_setup(setup: &DoorSetup, effective_fixed_time: Option<&str>) -> io::Result<()> {
+    if let Some(file) = setup.file.as_deref() {
+        if !is_safe_relative_path(file) {
+            return Err(error("door-invalid-setup"));
+        }
+    }
+    if let Some(ts) = setup.fixed_time.as_deref() {
+        parse_fixed_time(ts)?;
+        if let Some(existing) = effective_fixed_time {
+            if existing != ts {
+                return Err(error("door-invalid-setup"));
+            }
+        }
+    }
+    if let Some(hashes) = &setup.file_hashes {
+        if hashes.is_empty() {
+            return Err(error("door-hash-mismatch"));
+        }
+        for (path, hash) in hashes {
+            if !is_safe_relative_path(path)
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(error("door-invalid-setup"));
+            }
+        }
+    }
+    for (spec, sub) in &setup.substitutions {
+        if spec.is_empty() || spec.contains('\0') {
+            return Err(error("door-invalid-setup"));
+        }
+        match sub.kind.as_str() {
+            "prompt" => {
+                if sub.prompt.as_deref().is_none_or(str::is_empty) || sub.resource.is_some() {
+                    return Err(error("door-invalid-setup"));
+                }
+            }
+            "database" => {
+                if sub
+                    .resource
+                    .as_deref()
+                    .is_none_or(|r| identifier(r).is_err())
+                    || sub.prompt.is_some()
+                {
+                    return Err(error("door-invalid-setup"));
+                }
+            }
+            _ => return Err(error("door-invalid-setup")),
+        }
+    }
+    if setup.declared_errors.len() > 256 {
+        return Err(error("door-invalid-setup"));
+    }
+    for code in &setup.declared_errors {
+        if !is_valid_error_code(code) || code.starts_with("door-") {
+            return Err(error("door-invalid-setup"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_setup_ack(ack: &Value) -> io::Result<()> {
+    let obj = ack.as_object().ok_or_else(|| error("door-invalid-frame"))?;
+    if let Some(v) = obj.get("v") {
+        if v.as_str() != Some("pdd.door.v2") {
+            return Err(error("door-invalid-frame"));
+        }
+    }
+    let has_v = obj.contains_key("v");
+    let expected_len = if has_v { 2 } else { 1 };
+    if obj.len() != expected_len {
+        return Err(error("door-invalid-frame"));
+    }
+    if obj.get("setup_ok") == Some(&Value::Bool(true))
+        || obj.get("ready") == Some(&Value::Bool(true))
+    {
+        return Ok(());
+    }
+    if let Some(err_val) = obj.get("error") {
+        let err_obj = err_val
+            .as_object()
+            .ok_or_else(|| error("door-invalid-frame"))?;
+        let code = err_obj
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_error_code(s))
+            .ok_or_else(|| error("door-invalid-frame"))?;
+        // Allow adapter setup error `door-hash-mismatch` or non-host-reserved codes;
+        // never allow an adapter to spoof host-reserved `door-*` error codes.
+        if code.starts_with("door-") && code != "door-hash-mismatch" {
+            return Err(error("door-invalid-frame"));
+        }
+        return Err(error(code));
+    }
+    Err(error("door-invalid-frame"))
+}
