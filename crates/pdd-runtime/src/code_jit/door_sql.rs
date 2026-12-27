@@ -731,6 +731,46 @@ impl DbPool {
         Ok(())
     }
 
+    /// Non-committing outermost deferred foreign-key validation across all mounted DBs.
+    /// Invoked before both outermost commit (`savepoint_release`) and comparison-only
+    /// rollback (`door_check` / comparison `run_case`) so comparison runs never report
+    /// success for a final database state that would fail to commit.
+    pub fn validate_outermost_constraints(&self) -> io::Result<()> {
+        self.ensure_healthy()?;
+        if self.savepoint_depth != 1 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.timeout;
+        let mut fk_budget = MAX_FK_CHECK_BYTES;
+        for (res_name, mounted) in &self.dbs {
+            let count = deferred_fk_count(&mounted.conn)?;
+            if count > 0 {
+                return Err(error("door-db-operation-failed"));
+            }
+            if self.dirty_dbs.contains(res_name) {
+                let fk_violation = if mounted.preexisting_fk_clean {
+                    has_any_fk_violation(&mounted.conn, deadline)?
+                } else {
+                    let current = collect_fk_violations(&mounted.conn, deadline, &mut fk_budget)?;
+                    let baseline = self.pre_tx_fk_violations.get(res_name);
+                    current.iter().any(|(key, &cur_count)| {
+                        // WITHOUT ROWID tables report NULL rowid in PRAGMA foreign_key_check,
+                        // making violation identity ambiguous across mutations: fail closed!
+                        if key.1.is_none() {
+                            return true;
+                        }
+                        let base_count = baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
+                        cur_count > base_count
+                    })
+                };
+                if fk_violation {
+                    return Err(error("door-db-operation-failed"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn savepoint_release(&mut self, name: &str) -> io::Result<()> {
         self.savepoint_release_with_hooks(name, |_, _| Ok(()), |_, _| Ok(()))
     }
@@ -749,64 +789,12 @@ impl DbPool {
         let depth = self.savepoint_depth;
         let deadline = Instant::now() + self.timeout;
 
-        // Validate deferred foreign-key constraints across all DBs before releasing ANY
-        // outermost savepoint. Combine O(1) SQLITE_DBSTATUS_DEFERRED_FKS with exact bounded
-        // `PRAGMA foreign_key_check` on every dirty DB so even transactions that repair one
-        // pre-existing orphan while introducing a new violation are caught reliably.
         if depth == 1 {
-            let mut fk_budget = MAX_FK_CHECK_BYTES;
-            for (res_name, mounted) in &self.dbs {
-                let count = match deferred_fk_count(&mounted.conn) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        if self.savepoint_rollback(name).is_err() {
-                            self.poisoned = true;
-                        }
-                        return Err(err);
-                    }
-                };
-                if count > 0 {
-                    if self.savepoint_rollback(name).is_err() {
-                        self.poisoned = true;
-                    }
-                    return Err(error("door-db-operation-failed"));
+            if let Err(err) = self.validate_outermost_constraints() {
+                if self.savepoint_rollback(name).is_err() {
+                    self.poisoned = true;
                 }
-                if self.dirty_dbs.contains(res_name) {
-                    let fk_violation = if mounted.preexisting_fk_clean {
-                        has_any_fk_violation(&mounted.conn, deadline)
-                    } else {
-                        collect_fk_violations(&mounted.conn, deadline, &mut fk_budget).map(
-                            |current| {
-                                let baseline = self.pre_tx_fk_violations.get(res_name);
-                                current.iter().any(|(key, &cur_count)| {
-                                    // WITHOUT ROWID tables report NULL rowid in PRAGMA foreign_key_check,
-                                    // making violation identity ambiguous across mutations: fail closed!
-                                    if key.1.is_none() {
-                                        return true;
-                                    }
-                                    let base_count =
-                                        baseline.and_then(|b| b.get(key)).copied().unwrap_or(0);
-                                    cur_count > base_count
-                                })
-                            },
-                        )
-                    };
-                    match fk_violation {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            if self.savepoint_rollback(name).is_err() {
-                                self.poisoned = true;
-                            }
-                            return Err(error("door-db-operation-failed"));
-                        }
-                        Err(err) => {
-                            if self.savepoint_rollback(name).is_err() {
-                                self.poisoned = true;
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
+                return Err(err);
             }
         }
 

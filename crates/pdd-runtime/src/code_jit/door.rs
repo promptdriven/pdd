@@ -519,7 +519,9 @@ impl DoorPool {
         report.recording = recording;
 
         if comparison_only {
+            let validation = dbs.validate_outermost_constraints();
             dbs.savepoint_rollback("pdd_turn")?;
+            validation?;
             report.transaction = "rollback";
         } else {
             dbs.savepoint_release("pdd_turn")?;
@@ -583,7 +585,9 @@ impl DoorPool {
         let dbs = self.dbs.as_mut().expect("dbs initialized");
         let transaction = if comparison_only {
             self.state = initial_state;
+            let validation = dbs.validate_outermost_constraints();
             dbs.savepoint_rollback("pdd_case")?;
+            validation?;
             "rollback"
         } else {
             if let Err(err) = dbs.savepoint_release("pdd_case") {
@@ -1119,7 +1123,7 @@ fn bounded_json_bytes(val: &Value, max_remaining: usize) -> Option<usize> {
         match val {
             Value::Null => charge(4, rem),
             Value::Bool(b) => charge(if *b { 4 } else { 5 }, rem),
-            Value::Number(_) => charge(24, rem),
+            Value::Number(n) => charge(n.to_string().len(), rem),
             Value::String(s) => {
                 let n = json_escaped_str_bytes(s, *rem)?;
                 *rem -= n;

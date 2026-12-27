@@ -795,8 +795,10 @@ function installModuleHooks(
           if (liveCanon !== canonUrl) {
             failHash();
           }
+          const suffixIdx = specifier.search(/[?#]/);
+          const suffix = suffixIdx === -1 ? '' : specifier.slice(suffixIdx);
           return {
-            url: canonUrl,
+            url: canonUrl + suffix,
             format: formatForPinnedUrl(canonUrl, undefined, pinnedSources.get(canonUrl), realRoot, pinnedSources),
             shortCircuit: true,
           };

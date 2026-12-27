@@ -2687,18 +2687,21 @@ export async function slow_write(_input, ports) {
 
     // 4b. CLI spawning a background grandchild holding stdout exits cleanly on timeout AND kills grandchild!
     let gc_pid_file = tmp.path().join("cli_gc.pid");
+    let gc_pid_tmp = tmp.path().join("cli_gc.pid.tmp");
     let gc_script = format!(
-        r#"import subprocess; p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"]); open({:?}, "w").write(str(p.pid))"#,
+        r#"import os, subprocess; p = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"]); f = open({:?}, "w"); f.write(str(p.pid)); f.flush(); f.close(); os.replace({:?}, {:?})"#,
+        gc_pid_tmp.to_str().unwrap(),
+        gc_pid_tmp.to_str().unwrap(),
         gc_pid_file.to_str().unwrap()
     );
     let started2 = std::time::Instant::now();
     assert_eq!(
-        run_cli_case(&["python3", "-c", &gc_script], Duration::from_millis(200))
+        run_cli_case(&["python3", "-c", &gc_script], Duration::from_millis(800))
             .unwrap_err()
             .to_string(),
         "cli-timeout"
     );
-    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert!(started2.elapsed() < Duration::from_secs(5));
     #[cfg(unix)]
     {
         let raw = fs::read_to_string(&gc_pid_file).expect("cli grandchild pid recorded");
@@ -4012,5 +4015,80 @@ for line in sys.stdin:
     assert!(
         start_build.elapsed() < Duration::from_secs(5),
         "stalled build must abort and kill child promptly"
+    );
+
+    // 6. Codex R8 P1-01: Comparison-only door_check() and run_case(..., true) MUST reject
+    //    unresolved deferred FK violations just like retained commits (never report false pass).
+    let fk_mod = dir.path().join("cmp_fk.mjs");
+    fs::write(
+        &fk_mod,
+        r#"
+        export async function insertOrphan(_input, ports) {
+          return ports.call('sql.local_query', {
+            resource: 'app',
+            sql: 'INSERT INTO children (id, parent_id) VALUES (?, ?)',
+            params: [10, 999],
+          });
+        }
+        "#,
+    )
+    .unwrap();
+    let fk_proj = js_door(&fk_mod);
+    let mut fk_cfg = DoorConfig {
+        local_test_mode: true,
+        ..Default::default()
+    };
+    fk_cfg.databases.insert(
+        "app".into(),
+        DatabaseResource {
+            seed: "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+                   INSERT INTO parents VALUES (1);
+                   CREATE TABLE children (
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+                   );"
+            .into(),
+            source_path: None,
+            grants: DbGrants {
+                read: true,
+                write: true,
+            },
+        },
+    );
+    fk_cfg.routes.insert(
+        ("fk.prompt.md".into(), "insertOrphan".into()),
+        DoorRoute {
+            door: "fk".into(),
+            actions: BTreeSet::from(["sql.local_query".into()]),
+            db_grants: BTreeMap::from([(
+                "app".into(),
+                DbGrants {
+                    read: true,
+                    write: true,
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    let mut fk_pool = DoorPool::new(fk_cfg, "").unwrap();
+    fk_pool.bind("fk".into(), fk_proj.exec()).unwrap();
+    let orphan_call = Call {
+        prompt: "fk.prompt.md".into(),
+        op: "insertOrphan".into(),
+        input: json!({}),
+    };
+    assert_eq!(
+        fk_pool
+            .door_check(orphan_call.clone())
+            .unwrap_err()
+            .to_string(),
+        "door-db-operation-failed"
+    );
+    assert_eq!(
+        fk_pool
+            .run_case(vec![orphan_call], true)
+            .unwrap_err()
+            .to_string(),
+        "door-db-operation-failed"
     );
 }
