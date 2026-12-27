@@ -276,12 +276,13 @@ impl RedactReplacement {
     }
 }
 
+const PLACEHOLDER: &str = "[redacted]";
+
 fn collect_known_secret_spans(
     value: &str,
     known: &[String],
     spans: &mut Vec<(usize, usize, RedactReplacement)>,
 ) {
-    const PLACEHOLDER: &str = "[redacted]";
     if known.is_empty()
         || !known
             .iter()
@@ -289,31 +290,38 @@ fn collect_known_secret_spans(
     {
         return;
     }
-    let mut i = 0;
-    while i < value.len() {
+    let placeholder_ranges: Vec<(usize, usize)> = value
+        .match_indices(PLACEHOLDER)
+        .map(|(start, _)| (start, start + PLACEHOLDER.len()))
+        .collect();
+
+    for (i, _) in value.char_indices() {
         let rest = &value[i..];
-        if let Some(matched) = known
+        let in_placeholder = placeholder_ranges
             .iter()
-            .find(|s| s.len() > PLACEHOLDER.len() && rest.starts_with(s.as_str()))
-        {
-            spans.push((i, i + matched.len(), RedactReplacement::Placeholder));
-            i += matched.len();
-            continue;
+            .copied()
+            .find(|&(ps, pe)| ps <= i && i < pe);
+        let matched = match in_placeholder {
+            Some((ps, _)) if i == ps => known
+                .iter()
+                .find(|s| s.len() > PLACEHOLDER.len() && rest.starts_with(s.as_str())),
+            Some(_) => None,
+            None => known
+                .iter()
+                .find(|s| !s.is_empty() && rest.starts_with(s.as_str())),
+        };
+        if let Some(secret) = matched {
+            let mut end = i + secret.len();
+            // Never end a match strictly inside an existing `[redacted]` literal (which would
+            // split the placeholder in half); extend to cover the full placeholder span.
+            if let Some(&(_, pe)) = placeholder_ranges
+                .iter()
+                .find(|&&(ps, pe)| ps < end && end < pe)
+            {
+                end = pe;
+            }
+            spans.push((i, end, RedactReplacement::Placeholder));
         }
-        if rest.starts_with(PLACEHOLDER) {
-            i += PLACEHOLDER.len();
-            continue;
-        }
-        if let Some(matched) = known
-            .iter()
-            .find(|s| !s.is_empty() && rest.starts_with(s.as_str()))
-        {
-            spans.push((i, i + matched.len(), RedactReplacement::Placeholder));
-            i += matched.len();
-            continue;
-        }
-        let ch = rest.chars().next().expect("non-empty slice");
-        i += ch.len_utf8();
     }
 }
 
@@ -333,17 +341,28 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
         let url_start = m.start();
         let url_end = m.end();
         let raw = m.as_str();
-        let valid_url = Url::parse(raw).is_ok();
+        let parsed = Url::parse(raw).ok();
+        let valid_url = parsed.is_some();
 
+        let mut covered_userinfo: Option<&str> = None;
         if let Some(scheme_rel) = raw.find("://") {
             let after_scheme = scheme_rel + 3;
-            let auth_end = raw[after_scheme..]
-                .find(['/', '?', '#'])
-                .map_or(raw.len(), |r| after_scheme + r);
-            if let Some(at_rel) = raw[after_scheme..auth_end].rfind('@') {
-                let u_start = url_start + after_scheme;
-                let u_end = url_start + after_scheme + at_rel;
-                if &value[u_start..u_end] != "[redacted]" {
+            // Skip redundant leading `/` or `\` authority separators that WHATWG URL parsers
+            // normalize for special http(s) schemes (e.g. `https:///alice:pw@host`).
+            let extra_seps = raw[after_scheme..]
+                .bytes()
+                .take_while(|&b| b == b'/' || b == b'\\')
+                .count();
+            let auth_start = after_scheme + extra_seps;
+            let auth_end = raw[auth_start..]
+                .find(['/', '\\', '?', '#'])
+                .map_or(raw.len(), |r| auth_start + r);
+            if let Some(at_rel) = raw[auth_start..auth_end].rfind('@') {
+                let u_start = url_start + auth_start;
+                let u_end = url_start + auth_start + at_rel;
+                let raw_userinfo = &value[u_start..u_end];
+                covered_userinfo = Some(raw_userinfo);
+                if raw_userinfo != "[redacted]" {
                     if valid_url {
                         spans.push((u_start, u_end + 1, RedactReplacement::Strip));
                     } else {
@@ -353,6 +372,39 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
             }
         }
 
+        // Defense-in-depth: if `Url::parse` recognized credentials whose boundaries disagreed with
+        // our raw authority scan, conservatively redact the entire URL span so parser-normalized
+        // credentials can never survive.
+        if let Some(ref p) = parsed {
+            let has_parsed_creds = !p.username().is_empty() || p.password().is_some();
+            if has_parsed_creds {
+                let raw_covers_parsed = covered_userinfo.is_some_and(|u| {
+                    if u == PLACEHOLDER {
+                        return true;
+                    }
+                    let decoded_u = percent_decode_str(u).decode_utf8_lossy();
+                    let decoded_user = percent_decode_str(p.username()).decode_utf8_lossy();
+                    let user_covered = p.username().is_empty()
+                        || u.contains(p.username())
+                        || decoded_u.contains(p.username())
+                        || decoded_u.contains(decoded_user.as_ref());
+                    let pass_covered = p.password().is_none_or(|pw| {
+                        let decoded_pw = percent_decode_str(pw).decode_utf8_lossy();
+                        pw.is_empty()
+                            || u.contains(pw)
+                            || decoded_u.contains(pw)
+                            || decoded_u.contains(decoded_pw.as_ref())
+                    });
+                    user_covered && pass_covered
+                });
+                if !raw_covers_parsed {
+                    spans.push((url_start, url_end, RedactReplacement::Placeholder));
+                    continue;
+                }
+            }
+        }
+
+        let mut covered_query_values: Vec<(usize, usize)> = Vec::new();
         if let Some(q_rel) = raw.find('?') {
             let q_start = url_start + q_rel + 1;
             let q_end = raw[q_rel + 1..].find('#').map_or(url_end, |h| q_start + h);
@@ -371,6 +423,7 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
                         && &value[v_start..v_end] != "[redacted]"
                     {
                         spans.push((v_start, v_end, RedactReplacement::Placeholder));
+                        covered_query_values.push((v_start, v_end));
                     }
                 }
                 if seg_end == q_end {
@@ -378,8 +431,36 @@ fn collect_url_secret_spans(value: &str, spans: &mut Vec<(usize, usize, RedactRe
                 }
                 seg_start = seg_end + 1;
             }
+            if let Some(ref p) = parsed {
+                let any_uncovered_secret_q = p.query_pairs().any(|(k, v)| {
+                    !v.is_empty()
+                        && v != "[redacted]"
+                        && url_key_re.is_match(&k)
+                        && !covered_query_values.iter().any(|&(vs, ve)| {
+                            let seg_v = &value[vs..ve];
+                            seg_v == v.as_ref()
+                                || percent_decode_str(seg_v).decode_utf8_lossy() == v.as_ref()
+                                || percent_decode_str(&seg_v.replace('+', " ")).decode_utf8_lossy()
+                                    == v.as_ref()
+                        })
+                });
+                if any_uncovered_secret_q {
+                    spans.push((q_start, q_end, RedactReplacement::Placeholder));
+                }
+            }
         }
     }
+}
+
+fn is_placeholder_with_trailing_punct(s: &str) -> bool {
+    s.strip_prefix(PLACEHOLDER).is_some_and(|rest| {
+        rest.chars().all(|c| {
+            matches!(
+                c,
+                '.' | ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '!' | '?'
+            )
+        })
+    })
 }
 
 fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, RedactReplacement)>) {
@@ -418,7 +499,7 @@ fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, Redac
         .get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+(\S+)").expect("valid regex"));
     for caps in bearer_re.captures_iter(value) {
         if let (Some(full), Some(arg)) = (caps.get(0), caps.get(1)) {
-            if !is_auth_scheme_prose_word(arg.as_str()) && !arg.as_str().contains("[redacted]") {
+            if !is_auth_scheme_prose_word(arg.as_str()) && !arg.as_str().contains(PLACEHOLDER) {
                 spans.push((full.start(), full.end(), RedactReplacement::Placeholder));
             }
         }
@@ -430,6 +511,13 @@ fn collect_token_pattern_spans(value: &str, spans: &mut Vec<(usize, usize, Redac
     });
     for caps in kv_re.captures_iter(value) {
         if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
+            let tail = &value[key.end()..full.end()];
+            let val_part = tail.trim_start_matches(|c: char| {
+                matches!(c, '"' | '\'' | ':' | '=') || c.is_whitespace()
+            });
+            if is_placeholder_with_trailing_punct(val_part) {
+                continue;
+            }
             spans.push((key.end(), full.end(), RedactReplacement::EqualsPlaceholder));
         }
     }

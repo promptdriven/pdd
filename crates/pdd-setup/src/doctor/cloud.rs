@@ -154,11 +154,15 @@ pub fn resolve_hosts_file_path(env: &BTreeMap<String, String>) -> (PathBuf, Stri
 }
 
 fn validate_runtime_url_origin(raw: &str) -> Result<String, String> {
-    let endpoint = validate_cloud_accounts_endpoint(raw).map_err(str::to_string)?;
-    let parsed = Url::parse(&endpoint.request_url).map_err(|_| "invalid URL".to_string())?;
-    if !parsed.path().is_empty() && parsed.path() != "/" {
+    let trimmed = raw.trim();
+    let raw_parsed = Url::parse(trimmed).map_err(|_| "invalid URL".to_string())?;
+    // Enforce the strict origin path rule BEFORE trailing-slash normalization so multi-slash
+    // paths like `https://runtime.promptdriven.ai///` remain rejected.
+    if !raw_parsed.path().is_empty() && raw_parsed.path() != "/" {
         return Err("path segments are not allowed".to_string());
     }
+    let endpoint = validate_cloud_accounts_endpoint(trimmed).map_err(str::to_string)?;
+    let parsed = Url::parse(&endpoint.request_url).map_err(|_| "invalid URL".to_string())?;
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
@@ -528,6 +532,37 @@ fn receive_hosts_events_until_deadline(
 ) -> HostsScanOutcome {
     let mut entries = Vec::new();
     loop {
+        // Consume any already-queued event without blocking before checking the clock so an entry
+        // confirmed just before `dl` is never dropped if the caller wakes slightly after `dl`.
+        match rx.try_recv() {
+            Ok(HostsScanEvent::Entry(entry)) => {
+                entries.push(entry);
+                continue;
+            }
+            Ok(HostsScanEvent::Done) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Ok(HostsScanEvent::TimedOut) => {
+                return HostsScanOutcome::TimedOut(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return HostsScanOutcome::Done(build_hosts_override(
+                    display_path,
+                    display_host,
+                    entries,
+                ));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
         let Some(wait_remaining) = dl.checked_duration_since(Instant::now()) else {
             cancel.store(true, Ordering::Relaxed);
             return HostsScanOutcome::TimedOut(build_hosts_override(
@@ -1370,5 +1405,45 @@ mod tests {
             other => panic!("expected TimedOut(Some(line 1)), got {other:?}"),
         }
         let _ = worker.join();
+    }
+
+    #[test]
+    fn channel_hosts_receiver_preserves_already_queued_entry_even_when_deadline_elapsed() {
+        let (tx, rx) = mpsc::channel::<HostsScanEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        tx.send(HostsScanEvent::Entry(DoctorHostsOverrideEntry {
+            line: 2,
+            address: "203.0.113.99".to_string(),
+        }))
+        .unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or_else(Instant::now);
+        let outcome = receive_hosts_events_until_deadline(
+            &rx,
+            &cancel,
+            "/etc/hosts",
+            "accounts.promptdriven.ai",
+            expired,
+        );
+        match outcome {
+            HostsScanOutcome::TimedOut(Some(ov)) => {
+                assert_eq!(ov.entries.len(), 1);
+                assert_eq!(ov.entries[0].line, 2);
+                assert_eq!(ov.entries[0].address, "203.0.113.99");
+            }
+            other => panic!("expected queued entry preserved on expired deadline, got {other:?}"),
+        }
+        drop(tx);
+    }
+
+    #[test]
+    fn validate_runtime_url_origin_rejects_multi_slash_and_abbreviated_loopback() {
+        assert!(validate_runtime_url_origin("https://runtime.promptdriven.ai").is_ok());
+        assert!(validate_runtime_url_origin("https://runtime.promptdriven.ai/").is_ok());
+        assert!(validate_runtime_url_origin("https://runtime.promptdriven.ai///").is_err());
+        assert!(validate_runtime_url_origin("http://127.1:8080").is_err());
+        assert!(validate_runtime_url_origin("http://127.0.0.1.:8080").is_err());
+        assert!(validate_runtime_url_origin("http://127.0.0.1:8080").is_ok());
     }
 }

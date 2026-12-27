@@ -597,17 +597,8 @@ fn is_loopback_url(url: &Url) -> bool {
 }
 
 fn normalize_route(url: &str, id: &str) -> Option<Url> {
-    let mut url = Url::parse(url).ok()?;
-    let loopback = is_loopback_url(&url);
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return None;
-    }
+    let endpoint = pdd_infra::http::validate_cloud_accounts_endpoint(url).ok()?;
+    let mut url = Url::parse(&endpoint.request_url).ok()?;
     let path = url.path().trim_end_matches('/');
     let suffix = format!("/v1/agy-gateway/{id}");
     let path = if path.ends_with(&suffix) {
@@ -643,16 +634,12 @@ fn parse_direct_upstream_override(
     if !endpoint.is_loopback {
         return Err(invalid());
     }
-    let url = Url::parse(raw).map_err(|_| invalid())?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !is_loopback_url(&url)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    let upstream_ep =
+        pdd_infra::http::validate_cloud_accounts_endpoint(raw).map_err(|_| invalid())?;
+    if !upstream_ep.is_loopback {
         return Err(invalid());
     }
+    let url = Url::parse(&upstream_ep.request_url).map_err(|_| invalid())?;
     Ok(Some(url))
 }
 

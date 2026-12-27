@@ -1943,4 +1943,72 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn overlapping_known_secrets_and_placeholder_boundary_redact_completely_and_idempotently() {
+        let secrets = vec!["abc".to_string(), "bcdef".to_string()];
+        let out = redact_secrets("prefix abcdef suffix", &secrets);
+        assert_eq!(out, "prefix [redacted] suffix");
+        assert_eq!(redact_secrets(&out, &secrets), out);
+
+        // Short secret starting before `[redacted]` must never split `[redacted]`.
+        let split_safe = redact_secrets("x[redacted]", &["x[re".to_string()]);
+        assert_eq!(split_safe, "[redacted]");
+        assert_eq!(
+            redact_secrets(&split_safe, &["x[re".to_string()]),
+            "[redacted]"
+        );
+
+        // Quoted key-value followed by punctuation must stay idempotent across repeated passes.
+        let kv_pass1 = redact_secrets(r#"token="demo"."#, &[]);
+        assert_eq!(kv_pass1, "token=[redacted].");
+        let kv_pass2 = redact_secrets(&kv_pass1, &[]);
+        assert_eq!(kv_pass2, kv_pass1);
+
+        // Key-value values starting with `[redacted]` followed by secret chars must still redact.
+        assert_eq!(
+            redact_secrets("token=[redacted]suffix123", &[]),
+            "token=[redacted]"
+        );
+        // Double-`@` userinfo and `+`-encoded query values stay redacted without wiping benign params.
+        assert_eq!(
+            redact_secrets("https://a@b:pw@example.invalid/v1?ok=1&token=a+b", &[]),
+            "https://example.invalid/v1?ok=1&token=[redacted]"
+        );
+    }
+
+    #[test]
+    fn parser_normalized_triple_slash_and_backslash_url_userinfo_is_redacted() {
+        for input in [
+            "https:///alice:triple-slash-pw-4388@example.invalid/v1?token=q1-4388",
+            r"https://\bob:backslash-pw-4388@example.invalid/v1?token=q2-4388",
+            r"https://carol:pw-bs-4388@example.invalid\v1?%74oken=q3-4388",
+            "HTTPS://///dave:five-slash-pw-4388@example.invalid/v1",
+        ] {
+            let redacted = redact_secrets(input, &[]);
+            for leak in [
+                "triple-slash-pw-4388",
+                "backslash-pw-4388",
+                "pw-bs-4388",
+                "five-slash-pw-4388",
+                "q1-4388",
+                "q2-4388",
+                "q3-4388",
+                "alice:",
+                "bob:",
+                "carol:",
+                "dave:",
+            ] {
+                assert!(
+                    !redacted.contains(leak),
+                    "parser-normalized URL credential {leak} leaked in {input} -> {redacted}"
+                );
+            }
+            assert_eq!(
+                redact_secrets(&redacted, &[]),
+                redacted,
+                "normalized URL redaction must be idempotent: {redacted}"
+            );
+        }
+    }
 }
