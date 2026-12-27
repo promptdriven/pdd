@@ -7,8 +7,8 @@ use self::selection::{
 };
 use super::agy_profile::{Profile, TOKEN_PATH};
 use super::agy_proxy::{
-    DedupeCache, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason, SessionProxy,
-    UpstreamProxyConfig, PLACEHOLDER,
+    DedupeCache, HeartbeatStopper, LeaseInvalidator, LeaseReacquirer, LeaseRoute, PurgeReason,
+    SessionProxy, SessionProxyHooks, UpstreamProxyConfig, PLACEHOLDER,
 };
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, is_safe_readable_dir, metadata_uid,
@@ -391,8 +391,7 @@ impl Lease {
     fn start_proxy(
         self,
         session: &Path,
-        invalidate: Option<LeaseInvalidator>,
-        reacquire: Option<LeaseReacquirer>,
+        hooks: SessionProxyHooks,
         direct_upstream: Option<Url>,
         upstream_proxy: UpstreamProxyConfig,
         dedupe: Arc<DedupeCache>,
@@ -403,15 +402,14 @@ impl Lease {
                 "invalid_direct_upstream",
             ));
         }
-        SessionProxy::start_with_dedupe(
+        SessionProxy::start_with_hooks(
             session,
             LeaseRoute {
                 lease_id: self.id,
                 route: self.route,
                 grant: self.grant,
             },
-            invalidate,
-            reacquire,
+            hooks,
             direct_upstream,
             upstream_proxy,
             dedupe,
@@ -786,28 +784,151 @@ fn fetch_agy_accounts_best_effort(
     }
 }
 
-fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
-    Arc::new(move || {
-        let _ = locked(&root, || {
-            let group = read_json::<Membership>(&session.join("membership.json"))
-                .map(|m| m.group)
-                .unwrap_or(initial_group);
-            clear_shared_group(&root, group);
-            Lease::invalidate_file(&group_dir(&root, group).join("lease.json"))
+fn read_json_checked<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, io::Error> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn clear_shared_group_checked(root: &Path, group: Uuid) -> bool {
+    let shared_path = root.join("shared.json");
+    let Ok(shared) = read_json_checked::<SharedGroup>(&shared_path) else {
+        return false;
+    };
+    if !shared.is_some_and(|current| current.group == group) {
+        return true;
+    }
+    match fs::remove_file(&shared_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn invalidate_lease_file_checked(lease_path: &Path) -> bool {
+    if Lease::invalidate_file(lease_path).is_ok() {
+        return true;
+    }
+    match fs::remove_file(lease_path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn invalidate_lease_on_disk_once(
+    root: &Path,
+    session: &Path,
+    initial_group: Uuid,
+    failed_id: &str,
+    clear_shared: bool,
+) -> bool {
+    let Ok(membership) = read_json_checked::<Membership>(&session.join("membership.json")) else {
+        return false;
+    };
+    if !failed_id.is_empty()
+        && membership
+            .as_ref()
+            .is_some_and(|m| m.lease_id.trim() != failed_id)
+    {
+        // Membership already rotated to a newer lease; never invalidate it.
+        return true;
+    }
+    let group = membership.map(|m| m.group).unwrap_or(initial_group);
+    let lease_path = group_dir(root, group).join("lease.json");
+    let Ok(lease) = read_json_checked::<Lease>(&lease_path) else {
+        return false;
+    };
+    if !failed_id.is_empty() && lease.as_ref().is_some_and(|l| l.id.trim() != failed_id) {
+        return true;
+    }
+    let shared_ok = if clear_shared {
+        clear_shared_group_checked(root, group)
+    } else {
+        true
+    };
+    let lease_ok = if lease.is_some() {
+        invalidate_lease_file_checked(&lease_path)
+    } else {
+        true
+    };
+    shared_ok && lease_ok
+}
+
+fn run_disk_invalidation_with_retry(
+    root: &Path,
+    session: &Path,
+    initial_group: Uuid,
+    failed_lease_id: &str,
+    clear_shared: bool,
+) -> bool {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF: Duration = Duration::from_millis(15);
+
+    let failed_id = failed_lease_id.trim();
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = locked(root, || {
+            Ok(invalidate_lease_on_disk_once(
+                root,
+                session,
+                initial_group,
+                failed_id,
+                clear_shared,
+            ))
         });
+        if matches!(res, Ok(true)) {
+            return true;
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_BACKOFF);
+        }
+    }
+    // Never mutate shared.json or lease.json outside the runtime lock; propagate failure.
+    false
+}
+
+fn lease_invalidator(root: PathBuf, session: PathBuf, initial_group: Uuid) -> LeaseInvalidator {
+    Arc::new(move |failed_lease_id: &str| {
+        run_disk_invalidation_with_retry(&root, &session, initial_group, failed_lease_id, true)
     })
 }
 
-type ActiveHeartbeatSlot = Arc<std::sync::Mutex<Option<HeartbeatHandle>>>;
+fn pinned_ended_lease_invalidator(
+    root: PathBuf,
+    session: PathBuf,
+    initial_group: Uuid,
+) -> LeaseInvalidator {
+    Arc::new(move |failed_lease_id: &str| {
+        // Pinned sessions never own shared.json; invalidate only their private lease record.
+        run_disk_invalidation_with_retry(&root, &session, initial_group, failed_lease_id, false)
+    })
+}
+
+#[derive(Default)]
+struct ActiveHeartbeatState {
+    current: Option<(String, HeartbeatHandle)>,
+    retired: Vec<HeartbeatHandle>,
+    stopped: bool,
+}
+
+type ActiveHeartbeatSlot = Arc<std::sync::Mutex<ActiveHeartbeatState>>;
 
 struct ActiveHeartbeat {
     slot: ActiveHeartbeatSlot,
 }
 
 impl ActiveHeartbeat {
-    fn new(initial: HeartbeatHandle) -> Self {
+    fn new(lease_id: String, initial: HeartbeatHandle) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Some(initial))),
+            slot: Arc::new(std::sync::Mutex::new(ActiveHeartbeatState {
+                current: Some((lease_id.trim().to_string(), initial)),
+                retired: Vec::new(),
+                stopped: false,
+            })),
         }
     }
 
@@ -815,8 +936,37 @@ impl ActiveHeartbeat {
         Arc::clone(&self.slot)
     }
 
+    fn stopper(&self) -> HeartbeatStopper {
+        let slot = Arc::clone(&self.slot);
+        Arc::new(move |ended_lease_id: &str| {
+            let ended_id = ended_lease_id.trim();
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .current
+                .as_ref()
+                .is_some_and(|(active_id, _)| active_id.trim() == ended_id)
+            {
+                if let Some((_, hb)) = guard.current.take() {
+                    hb.signal_stop();
+                    guard.retired.push(hb);
+                }
+            }
+        })
+    }
+
     fn stop(&self) {
-        if let Some(mut hb) = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let (current, retired) = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            (
+                guard.current.take().map(|(_, hb)| hb),
+                std::mem::take(&mut guard.retired),
+            )
+        };
+        if let Some(mut hb) = current {
+            hb.stop();
+        }
+        for mut hb in retired {
             hb.stop();
         }
     }
@@ -828,10 +978,20 @@ impl Drop for ActiveHeartbeat {
     }
 }
 
-fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, next: HeartbeatHandle) {
-    let prev = slot.lock().unwrap_or_else(|e| e.into_inner()).replace(next);
-    if let Some(mut old) = prev {
-        old.stop();
+fn replace_active_heartbeat(slot: &ActiveHeartbeatSlot, lease_id: String, next: HeartbeatHandle) {
+    let to_stop = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            Some(next)
+        } else {
+            guard
+                .current
+                .replace((lease_id.trim().to_string(), next))
+                .map(|(_, old)| old)
+        }
+    };
+    if let Some(mut hb) = to_stop {
+        hb.stop();
     }
 }
 
@@ -975,7 +1135,7 @@ fn lease_reacquirer(
 
         let new_route = if let Some((new_member, route)) = swapped {
             let next_hb = heartbeat(&root, &new_member, &cwd, &env, Arc::clone(&dedupe));
-            replace_active_heartbeat(&active_beat, next_hb);
+            replace_active_heartbeat(&active_beat, new_member.lease_id.clone(), next_hb);
             Some(route)
         } else {
             None
@@ -1222,7 +1382,7 @@ pub(super) fn apply_agy_heartbeat_refresh(path: &Path, id: &str, beat: &Value) {
 }
 
 fn apply_agy_heartbeat_refresh_detect_rotation(path: &Path, id: &str, beat: &Value) -> bool {
-    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id == id) {
+    if let Some(mut lease) = read_json::<Lease>(path).filter(|lease| lease.id.trim() == id.trim()) {
         let rotated = lease.refresh(beat);
         let _ = write_json(path, &lease);
         return rotated;
@@ -1284,7 +1444,7 @@ fn heartbeat(
             }
         },
         move |id| {
-            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id == id) {
+            if read_json::<Lease>(&invalid_path).is_some_and(|lease| lease.id.trim() == id.trim()) {
                 invalid_dedupe.purge(PurgeReason::LeaseInvalidated);
                 unlink_quiet(&invalid_path);
                 clear_shared_group(&invalid_root, group);
@@ -1654,6 +1814,13 @@ fn run_session(
     let invalidate = pinned_label
         .is_none()
         .then(|| lease_invalidator(root.clone(), session.clone(), member.group));
+    let invalidate_ended = invalidate.clone().or_else(|| {
+        Some(pinned_ended_lease_invalidator(
+            root.clone(),
+            session.clone(),
+            member.group,
+        ))
+    });
     let requested_pool = Some(
         requested_group
             .unwrap_or(AgyModelGroup::Gemini)
@@ -1663,8 +1830,10 @@ fn run_session(
     // Declared before `proxy` so on any early return `proxy` drops (stopping reacquire)
     // before `active_beat` stops the active HeartbeatHandle.
     let dedupe = Arc::new(DedupeCache::new());
-    let active_beat =
-        ActiveHeartbeat::new(heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)));
+    let active_beat = ActiveHeartbeat::new(
+        member.lease_id.clone(),
+        heartbeat(&root, &member, cwd, env, Arc::clone(&dedupe)),
+    );
     let reacquire = pinned_label.is_none().then(|| {
         lease_reacquirer(
             root.clone(),
@@ -1677,14 +1846,14 @@ fn run_session(
             Arc::clone(&dedupe),
         )
     });
-    let proxy = lease.start_proxy(
-        &session,
-        invalidate,
-        reacquire,
-        direct_upstream,
-        upstream_proxy,
-        dedupe,
-    )?;
+    let hooks = SessionProxyHooks {
+        invalidate_lease: invalidate,
+        invalidate_ended_lease: invalidate_ended,
+        reacquire_lease: reacquire,
+        stop_heartbeat: Some(active_beat.stopper()),
+        notice_sink: None,
+    };
+    let proxy = lease.start_proxy(&session, hooks, direct_upstream, upstream_proxy, dedupe)?;
     let mut child_env = profile.child_env(env);
     proxy.configure_child(&mut child_env);
     if let Some(signal) = signals.received_signal_name() {
@@ -1925,3 +2094,199 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
 
 #[cfg(all(test, unix))]
 mod startup_gc_tests;
+
+#[cfg(test)]
+mod session_end_callback_tests {
+    use super::*;
+
+    fn sample_lease(id: &str) -> Lease {
+        Lease {
+            id: id.to_string(),
+            route: Url::parse("http://127.0.0.1:9999/v1/agy-gateway/lse_pad").unwrap(),
+            grant: "pddg_pad".to_string(),
+            email: "pad@example.invalid".to_string(),
+            account_id: "acc_pad".to_string(),
+            label: "pool-pad".to_string(),
+            is_owner: Some(true),
+            owner_login: None,
+            invalidated: false,
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            last_heartbeat_at: "2026-12-26T00:00:00Z".to_string(),
+            cached_pool_state: None,
+        }
+    }
+
+    #[test]
+    fn production_invalidators_and_heartbeat_stopper_normalize_padded_lease_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rt");
+        let session = tmp.path().join("sess");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+
+        // 1. Unpinned lease_invalidator matches trimmed proxy ID against padded stored IDs.
+        let group = Uuid::new_v4();
+        let gdir = group_dir(&root, group);
+        fs::create_dir_all(&gdir).unwrap();
+        let lease_path = gdir.join("lease.json");
+        write_json(&lease_path, &sample_lease("  lse_pad_1  ")).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "  lse_pad_1  ".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
+
+        let inv = lease_invalidator(root.clone(), session.clone(), group);
+        assert!(inv("lse_pad_1"));
+        assert!(
+            !root.join("shared.json").exists(),
+            "shared.json must be cleared when trimmed ID matches padded stored ID"
+        );
+        assert!(
+            read_json::<Lease>(&lease_path).unwrap().invalidated,
+            "lease.json must be invalidated when trimmed ID matches padded stored ID"
+        );
+
+        // 2. Pinned invalidator invalidates private lease.json while leaving shared.json untouched.
+        let other_group = Uuid::new_v4();
+        write_json(
+            &root.join("shared.json"),
+            &SharedGroup { group: other_group },
+        )
+        .unwrap();
+        let pinned_group = Uuid::new_v4();
+        let pdir = group_dir(&root, pinned_group);
+        fs::create_dir_all(&pdir).unwrap();
+        let pinned_lease_path = pdir.join("lease.json");
+        write_json(&pinned_lease_path, &sample_lease("  lse_pad_2  ")).unwrap();
+        let pinned_session = tmp.path().join("pinned-sess");
+        fs::create_dir_all(&pinned_session).unwrap();
+        write_json(
+            &pinned_session.join("membership.json"),
+            &Membership {
+                group: pinned_group,
+                lease_id: "  lse_pad_2  ".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+
+        let pin_inv = pinned_ended_lease_invalidator(root.clone(), pinned_session, pinned_group);
+        assert!(pin_inv("lse_pad_2"));
+        assert!(
+            read_json::<Lease>(&pinned_lease_path).unwrap().invalidated,
+            "pinned private lease.json must be invalidated on trimmed match"
+        );
+        assert_eq!(
+            read_json::<SharedGroup>(&root.join("shared.json"))
+                .unwrap()
+                .group,
+            other_group,
+            "pinned invalidator must leave unrelated shared.json untouched"
+        );
+
+        // 3. ActiveHeartbeat::stopper stops a heartbeat registered with a whitespace-padded lease_id.
+        let hb_member = Membership {
+            group: pinned_group,
+            lease_id: "  lse_pad_hb  ".to_string(),
+            pid: std::process::id(),
+        };
+        let mut env = BTreeMap::new();
+        env.insert("PDD_AGY_HEARTBEAT_INTERVAL_MS".into(), "60000".into());
+        let hb = heartbeat(
+            &root,
+            &hb_member,
+            tmp.path(),
+            &env,
+            Arc::new(DedupeCache::new()),
+        );
+        let active = ActiveHeartbeat::new("  lse_pad_hb  ".to_string(), hb);
+        let stopper = active.stopper();
+        assert!(active.slot.lock().unwrap().current.is_some());
+        stopper("lse_pad_hb");
+        assert!(
+            active.slot.lock().unwrap().current.is_none(),
+            "heartbeat stopper must match trimmed proxy ID against padded stored active_id"
+        );
+        assert_eq!(active.slot.lock().unwrap().retired.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_invalidators_return_false_when_lock_and_files_cannot_be_modified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agy-rt-ro");
+        let session = tmp.path().join("sess-ro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&session).unwrap();
+
+        let group = Uuid::new_v4();
+        let gdir = group_dir(&root, group);
+        fs::create_dir_all(&gdir).unwrap();
+        let lease_path = gdir.join("lease.json");
+        write_json(&lease_path, &sample_lease("lse_ro_1")).unwrap();
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "lse_ro_1".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        write_json(&root.join("shared.json"), &SharedGroup { group }).unwrap();
+
+        // Make ONLY runtime root read-only so runtime lock acquisition fails while `gdir` remains
+        // writable: invalidator MUST NOT touch `lease.json` outside the lock and must return false!
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let inv = lease_invalidator(root.clone(), session.clone(), group);
+        let ok_ro = inv("lse_ro_1");
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                !ok_ro,
+                "lease_invalidator must propagate false when runtime lock cannot be acquired"
+            );
+            assert!(
+                root.join("shared.json").exists(),
+                "shared.json must not be modified outside the runtime lock"
+            );
+            assert!(
+                !read_json::<Lease>(&lease_path).unwrap().invalidated,
+                "lease.json must not be modified outside the runtime lock"
+            );
+        }
+
+        // Corrupt membership.json must fail closed (`false`) instead of falling back to initial_group.
+        fs::write(session.join("membership.json"), "{not-valid-json").unwrap();
+        assert!(
+            !inv("lse_ro_1"),
+            "corrupt membership.json must return false rather than falsely reporting success"
+        );
+        assert!(root.join("shared.json").exists());
+
+        // Restore valid membership.json -> locked retry succeeds cleanly!
+        write_json(
+            &session.join("membership.json"),
+            &Membership {
+                group,
+                lease_id: "lse_ro_1".to_string(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap();
+        assert!(inv("lse_ro_1"));
+        assert!(!root.join("shared.json").exists());
+        assert!(read_json::<Lease>(&lease_path).unwrap().invalidated);
+    }
+}
