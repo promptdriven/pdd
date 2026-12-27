@@ -1277,8 +1277,8 @@ export async function total(input) {
 `);
 
   writeFileSync(join(srcDir, 'tax.mjs'), `
-export function total(amount) {
-  return { module: 'tax', rate: 0.1, amount };
+export function total(amount, rate = 0.1) {
+  return { module: 'tax', rate, amount };
 }
 `);
 
@@ -1296,7 +1296,7 @@ export function total(amount) {
       },
       'prompts/tax.prompt.md': {
         file: 'src/tax.mjs',
-        operations: { total: ['amount'] },
+        operations: { total: ['amount', 'rate'] },
       },
       'prompts/pricing.prompt.md': {
         file: 'src/pricing.js',

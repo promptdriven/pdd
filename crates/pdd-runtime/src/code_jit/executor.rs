@@ -1362,17 +1362,28 @@ pub(crate) fn expected_handoff_launch_files(
     let artifact_idx = artifact_index_for(program);
     let js_door_script_idx = js_door_script_index_for(kind, program);
     let door_target_idx = if let Some(script_idx) = js_door_script_idx {
-        // Account for injected `--root <worktree>` immediately following `door-v2-js.mjs`.
-        let mut idx = script_idx + 1;
-        if program.get(idx).map(String::as_str) == Some("--root") {
-            idx += 2;
-        } else if program.get(idx).is_some_and(|a| a.starts_with("--root=")) {
-            idx += 1;
+        // Require exactly one canonical `--root <worktree>` immediately following `door-v2-js.mjs`.
+        let idx = script_idx + 1;
+        let (root_val, target_idx) = if program.get(idx).map(String::as_str) == Some("--root") {
+            (program.get(idx + 1).map(String::as_str), idx + 2)
+        } else if let Some(val) = program.get(idx).and_then(|a| a.strip_prefix("--root=")) {
+            (Some(val), idx + 1)
+        } else {
+            return Err(error("permission"));
+        };
+        if root_val.is_none_or(|r| Path::new(r) != worktree) {
+            return Err(error("permission"));
+        }
+        if program[target_idx..]
+            .iter()
+            .any(|a| a == "--root" || a.starts_with("--root="))
+        {
+            return Err(error("permission"));
         }
         program
-            .get(idx)
+            .get(target_idx)
             .filter(|a| !a.starts_with('-'))
-            .map(|_| idx)
+            .map(|_| target_idx)
     } else {
         None
     };
@@ -1509,7 +1520,7 @@ pub fn resolve_handoff_program(
                     return Err(error("permission"));
                 }
                 pin_contained(&canon, &mut pinned)?;
-                if !exe_path.is_absolute() && cwd_differs_from_root {
+                if !exe_path.is_absolute() && (cwd_differs_from_root || canon != lexical) {
                     rewritten_args.insert(
                         check_idx,
                         canon
@@ -1552,7 +1563,7 @@ pub fn resolve_handoff_program(
                     return Err(error("permission"));
                 }
                 pin_contained(&canon, &mut pinned)?;
-                if !p.is_absolute() && cwd_differs_from_root {
+                if !p.is_absolute() && (cwd_differs_from_root || canon != lexical) {
                     rewritten_args.insert(
                         idx,
                         canon
@@ -1581,7 +1592,7 @@ pub fn resolve_handoff_program(
                 return Err(error("permission"));
             }
             pin_contained(&canon, &mut pinned)?;
-            if !p.is_absolute() && cwd_differs_from_root {
+            if !p.is_absolute() && (cwd_differs_from_root || canon != lexical) {
                 rewritten_args.insert(
                     idx,
                     canon

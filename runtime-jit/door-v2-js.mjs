@@ -1520,13 +1520,13 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
       const declaredParams = hasConfiguredModules
         ? activeSetup?.modules?.[call.prompt]?.operations?.[call.op]
         : undefined;
+      const inputKeys = call.input !== null && typeof call.input === 'object' && !Array.isArray(call.input)
+        ? Object.keys(call.input)
+        : [];
       const spreadNamed = Array.isArray(declaredParams)
         && declaredParams.length > 0
-        && call.input !== null
-        && typeof call.input === 'object'
-        && !Array.isArray(call.input)
-        && declaredParams.every(p => Object.hasOwn(call.input, p))
-        && Object.keys(call.input).every(k => declaredParams.includes(k));
+        && inputKeys.length > 0
+        && inputKeys.every(k => declaredParams.includes(k));
       const result = await portsStore.run(ports, () => (
         typeof module.dispatch === 'function'
           ? module.dispatch(call.prompt, call.op, call.input, ports)

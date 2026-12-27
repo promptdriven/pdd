@@ -410,12 +410,19 @@ impl DoorPool {
     }
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
-        if let Some(setup) = executor
-            .setup()
-            .cloned()
-            .or_else(|| self.config.setups.get(&name).cloned())
-        {
-            return self.bind_with_setup(name, executor, setup);
+        let cfg_setup = self.config.setups.get(&name).cloned();
+        let exec_setup = executor.setup().cloned();
+        match (exec_setup, cfg_setup) {
+            (Some(built), Some(configured)) => {
+                if build_relevant_setup(&built) != build_relevant_setup(&configured) {
+                    return Err(error("door-invalid-setup"));
+                }
+                return self.bind_with_setup(name, executor, configured);
+            }
+            (Some(setup), None) | (None, Some(setup)) => {
+                return self.bind_with_setup(name, executor, setup);
+            }
+            (None, None) => {}
         }
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
         self.setups.remove(&name);
@@ -1589,7 +1596,11 @@ impl Turn<'_> {
             return Ok(());
         }
         let setup = if let Some(finalized) = self.setups.get(door_name) {
-            finalized.clone()
+            let mut s = finalized.clone();
+            if s.fixed_time.is_none() {
+                s.fixed_time = self.fixed_time.map(str::to_owned);
+            }
+            s
         } else {
             finalize_runtime_setup(
                 self.config,

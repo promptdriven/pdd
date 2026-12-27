@@ -482,11 +482,29 @@ function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pi
 
   let doorTargetIdx = null;
   if (jsDoorScriptIdx !== null) {
-    let idx = jsDoorScriptIdx + 1;
-    if (program[idx] === '--root') idx += 2;
-    else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) idx += 1;
-    if (idx >= program.length || program[idx].startsWith('-')) return false;
-    doorTargetIdx = idx;
+    const idx = jsDoorScriptIdx + 1;
+    let rootArg = null;
+    let targetIdx = -1;
+    if (program[idx] === '--root') {
+      rootArg = program[idx + 1];
+      targetIdx = idx + 2;
+    } else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) {
+      rootArg = program[idx].slice('--root='.length);
+      targetIdx = idx + 1;
+    } else {
+      return false;
+    }
+    if (typeof rootArg !== 'string') return false;
+    try {
+      if (realpathSync(rootArg) !== realWorktree) return false;
+    } catch {
+      return false;
+    }
+    if (program.slice(targetIdx).some(a => a === '--root' || (typeof a === 'string' && a.startsWith('--root=')))) {
+      return false;
+    }
+    if (targetIdx >= program.length || program[targetIdx].startsWith('-')) return false;
+    doorTargetIdx = targetIdx;
   }
 
   const checkPinnedFile = (raw, mustBeInWorktree) => {
@@ -3680,7 +3698,25 @@ async function main() {
     const checkPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
-    const realCode = sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
+    const checkOpts = payload.options ?? {};
+    const checkRealCodeBlocked = Boolean(
+      checkOpts['--no-jit']
+      || checkOpts['--interpreter-only']
+      || checkOpts['--live-local']
+      || checkOpts['--target'] !== undefined
+      || checkOpts['--step'] !== undefined
+      || checkOpts['--lf']
+      || checkOpts['--journeys']
+      || checkOpts['--scenario-only']
+      || checkOpts['--lint']
+      || checkOpts['--local']
+      || checkOpts['--files']
+      || checkOpts['--read']
+      || checkOpts['--retry'],
+    );
+    const realCode = checkRealCodeBlocked
+      ? undefined
+      : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified: false });
     let code;
     try {
       code = await mod.runCheck(
@@ -3769,8 +3805,19 @@ async function main() {
     const tryPorts = archGraphPath
       ? { ...ports, archGraphFiles: createArchGraphHostFiles(scopeOverlay.origIo) }
       : ports;
-    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !payload.options?.['--ci'];
-    const realCode = sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
+    const tryOpts = payload.options ?? {};
+    const tryRealCodeBlocked = Boolean(
+      tryOpts['--no-jit']
+      || tryOpts['--interpreter-only']
+      || tryOpts['--live-local']
+      || tryOpts['--target'] !== undefined
+      || tryOpts['--stop']
+      || tryOpts['--save-last'],
+    );
+    const allowUnverified = payload.real_code_dev === true && !isCiEnv(runEnv) && !tryOpts['--ci'];
+    const realCode = tryRealCodeBlocked
+      ? undefined
+      : sanitizeRealCodeHandoff(payload.real_code, { allowUnverified });
     const code = await mod.runTry(
       {
         cwd: payload.cwd ?? process.cwd(),

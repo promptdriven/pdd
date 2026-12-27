@@ -2513,6 +2513,30 @@ fn hash_dirty_workspace_path(
     if !is_safe_handoff_rel_path(trimmed) {
         return Err(io::Error::other("dirty-unsafe-path"));
     }
+    // Walk relative path components from base_dir without crossing symlinked parent dirs.
+    let mut cur = base_dir.to_path_buf();
+    let comps: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for parent_seg in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(parent_seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(pm) if pm.file_type().is_symlink() => {
+                hasher.update(b"symlink-parent\0");
+                let target = fs::read_link(&cur)?;
+                hasher.update(target.to_string_lossy().as_bytes());
+                hasher.update(b"\0");
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                hasher.update(b"missing\0");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let full = base_dir.join(trimmed);
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
@@ -2569,6 +2593,7 @@ fn resolve_handoff_commit(
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        "--ignore-submodules=all",
     ]);
     if let Some(path) = env.get("PATH") {
         git_status.env("PATH", path);
