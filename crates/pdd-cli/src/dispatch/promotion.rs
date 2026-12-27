@@ -4,8 +4,8 @@ use super::{find_local_project_root, RunCliOptions};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::{code_jit::*, discovery::discover_project};
 use pdd_runtime::code_jit::{
-    builder::{build_trust, promote, verify_local_with_mode},
-    frequency::{advisory, consumer, status, Options},
+    builder::{build_trust, promote, verify_local_with_options},
+    frequency::{advisory_for_workspace, consumer, status, Options},
     language::{detect_project_languages, verification_toolchain_fingerprint},
     patch_store::{accept_pending_patch, patch_dir, pending_review_id},
     process::{interpret_only, parse_binding, run_bounded_status, targets, ProcessAdapter},
@@ -16,12 +16,11 @@ use std::{
     fs, io,
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSUMER_BOOKKEEPING_TOTAL_BUDGET: Duration = Duration::from_secs(5);
-const MAX_BACKGROUND_SPAWNS: usize = 4;
 
 pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
     match plan.command_id.as_str() {
@@ -145,9 +144,36 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
     let mut results = vec![];
     let mut deferred_reason: Option<String> = None;
     let is_consumer_bookkeeping = opts.env.contains_key("PDD_JIT_CONSUMER_BOOKKEEPING");
-    for owner in found.visible().iter().filter(|p| {
-        p.ends_with(".prompt.md") && (plan.operands.is_empty() || plan.operands.contains(p))
-    }) {
+    let bg_owners_filter: Option<std::collections::BTreeSet<String>> = opts
+        .env
+        .get("PDD_JIT_BG_OWNERS")
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .map(|list| list.into_iter().collect());
+    let mut selected_owners: Vec<String> = found
+        .visible()
+        .iter()
+        .filter(|p| {
+            p.ends_with(".prompt.md")
+                && if let Some(ref bg) = bg_owners_filter {
+                    bg.contains(*p)
+                } else {
+                    plan.operands.is_empty() || plan.operands.contains(p)
+                }
+        })
+        .cloned()
+        .collect();
+    // P1-2: Fairly rotate background batch order by run_id so every executed prompt gets equal
+    // build priority across repeated invocations while still recording qualifying run IDs for ALL.
+    if bg_owners_filter.is_some() && selected_owners.len() > 1 {
+        if let Some(ref rid) = options.run_id {
+            let offset = rid.bytes().fold(0usize, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as usize)
+            }) % selected_owners.len();
+            selected_owners.rotate_left(offset);
+        }
+    }
+    let mut bg_generation_performed = false;
+    for owner in &selected_owners {
         // P1-11: If an earlier owner in this multi-prompt compile created a pending review
         // (or wrote a brand-new `pdd.json`), defer remaining owners cleanly so the earlier
         // review stays 100% valid and immediately applicable instead of invalidating itself.
@@ -225,17 +251,23 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             results.push(json!({"owner":owner,"decision":decision,"frequency":status(&ws,&pin)?,"patch":dir.join("candidate.json").exists().then(||dir.join("verified.diff")),"review_id":rev_id}));
             continue;
         }
-        options.compile_hints = advisory(&root, opts.env, &pin);
+        options.compile_hints = advisory_for_workspace(&ws, opts.env, &pin);
+        let mut iter_options = options.clone();
+        // P1-2: In batched background mode (`PDD_JIT_BG_OWNERS`), record qualifying runs for EVERY
+        // executed prompt (zero starvation) while capping AI generation to 1 per wakeup.
+        if !iter_options.explicit && bg_generation_performed {
+            iter_options.disabled = true;
+        }
         // P1-12: Validated workspace-scoped warm hit returns immediately without redundant
         // language discovery, workspace re-hashing, or flight lock contention.
-        let info = if !options.excluded
-            && !options.fresh
+        let info = if !iter_options.excluded
+            && !iter_options.fresh
             && decision.state == State::Ready
             && valid_receipt.is_some()
         {
             pdd_runtime::code_jit::patch_store::ResultInfo::reuse()
         } else if !is_consumer_bookkeeping
-            && !options.excluded
+            && !iter_options.excluded
             && !unbound
             && !pin.unit().owned().is_empty()
             && valid_receipt.is_none()
@@ -246,18 +278,26 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             && watchable(&ws, owner)?
             && committed(&root, &pin)
         {
-            // P1-1 & P1-4: Route ONLY first-time committed teammate verification and
-            // matching unit-scoped/stale-context receipt migration to `verify_local_with_mode`;
-            // committed code-only edits (`decision.reverse`) and committed prompt edits
-            // (`!r.matches(&pin)`) flow cleanly to `promote()`.
-            verify_local_with_mode(&ws, &pin, &adapter, options.explicit)?
+            // P1-1 & P1-4: Route first-time committed teammate verification and matching
+            // unit-scoped/stale-context receipt migration to `verify_local_with_options`,
+            // propagating explicit `packages_approved` while keeping `start` restricted.
+            verify_local_with_options(
+                &ws,
+                &pin,
+                &adapter,
+                iter_options.explicit,
+                iter_options.packages_approved,
+            )?
         } else {
             if !unbound && pin.unit().owned().is_empty() {
-                options.excluded = true;
+                iter_options.excluded = true;
             }
-            promote(&ws, &pin, &options, &adapter)?
+            promote(&ws, &pin, &iter_options, &adapter)?
         };
-        if plan.command_id == "jit.compile" {
+        if !iter_options.explicit && matches!(info.action, "publish" | "review") {
+            bg_generation_performed = true;
+        }
+        if plan.command_id == "jit.compile" && iter_options.explicit {
             if info.action == "review" {
                 deferred_reason = Some(format!(
                     "pending review created for {owner}; apply it before compiling remaining prompts"
@@ -293,7 +333,101 @@ pub(super) fn dispatch(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     }
 }
 
-pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
+pub(super) fn capture_last_batch_id(opts: &RunCliOptions<'_>) -> Option<String> {
+    let root = find_local_project_root(opts.cwd)?;
+    let state =
+        pdd_runtime::client::auth::resolve_runtime_state_dir(opts.env, Some(&root), false, true)
+            .ok()?;
+    pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, &root)
+}
+
+/// Resolve the exact set of prompts that actually executed and passed, paired with the
+/// qualifying run identity (P1-1):
+/// - For `pdd test` (`runtime-check`): reads ONLY the newly created batch `summary.json`
+///   (`cur_batch != prev_batch`) and extracts prompts strictly from `rows` whose `state == "passed"`,
+///   so filtered runs (`--lf`, `--affected`, `--journeys`) NEVER credit unexecuted prompts.
+/// - For direct runs (`runtime-try`): extracts ONLY the explicitly targeted prompt/Story
+///   (`--prompt`, explicit operands, or configured `pdd.json` `"entry"`).
+fn resolve_executed_owners_and_run_id(
+    plan: &ParsedPlan,
+    opts: &RunCliOptions<'_>,
+    root: &Path,
+    prev_batch: Option<&str>,
+) -> Option<(Vec<String>, String)> {
+    let found = discover_project(root, true).ok()?;
+    let mut owners = std::collections::BTreeSet::new();
+
+    if plan.local == "runtime-check" {
+        let state =
+            pdd_runtime::client::auth::resolve_runtime_state_dir(opts.env, Some(root), false, true)
+                .ok()?;
+        let cur_batch = pdd_runtime::compiled_test::target_both::read_last_batch_id(&state, root)?;
+        if Some(cur_batch.as_str()) == prev_batch {
+            return None;
+        }
+        if !cur_batch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        let summary_path = state.join("batches").join(&cur_batch).join("summary.json");
+        let summary: Value = serde_json::from_slice(&fs::read(summary_path).ok()?).ok()?;
+        let passed_tests: std::collections::BTreeSet<&str> = summary
+            .get("rows")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter(|r| r.get("state").and_then(Value::as_str) == Some("passed"))
+            .filter_map(|r| r.get("test").and_then(Value::as_str))
+            .collect();
+        for case in found.tests() {
+            if passed_tests.contains(case.path()) {
+                owners.extend(pdd_core::verification_records::scenario_prompts(case));
+            }
+        }
+        if owners.is_empty() {
+            return None;
+        }
+        return Some((owners.into_iter().collect(), format!("batch-{cur_batch}")));
+    }
+
+    if let Some(prompt_opt) = plan.options.get("--prompt").and_then(OptionValue::as_str) {
+        if prompt_opt.ends_with(".prompt.md") {
+            owners.insert(prompt_opt.to_owned());
+        }
+    }
+    for operand in &plan.operands {
+        if operand.ends_with(".prompt.md") {
+            owners.insert(operand.clone());
+        }
+    }
+    if owners.is_empty() && !plan.operands.is_empty() && plan.operands.iter().all(|o| o != ".") {
+        let selection = pdd_core::discovery::select_tests(&found, &plan.operands);
+        for case in selection.selected() {
+            owners.extend(pdd_core::verification_records::scenario_prompts(case));
+        }
+    }
+    if owners.is_empty() {
+        if let Ok(raw) = fs::read(root.join("pdd.json")) {
+            if let Ok(cfg) = serde_json::from_slice::<Value>(&raw) {
+                if let Some(entry) = cfg.get("entry").and_then(Value::as_str) {
+                    if entry.ends_with(".prompt.md") {
+                        owners.insert(entry.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    Some((
+        owners.into_iter().collect(),
+        pdd_runtime::code_jit::frequency::run_id(),
+    ))
+}
+
+pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>, prev_batch: Option<&str>) {
     if opts.env.contains_key("PDD_JIT_VERIFY")
         || plan.options.keys().any(|k| {
             matches!(
@@ -304,10 +438,22 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
                     | "--target"
                     | "--read"
                     | "--retry"
+                    | "--retry-unresolved"
                     | "--files"
                     | "--step"
                     | "--blind-build"
                     | "--jit"
+                    | "--reconcile"
+                    | "--reconcile-stale"
+                    | "--explain-bindings"
+                    | "--screen"
+                    | "--drawing"
+                    | "--look"
+                    | "--full-page"
+                    | "--stop"
+                    | "--save-last"
+                    | "--live-local"
+                    | "--request"
             )
         })
     {
@@ -317,61 +463,39 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
     let Some(root) = find_local_project_root(opts.cwd) else {
         return;
     };
-    let mut owners = std::collections::BTreeSet::new();
-    for operand in &plan.operands {
-        if operand.ends_with(".prompt.md") {
-            owners.insert(operand.clone());
-        }
-    }
-    if owners.is_empty() {
-        if let Ok(found) = discover_project(&root, true) {
-            let selection = pdd_core::discovery::select_tests(&found, &plan.operands);
-            for case in selection.selected() {
-                owners.extend(pdd_core::verification_records::scenario_prompts(case));
-            }
-        }
-    }
+    let Some((owners, run_id)) = resolve_executed_owners_and_run_id(plan, opts, &root, prev_batch)
+    else {
+        return;
+    };
+    let Ok(owners_json) = serde_json::to_string(&owners) else {
+        return;
+    };
     let model = plan.options.get("--model").and_then(OptionValue::as_str);
     let effort = plan.options.get("--effort").and_then(OptionValue::as_str);
     let is_consumer = consumer(opts.env, opts.stdin_is_tty);
-    // P1-8: Enforce a SINGLE shared foreground budget across ALL owners in consumer mode
-    // (never `N * timeout`), keep heavy local Story verification out of synchronous bookkeeping,
-    // and bound detached background spawns for interactive invocations.
-    let fg_deadline = Instant::now() + CONSUMER_BOOKKEEPING_TOTAL_BUDGET;
-    let mut spawned = 0usize;
-    for owner in owners {
-        if is_consumer {
-            if Instant::now() >= fg_deadline {
-                break;
-            }
-        } else if spawned >= MAX_BACKGROUND_SPAWNS {
-            break;
-        }
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(&root).args(["jit", "compile", &owner]);
-        if let Some(m) = model {
-            cmd.args(["--model", m]);
-        }
-        if let Some(e) = effort {
-            cmd.args(["--effort", e]);
-        }
-        cmd.env("PDD_JIT_RUN_ID", pdd_runtime::code_jit::frequency::run_id())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if opts.stdin_is_tty {
-            cmd.env("PDD_JIT_INTERACTIVE", "1");
-        }
-        if is_consumer {
-            cmd.env("PDD_JIT_CONSUMER_BOOKKEEPING", "1");
-            let remaining = fg_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let _ = run_bounded_status(&mut cmd, remaining);
-        } else {
-            let _ = cmd.spawn();
-            spawned += 1;
-        }
+    // P1-2 & P1-8: Launch ONE single batched background `jit compile` process carrying the exact
+    // executed owners (`PDD_JIT_BG_OWNERS`) and run identity (`PDD_JIT_RUN_ID`). Zero process
+    // storms, zero starvation of later prompts, and a single 5s total budget in consumer mode.
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(&root).args(["jit", "compile"]);
+    if let Some(m) = model {
+        cmd.args(["--model", m]);
+    }
+    if let Some(e) = effort {
+        cmd.args(["--effort", e]);
+    }
+    cmd.env("PDD_JIT_RUN_ID", run_id)
+        .env("PDD_JIT_BG_OWNERS", owners_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if opts.stdin_is_tty {
+        cmd.env("PDD_JIT_INTERACTIVE", "1");
+    }
+    if is_consumer {
+        cmd.env("PDD_JIT_CONSUMER_BOOKKEEPING", "1");
+        let _ = run_bounded_status(&mut cmd, CONSUMER_BOOKKEEPING_TOTAL_BUDGET);
+    } else {
+        let _ = cmd.spawn();
     }
 }

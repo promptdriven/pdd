@@ -10,9 +10,10 @@ use super::{
     },
     patch_store::{
         artifact_dir, compute_candidate_toolchain_id, context_digest, context_digest_from,
-        copy_declared, copy_workspace, diff, file_hash, is_secret_path, is_story_or_scenario_path,
-        patch_dir, safe, scoped, snapshot_artifact_build_inputs, snapshot_stories,
-        snapshot_workspace_inputs, snapshot_workspace_state, Candidate, Files, Pending, ResultInfo,
+        copy_declared, copy_workspace, diff, file_hash, filter_fresh_build_outputs, is_secret_path,
+        is_story_or_scenario_path, patch_dir, safe, scoped, snapshot_artifact_build_inputs,
+        snapshot_stories, snapshot_workspace_inputs, snapshot_workspace_state, Candidate, Files,
+        Pending, ResultInfo,
     },
 };
 use pdd_core::code_jit::{
@@ -357,6 +358,16 @@ pub fn verify_local_with_mode(
     adapter: &dyn Adapter,
     explicit: bool,
 ) -> io::Result<ResultInfo> {
+    verify_local_with_options(ws, pin, adapter, explicit, false)
+}
+
+pub fn verify_local_with_options(
+    ws: &Workspace,
+    pin: &Snapshot,
+    adapter: &dyn Adapter,
+    explicit: bool,
+    packages_approved: bool,
+) -> io::Result<ResultInfo> {
     let owner = pin
         .unit()
         .has_owner()
@@ -463,11 +474,19 @@ pub fn verify_local_with_mode(
     if !eligible_for_local_verify || pin.unit().owned().is_empty() {
         return Err(err("local verification requires approved committed code"));
     }
-    // P1-7 & P0-6: Enforce full language allowlist AND package-approval boundary on BOTH
-    // build and start commands for committed-code local verification!
+    // P1-4 & P1-7 & P0-6: Enforce full language allowlist AND package-approval boundary for
+    // committed-code local verification; start commands can NEVER install packages, while
+    // package-installing build commands proceed ONLY when explicitly approved.
     let bound = ws.binding(owner)?;
     validate_binding_languages(&project_langs, bound)?;
-    if is_package_install_command(&bound.build) || is_package_install_command(&bound.start) {
+    if is_package_install_command(&bound.start) {
+        return Err(err(if packages_approved {
+            "start command cannot install packages"
+        } else {
+            "package approval required"
+        }));
+    }
+    if is_package_install_command(&bound.build) && !packages_approved {
         return Err(err("package approval required"));
     }
     flight.clear_failure()?;
@@ -475,6 +494,9 @@ pub fn verify_local_with_mode(
     copy_workspace(ws.root(), tmp.path(), pin.unit())?;
     let before = scoped(tmp.path(), pin.unit())?;
     let before_ws = snapshot_workspace_inputs(tmp.path(), pin.unit())?;
+    // P1-5: Snapshot toolchain identity BEFORE verification and reject any mid-run swap.
+    let pre_verify_tc =
+        compute_candidate_toolchain_id(ws.root(), owner, pin.unit().owned(), bound)?;
     let cancel = || !pin.current(ws.root());
     if !pin.current(tmp.path())
         || before_ws != ws_inputs
@@ -488,7 +510,7 @@ pub fn verify_local_with_mode(
             owner,
             tmp.path(),
             true,
-            false,
+            packages_approved,
             &tmp.path().join(".pdd/cache/test"),
             &cancel,
         )
@@ -506,14 +528,13 @@ pub fn verify_local_with_mode(
         return Err(e);
     }
     let mut after_copy_ws = snapshot_workspace_inputs(tmp.path(), pin.unit())?;
-    after_copy_ws.retain(|path, _| {
-        before_ws.contains_key(path)
-            || !matches!(
-                path.as_str(),
-                "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "uv.lock"
-            )
-    });
+    filter_fresh_build_outputs(&mut after_copy_ws, &before_ws);
+    let post_verify_tc =
+        compute_candidate_toolchain_id(ws.root(), owner, pin.unit().owned(), bound)?;
+    let verified_ctx = context_digest_from(&before_ws, &story_hashes, ws.root(), Some(bound))?;
     if cancel()
+        || post_verify_tc != pre_verify_tc
+        || verified_ctx != current_ctx
         || before != scoped(ws.root(), pin.unit())?
         || before != scoped(tmp.path(), pin.unit())?
         || before_ws != snapshot_workspace_inputs(ws.root(), pin.unit())?
@@ -523,7 +544,6 @@ pub fn verify_local_with_mode(
     {
         return Err(err("conflict"));
     }
-    let verified_ctx = context_digest_from(&before_ws, &story_hashes, ws.root(), Some(bound))?;
     ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, verified_ctx)?;
     flight.clear_failure()?;
     frequency::failure_revision(ws, pin, &eff_rev, None)?;
@@ -616,13 +636,7 @@ fn verify_cached_candidate_for_workspace(
         true,
     )?;
     let mut after_copy_ws = snapshot_workspace_inputs(copy, unit)?;
-    after_copy_ws.retain(|path, _| {
-        expected_ws.contains_key(path)
-            || !matches!(
-                path.as_str(),
-                "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "uv.lock"
-            )
-    });
+    filter_fresh_build_outputs(&mut after_copy_ws, &expected_ws);
     if cancel()
         || after_copy_ws != expected_ws
         || snapshot_workspace_inputs(ws.root(), unit)? != before_ws
@@ -782,7 +796,7 @@ pub fn promote(
             .is_some_and(|r| r.matches(pin) && !r.is_workspace_scoped())
     {
         drop(flight);
-        return verify_local_with_mode(ws, pin, adapter, opts.explicit);
+        return verify_local_with_options(ws, pin, adapter, opts.explicit, opts.packages_approved);
     }
     let mut effective_state = if decision.state == State::Ready && !receipt_ctx_ok {
         State::Stale
@@ -1232,13 +1246,7 @@ fn build(
         false,
     )?;
     let mut after_copy_ws = snapshot_workspace_inputs(copy, &unit)?;
-    after_copy_ws.retain(|path, _| {
-        expected_ws.contains_key(path)
-            || !matches!(
-                path.as_str(),
-                "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "uv.lock"
-            )
-    });
+    filter_fresh_build_outputs(&mut after_copy_ws, &expected_ws);
     let post_verify_toolchain_id =
         compute_candidate_toolchain_id(ws.root(), &owner, unit.owned(), &generated.binding)?;
     if cancel()

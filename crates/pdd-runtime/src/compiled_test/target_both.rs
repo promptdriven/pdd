@@ -1352,7 +1352,7 @@ fn with_measured_checks(report: ExactValue, measured: Option<&ExactValue>) -> Ex
     ExactValue::Object(entries)
 }
 
-pub(crate) fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
+pub fn read_last_batch_id(state_dir: &Path, real_root: &Path) -> Option<String> {
     let key = repo_state_key(real_root);
     let path = state_dir.join("repos").join(format!("{key}.json"));
     let raw = fs::read_to_string(&path).ok()?;
@@ -1406,39 +1406,105 @@ pub fn run_target_both(
         .as_deref()
         .and_then(|sd| read_last_batch_id(sd, &real_root));
 
-    let check_opts = CheckOptions {
-        json: true,
-        fresh: opts.fresh,
-        max_calls: opts.max_calls,
-        timeout_secs: opts.timeout_secs,
-        ..CheckOptions::default()
-    };
-    let check_ext = CheckOptionsExt {
-        base: check_opts,
-        suppress_stdout: true,
-        ..CheckOptionsExt::default()
-    };
-    let run = run_check_for_comparison(cwd, words, &check_ext, env);
-    let (interp_exit, summary) = (run.exit, run.summary);
-    let measured = run
-        .measured
-        .as_deref()
-        .and_then(|raw| parse_exact_json(raw).ok());
-
-    let interp_report: Option<ExactValue> = summary
-        .as_deref()
-        .and_then(|raw| parse_exact_json(raw).ok())
-        .or_else(|| {
-            let sd = state_dir.as_deref()?;
-            let cur_batch = read_last_batch_id(sd, &real_root)?;
-            if Some(&cur_batch) == prev_batch.as_ref() && !matches!(interp_exit, 0 | 1) {
-                return None;
-            }
-            let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
-            let raw = fs::read_to_string(&summary_path).ok()?;
-            parse_exact_json(&raw).ok()
+    // P1-7: When running inside Code Space JIT verification (`PDD_JIT_VERIFY=1`) with a staged
+    // fingerprinted Interpreter measurement snapshot (and not `--fresh`), reuse the exact
+    // complete measured Interpreter report with ZERO additional Interpreter service calls!
+    let jit_cache_spec = (env.get("PDD_JIT_VERIFY").map(String::as_str) == Some("1")
+        && !opts.fresh)
+        .then(|| {
+            let path = env.get("PDD_JIT_INTERP_CACHE_FILE")?.as_str();
+            let fp = env.get("PDD_JIT_INTERP_CACHE_FP")?.as_str();
+            (!path.is_empty() && !fp.is_empty()).then_some((path, fp))
         })
-        .map(|report| with_measured_checks(report, measured.as_ref()));
+        .flatten();
+
+    let cached_interp: Option<(i32, ExactValue)> = jit_cache_spec.and_then(|(path, fp)| {
+        let raw = fs::read_to_string(path).ok()?;
+        let val = parse_exact_json(&raw).ok()?;
+        if val.get("fingerprint").and_then(ExactValue::as_str) != Some(fp) {
+            return None;
+        }
+        if val.get("exit_code").and_then(ExactValue::as_exact_bigint) != Some(BigInt::zero()) {
+            return None;
+        }
+        let report = val.get("report")?.clone();
+        let rows = report.get("rows").and_then(ExactValue::as_array)?;
+        if rows.is_empty() || rows.iter().any(|r| interpreter_jit_refusal(r).is_some()) {
+            return None;
+        }
+        Some((0, report))
+    });
+
+    let (interp_exit, summary, interp_report): (i32, Option<String>, Option<ExactValue>) =
+        if let Some((exit, report)) = cached_interp {
+            let raw_summary = stringify_exact_json(&report);
+            (exit, Some(raw_summary), Some(report))
+        } else {
+            let check_opts = CheckOptions {
+                json: true,
+                fresh: opts.fresh,
+                max_calls: opts.max_calls,
+                timeout_secs: opts.timeout_secs,
+                ..CheckOptions::default()
+            };
+            let check_ext = CheckOptionsExt {
+                base: check_opts,
+                suppress_stdout: true,
+                ..CheckOptionsExt::default()
+            };
+            let run = run_check_for_comparison(cwd, words, &check_ext, env);
+            let (exit, summary) = (run.exit, run.summary);
+            let measured = run
+                .measured
+                .as_deref()
+                .and_then(|raw| parse_exact_json(raw).ok());
+
+            let report: Option<ExactValue> = summary
+                .as_deref()
+                .and_then(|raw| parse_exact_json(raw).ok())
+                .or_else(|| {
+                    let sd = state_dir.as_deref()?;
+                    let cur_batch = read_last_batch_id(sd, &real_root)?;
+                    if Some(&cur_batch) == prev_batch.as_ref() && !matches!(exit, 0 | 1) {
+                        return None;
+                    }
+                    let summary_path = sd.join("batches").join(&cur_batch).join("summary.json");
+                    let raw = fs::read_to_string(&summary_path).ok()?;
+                    parse_exact_json(&raw).ok()
+                })
+                .map(|report| with_measured_checks(report, measured.as_ref()));
+
+            if exit == 0 {
+                if let (Some((cache_path, fp)), Some(rep)) = (jit_cache_spec, report.as_ref()) {
+                    let rows_ok =
+                        rep.get("rows")
+                            .and_then(ExactValue::as_array)
+                            .is_some_and(|rows| {
+                                !rows.is_empty()
+                                    && rows.iter().all(|r| interpreter_jit_refusal(r).is_none())
+                            });
+                    if rows_ok {
+                        let envelope = vec![
+                            (
+                                "fingerprint".to_string(),
+                                ExactValue::String(fp.to_string()),
+                            ),
+                            ("exit_code".to_string(), ExactValue::Int(BigInt::zero())),
+                            ("report".to_string(), rep.clone()),
+                        ];
+                        let serialized = stringify_exact_json(&ExactValue::Object(envelope));
+                        if let Some(parent) = Path::new(cache_path).parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let tmp_path = format!("{cache_path}.tmp.{}", std::process::id());
+                        if fs::write(&tmp_path, serialized).is_ok() {
+                            let _ = fs::rename(&tmp_path, cache_path);
+                        }
+                    }
+                }
+            }
+            (exit, summary, report)
+        };
 
     let rows_opt = interp_report
         .as_ref()

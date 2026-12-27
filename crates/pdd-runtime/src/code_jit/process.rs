@@ -7,7 +7,10 @@ use super::{
         detect_project_languages, extension_language, is_package_install_command,
         manifest_language, native_start_artifact_path, validate_binding_languages,
     },
-    patch_store::{artifact_dir, is_secret_path, is_workspace_input, safe, snapshot_stories},
+    patch_store::{
+        artifact_dir, filter_fresh_build_outputs, is_secret_path, is_workspace_input, safe,
+        snapshot_stories,
+    },
     sandbox::{
         prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
         resolve_hosted_inference_sandbox, resolve_package_install_sandbox, safe_git_command,
@@ -1673,7 +1676,9 @@ impl Adapter for ProcessAdapter {
                     "build created unexpected verification metadata under .pdd",
                 ));
             }
-            if snapshot_protected_verify_inputs(copy)? != pre_build_inputs
+            let mut post_build_inputs = snapshot_protected_verify_inputs(copy)?;
+            filter_fresh_build_outputs(&mut post_build_inputs, &pre_build_inputs);
+            if post_build_inputs != pre_build_inputs
                 || snapshot_stories(copy, owner)? != copy_story_hashes
             {
                 return Err(io::Error::other("build modified verification inputs"));
@@ -1705,6 +1710,60 @@ impl Adapter for ProcessAdapter {
         let test_scratch = tempfile::Builder::new()
             .prefix("verify-tmp-")
             .tempdir_in(scratch_parent)?;
+
+        // P1-7: Compute a fingerprint over ONLY Prompt Space inputs (prompts, contracts, Stories,
+        // and scenarios — independent of generated code) and stage/reuse complete measured
+        // Interpreter parity reports across retries with ZERO repeat Interpreter calls!
+        let parity_cache_spec: Option<(PathBuf, String)> = if !local {
+            let mut prompt_inputs: BTreeMap<String, String> = BTreeMap::new();
+            for (rel, digest) in &pre_build_inputs {
+                let lower = rel.to_ascii_lowercase();
+                if lower.ends_with(".prompt.md")
+                    || lower.starts_with("prompts/")
+                    || lower.starts_with("contracts/")
+                {
+                    prompt_inputs.insert(rel.clone(), digest.clone());
+                }
+            }
+            let fp = hash(serde_json::to_vec(&(
+                owner,
+                &prompt_inputs,
+                &copy_story_hashes,
+            ))?);
+            let staged_path = test_scratch.path().join("parity-interp.json");
+            let saved_path = answers.join("parity-interp.json");
+            if let Ok(raw) = fs::read_to_string(&saved_path) {
+                if let Ok(val) = crate::compiled_test::exact_json::parse_exact_json(&raw) {
+                    let fp_ok = val
+                        .get("fingerprint")
+                        .and_then(crate::compiled_test::exact_json::ExactValue::as_str)
+                        == Some(fp.as_str());
+                    let rows_cover_all = val
+                        .get("report")
+                        .and_then(|r| r.get("rows"))
+                        .and_then(crate::compiled_test::exact_json::ExactValue::as_array)
+                        .is_some_and(|rows| {
+                            let cached_tests: BTreeSet<&str> = rows
+                                .iter()
+                                .filter_map(|r| {
+                                    r.get("test").and_then(
+                                        crate::compiled_test::exact_json::ExactValue::as_str,
+                                    )
+                                })
+                                .collect();
+                            expected_scenarios
+                                .iter()
+                                .all(|sc| cached_tests.contains(sc.as_str()))
+                        });
+                    if fp_ok && rows_cover_all {
+                        let _ = fs::write(&staged_path, raw);
+                    }
+                }
+            }
+            Some((staged_path, fp))
+        } else {
+            None
+        };
         let mut test_cmd = Command::new(&self.pdd);
         test_cmd.env_clear();
         const ALLOWED_TEST_ENV: &[&str] = &[
@@ -1777,13 +1836,65 @@ impl Adapter for ProcessAdapter {
             .args(["test", "--target", target, "--json"])
             .env("CARGO_TARGET_DIR", copy.join("target"))
             .env("PDD_JIT_VERIFY", "1");
+        if let Some((ref cache_file, ref fp)) = parity_cache_spec {
+            test_cmd
+                .env("PDD_JIT_INTERP_CACHE_FILE", cache_file)
+                .env("PDD_JIT_INTERP_CACHE_FP", fp);
+        }
         let run_out = run_capturing(&mut test_cmd, copy, &[], timeout, cancel)?;
 
-        // Parse & validate report BEFORE admitting any answer cache entries (P1-2).
+        // Parse & validate report BEFORE admitting any answer cache entries (P1-2, P1-7).
         let report: Value = serde_json::from_slice(&run_out.stdout)
             .map_err(|_| io::Error::other(if local { "stories" } else { "parity" }))?;
         if !run_out.status.success() && local {
             return Err(io::Error::other("stories"));
+        }
+
+        // P1-7: Admit validated passing Interpreter parity measurements BEFORE returning on
+        // code-side test/parity failures so an explicit retry with fixed code reuses the exact
+        // Interpreter measurements with ZERO repeat Interpreter calls!
+        if let Some((ref staged_path, ref fp)) = parity_cache_spec {
+            if report["interpreter"]["exit_code"] == 0 {
+                if let Ok(raw) = fs::read_to_string(staged_path) {
+                    if let Ok(val) = crate::compiled_test::exact_json::parse_exact_json(&raw) {
+                        let fp_ok = val
+                            .get("fingerprint")
+                            .and_then(crate::compiled_test::exact_json::ExactValue::as_str)
+                            == Some(fp.as_str());
+                        let rows_cover_all = val
+                            .get("report")
+                            .and_then(|r| r.get("rows"))
+                            .and_then(crate::compiled_test::exact_json::ExactValue::as_array)
+                            .is_some_and(|rows| {
+                                let cached_tests: BTreeSet<&str> = rows
+                                    .iter()
+                                    .filter_map(|r| {
+                                        r.get("test").and_then(
+                                            crate::compiled_test::exact_json::ExactValue::as_str,
+                                        )
+                                    })
+                                    .collect();
+                                expected_scenarios
+                                    .iter()
+                                    .all(|sc| cached_tests.contains(sc.as_str()))
+                            });
+                        if fp_ok && rows_cover_all {
+                            let _ = fs::create_dir_all(answers);
+                            let dst = answers.join("parity-interp.json");
+                            if let Ok(mut tmp) = tempfile::Builder::new()
+                                .prefix(".parity-interp-")
+                                .tempfile_in(answers)
+                            {
+                                if tmp.write_all(raw.as_bytes()).is_ok()
+                                    && tmp.as_file().sync_all().is_ok()
+                                {
+                                    let _ = tmp.persist(&dst);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let code = crate::compiled_test::exact_json::parse_exact_json(&fs::read_to_string(

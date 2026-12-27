@@ -3174,3 +3174,96 @@ fn warm_cache_validated_reuse_meets_5ms_budget_on_multifile_repo() {
         "same-second same-size edit MUST never be masked by fast stat manifest"
     );
 }
+
+#[test]
+fn verify_local_propagates_package_approval_and_allows_empty_dist_build_outputs() {
+    struct PkgAndDistAdapter {
+        saw_pkg_approved: std::sync::atomic::AtomicBool,
+    }
+    impl Adapter for PkgAndDistAdapter {
+        fn generate(&self, _: &Path, _: &Request, _: &dyn Fn() -> bool) -> io::Result<Generated> {
+            unreachable!("local verification must never generate")
+        }
+        fn verify(
+            &self,
+            _: &str,
+            copy: &Path,
+            local: bool,
+            packages_approved: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            assert!(local);
+            self.saw_pkg_approved
+                .store(packages_approved, Ordering::SeqCst);
+            // P1-6: Simulate a normal TypeScript build emitting `dist/index.js` into an initially
+            // empty top-level `dist/` directory — MUST NOT be flagged as modified inputs!
+            fs::create_dir_all(copy.join("dist"))?;
+            fs::write(copy.join("dist/index.js"), "export const answer = 42;\n")?;
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: false,
+            })
+        }
+    }
+
+    let (_tmp, ws, mut unit) = project();
+    fs::write(
+        ws.root().join("package.json"),
+        r#"{"name":"ts-demo","type":"module"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(
+        ws.root().join("src/add.ts"),
+        "// Prompt: prompts/add.prompt.md\nexport const add = (n: number) => n + 1;\n",
+    )
+    .unwrap();
+    unit.add_owned("src/add.ts".into());
+
+    // Binding with a package-installing build command (`npm ci`) + normal start (`node dist/index.js`).
+    let pkg_binding = Binding {
+        kind: "cli".into(),
+        build: vec!["npm".into(), "ci".into()],
+        start: vec!["node".into(), "dist/index.js".into()],
+        env: vec![],
+    };
+    let ws_pkg = ws.rebound(OWNER, pkg_binding).unwrap();
+    ws_pkg.approve().unwrap();
+    let pin = unit.capture(ws_pkg.root()).unwrap();
+    let adapter = PkgAndDistAdapter {
+        saw_pkg_approved: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    // P1-4a: Without explicit package approval, committed verify_local rejects `npm ci`.
+    assert_eq!(
+        verify_local_with_options(&ws_pkg, &pin, &adapter, true, false)
+            .unwrap_err()
+            .to_string(),
+        "package approval required"
+    );
+
+    // P1-4b + P1-6: With explicit `packages_approved: true`, committed verify_local propagates
+    // approval AND accepts freshly emitted `dist/index.js` inside empty top-level `dist/`!
+    let res = verify_local_with_options(&ws_pkg, &pin, &adapter, true, true).unwrap();
+    assert_eq!(res.action, "verify-local");
+    assert!(adapter.saw_pkg_approved.load(Ordering::SeqCst));
+
+    // P1-4c: Package-installing `start` command is STILL rejected even with `packages_approved: true`.
+    let bad_start_binding = Binding {
+        kind: "cli".into(),
+        build: vec![],
+        start: vec!["npm".into(), "install".into(), "left-pad".into()],
+        env: vec![],
+    };
+    let ws_bad_start = ws.rebound(OWNER, bad_start_binding).unwrap();
+    ws_bad_start.approve().unwrap();
+    let pin_bad = unit.capture(ws_bad_start.root()).unwrap();
+    assert_eq!(
+        verify_local_with_options(&ws_bad_start, &pin_bad, &adapter, true, true)
+            .unwrap_err()
+            .to_string(),
+        "start command cannot install packages"
+    );
+}

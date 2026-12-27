@@ -1461,3 +1461,253 @@ print(json.dumps(out))
     assert_eq!(rows2[0]["result"]["action"], "reuse");
     assert_eq!(rows2[1]["result"]["action"], "verify-local");
 }
+
+#[cfg(unix)]
+#[test]
+fn parity_retry_reuses_interpreter_measurements_with_zero_repeat_http_calls() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (origin, seen) = super::fake_runtime(|_doc| {
+        (
+            "passed".to_string(),
+            json!({
+                "samples": [{
+                    "steps": [{
+                        "step_id": "one",
+                        "checks": [
+                            {"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true},
+                            {"criterion_id": "ok", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true}
+                        ]
+                    }]
+                }]
+            }),
+        )
+    });
+    let sb = super::sandbox();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    for d in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    super::init_git(&root);
+    fs::write(root.join("prompts/a.prompt.md"), "# A\nPrint input + 1.\n").unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "ok": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("pdd.json"), "{}\n").unwrap();
+
+    // Write two self-contained sandbox-readable builder scripts: Attempt 1 emits broken code
+    // (prints 99 -> parity failure after Interpreter passes), Attempt 2 emits fixed code
+    // (prints 42 -> passes strict parity reusing cached Interpreter measurements!).
+    let builder = tmp.path().join("retry-builder.py");
+    let write_builder = |broken: bool| {
+        let code = if broken {
+            "# Prompt: prompts/a.prompt.md\nprint(99)\n"
+        } else {
+            "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n"
+        };
+        fs::write(
+            &builder,
+            format!(
+                r##"#!/usr/bin/env python3
+import json, sys
+_ = json.load(sys.stdin)
+out = {{
+    "files": {{
+        "a.py": {code:?},
+        "pdd.json": json.dumps({{"code": {{"targets": {{"prompts/a.prompt.md": {{"kind": "cli", "build": [], "command": ["python3", "a.py"]}}}}}}}}) + "\n",
+    }},
+    "binding": {{"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []}},
+    "needs_package": False,
+}}
+print(json.dumps(out))
+"##,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    let run_cli = |args: &[&str]| {
+        let path = format!(
+            "{}:{}",
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new(BIN)
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("XDG_CONFIG_HOME", sb.home.join("config"))
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("PATH", path)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_JIT_BUILDER", &builder)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    // Attempt 1: broken code fails parity AFTER Interpreter runs and caches measurements.
+    write_builder(true);
+    let attempt1 = run_cli(&["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"]);
+    assert!(!attempt1.status.success(), "broken code must fail parity");
+    let checks_after_1 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/check")
+        .count();
+    assert_eq!(
+        checks_after_1, 1,
+        "attempt 1 must call Interpreter /v1/check once"
+    );
+
+    // Attempt 2: explicit retry with unchanged prompts/Stories and fixed code MUST reuse cached
+    // Interpreter measurements with ZERO additional `/v1/check` calls (P1-7)!
+    write_builder(false);
+    let attempt2 = run_cli(&["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"]);
+    assert!(
+        attempt2.status.success(),
+        "retry with fixed code must pass strict parity: stderr={}",
+        String::from_utf8_lossy(&attempt2.stderr)
+    );
+    let checks_after_2 = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.path == "/v1/check")
+        .count();
+    assert_eq!(
+        checks_after_2, checks_after_1,
+        "P1-7: retry on unchanged prompt/Stories MUST make ZERO repeat Interpreter /v1/check calls!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn batched_background_observes_all_six_prompts_and_interpreter_override_flags_parse() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join("prompts")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    super::init_git(&root);
+
+    let mut owners = Vec::new();
+    for i in 1..=6 {
+        let rel = format!("prompts/p{i}.prompt.md");
+        fs::write(root.join(&rel), format!("# P{i}\nReturn {i}.\n")).unwrap();
+        owners.push(rel);
+    }
+
+    // P1-2: Single batched background invocation via `PDD_JIT_BG_OWNERS` MUST record qualifying
+    // run counts for ALL 6 prompts (prompts 5 & 6 MUST NOT be starved!).
+    let owners_json = serde_json::to_string(&owners).unwrap();
+    let out = Command::new(BIN)
+        .args(["jit", "compile"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_RUN_ID", "batch-run-1")
+        .env("PDD_JIT_INTERACTIVE", "1")
+        .env("PDD_JIT_BG_OWNERS", &owners_json)
+        .output()
+        .unwrap();
+    // Unapproved workspace returns workspace approval error on first unbound prompt OR let's approve first.
+    let _ = out;
+    // Approve workspace, then run batched background observation:
+    let ws = Workspace::at(&root, &state, Default::default()).unwrap();
+    ws.approve().unwrap();
+    let bg = Command::new(BIN)
+        .args(["jit", "compile"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_RUN_ID", "batch-run-1")
+        .env("PDD_JIT_INTERACTIVE", "1")
+        .env("PDD_JIT_BG_OWNERS", &owners_json)
+        .output()
+        .unwrap();
+    assert!(
+        bg.status.success(),
+        "batched background compile failed: stderr={}",
+        String::from_utf8_lossy(&bg.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&bg.stdout).unwrap();
+    assert_eq!(
+        rows.as_array().unwrap().len(),
+        6,
+        "ALL 6 prompts must be observed in 1 batch!"
+    );
+
+    // Check status on prompts 5 and 6 to prove count == 1 (zero starvation!).
+    for idx in [5, 6] {
+        let st = Command::new(BIN)
+            .args(["jit", "status", &format!("prompts/p{idx}.prompt.md")])
+            .current_dir(&root)
+            .env("XDG_STATE_HOME", &state)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+        let srows: Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert_eq!(
+            srows[0]["frequency"]["count"], 1,
+            "P1-2: prompt p{idx} must receive qualifying run observation without starvation"
+        );
+    }
+
+    // P1-3: `--no-jit` and `--interpreter-only` must be accepted by the real CLI parser on BOTH
+    // `pdd test` and direct run (e.g. `pdd test --interpreter-only --files` exits 0, not parse error 2!).
+    let test_interp = Command::new(BIN)
+        .args(["test", "--interpreter-only", "--files"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    let stderr_test = String::from_utf8_lossy(&test_interp.stderr);
+    assert!(
+        !stderr_test.contains("Unknown option") && !stderr_test.contains("unexpected argument"),
+        "P1-3: `pdd test --interpreter-only` must parse cleanly, got stderr: {stderr_test}"
+    );
+    let direct_interp = Command::new(BIN)
+        .args(["--interpreter-only", "prompts/p1.prompt.md", "--help"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    let stderr_direct = String::from_utf8_lossy(&direct_interp.stderr);
+    assert!(
+        !stderr_direct.contains("Unknown option") && !stderr_direct.contains("unexpected argument"),
+        "P1-3: direct run `--interpreter-only` must parse cleanly, got stderr: {stderr_direct}"
+    );
+}

@@ -745,6 +745,9 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
         }
     }
 
+    let prev_batch = (plan.local == "runtime-check")
+        .then(|| promotion::capture_last_batch_id(opts))
+        .flatten();
     let code = match plan.local.as_str() {
         "help" => {
             let resolved_docs = resolve_help_doc_paths(opts).map(|(s, g)| {
@@ -798,13 +801,19 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
                 refuse_offline_without_jit(&plan).unwrap_or_else(|| {
                     let mut plain = plan.clone();
                     plain.options.remove("--no-jit");
+                    plain.options.remove("--interpreter-only");
                     dispatch_test(&plain, opts)
                 })
             }
         }
         "jit" if promotion::handles(&plan, opts) => promotion::dispatch(&plan, opts),
         "jit" => dispatch_jit(&plan, opts),
-        "runtime-try" => dispatch_try(&plan, opts),
+        "runtime-try" => {
+            let mut plain = plan.clone();
+            plain.options.remove("--no-jit");
+            plain.options.remove("--interpreter-only");
+            dispatch_try(&plain, opts)
+        }
         "runtime-jobs" => dispatch_jobs(opts),
         "mcp" => dispatch_mcp(opts),
         "setup" => dispatch_setup(&plan, opts),
@@ -825,7 +834,7 @@ pub fn run_cli(argv: &[String], opts: &RunCliOptions<'_>) -> i32 {
     };
 
     if code == 0 && matches!(plan.local.as_str(), "runtime-try" | "runtime-check") {
-        promotion::background(&plan, opts);
+        promotion::background(&plan, opts, prev_batch.as_deref());
     }
     let call_mode = plan.local == "runtime-try" && plan.options.contains_key("--call");
     let quiet_direct = plan.local == "runtime-try"

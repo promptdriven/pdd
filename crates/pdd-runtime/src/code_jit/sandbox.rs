@@ -503,19 +503,22 @@ fn read_cstr(bytes: &[u8]) -> Option<String> {
 }
 
 fn parse_pax_path(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
-    let mut rest = text;
+    // PAX record lengths are byte counts (`<len> <key>=<value>\n`); slice strictly in byte
+    // space with bounds checks so malformed lengths or multi-byte UTF-8 boundaries never panic (P2-5).
+    let mut rest = data;
     while !rest.is_empty() {
-        let space = rest.find(' ')?;
-        let len: usize = rest[..space].parse().ok()?;
-        if len == 0 || len > rest.len() {
+        let space = rest.iter().position(|&b| b == b' ')?;
+        let len_bytes = rest.get(..space)?;
+        let len: usize = std::str::from_utf8(len_bytes).ok()?.parse().ok()?;
+        if len <= space + 1 || len > rest.len() {
             return None;
         }
-        let record = &rest[space + 1..len];
-        if let Some(val) = record.strip_prefix("path=") {
-            return Some(val.trim_end_matches('\n').to_owned());
+        let record = rest.get(space + 1..len)?;
+        if let Some(val) = record.strip_prefix(b"path=") {
+            let trimmed = val.strip_suffix(b"\n")?;
+            return std::str::from_utf8(trimmed).ok().map(str::to_owned);
         }
-        rest = &rest[len..];
+        rest = rest.get(len..)?;
     }
     None
 }
@@ -2931,5 +2934,24 @@ try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('s
             resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&overlap_repo))
                 .unwrap();
         assert!(verify_no_static_grant_repo_overlap(&bad_limit).is_err());
+    }
+
+    #[test]
+    fn parse_pax_path_rejects_malformed_and_multibyte_boundaries_without_panicking() {
+        assert_eq!(
+            parse_pax_path(b"15 path=a/b.rs\n").as_deref(),
+            Some("a/b.rs")
+        );
+        // Multi-byte UTF-8 character cut mid-sequence by bad length MUST return None, never panic!
+        assert_eq!(parse_pax_path("9 path=\u{00e9}\n".as_bytes()), None);
+        assert_eq!(parse_pax_path("10 path=\u{00e9}\n".as_bytes()), None);
+        assert_eq!(
+            parse_pax_path("11 path=\u{00e9}\n".as_bytes()).as_deref(),
+            Some("\u{00e9}")
+        );
+        assert_eq!(parse_pax_path(b"0 path=x\n"), None);
+        assert_eq!(parse_pax_path(b"2 path=x\n"), None);
+        assert_eq!(parse_pax_path(b"999 path=x\n"), None);
+        assert_eq!(parse_pax_path(b"notnum path=x\n"), None);
     }
 }

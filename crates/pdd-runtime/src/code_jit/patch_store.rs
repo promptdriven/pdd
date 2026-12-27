@@ -3,8 +3,8 @@
 use super::cache::{directory, hash, lock, read, save};
 use pdd_core::code_jit::{
     jit_artifact_dir, jit_context_digest_from, jit_is_secret_path, jit_is_story_or_scenario_path,
-    jit_is_workspace_input, jit_safe_path, jit_workspace_context_digest, Binding, Origin, Snapshot,
-    Unit, Workspace,
+    jit_is_top_level_output_dir, jit_is_workspace_input, jit_safe_path,
+    jit_workspace_context_digest, Binding, Origin, Snapshot, Unit, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -93,6 +93,43 @@ pub(super) fn is_story_or_scenario_path(path: &str) -> bool {
 
 pub(super) fn is_workspace_input(path: &str) -> bool {
     jit_is_workspace_input(path)
+}
+
+/// Remove newly emitted build artifacts (e.g. TypeScript `dist/index.js`, `out/main.js`, or
+/// generated lockfiles) from a post-build workspace snapshot ONLY when they did NOT exist before
+/// the build AND live inside a top-level output directory (`dist/`, `build/`, `.build/`, `out/`,
+/// `bin/`) that contained ZERO pre-existing tracked files before build (matching the sandbox's
+/// empty-output-dir writable invariant) (P1-6).
+/// Any modification/deletion of pre-existing files (including pre-existing `bin/launcher.py`,
+/// `src/bin/tool.rs`, `tools/build/helper.py`) or any new file outside empty top-level output
+/// directories is strictly preserved and caught as drift!
+pub(super) fn filter_fresh_build_outputs(after: &mut Files, before: &Files) {
+    let mut non_empty_output_dirs = std::collections::BTreeSet::new();
+    for path in before.keys() {
+        if jit_is_top_level_output_dir(path) {
+            if let Some(top) = path.split('/').next() {
+                non_empty_output_dirs.insert(top);
+            }
+        }
+    }
+    after.retain(|path, _| {
+        if before.contains_key(path) {
+            return true;
+        }
+        if matches!(
+            path.as_str(),
+            "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "uv.lock"
+        ) {
+            return false;
+        }
+        if jit_is_top_level_output_dir(path) {
+            let top = path.split('/').next().unwrap_or("");
+            if !non_empty_output_dirs.contains(top) {
+                return false;
+            }
+        }
+        true
+    });
 }
 
 fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
@@ -1181,9 +1218,8 @@ mod windows_fs {
                     core::ptr::null_mut(),
                 )
             } != 0;
-            if ok && fs::read(&recovery_bak).map(hash).ok().as_deref() == Some(ours_hash) {
-                let _ = fs::remove_file(&recovery_bak);
-            }
+            // P0-1: Preserve `recovery_bak` in case an editor held an open writer; do not unlink.
+            let _ = ok;
         }
         Err(io::Error::other("conflict"))
     }
@@ -1250,11 +1286,13 @@ struct InstalledFile {
 }
 
 fn install(
-    root: &Path,
+    ws: &Workspace,
+    tx_id: &str,
     path: &str,
     content: &str,
     old: Option<&String>,
 ) -> io::Result<InstalledFile> {
+    let root = ws.root();
     if file_hash(root, path)?.as_ref() != old {
         return Err(io::Error::other("conflict"));
     }
@@ -1310,7 +1348,7 @@ fn install(
                     _ => false,
                 };
             if !displaced_matches {
-                let safe_to_drop = atomic_fs::recover_displaced_exchange(
+                let _ = atomic_fs::recover_displaced_exchange(
                     parent_fd.as_raw_fd(),
                     &tmp_c,
                     &target_c,
@@ -1318,8 +1356,12 @@ fn install(
                     ours_inode,
                     None,
                 );
-                if !safe_to_drop {
-                    let _ = tmp.keep();
+                // P0-1: NEVER let `NamedTempFile::drop` unlink the swapped-out inode during
+                // recovery: an editor could hold an already-open writable descriptor to that inode
+                // and finish writing after recovery completes. Retain it via same-inode noreplace
+                // rename under displaced recovery storage!
+                if let Ok((_, kept_path)) = tmp.keep() {
+                    let _ = retain_displaced_backup(ws, tx_id, path, &kept_path, &ours_hash);
                 }
                 return Err(io::Error::other("conflict"));
             }
@@ -1638,8 +1680,80 @@ fn retain_displaced_backup(
     Ok(retained_path)
 }
 
+/// Kernel-verified exclusive-opener prune check (P0-1):
+/// On Linux, opens `orig` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and acquires an exclusive
+/// `F_SETLEASE(F_WRLCK)` kernel lease, which atomically succeeds ONLY when ZERO other file
+/// descriptors in the entire kernel reference this inode (fails with `EAGAIN` if any editor or
+/// process still has it open for read or write). While holding that exclusive lease, verifies
+/// age >= 24h AND content hash == `expected_old_hash` through that exact FD before unlinking.
+/// On platforms or filesystems where kernel-enforced exclusive-opener verification is unavailable
+/// (e.g. macOS, Windows, FUSE/NFS returning `EOPNOTSUPP`/`EACCES`), fails closed (`false`) so an
+/// open developer writer can NEVER have its edits discarded by background cleanup.
+fn try_prune_exclusively_if_intact(
+    orig: &Path,
+    meta: &RetainedDisplacedMeta,
+    now_secs: u64,
+) -> bool {
+    if now_secs.saturating_sub(meta.retained_at) < DISPLACED_RETENTION_SECS {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            ffi::CString,
+            io::Read,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+        let Ok(c_path) = CString::new(orig.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return false;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
+            return false;
+        }
+        if st.st_mtime < 0 || now_secs.saturating_sub(st.st_mtime as u64) < DISPLACED_RETENTION_SECS
+        {
+            return false;
+        }
+        // Acquire kernel-enforced exclusive lease (`F_SETLEASE`, `F_WRLCK`): fails with `EAGAIN`
+        // whenever ANY other process holds an open descriptor to this inode.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } != 0 {
+            return false;
+        }
+        let mut file = fs::File::from(fd);
+        let mut bytes = Vec::new();
+        let intact = file.read_to_end(&mut bytes).is_ok() && hash(&bytes) == meta.expected_old_hash;
+        let removed = intact && fs::remove_file(orig).is_ok();
+        unsafe {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK);
+        }
+        removed
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = orig;
+        false
+    }
+}
+
 /// Best-effort pruning ONLY of retained displaced backups older than 24 hours whose content
-/// still equals the original baseline hash (never pruning active or developer-modified inodes).
+/// still equals the original baseline hash AND which are kernel-verified to have zero other open
+/// file descriptors (P0-1).
 fn prune_aged_displaced_backups(displaced_ws_dir: &Path, now_secs: u64) {
     let Ok(tx_entries) = fs::read_dir(displaced_ws_dir) else {
         return;
@@ -1661,26 +1775,11 @@ fn prune_aged_displaced_backups(displaced_ws_dir: &Path, now_secs: u64) {
             }
             let stem = name.trim_end_matches(".meta.json");
             let orig = tx_path.join(format!("{stem}.orig"));
-            let can_prune = (|| -> Option<bool> {
-                let meta: RetainedDisplacedMeta = read(&path).ok()??;
-                if now_secs.saturating_sub(meta.retained_at) < DISPLACED_RETENTION_SECS {
-                    return Some(false);
-                }
-                let m = fs::symlink_metadata(&orig).ok()?;
-                let mtime = m
-                    .modified()
-                    .ok()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
-                    .as_secs();
-                if now_secs.saturating_sub(mtime) < DISPLACED_RETENTION_SECS {
-                    return Some(false);
-                }
-                Some(displaced_backup_intact(&orig, &meta.expected_old_hash).unwrap_or(false))
-            })()
-            .unwrap_or(false);
-            if can_prune {
-                let _ = fs::remove_file(&orig);
+            let pruned = read::<RetainedDisplacedMeta>(&path)
+                .ok()
+                .flatten()
+                .is_some_and(|meta| try_prune_exclusively_if_intact(&orig, &meta, now_secs));
+            if pruned {
                 let _ = fs::remove_file(&path);
             } else {
                 remaining += 1;
@@ -1924,7 +2023,7 @@ impl Candidate {
                 return Err(io::Error::other("conflict"));
             }
             for path in if accept { &existing } else { &new } {
-                let entry = install(root, path, &self.outputs[path], self.before.get(path))?;
+                let entry = install(ws, &tx_id, path, &self.outputs[path], self.before.get(path))?;
                 installed.push(entry);
             }
             let expected_ws = self.expected_workspace_inputs(!review);
@@ -2111,11 +2210,22 @@ impl Candidate {
                 }
             }
         }
-        if !retention_failed {
+        if retention_failed {
+            // P2-3: Surface where preserved recovery backups remain if moving displaced originals failed.
             if let Some(d) = tx_dir.as_ref() {
-                if d.exists() {
-                    let _ = fs::remove_dir_all(d);
-                }
+                eprintln!(
+                    "pdd: warning: failed to archive one or more displaced originals; durable recovery backups remain at {}",
+                    d.display()
+                );
+            } else {
+                eprintln!(
+                    "pdd: warning: failed to archive one or more displaced originals; check sibling .pdd-tmp-* files and {}",
+                    ws.state_dir().join("displaced").join(ws.id()).display()
+                );
+            }
+        } else if let Some(d) = tx_dir.as_ref() {
+            if d.exists() {
+                let _ = fs::remove_dir_all(d);
             }
         }
         info.written = new;
@@ -2281,7 +2391,8 @@ mod tests {
 
         // New file install returns inode; unmodified file rolls back cleanly while retaining the
         // displaced inode so late writes through an already-open FD are NEVER lost (P0-2).
-        let entry1 = install(root, "src/new.rs", "generated", None).unwrap();
+        let test_tx = unique_tx_id();
+        let entry1 = install(&rb_ws, &test_tx, "src/new.rs", "generated", None).unwrap();
         let inode = entry1.ours_inode.expect("inode");
         assert_eq!(
             fs::read_to_string(root.join("src/new.rs")).unwrap(),
@@ -2326,7 +2437,7 @@ mod tests {
         );
 
         // If developer overwrites the newly installed file before rollback, rollback preserves it!
-        let entry2 = install(root, "src/edited.rs", "generated", None).unwrap();
+        let entry2 = install(&rb_ws, &test_tx, "src/edited.rs", "generated", None).unwrap();
         let inode2 = entry2.ours_inode.expect("inode");
         fs::write(root.join("src/edited.rs"), "developer save").unwrap();
         atomic_fs::rollback_new_file(
@@ -2346,12 +2457,19 @@ mod tests {
         // rollback_existing_file restores the original atomically AND retains the swapped-out
         // inode so late open-FD writes survive (P0-2)!
         let old_hash = hash("developer save");
-        assert!(install(root, "src/edited.rs", "v2", Some(&hash("stale"))).is_err());
+        assert!(install(
+            &rb_ws,
+            &test_tx,
+            "src/edited.rs",
+            "v2",
+            Some(&hash("stale"))
+        )
+        .is_err());
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "developer save"
         );
-        let replaced = install(root, "src/edited.rs", "v2", Some(&old_hash)).unwrap();
+        let replaced = install(&rb_ws, &test_tx, "src/edited.rs", "v2", Some(&old_hash)).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "v2"
@@ -2438,7 +2556,8 @@ mod tests {
             .open(&open_fd_path)
             .unwrap();
         let installed_entry = install(
-            root,
+            &rb_ws,
+            &test_tx,
             "src/open_fd.rs",
             "generated-v2",
             Some(&hash("baseline-v1")),
@@ -2500,6 +2619,40 @@ mod tests {
             "second-displaced-edit"
         );
         assert_ne!(unique_tx_id(), unique_tx_id());
+
+        // P0-1: Aged displaced backup MUST NOT be pruned while an editor still holds an open FD,
+        // and on Linux is pruned cleanly once all other FDs close!
+        let aged_file = tmp.path().join("aged.orig");
+        fs::write(&aged_file, "old-baseline").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        fs::File::open(&aged_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let aged_meta = RetainedDisplacedMeta {
+            rel: "src/aged.rs".into(),
+            expected_old_hash: hash("old-baseline"),
+            retained_at: now_s.saturating_sub(48 * 3600),
+        };
+        let held_writer = fs::OpenOptions::new().write(true).open(&aged_file).unwrap();
+        assert!(
+            !try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
+            "P0-1: pruning MUST refuse to unlink while another open writer FD exists"
+        );
+        assert!(aged_file.exists());
+        drop(held_writer);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                try_prune_exclusively_if_intact(&aged_file, &aged_meta, now_s),
+                "once all other FDs close on Linux, exclusive F_SETLEASE prune succeeds"
+            );
+            assert!(!aged_file.exists());
+        }
 
         // P0-4: Expanded credential-bearing files are recognized as secrets.
         for extra_secret in [

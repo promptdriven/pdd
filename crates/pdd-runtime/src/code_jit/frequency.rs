@@ -266,6 +266,27 @@ pub fn advisory(
     env: &BTreeMap<String, String>,
     pin: &Snapshot,
 ) -> Option<Hint> {
+    advisory_for_revision(root, env, pin, None)
+}
+
+/// Match hosted advisory hints against the workspace's effective revision (falling back to the
+/// server-known base `revision(pin)` only when bound to the caller's `effective_rev`) so
+/// `observe_revision` never discards valid hosted hints (P2-1).
+pub fn advisory_for_workspace(
+    ws: &Workspace,
+    env: &BTreeMap<String, String>,
+    pin: &Snapshot,
+) -> Option<Hint> {
+    let effective_rev = super::builder::effective_revision(ws, pin).ok();
+    advisory_for_revision(ws.root(), env, pin, effective_rev.as_deref())
+}
+
+fn advisory_for_revision(
+    root: &std::path::Path,
+    env: &BTreeMap<String, String>,
+    pin: &Snapshot,
+    effective_rev: Option<&str>,
+) -> Option<Hint> {
     let state =
         crate::client::auth::resolve_runtime_state_dir(env, Some(root), false, true).ok()?;
     let batch = crate::compiled_test::target_both::read_last_batch_id(&state, root)?;
@@ -278,14 +299,27 @@ pub fn advisory(
     let summary: serde_json::Value =
         read(&state.join("batches").join(batch).join("summary.json")).ok()??;
     let hints = &summary["compile_hints"];
-    let rev = revision(pin);
-    hints
+    let base_rev = revision(pin);
+    let parsed: Vec<Hint> = hints
         .as_array()
         .into_iter()
         .flatten()
         .chain(std::iter::once(hints))
         .filter_map(|v| serde_json::from_value::<Hint>(v.clone()).ok())
-        .find(|h| h.revision == rev)
+        .collect();
+    if let Some(eff) = effective_rev {
+        if let Some(h) = parsed.iter().find(|h| h.revision == eff) {
+            return Some(h.clone());
+        }
+        return parsed
+            .into_iter()
+            .find(|h| h.revision == base_rev)
+            .map(|h| Hint {
+                revision: eff.to_owned(),
+                count: h.count,
+            });
+    }
+    parsed.into_iter().find(|h| h.revision == base_rev)
 }
 
 pub fn status(ws: &Workspace, pin: &Snapshot) -> io::Result<serde_json::Value> {
@@ -303,11 +337,18 @@ pub(super) fn status_revision(
         .units
         .get(&key(ws, pin))
         .filter(|c| c.revision == effective_rev);
+    // P2-2: Surface historical revision-keyed failures alongside active Counter failures so
+    // `jit status` always matches automatic failure suppression.
+    let failure = c.and_then(|c| c.failure.as_ref()).or_else(|| {
+        ledger
+            .failed_revisions
+            .get(&rev_key(ws, pin, effective_rev))
+    });
     Ok(serde_json::json!({
         "revision": effective_rev,
         "count": c.map_or(0, |c| c.runs.len()),
         "advisory": c.map_or(0, |c| c.advisory),
-        "failure": c.and_then(|c| c.failure.as_ref()),
+        "failure": failure,
         "last_edit": c.map(|c| c.edited)
     }))
 }
