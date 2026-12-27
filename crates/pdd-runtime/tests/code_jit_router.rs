@@ -12,6 +12,7 @@ fn approved_routing_and_world_scenarios() {
         include_str!("../../../test/runtime/code-space-jit-routing.json"),
         include_str!("../../../test/runtime/code-space-jit-routing.guards.json"),
         include_str!("../../../test/runtime/code-space-jit-routing.mixed.json"),
+        include_str!("../../../test/runtime/code-space-jit-routing.builds.json"),
     ] {
         let scenario: Value = serde_json::from_str(raw).unwrap();
         let mut prior = HashMap::<String, Value>::new();
@@ -37,6 +38,13 @@ fn approved_routing_and_world_scenarios() {
                 }
                 "advance_session_turn" => {
                     json!(advance_session_turn(serde_json::from_value(input).unwrap()))
+                }
+                "plan_build" => {
+                    let mut req: BuildRequest = serde_json::from_value(input.clone()).unwrap();
+                    if input["state"] == "unknown" {
+                        req.state = State::MissingOrUnknown;
+                    }
+                    json!(plan_build(&req))
                 }
                 "summarize_session_accounting" => json!(summarize_session_accounting(
                     input["local_turns"].as_u64().unwrap(),

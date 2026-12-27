@@ -102,7 +102,7 @@ pub fn route_session_turn(state: State, turn: &Turn) -> Dispatch {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Returned,
@@ -160,6 +160,120 @@ pub struct Accounting {
     pub ai_calls: Option<u64>,
     pub local_ai_calls: u64,
 }
+#[derive(Deserialize)]
+pub struct BuildRequest {
+    pub state: State,
+    #[serde(default)]
+    pub qualifies: bool,
+    #[serde(default)]
+    pub agents: u64,
+    #[serde(default)]
+    pub explicit: bool,
+    #[serde(default)]
+    pub failed_before: bool,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub existing: bool,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct BuildPlan {
+    pub builds: u64,
+    pub duplicate_builds: u64,
+    pub action: &'static str,
+    pub incremental: bool,
+    pub repo_changed: bool,
+    pub cache_hits: u64,
+    pub ai_calls: Option<u64>,
+}
+
+/// Shared build planner contract (`prompts/cli/code-space-jit-router.prompt.md:109-120`).
+pub fn plan_build(req: &BuildRequest) -> BuildPlan {
+    use State::*;
+    if req.state == Ready {
+        return BuildPlan {
+            builds: 0,
+            duplicate_builds: 0,
+            action: "reuse",
+            incremental: false,
+            repo_changed: false,
+            cache_hits: req.agents,
+            ai_calls: Some(0),
+        };
+    }
+    if !matches!(req.state, Stale | PromptOnly) {
+        return BuildPlan {
+            builds: 0,
+            duplicate_builds: 0,
+            action: "blocked",
+            incremental: false,
+            repo_changed: false,
+            cache_hits: 0,
+            ai_calls: Some(0),
+        };
+    }
+    if req.failed_before {
+        return BuildPlan {
+            builds: 0,
+            duplicate_builds: 0,
+            action: "cached-failure",
+            incremental: false,
+            repo_changed: false,
+            cache_hits: 0,
+            ai_calls: Some(0),
+        };
+    }
+    if !req.qualifies && !req.explicit {
+        return BuildPlan {
+            builds: 0,
+            duplicate_builds: 0,
+            action: "wait",
+            incremental: false,
+            repo_changed: false,
+            cache_hits: 0,
+            ai_calls: Some(0),
+        };
+    }
+    let incremental = req.state == Stale;
+    match req.verified {
+        None => BuildPlan {
+            builds: 1,
+            duplicate_builds: 0,
+            action: "compile",
+            incremental,
+            repo_changed: false,
+            cache_hits: 0,
+            ai_calls: None,
+        },
+        Some(false) => BuildPlan {
+            builds: 1,
+            duplicate_builds: 0,
+            action: "discard",
+            incremental,
+            repo_changed: false,
+            cache_hits: 0,
+            ai_calls: None,
+        },
+        Some(true) => {
+            let publish_new = !req.existing && req.state != Stale;
+            BuildPlan {
+                builds: 1,
+                duplicate_builds: 0,
+                action: if publish_new {
+                    "publish-new"
+                } else {
+                    "save-diff"
+                },
+                incremental,
+                repo_changed: publish_new,
+                cache_hits: req.agents,
+                ai_calls: None,
+            }
+        }
+    }
+}
+
 pub fn summarize_session_accounting(
     local_turns: u64,
     hosted_turns: u64,

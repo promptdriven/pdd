@@ -706,6 +706,10 @@ pub(crate) fn dispatch_test(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 
             );
             return 2;
         }
+        if has_flag(&plan.options, "--no-jit") || has_flag(&plan.options, "--interpreter-only") {
+            write_stderr_safe("blocked: forced\n");
+            return 1;
+        }
         let bb_opts = BlindBuildOptions {
             builds: opt_u64(&plan.options, "--builds").unwrap_or(1) as u8,
             agent: opt_str(&plan.options, "--agent").map(String::from),

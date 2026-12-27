@@ -10,7 +10,7 @@ use super::{
 use crate::verification_records::read;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -37,6 +37,8 @@ struct Grant {
     commands: String,
     approved: bool,
     generation: u64,
+    #[serde(default)]
+    verified_stems: BTreeSet<String>,
 }
 type Grants = BTreeMap<String, Grant>;
 
@@ -98,6 +100,7 @@ pub struct Trust {
     pub ask: bool,
     pub route: Route,
     pub receipt: Option<Receipt>,
+    pub lost_baseline: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -246,6 +249,7 @@ impl Workspace {
                 commands: self.commands.clone(),
                 approved: approve,
                 generation: old.map_or(1, |g| g.generation + 1),
+                verified_stems: BTreeSet::new(),
             }
         } else {
             let mut g = old.unwrap().clone();
@@ -271,9 +275,11 @@ impl Workspace {
                 ask,
                 route: Route::Interpreter,
                 receipt: None,
+                lost_baseline: false,
             });
         }
-        if let Some(h) = self.history(stem)? {
+        let history = self.history(stem)?;
+        if let Some(h) = &history {
             if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
                 || matches!(
                     h.state,
@@ -284,6 +290,7 @@ impl Workspace {
                     ask: false,
                     route: Route::Blocked,
                     receipt: None,
+                    lost_baseline: false,
                 });
             }
         }
@@ -296,10 +303,12 @@ impl Workspace {
                     && r.generation == grant.generation
             })
             .map(Receipt);
+        let lost_baseline =
+            receipt.is_none() && history.is_none() && grant.verified_stems.contains(stem);
         let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if receipt.as_ref().is_some_and(|r| r.failed(now)) {
+            route: if lost_baseline || receipt.as_ref().is_some_and(|r| r.failed(now)) {
                 Route::Blocked
             } else if ready {
                 Route::Local
@@ -307,6 +316,7 @@ impl Workspace {
                 Route::LocalStories
             },
             receipt,
+            lost_baseline,
         })
     }
     /// Host callback after a passing build or local Stories, never a development turn.
@@ -374,11 +384,34 @@ impl Workspace {
                 baseline: pinned.clone(),
                 prior_passed_baseline,
             },
-        )
+        )?;
+        if passed && !grant.verified_stems.contains(stem) {
+            let grant_path = self.dir.join("trust.json");
+            let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+            if let Some(entry) = grants.get_mut(&self.id) {
+                if entry.generation == grant.generation {
+                    entry.verified_stems.insert(stem.to_owned());
+                    write(&grant_path, &grants)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn invalidate(&self, stems: &[String]) -> io::Result<()> {
         let _lock = self.lock()?;
-        self.remove_receipts(stems)
+        self.remove_receipts(stems)?;
+        let grant_path = self.dir.join("trust.json");
+        let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+        if let Some(entry) = grants.get_mut(&self.id) {
+            let mut changed = false;
+            for stem in stems {
+                changed |= entry.verified_stems.remove(stem);
+            }
+            if changed {
+                write(&grant_path, &grants)?;
+            }
+        }
+        Ok(())
     }
     fn remove_receipts(&self, stems: &[String]) -> io::Result<()> {
         for stem in stems {

@@ -453,6 +453,16 @@ impl DoorPool {
         Ok(self.world_snapshot(&tables))
     }
 
+    /// Advance only the session revision after a pure hosted turn that did not mutate
+    /// the authoritative world, avoiding unnecessary SQLite/collection reloads.
+    pub fn advance_revision_only(&mut self, revision: u64) -> io::Result<()> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
     /// Synchronize authoritative world state and revision from a hosted turn back
     /// into this local DoorPool before executing the next local Door turn.
     pub fn sync_hosted_state(&mut self, world: Option<&Value>, revision: u64) -> io::Result<()> {
@@ -471,7 +481,10 @@ impl DoorPool {
                 }
                 self.state.values = next.values;
             }
-            if let Some(Value::Object(colls)) = map.get("collections") {
+            if let Some(Value::Object(colls)) = map
+                .get("collection_entries")
+                .or_else(|| map.get("collections"))
+            {
                 self.state.collections.clear();
                 for (cname, cval) in colls {
                     match cval {
@@ -523,7 +536,7 @@ impl DoorPool {
                 for (k, v) in map {
                     if matches!(
                         k.as_str(),
-                        "values" | "collections" | "tables" | "databases"
+                        "values" | "collections" | "collection_entries" | "tables" | "databases"
                     ) {
                         continue;
                     }
@@ -753,9 +766,14 @@ impl DoorPool {
             root.insert(table.clone(), Value::Array(rows.clone()));
         }
         let mut collections = serde_json::Map::new();
+        let mut collection_entries = serde_json::Map::new();
         for (name, entries) in &self.state.collections {
             let items: Vec<Value> = entries.values().cloned().collect();
             collections.insert(name.clone(), Value::Array(items.clone()));
+            collection_entries.insert(
+                name.clone(),
+                serde_json::to_value(entries).unwrap_or_else(|_| json!({})),
+            );
             root.entry(name.clone()).or_insert(Value::Array(items));
         }
         for (k, v) in &self.state.values {
@@ -766,6 +784,10 @@ impl DoorPool {
             serde_json::to_value(&self.state.values).unwrap_or_else(|_| json!({})),
         );
         root.insert("collections".into(), Value::Object(collections));
+        root.insert(
+            "collection_entries".into(),
+            Value::Object(collection_entries),
+        );
         root.insert(
             "tables".into(),
             serde_json::to_value(&default_tables).unwrap_or_else(|_| json!({})),

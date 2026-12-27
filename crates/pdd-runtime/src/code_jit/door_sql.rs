@@ -972,6 +972,7 @@ impl DbPool {
     /// world snapshot so subsequent local Door turns observe hosted mutations.
     pub fn apply_table_snapshots(&mut self, tables: &TableSnapshots) -> io::Result<()> {
         self.ensure_healthy()?;
+        let current_tables = self.snapshot_tables()?;
         self.savepoint_begin("pdd_world_sync")?;
         let mut dirty_resources = Vec::new();
         let res = (|| -> io::Result<()> {
@@ -1000,6 +1001,13 @@ impl DbPool {
                 }
                 for (table, row_values) in table_map {
                     if !existing_tables.contains(table) {
+                        continue;
+                    }
+                    if current_tables
+                        .get(resource)
+                        .and_then(|res_map| res_map.get(table))
+                        == Some(row_values)
+                    {
                         continue;
                     }
                     let escaped_table = table.replace('"', "\"\"");
@@ -1059,6 +1067,17 @@ impl DbPool {
                                 Value::String(s) => Sql::Text(s.clone()),
                                 Value::Number(n) if n.is_i64() => Sql::Integer(n.as_i64().unwrap()),
                                 Value::Number(n) if n.is_f64() => Sql::Real(n.as_f64().unwrap()),
+                                Value::Array(items)
+                                    if items
+                                        .iter()
+                                        .all(|item| item.as_u64().is_some_and(|b| b <= 255)) =>
+                                {
+                                    let bytes: Vec<u8> = items
+                                        .iter()
+                                        .map(|item| item.as_u64().unwrap() as u8)
+                                        .collect();
+                                    Sql::Blob(bytes)
+                                }
                                 other => Sql::Text(other.to_string()),
                             };
                             stmt.raw_bind_parameter(idx + 1, sql_v)

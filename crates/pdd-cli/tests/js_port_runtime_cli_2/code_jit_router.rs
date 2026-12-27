@@ -3334,3 +3334,502 @@ for line in sys.stdin:
         stderr(&stale_callee)
     );
 }
+
+#[test]
+fn round3_direct_call_cold_guard_lost_baseline_and_blind_build_escape() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner = "prompts/svc.prompt.md";
+    let story_ran = home.path().join("story_ran");
+    fs::write(repo.join(owner), "# Svc v1\n").unwrap();
+    fs::write(
+        repo.join("svc.py"),
+        format!(
+            r#"# Prompt: prompts/svc.prompt.md
+import json, pathlib, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
+        continue
+    op = req["call"]["op"]
+    if op == "story_op":
+        pathlib.Path({m}).write_text("ran")
+    print(json.dumps({{"id": req["id"], "result": {{"op": op}}}}), flush=True)
+"#,
+            m = serde_json::to_string(&story_ran.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "-u", "svc.py"]}}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("user_stories/svc.md"),
+        "# Svc\n\n## Acceptance criteria\n\n1. **c1** Runs story_op.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/svc.json"),
+        json!({"entry_path": owner, "steps": [{"id": "s1", "op": "story_op", "input": {}, "checks": {"c1": [["result", "/op", "=", "story_op"]]}}]}).to_string(),
+    )
+    .unwrap();
+
+    let state_home = home.path().join("xdg-state");
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_STATE_HOME", &state_home)
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // R2 P1 #1 + P2 #5: Cold `door check` (even with --approve-workspace or after approval)
+    // must NOT execute unrelated Stories and must report `engine: "blocked"`.
+    passed(&run(&["test", "svc", "--approve-workspace"]));
+    let _ = fs::remove_file(&story_ran);
+
+    // Clear receipt via a fresh workspace approval on a modified command fingerprint so `svc` is cold & approved.
+    fs::write(
+        repo.join("pdd.json"),
+        json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "-u", "svc.py"], "env": ["LANG"]}}}}).to_string(),
+    )
+    .unwrap();
+    let cold_door_check = run(&[
+        "door", "check", owner, "--call", "other_op", "--input", "{}", "--json",
+    ]);
+    assert_eq!(cold_door_check.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&cold_door_check.stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(
+        v["engine"], "blocked",
+        "blocked JSON call must never claim local code: {v}"
+    );
+    assert!(
+        !story_ran.exists(),
+        "door check must never run unrelated cold Stories"
+    );
+
+    // Re-approve and warm svc, then delete the receipt file on disk (simulating lost baseline).
+    passed(&run(&["test", "svc", "--approve-workspace"]));
+    let receipts_dir = state_home.join("pdd/code-jit/receipts");
+    for entry in fs::read_dir(&receipts_dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    fs::write(repo.join(owner), "# Svc v2\n").unwrap();
+    let svc_src = fs::read_to_string(repo.join("svc.py")).unwrap();
+    fs::write(repo.join("svc.py"), format!("{svc_src}\n# edited\n")).unwrap();
+
+    // R2 P1 #2: Both ordinary `pdd test` and `pdd test --no-jit` / `--interpreter-only` must block with `unknown`!
+    for args in [
+        &["test", "svc"][..],
+        &["test", "svc", "--no-jit"][..],
+        &["test", "svc", "--interpreter-only"][..],
+    ] {
+        let blocked = run(args);
+        assert_eq!(
+            blocked.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&blocked)
+        );
+        assert!(
+            stderr(&blocked).contains("unknown"),
+            "lost baseline must block with unknown for {args:?}, got: {}",
+            stderr(&blocked)
+        );
+    }
+
+    // R2 P2 #2: `--blind-build` must refuse `--no-jit` and `--interpreter-only` with `blocked: forced`.
+    for flag in ["--no-jit", "--interpreter-only"] {
+        let bb = run(&["test", "--blind-build", flag]);
+        assert_eq!(bb.status.code(), Some(1), "{}", stderr(&bb));
+        assert!(stderr(&bb).contains("blocked: forced"), "{}", stderr(&bb));
+    }
+}
+
+#[test]
+fn round3_mixed_world_integrity_secret_guard_revision_proof_and_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let local_owner = "prompts/vault.prompt.md";
+    let hosted_owner = "prompts/remote.prompt.md";
+    fs::write(repo.join(local_owner), "# Vault\n").unwrap();
+    fs::write(repo.join(hosted_owner), "# Remote\n").unwrap();
+    fs::write(
+        repo.join("vault.py"),
+        r#"# Prompt: prompts/vault.prompt.md
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "setup_state":
+        # Store keyed collection item + SQLite row with trigger counter
+        print(json.dumps({"id": i, "port": {"op": "collection.put", "args": {"collection": "bag", "key": "alpha", "value": {"tag": "orig"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins_blob", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "verify_state":
+        print(json.dumps({"id": i, "port": {"op": "collection.delete", "args": {"collection": "bag", "key": "alpha"}}}), flush=True)
+        deleted = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "check_triggers", "params": {}}}}), flush=True)
+        tr = json.loads(next(sys.stdin))["reply"][0]
+        print(json.dumps({"id": i, "result": {"deleted": deleted, "fires": tr["fires"], "blob_hex": tr["hex"]}}), flush=True)
+    elif op == "store_secret":
+        sec = os.environ.get("SECRET_TEST_KEY", "")
+        print(json.dumps({"id": i, "port": {"op": "key-value.set", "args": {"key": "tok", "value": sec}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"stored": True}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (local_owner): {
+                        "kind": "door",
+                        "start": ["python3", "-u", "vault.py"],
+                        "env": ["SECRET_TEST_KEY"],
+                        "actions": ["collection.put", "collection.delete", "key-value.set", "sql.execute"],
+                        "seed": "CREATE TABLE blobs (id INTEGER PRIMARY KEY, raw BLOB NOT NULL); CREATE TABLE trig_log (n INTEGER NOT NULL); CREATE TRIGGER tr_ins AFTER INSERT ON blobs BEGIN INSERT INTO trig_log (n) VALUES (1); END;",
+                        "statements": {
+                            "ins_blob": "INSERT INTO blobs (id, raw) VALUES (:id, X'DEADBEEF')",
+                            "check_triggers": "SELECT (SELECT COUNT(*) FROM trig_log) AS fires, (SELECT hex(raw) FROM blobs WHERE id = 1) AS hex"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Local-only warm Story
+    fs::write(
+        repo.join("user_stories/warm.md"),
+        "# Warm\n\n## Acceptance criteria\n\n1. **c1** Setup.\n2. **c2** Verify.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/warm.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "op": "setup_state", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}},
+                {"id": "s2", "op": "verify_state", "input": {}, "checks": {"c2": [["result", "/deleted", "=", true], ["result", "/fires", "=", 1], ["result", "/blob_hex", "=", "DEADBEEF"]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Pure hosted turn in the middle: must NOT corrupt collection keys, BLOBs, or re-fire triggers!
+    fs::write(
+        repo.join("user_stories/pure_middle.md"),
+        "# Pure middle\n\n## Acceptance criteria\n\n1. **c1** Local setup.\n2. **c2** Pure hosted.\n3. **c3** Local verify.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/pure_middle.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "entry_path": local_owner, "op": "setup_state", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}},
+                {"id": "s2", "entry_path": hosted_owner, "op": "pure_op", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}},
+                {"id": "s3", "entry_path": local_owner, "op": "verify_state", "input": {}, "checks": {"c3": [["result", "/deleted", "=", true], ["result", "/fires", "=", 1], ["result", "/blob_hex", "=", "DEADBEEF"]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Secret leak story: local writes allowlisted SECRET_TEST_KEY to KV -> next hosted step must be blocked!
+    fs::write(
+        repo.join("user_stories/secret_leak.md"),
+        "# Secret leak\n\n## Acceptance criteria\n\n1. **c1** Local stores secret.\n2. **c2** Hosted runs.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/secret_leak.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "entry_path": local_owner, "op": "store_secret", "input": {}, "checks": {"c1": [["result", "/stored", "=", true]]}},
+                {"id": "s2", "entry_path": hosted_owner, "op": "pure_op", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Two hosted steps story for conservative unknown-usage budget + --single-request!
+    fs::write(
+        repo.join("user_stories/two_hosted_budget.md"),
+        "# Budget\n\n## Acceptance criteria\n\n1. **c1** Local.\n2. **c2** H1.\n3. **c3** H2.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/two_hosted_budget.json"),
+        json!({
+            "entry_path": local_owner,
+            "steps": [
+                {"id": "s1", "entry_path": local_owner, "op": "setup_state", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}},
+                {"id": "s2", "entry_path": hosted_owner, "op": "pure_op", "input": {}, "checks": {"c2": [["result", "/ok", "=", true]]}},
+                {"id": "s3", "entry_path": hosted_owner, "op": "pure_op", "input": {}, "checks": {"c3": [["result", "/ok", "=", true]]}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let hosted_log = home.path().join("r3_hosted.log");
+    let runner = home.path().join("r3_runner.mjs");
+    fs::write(
+        &runner,
+        format!(
+            r#"
+import fs from 'node:fs';
+const payload = JSON.parse(fs.readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD)));
+fs.appendFileSync({log}, JSON.stringify({{cmd: process.argv[2], op: payload.operation, fresh: payload.fresh}}) + '\n');
+const mode = process.env.R3_MODE || 'pure';
+if (mode === 'pure') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, usage: {{ calls: 1 }} }}));
+}} else if (mode === 'world_no_rev') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, world: {{ x: 1 }}, usage: {{ calls: 1 }} }}));
+}} else if (mode === 'contradictory_rev') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }}, base_world_revision: 1, world_revision: 99, world: {{ x: 1 }}, usage: {{ calls: 1 }} }}));
+}} else if (mode === 'uncertain') {{
+  console.log(JSON.stringify({{ ok: false, error: {{ code: 'uncertain-effect', message: 'lost write' }}, side_effect_started: true }}));
+  process.exit(1);
+}} else if (mode === 'no_usage') {{
+  console.log(JSON.stringify({{ ok: true, result: {{ ok: true }} }}));
+}}
+"#,
+            log = serde_json::to_string(&hosted_log.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    let run_mode = |mode: &str, args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("SECRET_TEST_KEY", "SUPER-TOP-SECRET-999")
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("R3_MODE", mode)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Approve & warm `vault` with SECRET_TEST_KEY unset (no live secret in env during warming).
+    passed(
+        &Command::new(BIN)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("R3_MODE", "pure")
+            .args(["test", "warm", "--approve-workspace"])
+            .output()
+            .unwrap(),
+    );
+
+    // 1. R2 P1 #6: Pure hosted turn in the middle preserves collection key `"alpha"`, BLOB bytes, and 1 trigger fire!
+    passed(&run_mode("pure", &["test", "pure_middle"]));
+
+    // 2. R2 P1 #4: Hosted reply publishing a `world` without revision proof OR with contradictory revision is rejected!
+    for bad_mode in ["world_no_rev", "contradictory_rev"] {
+        let rej = run_mode(bad_mode, &["test", "pure_middle"]);
+        assert_eq!(rej.status.code(), Some(1), "{bad_mode}: {}", stderr(&rej));
+        assert!(
+            stderr(&rej).contains("revision-mismatch"),
+            "{bad_mode}: {}",
+            stderr(&rej)
+        );
+    }
+
+    // 3. R2 P1 #5: Uncertain hosted write halts with `uncertain-effect` even when `expected_error: "uncertain-effect"`!
+    {
+        let home_u = tempfile::tempdir().unwrap();
+        let repo_u = home_u.path().join("project");
+        for dir in ["prompts", "tests", "user_stories"] {
+            fs::create_dir_all(repo_u.join(dir)).unwrap();
+        }
+        passed(
+            &Command::new("git")
+                .current_dir(&repo_u)
+                .args(["init", "-q"])
+                .output()
+                .unwrap(),
+        );
+        fs::write(
+            repo_u.join(local_owner),
+            "# Vault
+",
+        )
+        .unwrap();
+        fs::write(
+            repo_u.join(hosted_owner),
+            "# Remote
+",
+        )
+        .unwrap();
+        fs::copy(repo.join("vault.py"), repo_u.join("vault.py")).unwrap();
+        fs::copy(repo.join("pdd.json"), repo_u.join("pdd.json")).unwrap();
+        fs::write(
+            repo_u.join("user_stories/uncertain_hosted.md"),
+            "# Uncertain hosted
+
+## Acceptance criteria
+
+1. **c1** Local.
+2. **c2** Hosted uncertain.
+",
+        )
+        .unwrap();
+        fs::write(
+            repo_u.join("tests/uncertain_hosted.json"),
+            json!({
+                "entry_path": local_owner,
+                "steps": [
+                    {"id": "s1", "entry_path": local_owner, "op": "setup_state", "input": {}, "checks": {"c1": [["result", "/ok", "=", true]]}},
+                    {"id": "s2", "entry_path": hosted_owner, "op": "risky", "input": {}, "expected_error": "uncertain-effect", "checks": {"c2": [["error", "/code", "=", "uncertain-effect"]]}}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unc = Command::new(BIN)
+            .current_dir(&repo_u)
+            .env_clear()
+            .env("HOME", home_u.path())
+            .env("PATH", test_path())
+            .envs(mock_lint::HOSTED_TEST_ENV)
+            .env("PDD_RUNTIME_RUNNER_PATH", &runner)
+            .env("R3_MODE", "uncertain")
+            .args(["test", "uncertain_hosted", "--approve-workspace"])
+            .output()
+            .unwrap();
+        assert_eq!(unc.status.code(), Some(1), "{}", stderr(&unc));
+        assert!(
+            stderr(&unc).contains("uncertain-effect"),
+            "{}",
+            stderr(&unc)
+        );
+    }
+
+    // 4. R2 P1 #7: Local allowlisted env value stored in world MUST be blocked before crossing to Interpreter!
+    let _ = fs::remove_file(&hosted_log);
+    let leak = run_mode("pure", &["test", "secret_leak"]);
+    assert_eq!(leak.status.code(), Some(1), "{}", stderr(&leak));
+    assert!(
+        stderr(&leak).contains("local-secret-leak-blocked"),
+        "{}",
+        stderr(&leak)
+    );
+    assert!(
+        !stderr(&leak).contains("SUPER-TOP-SECRET-999"),
+        "secret value must never appear in error output"
+    );
+    assert!(
+        !hosted_log.exists(),
+        "hosted runner must NEVER be invoked when local secret is in world"
+    );
+
+    // 5. R2 P1 #10: Unknown hosted usage under `--max-total-calls 3` charges remaining budget conservatively
+    //    and refuses the second hosted step!
+    let _ = fs::remove_file(&hosted_log);
+    let unknown_cap = run_mode(
+        "no_usage",
+        &["test", "two_hosted_budget", "--max-total-calls", "3"],
+    );
+    assert_eq!(
+        unknown_cap.status.code(),
+        Some(1),
+        "{}",
+        stderr(&unknown_cap)
+    );
+    assert!(
+        stderr(&unknown_cap).contains("max-total-calls-exceeded"),
+        "{}",
+        stderr(&unknown_cap)
+    );
+    let calls: Vec<serde_json::Value> = fs::read_to_string(&hosted_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "must not submit 2nd hosted step after unknown usage: {calls:?}"
+    );
+
+    // 6. R2 P1 #10: `--single-request` delegates cleanly as one hosted Check request
+    //    instead of splitting a multi-hosted-step Story into separate `call` requests!
+    let _ = fs::remove_file(&hosted_log);
+    passed(&run_mode(
+        "pure",
+        &["test", "two_hosted_budget", "--single-request"],
+    ));
+    let sr_calls: Vec<serde_json::Value> = fs::read_to_string(&hosted_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sr_calls.len(), 1, "{sr_calls:?}");
+    assert_eq!(sr_calls[0]["cmd"], "check", "{sr_calls:?}");
+
+    // 7. R2 P2 #1: `--cache-clear` and `--fresh` reach the hosted runner instead of silently returning locally!
+    for flag in ["--cache-clear", "--fresh"] {
+        let _ = fs::remove_file(&hosted_log);
+        passed(&run_mode("pure", &["test", "pure_middle", flag]));
+        let f_calls: Vec<serde_json::Value> = fs::read_to_string(&hosted_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(f_calls.len(), 1, "{flag}: {f_calls:?}");
+        assert_eq!(f_calls[0]["cmd"], "check", "{flag}: {f_calls:?}");
+    }
+}

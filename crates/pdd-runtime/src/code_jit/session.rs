@@ -112,17 +112,28 @@ pub fn relay_mcp(host: Executor) -> io::Result<i32> {
     let mut client = host.mcp()?;
     for line in io::stdin().lock().lines() {
         let frame: Value = serde_json::from_str(&line?)?;
-        let method = frame["method"]
-            .as_str()
-            .filter(|_| frame["jsonrpc"] == "2.0")
-            .ok_or_else(|| error("invalid-json-rpc"))?;
-        if let Some(id) = frame.get("id") {
-            let mut reply = client.request(method, frame["params"].clone())?;
-            reply["id"] = id.clone();
-            println!("{reply}");
-            io::stdout().flush()?;
+        if frame["jsonrpc"] != "2.0" {
+            return Err(error("invalid-json-rpc"));
+        }
+        if let Some(method) = frame["method"].as_str() {
+            if let Some(id) = frame.get("id") {
+                let mut reply =
+                    client.request_with_events(method, frame["params"].clone(), |event| {
+                        println!("{event}");
+                        io::stdout().flush()
+                    })?;
+                reply["id"] = id.clone();
+                println!("{reply}");
+                io::stdout().flush()?;
+            } else {
+                client.notify(method, frame["params"].clone())?
+            }
+        } else if frame.get("id").is_some()
+            && (frame.get("result").is_some() ^ frame.get("error").is_some())
+        {
+            client.send_raw(frame)?;
         } else {
-            client.notify(method, frame["params"].clone())?
+            return Err(error("invalid-json-rpc"));
         }
     }
     Ok(0)
@@ -263,6 +274,7 @@ pub struct HostedStepOutcome {
     pub base_world_revision: Option<u64>,
     pub world_revision: Option<u64>,
     pub side_effect_started: bool,
+    pub outcome: Outcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,7 +786,7 @@ pub fn run_stories_with_hosted(
             Value::Null
         };
         let mut world_revision: u64 = 0;
-        let mut door_needs_sync = false;
+        let mut door_needs_world_sync = false;
         let mut hosted_started = false;
         for step in steps {
             let id = step
@@ -794,93 +806,123 @@ pub fn run_stories_with_hosted(
                 .ok_or_else(|| error("missing-entry"))?;
             let has_expected_error = step.has_key("expected_error");
             let step_is_local = is_local_owner(owner) && !prompt_only_steps.contains(id);
-            let (step_out, hosted_ai, reply_expected_revision, reply_side_effect_started) =
-                if step_is_local {
-                    let session = sessions
-                        .get_mut(owner)
-                        .or(door.as_mut())
-                        .ok_or_else(|| error("missing-session"))?;
-                    if let Session::Door(pool) = session {
-                        if door_needs_sync || pool.revision() != world_revision {
-                            pool.sync_hosted_state(
-                                (!session_world.is_null()).then_some(&session_world),
-                                world_revision,
-                            )?;
-                            door_needs_sync = false;
-                        }
+            let (
+                step_out,
+                hosted_ai,
+                reply_expected_revision,
+                reply_side_effect_started,
+                reply_outcome,
+            ) = if step_is_local {
+                let session = sessions
+                    .get_mut(owner)
+                    .or(door.as_mut())
+                    .ok_or_else(|| error("missing-session"))?;
+                if let Session::Door(pool) = session {
+                    if door_needs_world_sync {
+                        pool.sync_hosted_state(
+                            (!session_world.is_null()).then_some(&session_world),
+                            world_revision,
+                        )?;
+                        door_needs_world_sync = false;
+                    } else if pool.revision() != world_revision {
+                        pool.advance_revision_only(world_revision)?;
                     }
-                    let out = match session.invoke(
-                        owner,
-                        op,
-                        input.to_serde(),
-                        has_expected_error,
-                        world_revision,
-                        || observed_local(owner),
-                    ) {
-                        Ok(out) => out,
-                        Err(err) => {
-                            // A transport, MCP tool, or Door failure ran against this local
-                            // binding and must invalidate any warm passing receipt.
-                            observed_local(owner);
-                            let _ = failed(owner);
-                            return Err(err);
-                        }
-                    };
-                    (out, Some(0u64), world_revision, false)
+                }
+                let out = match session.invoke(
+                    owner,
+                    op,
+                    input.to_serde(),
+                    has_expected_error,
+                    world_revision,
+                    || observed_local(owner),
+                ) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        // A transport, MCP tool, or Door failure ran against this local
+                        // binding and must invalidate any warm passing receipt.
+                        observed_local(owner);
+                        let _ = failed(owner);
+                        return Err(err);
+                    }
+                };
+                let local_outcome = if out.has_error {
+                    Outcome::DomainError
                 } else {
-                    let out = invoke_hosted(
-                        test,
-                        owner,
-                        op,
-                        &input,
-                        &session_world,
-                        world_revision,
-                        has_expected_error,
-                        !hosted_started,
-                    )?;
-                    hosted_started = true;
-                    observed_hosted(owner);
-                    let reply_expected_revision = if let Some(base_rev) = out.base_world_revision {
-                        base_rev
-                    } else if let Some(post_rev) = out.world_revision {
-                        let expected_post = if out.has_error {
+                    Outcome::Returned
+                };
+                (out, Some(0u64), world_revision, false, local_outcome)
+            } else {
+                let out = invoke_hosted(
+                    test,
+                    owner,
+                    op,
+                    &input,
+                    &session_world,
+                    world_revision,
+                    has_expected_error,
+                    !hosted_started,
+                )?;
+                hosted_started = true;
+                observed_hosted(owner);
+                let has_non_null_world = out
+                    .world
+                    .as_ref()
+                    .is_some_and(|w| !matches!(w, ExactValue::Null));
+                let expected_post = if matches!(out.outcome, Outcome::Returned) {
+                    world_revision.saturating_add(1)
+                } else {
+                    world_revision
+                };
+                let reply_expected_revision = match (out.base_world_revision, out.world_revision) {
+                    (Some(base_rev), Some(post_rev)) => {
+                        if base_rev == world_revision && post_rev == expected_post {
                             world_revision
                         } else {
-                            world_revision.saturating_add(1)
-                        };
+                            world_revision.wrapping_add(1)
+                        }
+                    }
+                    (Some(base_rev), None) => base_rev,
+                    (None, Some(post_rev)) => {
                         if post_rev == expected_post {
                             world_revision
                         } else {
                             world_revision.wrapping_add(1)
                         }
-                    } else {
-                        world_revision
-                    };
-                    (
-                        StepOutput {
-                            result: out.result,
-                            error: out.error,
-                            has_error: out.has_error,
-                            world: out.world,
-                            calls: out.calls,
-                            world_available: out.world_available,
-                            calls_available: out.calls_available,
-                        },
-                        out.ai_calls,
-                        reply_expected_revision,
-                        out.side_effect_started,
-                    )
+                    }
+                    (None, None) => {
+                        // Publishing a world mutation requires explicit starting-revision proof.
+                        if has_non_null_world {
+                            world_revision.wrapping_add(1)
+                        } else {
+                            world_revision
+                        }
+                    }
                 };
+                (
+                    StepOutput {
+                        result: out.result,
+                        error: out.error,
+                        has_error: out.has_error,
+                        world: out.world,
+                        calls: out.calls,
+                        world_available: out.world_available,
+                        calls_available: out.calls_available,
+                    },
+                    out.ai_calls,
+                    reply_expected_revision,
+                    out.side_effect_started,
+                    out.outcome,
+                )
+            };
             let next_world = step_out.world.as_ref().map(ExactValue::to_serde);
+            let hosted_mutated_world = !step_is_local
+                && matches!(reply_outcome, Outcome::Returned)
+                && next_world.as_ref().is_some_and(|w| !w.is_null());
             let advance = advance_session_turn(Transition {
                 world: session_world.clone(),
                 world_revision,
                 expected_world_revision: reply_expected_revision,
-                outcome: if step_out.has_error {
-                    Outcome::DomainError
-                } else {
-                    Outcome::Returned
-                },
+                outcome: reply_outcome,
                 side_effect_started: reply_side_effect_started,
                 next_world,
             });
@@ -892,8 +934,8 @@ pub fn run_stories_with_hosted(
             }
             session_world = advance.world;
             world_revision = advance.world_revision;
-            if !step_is_local && !step_out.has_error {
-                door_needs_sync = true;
+            if hosted_mutated_world {
+                door_needs_world_sync = true;
             }
             let grade = grade_step_checks(
                 step,

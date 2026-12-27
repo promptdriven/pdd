@@ -474,3 +474,49 @@ fn failed_contract_preserves_prior_passed_baseline_across_subsequent_edits() {
     );
     assert_eq!(d_both.state, State::Conflict);
 }
+
+#[test]
+fn deleted_receipt_sets_lost_baseline_until_explicit_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("owner.prompt.md"), "# Owner v1\n").unwrap();
+    fs::write(root.join("impl.py"), "x = 1\n").unwrap();
+    let unit = Unit::new(
+        Some("owner.prompt.md".into()),
+        BTreeSet::new(),
+        BTreeSet::from(["impl.py".into()]),
+        BTreeSet::new(),
+    );
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        "owner.prompt.md".into(),
+        Binding {
+            kind: "cli".into(),
+            build: vec![],
+            start: vec!["python3".into(), "impl.py".into()],
+            env: vec![],
+        },
+    );
+    let ws = Workspace::at(root, state_dir.path(), bindings).unwrap();
+    ws.approve().unwrap();
+    let snap = unit.capture(root).unwrap();
+    ws.record_pass("owner.prompt.md", &snap, Origin::LocalStoryRun)
+        .unwrap();
+
+    // Deleting the receipt file out-of-band must flag lost_baseline and Route::Blocked.
+    let receipts_dir = state_dir.path().join("pdd/code-jit/receipts");
+    for entry in fs::read_dir(&receipts_dir).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let lost = ws.workspace_trust("owner.prompt.md", &snap).unwrap();
+    assert!(lost.lost_baseline);
+    assert_eq!(lost.route, Route::Blocked);
+    assert!(lost.receipt.is_none());
+
+    // Explicit host invalidate clears the lost-baseline marker cleanly.
+    ws.invalidate(&["owner.prompt.md".into()]).unwrap();
+    let reset = ws.workspace_trust("owner.prompt.md", &snap).unwrap();
+    assert!(!reset.lost_baseline);
+    assert_eq!(reset.route, Route::LocalStories);
+}

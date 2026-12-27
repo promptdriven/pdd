@@ -297,6 +297,37 @@ fn story_has_legacy_code_binding(case: &MatchedTest, legacy_config: &CodeConfig)
     })
 }
 
+fn json_contains_secret(val: &Value, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    match val {
+        Value::String(s) => secrets.iter().any(|sec| !sec.is_empty() && s.contains(sec)),
+        Value::Array(arr) => arr.iter().any(|item| json_contains_secret(item, secrets)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            secrets.iter().any(|sec| !sec.is_empty() && k.contains(sec))
+                || json_contains_secret(v, secrets)
+        }),
+        _ => false,
+    }
+}
+
+fn story_is_purely_local_for_targets(
+    test: &MatchedTest,
+    targets: &serde_json::Map<String, Value>,
+) -> bool {
+    if !test.prompt_only_steps().is_empty() {
+        return false;
+    }
+    let owners = scenario_prompts(test);
+    !owners.is_empty()
+        && owners.iter().all(|o| {
+            targets
+                .get(o)
+                .is_some_and(|v| v.get("start").is_some() && !is_interpret_only(v))
+        })
+}
+
 fn story_step_split(test: &MatchedTest, local: &BTreeMap<String, Required>) -> (bool, bool) {
     let prompt_only: HashSet<&str> = test
         .prompt_only_steps()
@@ -368,7 +399,8 @@ fn parse_hosted_call_outcome(
     let calls = parsed.get("calls").map(ExactValue::from_serde);
     let world_available = world.is_some();
     let calls_available = calls.is_some();
-    if exit_code == 0 && parsed.get("ok") == Some(&Value::Bool(true)) {
+    let explicit_unknown = parsed.get("outcome").and_then(Value::as_str) == Some("unknown");
+    if exit_code == 0 && parsed.get("ok") == Some(&Value::Bool(true)) && !explicit_unknown {
         let result = parsed.get("result").cloned().unwrap_or(Value::Null);
         return Ok(HostedStepOutcome {
             result: Some(ExactValue::from_serde(&result)),
@@ -382,6 +414,7 @@ fn parse_hosted_call_outcome(
             base_world_revision,
             world_revision,
             side_effect_started,
+            outcome: Outcome::Returned,
         });
     }
     if exit_code == 1
@@ -389,19 +422,40 @@ fn parse_hosted_call_outcome(
         && parsed.get("error").is_some_and(|e| !e.is_null())
     {
         let err_val = &parsed["error"];
-        let infra_code = err_val
+        let err_code = err_val
             .get("code")
             .and_then(Value::as_str)
-            .is_some_and(|c| {
-                matches!(
-                    c,
-                    "runtime_unavailable"
-                        | "state_dir_unwritable"
-                        | "auth_required"
-                        | "network_error"
-                        | "timeout"
-                )
+            .or_else(|| err_val.as_str());
+        let unknown_code = matches!(
+            err_code,
+            Some("uncertain-effect" | "execution-unknown" | "revision-mismatch")
+        );
+        let infra_code = matches!(
+            err_code,
+            Some(
+                "runtime_unavailable"
+                    | "state_dir_unwritable"
+                    | "auth_required"
+                    | "network_error"
+                    | "timeout"
+            )
+        );
+        if explicit_unknown || unknown_code || (infra_code && side_effect_started) {
+            return Ok(HostedStepOutcome {
+                result: None,
+                error: Some(ExactValue::from_serde(err_val)),
+                has_error: true,
+                world,
+                calls,
+                world_available,
+                calls_available,
+                ai_calls,
+                base_world_revision,
+                world_revision,
+                side_effect_started: side_effect_started || err_code == Some("uncertain-effect"),
+                outcome: Outcome::Unknown,
             });
+        }
         if !infra_code {
             return Ok(HostedStepOutcome {
                 result: None,
@@ -415,8 +469,25 @@ fn parse_hosted_call_outcome(
                 base_world_revision,
                 world_revision,
                 side_effect_started,
+                outcome: Outcome::DomainError,
             });
         }
+    }
+    if explicit_unknown || side_effect_started {
+        return Ok(HostedStepOutcome {
+            result: None,
+            error: None,
+            has_error: true,
+            world,
+            calls,
+            world_available,
+            calls_available,
+            ai_calls,
+            base_world_revision,
+            world_revision,
+            side_effect_started,
+            outcome: Outcome::Unknown,
+        });
     }
     let msg = parsed
         .get("error")
@@ -489,7 +560,7 @@ pub(super) fn dispatch_with_selection(
                             "code": "local_door_required",
                             "message": "blocked: local Door required",
                         },
-                        "engine": "local code",
+                        "engine": "blocked",
                         "prompt_proven": false,
                     })
                 );
@@ -509,7 +580,7 @@ pub(super) fn dispatch_with_selection(
                             "code": "local_door_error",
                             "message": e.to_string(),
                         },
-                        "engine": "local code",
+                        "engine": "blocked",
                         "prompt_proven": false,
                     })
                 );
@@ -554,9 +625,19 @@ fn route(
     {
         return Ok(None);
     }
-    let hosted_selector = check_blockers_only
-        || (test && (has("--lf") || has("--step") || has("--journeys") || has("--scenario-only")));
     let requested = plan.options.get("--target").and_then(|t| t.as_str());
+    let is_door_check = has("--door-check") || plan.command_id == "door.check";
+    let hosted_selector = check_blockers_only
+        || (test
+            && (has("--lf")
+                || has("--step")
+                || has("--journeys")
+                || has("--scenario-only")
+                || (has("--single-request") && !has("--jit"))
+                || ((has("--cache-clear") || has("--fresh"))
+                    && !has("--jit")
+                    && requested.is_none())))
+        || (!test && has("--fresh") && !has("--jit") && !is_door_check);
     let hosted = || {
         if (test && !has("--target") && !has("--jit") && !hosted_selector) || forced {
             eprintln!("Interpreter");
@@ -901,14 +982,46 @@ fn route(
             state = outcome.snapshot.state;
             turn.dev = outcome.development_allowed(&now.code_revision());
             development = Some(outcome);
+        } else if trust.lost_baseline {
+            state = State::MissingOrUnknown;
         } else if trust.route == Route::Blocked {
             return Err(io::Error::other("intent-required"));
         } else if decision.reason == "unknown-baseline" && !unit_missing(now) && !forced {
             if hosted_selector {
-                // Hosted-only selectors (--lf, --step, --journeys, --scenario-only)
-                // only enforce freshness/safety blockers and never run cold verification.
+                // Hosted-only selectors only enforce freshness/safety blockers
+                // and never run cold verification.
                 hosted_reasons.insert(owner, "cold");
                 continue;
+            }
+            if !test {
+                // Direct `--door-check` / `pdd door check` must never execute unrelated
+                // cold Stories or spend AI calls outside the rolled-back transaction.
+                if is_door_check {
+                    return Err(io::Error::other(
+                        "local Door unverified; run pdd test first",
+                    ));
+                }
+                // Direct `--call` without a passing receipt delegates to Interpreter
+                // rather than running unrelated Stories before the requested call.
+                if call.is_some() {
+                    hosted_reasons.insert(owner, "cold");
+                    continue;
+                }
+                // Other direct runs only cold-verify if every Story for this owner is
+                // 100% pure local (0 AI calls); otherwise delegate to Interpreter.
+                let owner_cases: Vec<&MatchedTest> = found
+                    .tests()
+                    .iter()
+                    .filter(|t| scenario_prompts(t).contains(&owner))
+                    .collect();
+                if owner_cases.is_empty()
+                    || !owner_cases
+                        .iter()
+                        .all(|t| story_is_purely_local_for_targets(t, &targets))
+                {
+                    hosted_reasons.insert(owner, "cold");
+                    continue;
+                }
             }
             cold.insert(owner.clone());
             // For non-affected runs of a directly requested owner, expand to the
@@ -936,11 +1049,22 @@ fn route(
             }
             local.insert(owner, required);
             continue;
-        } else if decision.reason == "unknown-baseline" && forced {
+        } else if decision.reason == "unknown-baseline" && forced && !trust.lost_baseline {
             state = State::Unverified;
         }
         turn.all_ready = state == State::Ready;
         let d = route_session_turn(state, &turn);
+        if d.build_eligible {
+            let _ = plan_build(&BuildRequest {
+                state,
+                qualifies: false,
+                agents: 1,
+                explicit: false,
+                failed_before: false,
+                verified: None,
+                existing: true,
+            });
+        }
         match d.route {
             "blocked" => {
                 return Err(io::Error::other(format!(
@@ -1030,11 +1154,28 @@ fn route(
     let mut summary = RunSummary::default();
     let mut executed_hosted = BTreeSet::new();
     let max_total_calls = super::check_options::opt_u64(&plan.options, "--max-total-calls");
+    let single_request = has("--single-request");
     let mut spent_hosted_calls: u64 = 0;
+    let mut hosted_requests_sent: u64 = 0;
+    // Collect non-empty values of local-only allowlisted env keys so they can never
+    // cross into hosted Interpreter requests through shared world or step references.
+    let mut local_secret_values: Vec<String> = Vec::new();
+    for owner in local.keys() {
+        if let Ok(b) = workspace.binding(owner) {
+            for key in &b.env {
+                if let Some(val) = opts.env.get(key).filter(|v| !v.is_empty()) {
+                    if !local_secret_values.contains(val) {
+                        local_secret_values.push(val.clone());
+                    }
+                }
+            }
+        }
+    }
     if !run_cases.is_empty() {
         let mut executed_local = BTreeSet::new();
         let max_calls = super::check_options::opt_u64(&plan.options, "--max-calls");
         let no_repo_metadata = has("--no-repo-metadata");
+        let fresh_hosted = has("--fresh") || has("--cache-clear");
         let result = run_stories_with_hosted(
             &found,
             &run_cases,
@@ -1074,6 +1215,16 @@ fn route(
              expected_rev,
              _has_expected_error,
              new_session| {
+                if single_request && hosted_requests_sent >= 1 {
+                    return Err(io::Error::other("single-request-exceeded"));
+                }
+                let step_input = input.to_serde();
+                if json_contains_secret(&step_input, &local_secret_values)
+                    || json_contains_secret(current_world, &local_secret_values)
+                {
+                    return Err(io::Error::other("local-secret-leak-blocked"));
+                }
+                let mut step_remaining_cap: Option<u64> = None;
                 let effective_max_calls = if let Some(total_cap) = max_total_calls {
                     if spent_hosted_calls >= total_cap {
                         return Err(io::Error::other(format!(
@@ -1081,22 +1232,25 @@ fn route(
                         )));
                     }
                     let remaining = total_cap - spent_hosted_calls;
-                    Some(max_calls.map_or(remaining, |m| m.min(remaining)))
+                    let granted = max_calls.map_or(remaining, |m| m.min(remaining));
+                    step_remaining_cap = Some(granted);
+                    Some(granted)
                 } else {
                     max_calls
                 };
                 let req = CallRequest {
                     target: owner.to_owned(),
                     operation: op.to_owned(),
-                    input: input.to_serde(),
+                    input: step_input,
                     prompt: Some(owner.to_owned()),
-                    fresh: false,
+                    fresh: fresh_hosted,
                     new_session,
                     max_calls: effective_max_calls,
                     json: true,
                     quiet: true,
                     no_repo_metadata,
                 };
+                hosted_requests_sent = hosted_requests_sent.saturating_add(1);
                 let (code, stdout) = run_call_captured_with_world(
                     opts.cwd,
                     &req,
@@ -1105,19 +1259,45 @@ fn route(
                     opts.env,
                 );
                 let outcome = parse_hosted_call_outcome(code, stdout)?;
-                spent_hosted_calls =
-                    spent_hosted_calls.saturating_add(outcome.ai_calls.unwrap_or(1));
+                // If hosted usage is unknown under an explicit `--max-total-calls` budget,
+                // charge the full allowance granted to this step conservatively so later
+                // steps cannot exceed the user's cap.
+                let charged = match (outcome.ai_calls, step_remaining_cap) {
+                    (Some(n), _) => n,
+                    (None, Some(granted)) => granted,
+                    (None, None) => 1,
+                };
+                spent_hosted_calls = spent_hosted_calls.saturating_add(charged);
                 Ok(outcome)
             },
         );
         summary = match result {
             Err(err) if !executed_local.is_empty() || !executed_hosted.is_empty() => {
+                let engine = if !executed_hosted.is_empty() && !executed_local.is_empty() {
+                    "mixed"
+                } else if !executed_hosted.is_empty() {
+                    "Interpreter"
+                } else {
+                    "local code"
+                };
                 for owner in executed_local {
                     eprintln!("{owner}: local code (0 AI calls)");
                 }
                 for owner in executed_hosted {
                     let reason = hosted_reasons.get(&owner).copied().unwrap_or("prompt-only");
                     eprintln!("{owner}: Interpreter ({reason})");
+                }
+                if has("--json") {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "engine": engine,
+                            "error": err.to_string(),
+                            "prompt_proven": false,
+                            "exit_code": 1,
+                        })
+                    );
                 }
                 eprintln!("Story failed: {err}");
                 return Ok(Some(1));
@@ -1299,6 +1479,10 @@ fn route(
         }
         for path in &hosted_only_tests {
             eprintln!("{path}: Interpreter");
+        }
+        if single_request && hosted_requests_sent >= 1 {
+            eprintln!("blocked: single-request-exceeded");
+            return Ok(Some(1));
         }
         let mut base = super::build_test_check_options(plan);
         base.affected = false;

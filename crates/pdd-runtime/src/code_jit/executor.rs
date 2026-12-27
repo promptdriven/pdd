@@ -628,7 +628,20 @@ impl Executor {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(error("tty-required"));
         }
-        self.start("cli")?.args(argv).status()
+        let mut cmd = self.start("cli")?;
+        cmd.args(argv);
+        let mut child = cmd.spawn()?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if self.check().is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error("stale-session"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     pub fn mcp(self) -> io::Result<Mcp> {
         Ok(Mcp {
@@ -1460,11 +1473,22 @@ pub struct Mcp {
     id: u64,
 }
 impl Mcp {
+    pub fn send_raw(&mut self, frame: Value) -> io::Result<()> {
+        self.wire.send(frame)
+    }
     pub fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
         self.wire
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
     pub fn request(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.request_with_events(method, params, |_| Ok(()))
+    }
+    pub fn request_with_events(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_event: impl FnMut(&Value) -> io::Result<()>,
+    ) -> io::Result<Value> {
         self.id += 1;
         let deadline = Instant::now() + self.wire.timeout();
         self.wire.send_until(
@@ -1476,7 +1500,8 @@ impl Mcp {
             if reply["jsonrpc"] != "2.0" {
                 break;
             }
-            if reply.get("id").is_none() && reply["method"].is_string() {
+            if reply["method"].is_string() {
+                on_event(&reply)?;
                 continue;
             }
             if reply["id"] == self.id
