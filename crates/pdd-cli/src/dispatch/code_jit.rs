@@ -2446,64 +2446,22 @@ fn open_executor_with_setup(workspace: &Workspace, target: &Value) -> io::Result
     }
 }
 
-fn hash_dirty_dir_recursive(
-    hasher: &mut Sha256,
-    dir: &Path,
-    env: &BTreeMap<String, String>,
-    depth: usize,
-) -> io::Result<()> {
+fn hash_dirty_dir_recursive(hasher: &mut Sha256, dir: &Path, depth: usize) -> io::Result<()> {
     if depth > 32 {
         return Err(io::Error::other("dirty-dir-depth"));
     }
     hasher.update(b"dir-begin\0");
-    if dir.join(".git").exists() {
-        let mut head_cmd = std::process::Command::new("git");
-        head_cmd
-            .current_dir(dir)
-            .args(["rev-parse", "--verify", "HEAD"]);
-        if let Some(path) = env.get("PATH") {
-            head_cmd.env("PATH", path);
+    // Never spawn `git` inside an untrusted nested repository (its `.git/config` could run
+    // hooks/fsmonitor/clean filters). Hash `.git/HEAD` bytes as a plain file read if present,
+    // then hash all non-`.git` files and subdirectories directly.
+    let nested_git_head = dir.join(".git").join("HEAD");
+    if let Ok(meta) = fs::symlink_metadata(&nested_git_head) {
+        if meta.is_file() && meta.len() <= 4096 {
+            hasher.update(b"nested-head\0");
+            let mut file = fs::File::open(&nested_git_head)?;
+            io::copy(&mut file, hasher)?;
+            hasher.update(b"\0");
         }
-        let head_out = head_cmd.output()?;
-        hasher.update(b"nested-head\0");
-        if head_out.status.success() {
-            hasher.update(&head_out.stdout);
-        }
-        hasher.update(b"\0");
-
-        let mut st_cmd = std::process::Command::new("git");
-        st_cmd
-            .current_dir(dir)
-            .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-        if let Some(path) = env.get("PATH") {
-            st_cmd.env("PATH", path);
-        }
-        let st_out = st_cmd.output()?;
-        if !st_out.status.success() {
-            return Err(io::Error::other("nested-git-status-failed"));
-        }
-        hasher.update(b"nested-status\0");
-        hasher.update(&st_out.stdout);
-        hasher.update(b"\0");
-        let mut entries = st_out.stdout.split(|&b| b == 0);
-        while let Some(entry) = entries.next() {
-            if entry.len() < 4 {
-                continue;
-            }
-            let x = entry[0];
-            let y = entry[1];
-            let path_bytes = &entry[3..];
-            hash_dirty_workspace_path(hasher, dir, path_bytes, env, depth + 1)?;
-            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-                if let Some(orig) = entries.next() {
-                    hasher.update(b"orig\0");
-                    hasher.update(orig);
-                    hasher.update(b"\0");
-                }
-            }
-        }
-        hasher.update(b"dir-end\0");
-        return Ok(());
     }
     let mut children: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -2532,7 +2490,7 @@ fn hash_dirty_dir_recursive(
             io::copy(&mut file, hasher)?;
             hasher.update(b"\0");
         } else if meta.is_dir() {
-            hash_dirty_dir_recursive(hasher, &child, env, depth + 1)?;
+            hash_dirty_dir_recursive(hasher, &child, depth + 1)?;
         } else {
             return Err(io::Error::other("dirty-special-file"));
         }
@@ -2545,7 +2503,6 @@ fn hash_dirty_workspace_path(
     hasher: &mut Sha256,
     base_dir: &Path,
     rel: &[u8],
-    env: &BTreeMap<String, String>,
     depth: usize,
 ) -> io::Result<()> {
     hasher.update(b"path\0");
@@ -2577,7 +2534,7 @@ fn hash_dirty_workspace_path(
         io::copy(&mut file, hasher)?;
         hasher.update(b"\0");
     } else if meta.is_dir() {
-        hash_dirty_dir_recursive(hasher, &full, env, depth + 1)?;
+        hash_dirty_dir_recursive(hasher, &full, depth + 1)?;
     } else {
         return Err(io::Error::other("dirty-special-file"));
     }
@@ -2586,10 +2543,12 @@ fn hash_dirty_workspace_path(
 
 fn resolve_handoff_commit(
     canon_root: &Path,
+    found: &DiscoveredProject,
     units: &BTreeMap<String, pdd_runtime::RealCodeUnit>,
     unit_digests: &BTreeMap<String, (String, String)>,
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
+    let is_git_repo = canon_root.join(".git").exists();
     let mut git_head = std::process::Command::new("git");
     git_head
         .current_dir(canon_root)
@@ -2620,6 +2579,11 @@ fn resolve_handoff_commit(
         .filter(|o| o.status.success())
         .map(|o| o.stdout);
 
+    // Fail closed if Git status failed inside a Git repository (never emit a partial dirty hash).
+    if (is_git_repo || head.is_some()) && status_bytes.is_none() {
+        return None;
+    }
+
     if let (Some(ref sha), Some(ref st)) = (&head, &status_bytes) {
         if st.is_empty() {
             return Some(sha.to_ascii_lowercase());
@@ -2627,7 +2591,7 @@ fn resolve_handoff_commit(
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"dirty-v3\0");
+    hasher.update(b"dirty-v4\0");
     hasher.update(head.as_deref().unwrap_or("no-head").as_bytes());
     hasher.update(b"\0");
     if let Some(st) = status_bytes.as_deref() {
@@ -2641,7 +2605,7 @@ fn resolve_handoff_commit(
             let x = entry[0];
             let y = entry[1];
             let path_bytes = &entry[3..];
-            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes, env, 0).ok()?;
+            hash_dirty_workspace_path(&mut hasher, canon_root, path_bytes, 0).ok()?;
             if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
                 if let Some(orig) = entries.next() {
                     hasher.update(b"orig\0");
@@ -2649,6 +2613,15 @@ fn resolve_handoff_commit(
                     hasher.update(b"\0");
                 }
             }
+        }
+    } else {
+        // Non-Git workspace: hash all visible project files (prompts, stories, tests, code, config).
+        let mut project_files: BTreeSet<String> = found.visible().iter().cloned().collect();
+        if canon_root.join("pdd.json").exists() {
+            project_files.insert("pdd.json".to_owned());
+        }
+        for rel in project_files {
+            hash_dirty_workspace_path(&mut hasher, canon_root, rel.as_bytes(), 0).ok()?;
         }
     }
     hasher.update(b"units\0");
@@ -2754,7 +2727,9 @@ pub(crate) fn real_code_handoff(
     let workspace = Workspace::open(&root, bindings).ok()?;
     let found = discover_project(&root, false).ok()?;
     let ci = has("--ci") || is_ci_env(opts.env);
-    let dev = !is_check && !ci && has("--dev");
+    // Mixed/hosted Try fallback must never authorize `unverified` units (reserved strictly for
+    // local code-only `--dev` Try handled directly by `code_jit::dispatch`).
+    let dev = false;
     let surf = if is_check { "test" } else { "prompt" };
 
     let mut units = BTreeMap::new();
@@ -3006,7 +2981,7 @@ pub(crate) fn real_code_handoff(
     if units.is_empty() {
         return None;
     }
-    let commit = resolve_handoff_commit(&canon_root, &units, &unit_digests, opts.env)?;
+    let commit = resolve_handoff_commit(&canon_root, &found, &units, &unit_digests, opts.env)?;
     let handoff = pdd_runtime::RealCodeHandoff {
         schema_version: pdd_runtime::REAL_CODE_HANDOFF_SCHEMA_VERSION.to_owned(),
         commit,

@@ -3423,7 +3423,15 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
   const tmp = mkdtempSync(join(tmpdir(), 'pdd-real-code-handoff-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const worktree = realpathSync(tmp);
-  const hash = 'a'.repeat(64);
+  mkdirSync(join(worktree, 'shop'), { recursive: true });
+  const basketBytes = '# basket\n';
+  const doorBytes = '# door\n';
+  writeFileSync(join(worktree, 'shop/basket.py'), basketBytes);
+  writeFileSync(join(worktree, 'shop/door.py'), doorBytes);
+  writeFileSync(join(worktree, 'exec.sh'), '#!/bin/sh\nexit 0\n');
+  const basketHash = createHash('sha256').update(basketBytes).digest('hex');
+  const doorHash = createHash('sha256').update(doorBytes).digest('hex');
+  const execHash = createHash('sha256').update('#!/bin/sh\nexit 0\n').digest('hex');
   const validHandoff = {
     schema_version: 'pdd.real-code-handoff.v1',
     commit: '0123456789abcdef0123456789abcdef01234567',
@@ -3437,11 +3445,11 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
         cwd: worktree,
         env: { SHOP_MODE: 'test' },
         operations: ['fill'],
-        files: ['shop/basket.py'],
-        file_hashes: { 'shop/basket.py': hash },
+        files: ['shop/basket.py', 'shop/door.py'],
+        file_hashes: { 'shop/basket.py': basketHash, 'shop/door.py': doorHash },
         setup: {
           declared_errors: ['OUT_OF_STOCK'],
-          file_hashes: { 'shop/basket.py': hash },
+          file_hashes: { 'shop/basket.py': basketHash },
         },
       },
     },
@@ -3475,14 +3483,50 @@ test('sanitizeRealCodeHandoff and runtime-runner forward validated realCode to r
     ['env', '-S', 'cargo run'],
     ['env', '-vS', 'cargo run'],
     ['env', '-Scargo run'],
+    ['env', '-uSSH_AUTH_SOCK', 'cargo', 'run'],
+    ['env', '-iu', 'FOO', 'cargo', 'run'],
+    ['time', '-o', 'log', 'cargo', 'run'],
     ['command', 'go', 'run', '.'],
     ['sh', '-c', 'cargo run'],
+    ['sh', '-c', '--', 'cargo run'],
     ['bash', '-euo', 'pipefail', '-c', 'cargo run'],
   ]) {
     const indirect = structuredClone(validHandoff);
     indirect.units['prompts/basket.prompt.md'].program = badProg;
     assert.equal(sanitizeRealCodeHandoff(indirect, { allowUnverified: true }), undefined, `should reject ${JSON.stringify(badProg)}`);
   }
+
+  // Local workspace scripts named like wrappers (`./exec.sh`) are allowed when pinned.
+  const localExec = structuredClone(validHandoff);
+  localExec.units['prompts/basket.prompt.md'].program = ['./exec.sh'];
+  localExec.units['prompts/basket.prompt.md'].files = ['exec.sh', 'shop/basket.py'];
+  localExec.units['prompts/basket.prompt.md'].file_hashes = { 'exec.sh': execHash, 'shop/basket.py': basketHash };
+  assert.ok(sanitizeRealCodeHandoff(localExec, { allowUnverified: false }));
+
+  // Unpinned launch script, unsorted lists, tampered hash, and malformed module error fail closed.
+  const unpinnedLaunch = structuredClone(validHandoff);
+  unpinnedLaunch.units['prompts/basket.prompt.md'].files = ['shop/basket.py'];
+  unpinnedLaunch.units['prompts/basket.prompt.md'].file_hashes = { 'shop/basket.py': basketHash };
+  assert.equal(sanitizeRealCodeHandoff(unpinnedLaunch, { allowUnverified: true }), undefined);
+
+  const unsortedOps = structuredClone(validHandoff);
+  unsortedOps.units['prompts/basket.prompt.md'].operations = ['z', 'a'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedOps, { allowUnverified: true }), undefined);
+
+  const unsortedFiles = structuredClone(validHandoff);
+  unsortedFiles.units['prompts/basket.prompt.md'].files = ['shop/door.py', 'shop/basket.py'];
+  assert.equal(sanitizeRealCodeHandoff(unsortedFiles, { allowUnverified: true }), undefined);
+
+  const badModErr = structuredClone(validHandoff);
+  badModErr.units['prompts/basket.prompt.md'].setup = {
+    modules: {
+      'prompts/basket.prompt.md': {
+        file: 'shop/basket.py',
+        errors: { OUT_OF_STOCK: 'OutOfStock' },
+      },
+    },
+  };
+  assert.equal(sanitizeRealCodeHandoff(badModErr, { allowUnverified: true }), undefined);
 
   // Symlink cwd escape inside worktree must be rejected via canonical containment.
   const outsideDir = mkdtempSync(join(tmpdir(), 'pdd-real-code-outside-'));

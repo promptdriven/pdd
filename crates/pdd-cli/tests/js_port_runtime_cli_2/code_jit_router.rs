@@ -6883,6 +6883,15 @@ process.exit(0);
             .output()
             .unwrap(),
     );
+    let pwn_marker = dir.path().join("nested_git_executed");
+    fs::write(
+        nested_repo.join(".git/config"),
+        format!(
+            "[core]\n\tfsmonitor = touch {} && false\n",
+            pwn_marker.display()
+        ),
+    )
+    .unwrap();
     fs::write(nested_repo.join("mod.py"), "x = 1\n").unwrap();
     let nested_c1 = run_capture(&["test", "stale"])["real_code"]["commit"]
         .as_str()
@@ -6896,6 +6905,10 @@ process.exit(0);
     assert_ne!(
         nested_c1, nested_c2,
         "edits inside nested git repo must change dirty commit"
+    );
+    assert!(
+        !pwn_marker.exists(),
+        "handoff must never execute git inside untrusted nested repositories"
     );
     fs::remove_dir_all(&nested_repo).unwrap();
 

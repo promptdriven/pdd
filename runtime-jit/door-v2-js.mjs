@@ -265,24 +265,18 @@ function sanitizeApplicationError(error, declaredErrors, routeErrorClasses = [])
     return { code: 'door-application-error' };
   }
   let resolvedCode = null;
-  if (typeof error.code === 'string') {
-    for (const [ErrorClass, mappedCode] of routeErrorClasses) {
-      if (mappedCode === error.code && typeof ErrorClass === 'function' && error instanceof ErrorClass) {
-        resolvedCode = mappedCode;
-        break;
-      }
-    }
-  }
-  if (resolvedCode === null) {
-    const matches = routeErrorClasses.filter(
-      ([ErrorClass]) => typeof ErrorClass === 'function' && error instanceof ErrorClass,
-    );
-    if (matches.length > 0) {
-      const mostDerived = matches.find(([cls]) => !matches.some(
-        ([other]) => other !== cls && other.prototype instanceof cls,
-      ));
-      resolvedCode = (mostDerived ?? matches[0])[1];
-    }
+  const matches = routeErrorClasses.filter(
+    ([ErrorClass]) => typeof ErrorClass === 'function' && error instanceof ErrorClass,
+  );
+  if (matches.length > 0) {
+    const mostDerived = matches.filter(([cls]) => !matches.some(
+      ([other]) => other !== cls && other.prototype instanceof cls,
+    ));
+    const candidates = mostDerived.length > 0 ? mostDerived : matches;
+    const exactCodeMatch = typeof error.code === 'string'
+      ? candidates.find(([, mappedCode]) => mappedCode === error.code)
+      : undefined;
+    resolvedCode = (exactCodeMatch ?? candidates[0])[1];
   }
   if (resolvedCode === null) {
     const explicitlyDeclared = error.declared === true
@@ -870,7 +864,9 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
   const executeVar = `__pdd_${ns}_execute`;
   const localQueryVar = `__pdd_${ns}_localQuery`;
   const keyExpr = JSON.stringify(bridgeKeyName);
+  const exportsVar = `__pdd_${ns}_exports`;
   const reexportLines = [];
+  const defaultEntries = [];
   const reservedExports = new Set();
   if (Array.isArray(sub.errorReexports) && noswapToken) {
     for (let i = 0; i < sub.errorReexports.length; i += 1) {
@@ -886,6 +882,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
         `const ${localErr} = ${localMod}[${exportKey}] ?? ${localMod}.default?.[${exportKey}];`,
         `export { ${localErr} as ${errExport} };`,
       );
+      defaultEntries.push(`[${exportKey}]: ${localErr}`);
     }
   }
   const opLines = [];
@@ -919,7 +916,11 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
             `export { ${fnVar} as ${opName} };`,
           );
         }
+        defaultEntries.push(`[${opExpr}]: ${fnVar}`);
       }
+    }
+    if (!hasCustomInvoke && !reservedExports.has('invoke')) {
+      defaultEntries.push(`invoke: ${invokeVar}`);
     }
     return [
       ...reexportLines,
@@ -928,10 +929,11 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
       `function ${invokeVar}(op, input) { return ${getPortsVar}().invoke(${promptVar}, op, input); }`,
       ...(hasCustomInvoke || reservedExports.has('invoke') ? [] : [`export { ${invokeVar} as invoke };`]),
       ...opLines,
+      `const ${exportsVar} = Object.assign(Object.create(null), { ${defaultEntries.join(', ')} });`,
       `const ${targetVar} = new Proxy({}, {`,
       `  get(_t, prop) {`,
       `    if (prop === 'then' || typeof prop !== 'string') return undefined;`,
-      `    if (prop === 'invoke') return ${invokeVar};`,
+      `    if (Object.hasOwn(${exportsVar}, prop)) return ${exportsVar}[prop];`,
       `    return input => ${getPortsVar}().invoke(${promptVar}, prop, input);`,
       `  },`,
       `});`,
@@ -955,8 +957,16 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
         `}`,
         `export { ${fnVar} as ${opName} };`,
       );
+      defaultEntries.push(`[${JSON.stringify(opName)}]: ${fnVar}`);
     }
   }
+  const dbDefaultParts = [
+    `resource: ${resourceVar}`,
+    `execute: ${executeVar}`,
+    `localQuery: ${localQueryVar}`,
+    `query: ${localQueryVar}`,
+    ...defaultEntries,
+  ];
   return [
     ...reexportLines,
     `const ${getPortsVar} = () => globalThis[Symbol.for(${keyExpr})]();`,
@@ -969,7 +979,7 @@ function buildSubstitutionModuleSource(sub, bridgeKeyName, noswapToken) {
     `}`,
     `export { ${resourceVar} as resource, ${executeVar} as execute, ${localQueryVar} as localQuery, ${localQueryVar} as query };`,
     ...opLines,
-    `export default { resource: ${resourceVar}, execute: ${executeVar}, localQuery: ${localQueryVar}, query: ${localQueryVar} };`,
+    `export default { ${dbDefaultParts.join(', ')} };`,
   ].join('\n') + '\n';
 }
 
@@ -1454,23 +1464,43 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
         const key = kind === 'invoke' ? 'invoke_result' : 'reply';
         requireFrame(value?.id === id);
         if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
+          const wireMsg = value.error.message ?? value.error.code;
           const ErrorClass = kind === 'invoke' && value.error.declared !== false
             ? promptErrorByCode.get(payload.prompt)?.get(value.error.code)
             : undefined;
+          const defineErrorProp = (obj, prop, val) => {
+            try {
+              if (obj[prop] === val) return;
+            } catch {
+              // getter threw; overwrite as own property
+            }
+            try {
+              Object.defineProperty(obj, prop, {
+                value: val,
+                configurable: true,
+                writable: true,
+                enumerable: false,
+              });
+            } catch {
+              // preserve typed error instance even if property is non-configurable
+            }
+          };
           let err;
           if (typeof ErrorClass === 'function') {
             try {
-              err = new ErrorClass(value.error.message ?? value.error.code);
+              err = new ErrorClass(wireMsg);
             } catch {
               err = Object.create(ErrorClass.prototype);
-              err.message = value.error.message ?? value.error.code;
             }
+            defineErrorProp(err, 'message', wireMsg);
           } else {
-            err = new Error(value.error.message ?? value.error.code);
+            err = new Error(wireMsg);
           }
-          err.code = value.error.code;
-          err.declared = Boolean(value.error.declared);
-          if (value.error.details !== undefined) err.details = value.error.details;
+          defineErrorProp(err, 'code', value.error.code);
+          defineErrorProp(err, 'declared', Boolean(value.error.declared));
+          if (value.error.details !== undefined) {
+            defineErrorProp(err, 'details', value.error.details);
+          }
           throw err;
         }
         requireFrame(shape(value, 'id', key));
@@ -1487,10 +1517,22 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
     let reply;
     try {
       const handler = Object.hasOwn(module, call.op) ? module[call.op] : module.execute;
+      const declaredParams = hasConfiguredModules
+        ? activeSetup?.modules?.[call.prompt]?.operations?.[call.op]
+        : undefined;
+      const spreadNamed = Array.isArray(declaredParams)
+        && declaredParams.length > 0
+        && call.input !== null
+        && typeof call.input === 'object'
+        && !Array.isArray(call.input)
+        && declaredParams.every(p => Object.hasOwn(call.input, p))
+        && Object.keys(call.input).every(k => declaredParams.includes(k));
       const result = await portsStore.run(ports, () => (
         typeof module.dispatch === 'function'
           ? module.dispatch(call.prompt, call.op, call.input, ports)
-          : handler(call.input, ports)
+          : spreadNamed
+            ? handler(...declaredParams.map(p => call.input[p]), ports)
+            : handler(call.input, ports)
       ));
       reply = { result: result === undefined ? null : result };
     } catch (error) {

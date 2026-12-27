@@ -410,7 +410,11 @@ impl DoorPool {
     }
 
     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
-        if let Some(setup) = executor.setup().cloned() {
+        if let Some(setup) = executor
+            .setup()
+            .cloned()
+            .or_else(|| self.config.setups.get(&name).cloned())
+        {
             return self.bind_with_setup(name, executor, setup);
         }
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
@@ -456,24 +460,29 @@ impl DoorPool {
         } else {
             None
         };
-        // Write the effective runtime setup (with inherited fixed_time / record) to PDD_DOOR_SETUP
-        // before spawning so the child sees identical setup on disk and on the wire.
-        let effective_setup = DoorSetup {
-            fixed_time: setup
-                .fixed_time
-                .clone()
-                .or_else(|| staged_clock.as_ref().map(|(ts, _)| ts.clone()))
-                .or_else(|| self.fixed_time.clone()),
-            record: setup.record || self.config.record,
-            ..setup.clone()
-        };
+        // Compute the effective runtime setup ONCE (with inherited fixed_time, record, and
+        // non-module route declared_errors) so PDD_DOOR_SETUP on disk and the wire setup frame
+        // are guaranteed identical.
+        let eff_fixed_time = setup
+            .fixed_time
+            .clone()
+            .or_else(|| staged_clock.as_ref().map(|(ts, _)| ts.clone()))
+            .or_else(|| self.fixed_time.clone());
+        let effective_setup = finalize_runtime_setup(
+            &self.config,
+            &name,
+            setup,
+            eff_fixed_time.as_deref(),
+            self.config.record,
+        );
+        validate_setup(&effective_setup, eff_fixed_time.as_deref())?;
         executor.update_runtime_setup(&effective_setup)?;
         let wire = Wire::with_timeout(executor, "door", self.timeout())?;
         if let Some((ts, new_dbs)) = staged_clock {
             self.dbs = Some(new_dbs);
             self.fixed_time = Some(ts);
         }
-        self.setups.insert(name.clone(), setup);
+        self.setups.insert(name.clone(), effective_setup);
         self.doors.insert(name, wire);
         Ok(())
     }
@@ -1064,7 +1073,6 @@ impl DoorPool {
                 dbs: self.dbs.as_mut().expect("dbs initialized"),
                 config: &self.config,
                 fixed_time: self.fixed_time.as_deref(),
-                record_enabled,
                 setups: &self.setups,
                 doors: &mut self.doors,
                 sequence: &mut self.sequence,
@@ -1303,7 +1311,6 @@ impl DoorPool {
                 dbs: self.dbs.as_mut().expect("dbs initialized"),
                 config: &self.config,
                 fixed_time: self.fixed_time.as_deref(),
-                record_enabled,
                 setups: &self.setups,
                 doors: &mut self.doors,
                 sequence: &mut self.sequence,
@@ -1536,7 +1543,6 @@ struct Turn<'a> {
     dbs: &'a mut DbPool,
     config: &'a DoorConfig,
     fixed_time: Option<&'a str>,
-    record_enabled: bool,
     setups: &'a BTreeMap<String, DoorSetup>,
     doors: &'a mut BTreeMap<String, Wire>,
     sequence: &'a mut u64,
@@ -1582,33 +1588,17 @@ impl Turn<'_> {
         if explicit.is_none() && self.fixed_time.is_none() && !requires_setup {
             return Ok(());
         }
-        let mut setup = explicit.cloned().unwrap_or_default();
-        if setup.fixed_time.is_none() {
-            setup.fixed_time = self.fixed_time.map(str::to_owned);
-        }
-        if !setup.record {
-            setup.record = self.record_enabled;
-        }
-        if setup.declared_errors.is_empty() {
-            let mut declared: BTreeSet<String> = BTreeSet::new();
-            for route in self.config.routes.values() {
-                if route.door == door_name {
-                    for code in &route.errors {
-                        if is_valid_error_code(code) && !code.starts_with("door-") {
-                            declared.insert(code.clone());
-                        }
-                    }
-                }
-            }
-            for module in setup.modules.values() {
-                for code in module.errors.keys() {
-                    if is_valid_error_code(code) && !code.starts_with("door-") {
-                        declared.insert(code.clone());
-                    }
-                }
-            }
-            setup.declared_errors = declared.into_iter().collect();
-        }
+        let setup = if let Some(finalized) = self.setups.get(door_name) {
+            finalized.clone()
+        } else {
+            finalize_runtime_setup(
+                self.config,
+                door_name,
+                explicit.cloned().unwrap_or_default(),
+                self.fixed_time,
+                self.config.record,
+            )
+        };
         validate_setup(&setup, self.fixed_time)?;
         let wire = self.wire(door_name)?;
         let deadline = Instant::now() + wire.timeout();
@@ -2523,6 +2513,37 @@ fn parse_door_error(failure: &Value, route: &DoorRoute) -> io::Result<DoorError>
     }
 }
 
+fn finalize_runtime_setup(
+    config: &DoorConfig,
+    door_name: &str,
+    mut setup: DoorSetup,
+    effective_fixed_time: Option<&str>,
+    config_record: bool,
+) -> DoorSetup {
+    if setup.fixed_time.is_none() {
+        setup.fixed_time = effective_fixed_time.map(str::to_owned);
+    }
+    if !setup.record {
+        setup.record = config_record;
+    }
+    if setup.declared_errors.is_empty() {
+        // Keep per-module error codes strictly inside `setup.modules[prompt].errors` so one
+        // module's error code never leaks into another module's route on the same door.
+        let mut declared: BTreeSet<String> = BTreeSet::new();
+        for ((prompt, _op), route) in &config.routes {
+            if route.door == door_name && !setup.modules.contains_key(prompt) {
+                for code in &route.errors {
+                    if is_valid_error_code(code) && !code.starts_with("door-") {
+                        declared.insert(code.clone());
+                    }
+                }
+            }
+        }
+        setup.declared_errors = declared.into_iter().collect();
+    }
+    setup
+}
+
 pub(crate) fn build_relevant_setup(setup: &DoorSetup) -> DoorSetup {
     DoorSetup {
         fixed_time: None,
@@ -2595,10 +2616,11 @@ pub(crate) fn validate_setup(
             {
                 return Err(error("door-invalid-setup"));
             }
-            if let Some((err_file, err_sym)) = target_type.split_once('#') {
-                if !is_safe_relative_path(err_file) || err_sym.is_empty() {
-                    return Err(error("door-invalid-setup"));
-                }
+            let Some((err_file, err_sym)) = target_type.split_once('#') else {
+                return Err(error("door-invalid-setup"));
+            };
+            if !is_safe_relative_path(err_file) || err_sym.is_empty() {
+                return Err(error("door-invalid-setup"));
             }
         }
     }

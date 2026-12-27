@@ -1219,18 +1219,21 @@ test('door-v2-js R3: multi-module dispatch, extensionless CJS swap, colliding op
 
   writeFileSync(join(srcDir, 'pricing.js'), `
 class LocalPricingError extends Error {
-  constructor(msg) { super(msg); this.name = 'LocalPricingError'; }
+  constructor(sku) { super('no ' + sku); this.name = 'LocalPricingError'; }
+  get code() { return 'OUT_OF_STOCK'; }
 }
 class SubPricingError extends LocalPricingError {
   constructor(msg) { super(msg); this.name = 'SubPricingError'; }
 }
 function getPorts() { return { from: 'real-disk-cjs' }; }
 function promptName() { return { from: 'real-disk-cjs' }; }
-module.exports = { getPorts, promptName, LocalPricingError, SubPricingError };
+function quote() { return { from: 'real-disk-cjs' }; }
+module.exports = { getPorts, promptName, quote, LocalPricingError, SubPricingError };
 `);
 
   writeFileSync(join(srcDir, 'cart.mjs'), `
 import { createRequire } from 'node:module';
+import pricingDefault from './pricing.js';
 const require = createRequire(import.meta.url);
 const pricing = require('./pricing');
 
@@ -1238,23 +1241,44 @@ export async function total(input) {
   if (input.mode === 'swap-colliding') {
     const a = await pricing.getPorts(input.x);
     const b = await pricing.promptName(input.y);
-    return { a, b, hasOwnErrorClass: typeof pricing.LocalPricingError === 'function' };
+    const q = await pricingDefault.quote('tea', 2);
+    return {
+      a,
+      b,
+      q,
+      hasOwnErrorClass: typeof pricing.LocalPricingError === 'function'
+        && pricingDefault.LocalPricingError === pricing.LocalPricingError,
+    };
+  }
+  if (input.mode === 'catch-readonly-error') {
+    try {
+      await pricingDefault.quote('rare', 1);
+    } catch (err) {
+      return {
+        isTyped: err instanceof pricingDefault.LocalPricingError,
+        code: err.code,
+        message: err.message,
+      };
+    }
   }
   if (input.mode === 'shared-class-code') {
     const err = new pricing.LocalPricingError('gone');
-    err.code = 'OUT_OF_STOCK';
+    Object.defineProperty(err, 'code', { value: 'OUT_OF_STOCK', configurable: true });
+    Object.defineProperty(err, 'message', { value: 'gone', configurable: true });
     throw err;
   }
   if (input.mode === 'subclass') {
-    throw new pricing.SubPricingError('sub-specific');
+    const err = new pricing.SubPricingError('sub-specific');
+    Object.defineProperty(err, 'message', { value: 'sub-specific', configurable: true });
+    throw err;
   }
   return { module: 'cart', amount: 100 };
 }
 `);
 
   writeFileSync(join(srcDir, 'tax.mjs'), `
-export function total(input) {
-  return { module: 'tax', rate: 0.1, amount: input.amount };
+export function total(amount) {
+  return { module: 'tax', rate: 0.1, amount };
 }
 `);
 
@@ -1272,13 +1296,14 @@ export function total(input) {
       },
       'prompts/tax.prompt.md': {
         file: 'src/tax.mjs',
-        operations: { total: ['input'] },
+        operations: { total: ['amount'] },
       },
       'prompts/pricing.prompt.md': {
         file: 'src/pricing.js',
         operations: {
           getPorts: ['x'],
           promptName: ['y'],
+          quote: ['sku', 'qty'],
         },
         swap: { kind: 'prompt', prompt: 'prompts/pricing.prompt.md' },
         errors: {
@@ -1335,15 +1360,29 @@ export function total(input) {
   const invB = await nextFrame();
   assert.deepEqual(invB, { id: 3, invoke: { prompt: 'prompts/pricing.prompt.md', op: 'promptName', input: { y: 2 } } });
   send({ id: 3, invoke_result: 'b-ok' });
-  assert.deepEqual(await nextFrame(), { id: 3, result: { a: 'a-ok', b: 'b-ok', hasOwnErrorClass: true } });
+  const invQ = await nextFrame();
+  assert.deepEqual(invQ, { id: 3, invoke: { prompt: 'prompts/pricing.prompt.md', op: 'quote', input: { sku: 'tea', qty: 2 } } });
+  send({ id: 3, invoke_result: 'q-ok' });
+  assert.deepEqual(await nextFrame(), { id: 3, result: { a: 'a-ok', b: 'b-ok', q: 'q-ok', hasOwnErrorClass: true } });
+
+  // 3b. Read-only `get code()` and custom `constructor(sku) { super('no ' + sku) }` reconstruct
+  //     cleanly preserving instanceof AND exact wire message without double-prefixing!
+  send({ v: 'pdd.door.v2', id: 4, call: { prompt: 'prompts/cart.prompt.md', op: 'total', input: { mode: 'catch-readonly-error' } } });
+  const invErr = await nextFrame();
+  assert.equal(invErr.invoke.op, 'quote');
+  send({ id: 4, error: { code: 'OUT_OF_STOCK', declared: true, message: 'no rare' } });
+  assert.deepEqual(await nextFrame(), {
+    id: 4,
+    result: { isTyped: true, code: 'OUT_OF_STOCK', message: 'no rare' },
+  });
 
   // 4. Shared class with explicit error.code preserves OUT_OF_STOCK instead of alphabetical EXPIRED!
-  send({ v: 'pdd.door.v2', id: 4, call: { prompt: 'prompts/cart.prompt.md', op: 'total', input: { mode: 'shared-class-code' } } });
-  assert.deepEqual(await nextFrame(), { id: 4, error: { code: 'OUT_OF_STOCK', message: 'gone' } });
+  send({ v: 'pdd.door.v2', id: 5, call: { prompt: 'prompts/cart.prompt.md', op: 'total', input: { mode: 'shared-class-code' } } });
+  assert.deepEqual(await nextFrame(), { id: 5, error: { code: 'OUT_OF_STOCK', message: 'gone' } });
 
   // 5. Subclass SubPricingError matches most-derived SUB_ERR instead of base class EXPIRED!
-  send({ v: 'pdd.door.v2', id: 5, call: { prompt: 'prompts/cart.prompt.md', op: 'total', input: { mode: 'subclass' } } });
-  assert.deepEqual(await nextFrame(), { id: 5, error: { code: 'SUB_ERR', message: 'sub-specific' } });
+  send({ v: 'pdd.door.v2', id: 6, call: { prompt: 'prompts/cart.prompt.md', op: 'total', input: { mode: 'subclass' } } });
+  assert.deepEqual(await nextFrame(), { id: 6, error: { code: 'SUB_ERR', message: 'sub-specific' } });
 
   child.stdin.end();
   await new Promise(resolve => child.once('exit', resolve));

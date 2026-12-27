@@ -55,55 +55,44 @@ fn program_stem(arg: &str) -> String {
         .to_lowercase()
 }
 
-fn is_indirect_launcher_slice(slice: &[String]) -> bool {
-    let Some(first) = slice.first().filter(|s| !s.trim().is_empty()) else {
-        return true;
-    };
-    let name = program_stem(first);
-    if matches!(name.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
-        && slice
-            .iter()
-            .skip(1)
-            .any(|s| s == "run" || s == "run-script")
-    {
-        return true;
+fn wrapper_command_name(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
-        let mut idx = 1;
-        while idx < slice.len() {
-            let arg = &slice[idx];
-            if arg == "--" {
-                break;
-            }
-            let is_short_opts = (arg.starts_with('-') || arg.starts_with('+'))
-                && !arg.starts_with("--")
-                && arg.len() > 1
-                && arg[1..].chars().all(|c| c.is_ascii_alphabetic());
-            if is_short_opts {
-                let flags = &arg[1..];
-                let has_c = arg.starts_with('-') && flags.contains('c');
-                let takes_opt_arg = flags.contains('o') || flags.contains('O');
-                if has_c {
-                    // If the same cluster also carried `-o`/`-O`, skip its option-name arg first.
-                    let script_idx = if takes_opt_arg { idx + 2 } else { idx + 1 };
-                    if let Some(script) = slice.get(script_idx) {
-                        if shell_script_has_indirect_launcher(script) {
-                            return true;
-                        }
-                    }
-                    break;
-                }
-                idx += if takes_opt_arg { 2 } else { 1 };
-                continue;
-            }
-            if arg.starts_with("--") {
-                idx += 1;
-                continue;
-            }
-            break;
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\');
+    if has_sep {
+        let is_system_path = trimmed.starts_with("/usr/")
+            || trimmed.starts_with("/bin/")
+            || trimmed.starts_with("/sbin/")
+            || trimmed.starts_with("/opt/");
+        if !is_system_path {
+            return None;
         }
     }
-    false
+    let fname = Path::new(trimmed)
+        .file_name()?
+        .to_string_lossy()
+        .to_lowercase();
+    let base = fname.strip_suffix(".exe").unwrap_or(&fname);
+    if matches!(
+        base,
+        "env" | "command" | "exec" | "nohup" | "time" | "nice" | "stdbuf" | "timeout"
+    ) {
+        Some(base.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_shell_executable(arg: &str) -> bool {
+    let fname = Path::new(arg.trim())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let base = fname.strip_suffix(".exe").unwrap_or(&fname);
+    matches!(base, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
 fn shell_script_has_indirect_launcher(script: &str) -> bool {
@@ -126,6 +115,72 @@ fn shell_script_has_indirect_launcher(script: &str) -> bool {
     false
 }
 
+fn is_indirect_launcher_slice(slice: &[String]) -> bool {
+    let Some(first) = slice.first().filter(|s| !s.trim().is_empty()) else {
+        return true;
+    };
+    let name = program_stem(first);
+    if matches!(name.as_str(), "cargo" | "go" | "npm" | "gradle" | "gradlew")
+        && slice
+            .iter()
+            .skip(1)
+            .any(|s| s == "run" || s == "run-script")
+    {
+        return true;
+    }
+    if is_shell_executable(first) {
+        let mut idx = 1;
+        let mut saw_c = false;
+        while idx < slice.len() {
+            let arg = &slice[idx];
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            let is_short_opts = (arg.starts_with('-') || arg.starts_with('+'))
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg[1..].chars().all(|c| c.is_ascii_alphabetic());
+            if is_short_opts {
+                let flags = &arg[1..];
+                if arg.starts_with('-') && flags.contains('c') {
+                    saw_c = true;
+                }
+                let takes_opt_arg = flags.contains('o') || flags.contains('O');
+                idx += if takes_opt_arg { 2 } else { 1 };
+                continue;
+            }
+            if arg.starts_with("--") {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        if saw_c {
+            if let Some(script) = slice.get(idx) {
+                if shell_script_has_indirect_launcher(script) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_env_split_string(args: &[String], idx: usize) -> io::Result<Option<(String, usize)>> {
+    let arg = &args[idx];
+    if arg == "--split-string" {
+        let Some(val) = args.get(idx + 1) else {
+            return Err(error("indirect-start"));
+        };
+        return Ok(Some((val.clone(), idx + 2)));
+    }
+    if let Some(val) = arg.strip_prefix("--split-string=") {
+        return Ok(Some((val.to_owned(), idx + 1)));
+    }
+    Ok(None)
+}
+
 fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
     let mut idx = 0usize;
     let mut steps = 0usize;
@@ -135,8 +190,10 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
         if first.is_empty() {
             return Err(error("indirect-start"));
         }
-        let stem = program_stem(first);
-        match stem.as_str() {
+        let Some(wrapper) = wrapper_command_name(first) else {
+            return Ok(idx);
+        };
+        match wrapper.as_str() {
             "env" => {
                 idx += 1;
                 while idx < args.len() {
@@ -145,56 +202,81 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if arg == "--split-string" {
-                        let Some(split_val) = args.get(idx + 1) else {
-                            return Err(error("indirect-start"));
-                        };
+                    if let Some((split_val, rest_start)) = parse_env_split_string(args, idx)? {
                         let mut expanded: Vec<String> = split_val
                             .split_ascii_whitespace()
                             .map(ToOwned::to_owned)
                             .collect();
-                        expanded.extend_from_slice(&args[idx + 2..]);
+                        expanded.extend_from_slice(&args[rest_start..]);
                         validate_start_tokens(&expanded)?;
                         return Ok(idx);
                     }
-                    if let Some(split_val) = arg.strip_prefix("--split-string=") {
-                        let mut expanded: Vec<String> = split_val
-                            .split_ascii_whitespace()
-                            .map(ToOwned::to_owned)
-                            .collect();
-                        expanded.extend_from_slice(&args[idx + 1..]);
-                        validate_start_tokens(&expanded)?;
-                        return Ok(idx);
-                    }
-                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-                        if let Some(s_pos) = short.find('S') {
-                            let attached = &short[s_pos + 1..];
-                            let (split_val, rest_start) = if !attached.is_empty() {
-                                (attached, idx + 1)
-                            } else {
-                                let Some(next_val) = args.get(idx + 1) else {
-                                    return Err(error("indirect-start"));
-                                };
-                                (next_val.as_str(), idx + 2)
-                            };
-                            let mut expanded: Vec<String> = split_val
-                                .split_ascii_whitespace()
-                                .map(ToOwned::to_owned)
-                                .collect();
-                            expanded.extend_from_slice(&args[rest_start..]);
-                            validate_start_tokens(&expanded)?;
-                            return Ok(idx);
+                    if arg.starts_with("--") {
+                        if matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0") {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
                         }
+                        if matches!(
+                            arg.as_str(),
+                            "--ignore-environment"
+                                | "--null"
+                                | "--debug"
+                                | "--list-signal-handling"
+                        ) || arg.starts_with("--unset=")
+                            || arg.starts_with("--chdir=")
+                            || arg.starts_with("--argv0=")
+                            || arg.starts_with("--block-signal")
+                            || arg.starts_with("--default-signal")
+                            || arg.starts_with("--ignore-signal")
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
                     }
-                    if matches!(
-                        arg.as_str(),
-                        "-u" | "--unset" | "-C" | "--chdir" | "-P" | "-a" | "--argv0"
-                    ) {
-                        idx += 2;
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        idx += 1;
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let mut consumed_next = false;
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut ci = 0;
+                        while ci < chars.len() {
+                            match chars[ci] {
+                                'i' | '0' | 'v' => ci += 1,
+                                'u' | 'C' | 'P' | 'a' => {
+                                    // Remaining chars in the cluster are the flag's argument;
+                                    // otherwise consume the next argv token.
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                'S' => {
+                                    let attached: String = chars[ci + 1..].iter().collect();
+                                    let (split_val, rest_start) = if !attached.is_empty() {
+                                        (attached, idx + 1)
+                                    } else {
+                                        let Some(next_val) = args.get(idx + 1) else {
+                                            return Err(error("indirect-start"));
+                                        };
+                                        (next_val.clone(), idx + 2)
+                                    };
+                                    let mut expanded: Vec<String> = split_val
+                                        .split_ascii_whitespace()
+                                        .map(ToOwned::to_owned)
+                                        .collect();
+                                    expanded.extend_from_slice(&args[rest_start..]);
+                                    validate_start_tokens(&expanded)?;
+                                    return Ok(idx);
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
                         continue;
                     }
                     if let Some((k, _)) = arg.split_once('=') {
@@ -214,9 +296,12 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg.as_str(), "-p" | "-v" | "-V") {
-                        idx += 1;
-                        continue;
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        if short.chars().all(|c| matches!(c, 'p' | 'v' | 'V')) {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
                     }
                     break;
                 }
@@ -229,18 +314,39 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if arg == "-a" {
-                        idx += 2;
-                        continue;
-                    }
-                    if matches!(arg.as_str(), "-c" | "-l") {
-                        idx += 1;
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'c' | 'l' => {}
+                                'a' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
                         continue;
                     }
                     break;
                 }
             }
-            "nohup" | "time" => {
+            "nohup" => {
+                idx += 1;
+                if args.get(idx).map(String::as_str) == Some("--") {
+                    idx += 1;
+                } else if args.get(idx).is_some_and(|a| a.starts_with('-')) {
+                    return Err(error("indirect-start"));
+                }
+            }
+            "time" => {
                 idx += 1;
                 while idx < args.len() {
                     let arg = &args[idx];
@@ -248,8 +354,44 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if arg.starts_with('-') {
-                        idx += 1;
+                    if arg.starts_with("--") {
+                        if matches!(arg.as_str(), "--format" | "--output") {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        if matches!(
+                            arg.as_str(),
+                            "--portability" | "--verbose" | "--append" | "--quiet"
+                        ) || arg.starts_with("--format=")
+                            || arg.starts_with("--output=")
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'p' | 'v' | 'a' | 'q' => {}
+                                'f' | 'o' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
                         continue;
                     }
                     break;
@@ -263,13 +405,34 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if arg == "-n" {
+                    if arg == "--adjustment" {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
                         idx += 2;
                         continue;
                     }
-                    if arg.starts_with('-') {
+                    if arg.starts_with("--adjustment=") {
                         idx += 1;
                         continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        if short == "n" {
+                            if idx + 1 >= args.len() {
+                                return Err(error("indirect-start"));
+                            }
+                            idx += 2;
+                            continue;
+                        }
+                        if short.starts_with('n')
+                            || short.chars().all(|c| c.is_ascii_digit())
+                            || (short.starts_with('+')
+                                && short[1..].chars().all(|c| c.is_ascii_digit()))
+                        {
+                            idx += 1;
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
                     }
                     break;
                 }
@@ -282,13 +445,34 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg.as_str(), "-i" | "-o" | "-e") {
+                    if matches!(arg.as_str(), "--input" | "--output" | "--error") {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
                         idx += 2;
                         continue;
                     }
-                    if arg.starts_with('-') {
+                    if arg.starts_with("--input=")
+                        || arg.starts_with("--output=")
+                        || arg.starts_with("--error=")
+                    {
                         idx += 1;
                         continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        if matches!(chars[0], 'i' | 'o' | 'e') {
+                            if chars.len() == 1 {
+                                if idx + 1 >= args.len() {
+                                    return Err(error("indirect-start"));
+                                }
+                                idx += 2;
+                            } else {
+                                idx += 1;
+                            }
+                            continue;
+                        }
+                        return Err(error("indirect-start"));
                     }
                     break;
                 }
@@ -301,20 +485,50 @@ fn unwrap_command_wrappers(args: &[String]) -> io::Result<usize> {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
+                    if matches!(arg.as_str(), "--kill-after" | "--signal") {
+                        if idx + 1 >= args.len() {
+                            return Err(error("indirect-start"));
+                        }
                         idx += 2;
                         continue;
                     }
-                    if arg.starts_with('-') {
+                    if matches!(
+                        arg.as_str(),
+                        "--preserve-status" | "--foreground" | "--verbose"
+                    ) || arg.starts_with("--kill-after=")
+                        || arg.starts_with("--signal=")
+                    {
                         idx += 1;
+                        continue;
+                    }
+                    if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                        let chars: Vec<char> = short.chars().collect();
+                        let mut consumed_next = false;
+                        for (ci, &ch) in chars.iter().enumerate() {
+                            match ch {
+                                'v' => {}
+                                'k' | 's' => {
+                                    if ci + 1 == chars.len() {
+                                        if idx + 1 >= args.len() {
+                                            return Err(error("indirect-start"));
+                                        }
+                                        consumed_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => return Err(error("indirect-start")),
+                            }
+                        }
+                        idx += if consumed_next { 2 } else { 1 };
                         continue;
                     }
                     break;
                 }
                 // Skip duration argument
-                if idx < args.len() {
-                    idx += 1;
+                if idx >= args.len() {
+                    return Err(error("indirect-start"));
                 }
+                idx += 1;
             }
             _ => return Ok(idx),
         }
@@ -1062,13 +1276,13 @@ pub fn is_build_warm(workspace: &Workspace, unit: &Required, setup: Option<&Door
     let Ok(bytes) = fs::read(&marker) else {
         return false;
     };
-    let artifact = match artifact_index_for(&binding.start) {
-        Some(idx) => match artifact_digest_for_path(&workspace.root().join(&binding.start[idx])) {
-            Ok(digest) => Some(digest),
-            Err(_) => return false,
-        },
-        None => None,
+    let Some(idx) = artifact_index_for(&binding.start) else {
+        return false;
     };
+    let Ok(digest) = artifact_digest_for_path(&workspace.root().join(&binding.start[idx])) else {
+        return false;
+    };
+    let artifact = Some(digest);
     let proofs = vec![(&unit.stem, &unit.snapshot.proof_hash)];
     let build_setup = setup.map(build_relevant_setup);
     serde_json::to_vec(&(&proofs, &build_setup, &artifact)).is_ok_and(|expected| expected == bytes)
@@ -1078,20 +1292,160 @@ pub fn is_build_warm(workspace: &Workspace, unit: &Required, setup: Option<&Door
 /// Enforces workspace containment against `unit_cwd`, rejects `..` or symlink escapes
 /// fail-closed, pins every launched workspace file relative to `canon_root`, and
 /// injects `--root <canon_root>` for bundled `door-v2-js.mjs` doors.
+fn env_uses_split_string(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(wrapper) = wrapper_command_name(&args[idx]) else {
+            return false;
+        };
+        if wrapper != "env" {
+            return false;
+        }
+        idx += 1;
+        while idx < args.len() {
+            let arg = &args[idx];
+            if arg == "--" {
+                return false;
+            }
+            if arg == "--split-string" || arg.starts_with("--split-string=") {
+                return true;
+            }
+            if arg.starts_with("--") {
+                idx += if matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0") {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+                let chars: Vec<char> = short.chars().collect();
+                let mut consumed_next = false;
+                for (ci, &ch) in chars.iter().enumerate() {
+                    match ch {
+                        'i' | '0' | 'v' => {}
+                        'u' | 'C' | 'P' | 'a' => {
+                            if ci + 1 == chars.len() {
+                                consumed_next = true;
+                            }
+                            break;
+                        }
+                        'S' => return true,
+                        _ => return true,
+                    }
+                }
+                idx += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if arg.contains('=') {
+                idx += 1;
+                continue;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+/// Computes the expected worktree-relative launch file(s) from a `RealCodeUnit`'s
+/// `(worktree, cwd, kind, program)` for structural validation in `RealCodeHandoff::is_valid`.
+pub(crate) fn expected_handoff_launch_files(
+    worktree: &Path,
+    cwd: &Path,
+    kind: &str,
+    program: &[String],
+) -> io::Result<Vec<String>> {
+    if env_uses_split_string(program) {
+        return Err(error("permission"));
+    }
+    let cmd_idx = unwrap_command_wrappers(program)?;
+    let artifact_idx = artifact_index_for(program);
+    let js_door_script_idx = js_door_script_index_for(kind, program);
+    let door_target_idx = if let Some(script_idx) = js_door_script_idx {
+        // Account for injected `--root <worktree>` immediately following `door-v2-js.mjs`.
+        let mut idx = script_idx + 1;
+        if program.get(idx).map(String::as_str) == Some("--root") {
+            idx += 2;
+        } else if program.get(idx).is_some_and(|a| a.starts_with("--root=")) {
+            idx += 1;
+        }
+        program
+            .get(idx)
+            .filter(|a| !a.starts_with('-'))
+            .map(|_| idx)
+    } else {
+        None
+    };
+
+    let mut out = std::collections::BTreeSet::new();
+    let resolve_rel = |raw: &str, must_be_in_worktree: bool| -> io::Result<Option<String>> {
+        if raw.contains('\0') || raw.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(error("permission"));
+        }
+        let p = Path::new(raw);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        let mut norm = PathBuf::new();
+        for comp in full.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => return Err(error("permission")),
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        if let Ok(rel) = norm.strip_prefix(worktree) {
+            let s = rel
+                .to_str()
+                .ok_or_else(|| error("permission"))?
+                .replace('\\', "/");
+            if s.is_empty() {
+                return Err(error("permission"));
+            }
+            return Ok(Some(s));
+        }
+        if must_be_in_worktree {
+            return Err(error("permission"));
+        }
+        Ok(None)
+    };
+
+    if Path::new(&program[cmd_idx]).components().count() > 1 {
+        let is_rel = !Path::new(&program[cmd_idx]).is_absolute();
+        if let Some(rel) = resolve_rel(&program[cmd_idx], is_rel)? {
+            out.insert(rel);
+        }
+    }
+    if let Some(idx) = js_door_script_idx {
+        let is_rel = !Path::new(&program[idx]).is_absolute();
+        if let Some(rel) = resolve_rel(&program[idx], is_rel)? {
+            out.insert(rel);
+        }
+        let Some(t_idx) = door_target_idx else {
+            return Err(error("permission"));
+        };
+        if let Some(rel) = resolve_rel(&program[t_idx], true)? {
+            out.insert(rel);
+        }
+    } else if let Some(idx) = artifact_idx {
+        if idx != cmd_idx {
+            if let Some(rel) = resolve_rel(&program[idx], true)? {
+                out.insert(rel);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 pub fn resolve_handoff_program(
     canon_root: &Path,
     unit_cwd: &Path,
     binding: &Binding,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
     validate(binding)?;
-    if program_stem(&binding.start[0]) == "env"
-        && binding.start.iter().skip(1).any(|a| {
-            a == "--split-string"
-                || a.starts_with("--split-string=")
-                || a.strip_prefix('-')
-                    .is_some_and(|s| !s.starts_with('-') && s.contains('S'))
-        })
-    {
+    if env_uses_split_string(&binding.start) {
         return Err(error("permission"));
     }
     let cmd_idx = unwrap_command_wrappers(&binding.start)?;

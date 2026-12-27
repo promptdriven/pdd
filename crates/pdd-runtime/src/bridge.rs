@@ -238,15 +238,16 @@ impl RealCodeHandoff {
                 .operations
                 .iter()
                 .any(|op| op.is_empty() || op.len() > 256 || op.contains('\0'))
+                || !unit.operations.windows(2).all(|w| w[0] < w[1])
             {
                 return false;
             }
-            let mut unique_files = BTreeSet::new();
-            for f in &unit.files {
-                if !is_safe_handoff_rel_path(f) || !unique_files.insert(f.as_str()) {
-                    return false;
-                }
+            if unit.files.iter().any(|f| !is_safe_handoff_rel_path(f))
+                || !unit.files.windows(2).all(|w| w[0] < w[1])
+            {
+                return false;
             }
+            let unique_files: BTreeSet<&str> = unit.files.iter().map(String::as_str).collect();
             if unique_files.len() != unit.file_hashes.len() {
                 return false;
             }
@@ -255,6 +256,20 @@ impl RealCodeHandoff {
                     || h.len() != 64
                     || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             }) {
+                return false;
+            }
+            let Ok(launch_files) = crate::code_jit::expected_handoff_launch_files(
+                worktree_path,
+                cwd_path,
+                &unit.kind,
+                &unit.program,
+            ) else {
+                return false;
+            };
+            if launch_files
+                .iter()
+                .any(|lf| !unique_files.contains(lf.as_str()))
+            {
                 return false;
             }
             if let Some(setup) = &unit.setup {
@@ -2169,8 +2184,11 @@ mod payload_file_tests {
             cwd: worktree.clone(),
             env: BTreeMap::from([("SHOP_MODE".into(), "test".into())]),
             operations: vec!["fill".into()],
-            files: vec!["shop/basket.py".into()],
-            file_hashes: BTreeMap::from([("shop/basket.py".into(), valid_hash.clone())]),
+            files: vec!["shop/basket.py".into(), "shop/door.py".into()],
+            file_hashes: BTreeMap::from([
+                ("shop/basket.py".into(), valid_hash.clone()),
+                ("shop/door.py".into(), valid_hash.clone()),
+            ]),
             setup: Some(crate::code_jit::DoorSetup {
                 file_hashes: Some(BTreeMap::from([(
                     "shop/basket.py".into(),
@@ -2254,6 +2272,19 @@ mod payload_file_tests {
             .file_hashes
             .insert("shop/extra.py".into(), valid_hash.clone());
         assert!(!make(extra_hash).is_valid(true));
+
+        let mut unsorted_ops = valid_unit();
+        unsorted_ops.operations = vec!["z".into(), "a".into()];
+        assert!(!make(unsorted_ops).is_valid(true));
+
+        let mut unsorted_files = valid_unit();
+        unsorted_files.files = vec!["shop/door.py".into(), "shop/basket.py".into()];
+        assert!(!make(unsorted_files).is_valid(true));
+
+        let mut unpinned_launch = valid_unit();
+        unpinned_launch.files = vec!["shop/basket.py".into()];
+        unpinned_launch.file_hashes = BTreeMap::from([("shop/basket.py".into(), valid_hash)]);
+        assert!(!make(unpinned_launch).is_valid(true));
     }
 }
 

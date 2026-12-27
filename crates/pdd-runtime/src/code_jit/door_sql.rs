@@ -2297,13 +2297,11 @@ pub(super) fn execute_sql(
     // UPDATE/DELETE/ignored INSERTs and restores it after trigger inserts), and for
     // write statements returning rows (INSERT/UPDATE/DELETE ... RETURNING), bound
     // SQLite's pre-row-1 materialization directly via update_hook at MAX_SQL_ROWS.
-    let did_insert = Arc::new(AtomicBool::new(false));
-    let last_inserted_rowid = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let inserted_rowids = Arc::new(Mutex::new(BTreeSet::<i64>::new()));
     let _update_guard = if is_write {
         let modified = Arc::new(AtomicUsize::new(0));
         let limit_flag = Arc::clone(&returning_limit_hit);
-        let insert_flag = Arc::clone(&did_insert);
-        let rowid_slot = Arc::clone(&last_inserted_rowid);
+        let rowids_set = Arc::clone(&inserted_rowids);
         let insert_tables = top_level_insert_tables
             .lock()
             .map(|t| t.clone())
@@ -2315,8 +2313,9 @@ pub(super) fn execute_sql(
                 if action == Action::SQLITE_INSERT
                     && insert_tables.contains(&table_name.to_ascii_lowercase())
                 {
-                    rowid_slot.store(rowid, Ordering::Release);
-                    insert_flag.store(true, Ordering::Release);
+                    if let Ok(mut ids) = rowids_set.lock() {
+                        ids.insert(rowid);
+                    }
                 }
                 if enforce_row_limit && modified.fetch_add(1, Ordering::Relaxed) >= MAX_SQL_ROWS {
                     limit_flag.store(true, Ordering::Release);
@@ -2336,8 +2335,13 @@ pub(super) fn execute_sql(
         }
         // SQLite leaves sqlite3_changes() stale on DDL; report 0 for non-DML statements.
         let affected = if is_ddl { 0 } else { raw_affected };
-        let last_insert_id = (is_write && !is_ddl && did_insert.load(Ordering::Acquire))
-            .then(|| last_inserted_rowid.load(Ordering::Acquire));
+        let current_rowid = db.last_insert_rowid();
+        let last_insert_id = (is_write
+            && !is_ddl
+            && inserted_rowids
+                .lock()
+                .is_ok_and(|ids| ids.contains(&current_rowid)))
+        .then_some(current_rowid);
         let wire_value = if local_query {
             json!({
                 "columns": [],
@@ -2430,8 +2434,12 @@ pub(super) fn execute_sql(
     let row_count = result.len();
     let affected_rows = (is_write && !is_ddl).then(|| db.changes() as usize);
     let wire_value = if local_query {
-        let last_insert_id = (affected_rows.is_some() && did_insert.load(Ordering::Acquire))
-            .then(|| last_inserted_rowid.load(Ordering::Acquire));
+        let current_rowid = db.last_insert_rowid();
+        let last_insert_id = (affected_rows.is_some()
+            && inserted_rowids
+                .lock()
+                .is_ok_and(|ids| ids.contains(&current_rowid)))
+        .then_some(current_rowid);
         json!({
             "columns": names.clone(),
             "rows": result.clone(),
@@ -3411,6 +3419,38 @@ mod tests {
             upsert_with_trg["lastInsertId"],
             Value::Null,
             "UPSERT conflict update firing an AFTER UPDATE audit-insert trigger must report null"
+        );
+
+        // Self-table AFTER INSERT trigger inserting a child row into the same table must preserve
+        // SQLite's restored caller rowid (1), NOT the trigger's child rowid (2)!
+        let mut nodes_dbs = BTreeMap::new();
+        nodes_dbs.insert(
+            "tree".into(),
+            DatabaseResource {
+                seed: "CREATE TABLE nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER); CREATE TRIGGER trg_child AFTER INSERT ON nodes WHEN NEW.parent IS NULL BEGIN INSERT INTO nodes(parent) VALUES (NEW.id); END;".into(),
+                source_path: None,
+                grants: rw,
+            },
+        );
+        let tree_pool = DbPool::open(&nodes_dbs, "", None, None, Duration::from_secs(5)).unwrap();
+        let ins_node = execute_sql(
+            &tree_pool.dbs["tree"].conn,
+            "INSERT INTO nodes DEFAULT VALUES",
+            &json!([]),
+            SqlExecOptions {
+                grants: rw,
+                enforce_single_stmt: true,
+                local_query: true,
+                timeout: Duration::from_secs(5),
+                active_deadline: None,
+            },
+        )
+        .unwrap()
+        .wire_value;
+        assert_eq!(
+            ins_node["lastInsertId"],
+            json!(1),
+            "self-table AFTER INSERT trigger must not overwrite caller's lastInsertId"
         );
     }
 }

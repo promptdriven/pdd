@@ -4500,8 +4500,12 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
         vec!["env", "-S", "cargo run"],
         vec!["env", "-vS", "cargo run"],
         vec!["env", "-Scargo run"],
+        vec!["env", "-uSSH_AUTH_SOCK", "cargo", "run"],
+        vec!["env", "-iu", "FOO", "cargo", "run"],
+        vec!["time", "-o", "log", "cargo", "run"],
         vec!["command", "go", "run", "."],
         vec!["sh", "-c", "cargo run --quiet"],
+        vec!["sh", "-c", "--", "cargo run"],
         vec!["bash", "-euo", "pipefail", "-c", "cargo run"],
     ] {
         let b = Binding {
@@ -4515,13 +4519,37 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
             "indirect-start"
         );
     }
-    let ok_env = Binding {
-        kind: "door".into(),
-        build: vec![],
-        start: vec!["env".into(), "python3".into(), "door.py".into()],
-        env: vec![],
+    for good in [
+        vec!["env", "python3", "door.py"],
+        vec!["./exec.sh"],
+        vec!["./bin/time"],
+    ] {
+        let ok_b = Binding {
+            kind: "door".into(),
+            build: vec![],
+            start: good.into_iter().map(String::from).collect(),
+            env: vec![],
+        };
+        validate_binding(&ok_b).unwrap();
+    }
+    // Malformed module error mapping missing `file#name` is rejected fail-closed!
+    let bad_err_setup = DoorSetup {
+        modules: BTreeMap::from([(
+            "prompts/shop.prompt.md".into(),
+            DoorModule {
+                file: "src/shop.mjs".into(),
+                errors: BTreeMap::from([("OUT_OF_STOCK".into(), "OutOfStock".into())]),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
     };
-    validate_binding(&ok_env).unwrap();
+    assert_eq!(
+        validate_door_setup(&bad_err_setup, None)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup"
+    );
 
     // 2. bind_with_setup rejects build-relevant setup mismatch against Executor::setup()
     //    AND rejects supplying swaps on a built executor whose build ran without setup.
@@ -4623,7 +4651,7 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
     assert_eq!(check_disk.result["record"], true);
 
     // Built executor opened WITHOUT setup cannot be given build-relevant swaps at bind time!
-    let exec_no_setup = Executor::verified(ws, vec![req]).unwrap();
+    let exec_no_setup = Executor::verified(ws.clone(), vec![req.clone()]).unwrap();
     let mut pool2 = DoorPool::new(DoorConfig::default(), "").unwrap();
     let swap_setup = DoorSetup {
         substitutions: BTreeMap::from([(
@@ -4638,10 +4666,24 @@ fn bind_with_setup_rejects_conflicting_build_setup_and_wrapper_launchers() {
     };
     assert_eq!(
         pool2
-            .bind_with_setup("shop".into(), exec_no_setup, swap_setup)
+            .bind_with_setup("shop".into(), exec_no_setup, swap_setup.clone())
             .unwrap_err()
             .to_string(),
         "door-invalid-setup",
         "built executor opened without setup must reject bind-time swaps"
+    );
+
+    // DoorConfig.setups MUST go through the exact same build-consistency check on `bind()`!
+    let mut cfg_with_swap = DoorConfig::default();
+    cfg_with_swap.setups.insert("shop".into(), swap_setup);
+    let mut pool3 = DoorPool::new(cfg_with_swap, "").unwrap();
+    let exec_no_setup2 = Executor::verified(ws, vec![req]).unwrap();
+    assert_eq!(
+        pool3
+            .bind("shop".into(), exec_no_setup2)
+            .unwrap_err()
+            .to_string(),
+        "door-invalid-setup",
+        "DoorConfig.setups swap on built executor opened without setup must fail closed"
     );
 }

@@ -97,6 +97,33 @@ function commandStem(arg) {
   return basename(arg).replace(/\.[^.]+$/, '').toLowerCase();
 }
 
+function wrapperCommandName(arg) {
+  if (typeof arg !== 'string') return null;
+  const trimmed = arg.trim();
+  if (trimmed.length === 0) return null;
+  const hasSep = trimmed.includes('/') || trimmed.includes('\\');
+  if (hasSep) {
+    const isSystemPath = trimmed.startsWith('/usr/')
+      || trimmed.startsWith('/bin/')
+      || trimmed.startsWith('/sbin/')
+      || trimmed.startsWith('/opt/');
+    if (!isSystemPath) return null;
+  }
+  const fname = basename(trimmed).toLowerCase();
+  const base = fname.endsWith('.exe') ? fname.slice(0, -4) : fname;
+  if (['env', 'command', 'exec', 'nohup', 'time', 'nice', 'stdbuf', 'timeout'].includes(base)) {
+    return base;
+  }
+  return null;
+}
+
+function isShellExecutable(arg) {
+  if (typeof arg !== 'string') return false;
+  const fname = basename(arg.trim()).toLowerCase();
+  const base = fname.endsWith('.exe') ? fname.slice(0, -4) : fname;
+  return SHELL_LAUNCHERS.has(base);
+}
+
 function shellScriptHasIndirectLauncher(script) {
   if (typeof script !== 'string') return false;
   const tokens = script
@@ -114,121 +141,275 @@ function shellScriptHasIndirectLauncher(script) {
   return false;
 }
 
-function isIndirectLauncher(program, depth = 0) {
-  if (!Array.isArray(program) || program.length === 0 || depth > 8) return true;
+function unwrapCommandWrappers(program, depth = 0) {
+  if (!Array.isArray(program) || program.length === 0 || depth > 8) return { ok: false, idx: -1, split: false };
   let idx = 0;
   let steps = 0;
   while (idx < program.length && steps <= program.length) {
     steps += 1;
     const raw = program[idx];
-    if (typeof raw !== 'string' || raw.trim().length === 0) return true;
-    const stem = commandStem(raw);
-    if (stem === 'env') {
+    if (typeof raw !== 'string' || raw.trim().length === 0) return { ok: false, idx: -1, split: false };
+    const wrapper = wrapperCommandName(raw);
+    if (!wrapper) return { ok: true, idx, split: false };
+    if (wrapper === 'env') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
-        if (typeof arg !== 'string') return true;
+        if (typeof arg !== 'string') return { ok: false, idx: -1, split: false };
         if (arg === '--') { idx += 1; break; }
         if (arg === '--split-string') {
           const splitVal = program[idx + 1];
-          if (typeof splitVal !== 'string') return true;
+          if (typeof splitVal !== 'string') return { ok: false, idx: -1, split: true };
           const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 2)];
-          return isIndirectLauncher(expanded, depth + 1);
+          return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
         }
         if (arg.startsWith('--split-string=')) {
           const splitVal = arg.slice('--split-string='.length);
           const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(idx + 1)];
-          return isIndirectLauncher(expanded, depth + 1);
+          return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
         }
-        if (arg.startsWith('-') && !arg.startsWith('--')) {
-          const sPos = arg.indexOf('S', 1);
-          if (sPos !== -1) {
-            const attached = arg.slice(sPos + 1);
-            const splitVal = attached.length > 0 ? attached : program[idx + 1];
-            if (typeof splitVal !== 'string') return true;
-            const restStart = attached.length > 0 ? idx + 1 : idx + 2;
-            const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(restStart)];
-            return isIndirectLauncher(expanded, depth + 1);
+        if (arg.startsWith('--')) {
+          if (['--unset', '--chdir', '--argv0'].includes(arg)) {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
           }
+          if (
+            ['--ignore-environment', '--null', '--debug', '--list-signal-handling'].includes(arg)
+            || arg.startsWith('--unset=')
+            || arg.startsWith('--chdir=')
+            || arg.startsWith('--argv0=')
+            || arg.startsWith('--block-signal')
+            || arg.startsWith('--default-signal')
+            || arg.startsWith('--ignore-signal')
+          ) {
+            idx += 1;
+            continue;
+          }
+          return { ok: false, idx: -1, split: false };
         }
-        if (['-u', '--unset', '-C', '--chdir', '-P', '-a', '--argv0'].includes(arg)) {
-          idx += 2;
+        if (arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'i' || ch === '0' || ch === 'v') continue;
+            if (ch === 'u' || ch === 'C' || ch === 'P' || ch === 'a') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            if (ch === 'S') {
+              const attached = arg.slice(ci + 1);
+              const splitVal = attached.length > 0 ? attached : program[idx + 1];
+              if (typeof splitVal !== 'string') return { ok: false, idx: -1, split: true };
+              const restStart = attached.length > 0 ? idx + 1 : idx + 2;
+              const expanded = [...splitVal.trim().split(/\s+/).filter(Boolean), ...program.slice(restStart)];
+              return { ok: !isIndirectLauncher(expanded, depth + 1), idx, split: true };
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
           continue;
         }
-        if (arg.startsWith('-')) { idx += 1; continue; }
         if (/^[^-=][^=]*=/.test(arg)) { idx += 1; continue; }
         break;
       }
       continue;
     }
-    if (stem === 'command') {
+    if (wrapper === 'command') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (arg === '-p' || arg === '-v' || arg === '-V') { idx += 1; continue; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          if (/^-[pvV]+$/.test(arg)) { idx += 1; continue; }
+          return { ok: false, idx: -1, split: false };
+        }
         break;
       }
       continue;
     }
-    if (stem === 'exec') {
+    if (wrapper === 'exec') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (arg === '-a') { idx += 2; continue; }
-        if (arg === '-c' || arg === '-l') { idx += 1; continue; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'c' || ch === 'l') continue;
+            if (ch === 'a') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
         break;
       }
       continue;
     }
-    if (stem === 'nohup' || stem === 'time') {
+    if (wrapper === 'nohup') {
+      idx += 1;
+      if (program[idx] === '--') idx += 1;
+      else if (typeof program[idx] === 'string' && program[idx].startsWith('-')) {
+        return { ok: false, idx: -1, split: false };
+      }
+      continue;
+    }
+    if (wrapper === 'time') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (typeof arg === 'string' && arg.startsWith('-')) { idx += 1; continue; }
+        if (typeof arg === 'string' && arg.startsWith('--')) {
+          if (arg === '--format' || arg === '--output') {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
+          }
+          if (
+            ['--portability', '--verbose', '--append', '--quiet'].includes(arg)
+            || arg.startsWith('--format=')
+            || arg.startsWith('--output=')
+          ) {
+            idx += 1;
+            continue;
+          }
+          return { ok: false, idx: -1, split: false };
+        }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'p' || ch === 'v' || ch === 'a' || ch === 'q') continue;
+            if (ch === 'f' || ch === 'o') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
         break;
       }
       continue;
     }
-    if (stem === 'nice') {
+    if (wrapper === 'nice') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (arg === '-n') { idx += 2; continue; }
-        if (typeof arg === 'string' && arg.startsWith('-')) { idx += 1; continue; }
+        if (arg === '--adjustment') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('--adjustment=')) { idx += 1; continue; }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          if (arg === '-n') {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+            continue;
+          }
+          if (arg.startsWith('-n') || /^-\+?\d+$/.test(arg)) { idx += 1; continue; }
+          return { ok: false, idx: -1, split: false };
+        }
         break;
       }
       continue;
     }
-    if (stem === 'stdbuf') {
+    if (wrapper === 'stdbuf') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (arg === '-i' || arg === '-o' || arg === '-e') { idx += 2; continue; }
-        if (typeof arg === 'string' && arg.startsWith('-')) { idx += 1; continue; }
+        if (arg === '--input' || arg === '--output' || arg === '--error') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (typeof arg === 'string' && (arg.startsWith('--input=') || arg.startsWith('--output=') || arg.startsWith('--error='))) {
+          idx += 1;
+          continue;
+        }
+        if (typeof arg === 'string' && /^-[ioe]/.test(arg)) {
+          if (arg.length === 2) {
+            if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+            idx += 2;
+          } else {
+            idx += 1;
+          }
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('-')) return { ok: false, idx: -1, split: false };
         break;
       }
       continue;
     }
-    if (stem === 'timeout') {
+    if (wrapper === 'timeout') {
       idx += 1;
       while (idx < program.length) {
         const arg = program[idx];
         if (arg === '--') { idx += 1; break; }
-        if (['-k', '-s', '--kill-after', '--signal'].includes(arg)) { idx += 2; continue; }
-        if (typeof arg === 'string' && arg.startsWith('-')) { idx += 1; continue; }
+        if (arg === '--kill-after' || arg === '--signal') {
+          if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+          idx += 2;
+          continue;
+        }
+        if (
+          ['--preserve-status', '--foreground', '--verbose'].includes(arg)
+          || (typeof arg === 'string' && (arg.startsWith('--kill-after=') || arg.startsWith('--signal=')))
+        ) {
+          idx += 1;
+          continue;
+        }
+        if (typeof arg === 'string' && arg.startsWith('-') && arg.length > 1) {
+          let consumedNext = false;
+          for (let ci = 1; ci < arg.length; ci += 1) {
+            const ch = arg[ci];
+            if (ch === 'v') continue;
+            if (ch === 'k' || ch === 's') {
+              if (ci + 1 === arg.length) {
+                if (idx + 1 >= program.length) return { ok: false, idx: -1, split: false };
+                consumedNext = true;
+              }
+              break;
+            }
+            return { ok: false, idx: -1, split: false };
+          }
+          idx += consumedNext ? 2 : 1;
+          continue;
+        }
         break;
       }
+      if (idx >= program.length) return { ok: false, idx: -1, split: false };
       idx += 1; // duration argument
       continue;
     }
     break;
   }
-  if (idx >= program.length) return true;
+  return { ok: false, idx: -1, split: false };
+}
+
+function isIndirectLauncher(program, depth = 0) {
+  const unwrapped = unwrapCommandWrappers(program, depth);
+  if (!unwrapped.ok) return true;
+  if (unwrapped.split) return false;
+  const idx = unwrapped.idx;
+  if (idx < 0 || idx >= program.length) return true;
   const eff = program.slice(idx);
   const effFirst = eff[0];
   if (typeof effFirst !== 'string' || effFirst.trim().length === 0) return true;
@@ -236,26 +417,107 @@ function isIndirectLauncher(program, depth = 0) {
   if (INDIRECT_LAUNCHERS.has(effStem) && eff.slice(1).some(arg => arg === 'run' || arg === 'run-script')) {
     return true;
   }
-  if (SHELL_LAUNCHERS.has(effStem)) {
-    for (let i = 1; i < eff.length; i += 1) {
+  if (isShellExecutable(effFirst)) {
+    let i = 1;
+    let sawC = false;
+    while (i < eff.length) {
       const arg = eff[i];
-      if (arg === '--') break;
+      if (arg === '--') { i += 1; break; }
       if (/^[+-][A-Za-z]+$/.test(arg)) {
         const flags = arg.slice(1);
-        const hasC = arg.startsWith('-') && flags.includes('c');
-        const takesOptArg = flags.includes('o') || flags.includes('O');
-        if (hasC) {
-          const scriptIdx = takesOptArg ? i + 2 : i + 1;
-          return shellScriptHasIndirectLauncher(eff[scriptIdx]);
-        }
-        if (takesOptArg) i += 1;
+        if (arg.startsWith('-') && flags.includes('c')) sawC = true;
+        if (flags.includes('o') || flags.includes('O')) i += 2;
+        else i += 1;
         continue;
       }
-      if (arg.startsWith('--')) continue;
+      if (arg.startsWith('--')) { i += 1; continue; }
       break;
+    }
+    if (sawC) {
+      return shellScriptHasIndirectLauncher(eff[i]);
     }
   }
   return false;
+}
+
+function isStrictlySortedUtf8(arr) {
+  for (let i = 1; i < arr.length; i += 1) {
+    if (Buffer.compare(Buffer.from(arr[i - 1], 'utf8'), Buffer.from(arr[i], 'utf8')) >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyHandoffLaunchFilesPinned(realWorktree, realCwd, kind, program, pinnedFileSet) {
+  const unwrapped = unwrapCommandWrappers(program, 0);
+  if (!unwrapped.ok || unwrapped.split) return false;
+  const cmdIdx = unwrapped.idx;
+  const exe = program[cmdIdx];
+  const exeStem = commandStem(exe);
+  let artifactIdx = null;
+  if (exeStem === 'java') {
+    const jarPos = program.indexOf('-jar', cmdIdx + 1);
+    if (jarPos !== -1 && jarPos + 1 < program.length) artifactIdx = jarPos + 1;
+  } else if (['node', 'python', 'python3', 'deno', 'ruby', 'bash', 'sh'].includes(exeStem)) {
+    for (let i = cmdIdx + 1; i < program.length; i += 1) {
+      const arg = program[i];
+      if (['-c', '-e', '--eval', '-m', '-'].includes(arg)) break;
+      if (['-r', '--require', '--import', '--loader', '-W', '-X'].includes(arg)) { i += 1; continue; }
+      if (arg === '--') { if (i + 1 < program.length) artifactIdx = i + 1; break; }
+      if (arg === 'run' && exeStem === 'deno') continue;
+      if (arg.startsWith('-')) continue;
+      artifactIdx = i;
+      break;
+    }
+  } else if (exe.includes('/') || exe.includes('\\')) {
+    artifactIdx = cmdIdx;
+  }
+
+  const jsDoorScriptIdx = (
+    kind === 'door'
+    && artifactIdx !== null
+    && basename(program[artifactIdx]) === 'door-v2-js.mjs'
+  ) ? artifactIdx : null;
+
+  let doorTargetIdx = null;
+  if (jsDoorScriptIdx !== null) {
+    let idx = jsDoorScriptIdx + 1;
+    if (program[idx] === '--root') idx += 2;
+    else if (typeof program[idx] === 'string' && program[idx].startsWith('--root=')) idx += 1;
+    if (idx >= program.length || program[idx].startsWith('-')) return false;
+    doorTargetIdx = idx;
+  }
+
+  const checkPinnedFile = (raw, mustBeInWorktree) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0') || raw.split(/[\\/]/).includes('..')) {
+      return false;
+    }
+    const candidate = isAbsolute(raw) ? raw : resolve(realCwd, raw);
+    let canon;
+    try {
+      canon = realpathSync(candidate);
+      if (!statSync(canon).isFile()) return false;
+    } catch {
+      return false;
+    }
+    if (isContainedOrSameDir(realWorktree, canon) && canon !== realWorktree) {
+      const rel = relative(realWorktree, canon).split(sep).join('/');
+      return pinnedFileSet.has(rel);
+    }
+    return !mustBeInWorktree;
+  };
+
+  if (exe.includes('/') || exe.includes('\\')) {
+    if (!checkPinnedFile(exe, !isAbsolute(exe))) return false;
+  }
+  if (jsDoorScriptIdx !== null) {
+    if (!checkPinnedFile(program[jsDoorScriptIdx], !isAbsolute(program[jsDoorScriptIdx]))) return false;
+    if (!checkPinnedFile(program[doorTargetIdx], true)) return false;
+  } else if (artifactIdx !== null && artifactIdx !== cmdIdx) {
+    if (!checkPinnedFile(program[artifactIdx], true)) return false;
+  }
+  return true;
 }
 
 function isContainedOrSameDir(worktree, candidateCwd) {
@@ -422,11 +684,10 @@ function sanitizeDoorSetup(rawSetup) {
             return undefined;
           }
           const hashIdx = targetType.indexOf('#');
-          if (hashIdx !== -1) {
-            const errFile = targetType.slice(0, hashIdx);
-            const errSym = targetType.slice(hashIdx + 1);
-            if (!isSafeHandoffRelPath(errFile) || errSym.length === 0) return undefined;
-          }
+          if (hashIdx <= 0 || hashIdx >= targetType.length - 1) return undefined;
+          const errFile = targetType.slice(0, hashIdx);
+          const errSym = targetType.slice(hashIdx + 1);
+          if (!isSafeHandoffRelPath(errFile) || errSym.length === 0) return undefined;
           cleanErrs[code] = targetType;
         }
         cleanMod.errors = cleanErrs;
@@ -572,10 +833,11 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
     if (
       !Array.isArray(unit.operations)
       || unit.operations.some(op => typeof op !== 'string' || op.length === 0 || op.length > 256 || op.includes('\0'))
+      || !isStrictlySortedUtf8(unit.operations)
     ) {
       return undefined;
     }
-    if (!Array.isArray(unit.files)) return undefined;
+    if (!Array.isArray(unit.files) || !isStrictlySortedUtf8(unit.files)) return undefined;
     const fileSet = new Set();
     for (const f of unit.files) {
       if (!isSafeHandoffRelPath(f) || fileSet.has(f)) return undefined;
@@ -587,6 +849,7 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
     const cleanHashes = {};
     const hashEntries = Object.entries(unit.file_hashes);
     if (hashEntries.length !== fileSet.size) return undefined;
+    const MAX_HANDOFF_FILE_BYTES = 64 * 1024 * 1024;
     for (const [fhPath, fhVal] of hashEntries) {
       if (
         FORBIDDEN_HANDOFF_KEYS.has(fhPath)
@@ -596,7 +859,20 @@ export function sanitizeRealCodeHandoff(raw, { allowUnverified = false } = {}) {
       ) {
         return undefined;
       }
+      try {
+        const canonFile = realpathSync(resolve(realWorktree, fhPath));
+        if (!isContainedOrSameDir(realWorktree, canonFile) || canonFile === realWorktree) return undefined;
+        const st = statSync(canonFile);
+        if (!st.isFile() || st.size > MAX_HANDOFF_FILE_BYTES) return undefined;
+        const actual = createHash('sha256').update(readFileSync(canonFile)).digest('hex');
+        if (actual !== fhVal) return undefined;
+      } catch {
+        return undefined;
+      }
       cleanHashes[fhPath] = fhVal;
+    }
+    if (!verifyHandoffLaunchFilesPinned(realWorktree, realCwd, unit.kind, unit.program, fileSet)) {
+      return undefined;
     }
     let cleanSetup;
     if (unit.setup !== undefined) {
