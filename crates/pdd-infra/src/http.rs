@@ -110,11 +110,12 @@ pub fn validate_cloud_accounts_endpoint(
             .trim_matches(|c| c == '[' || c == ']')
             .parse::<IpAddr>()
             .is_ok();
+    let is_loopback_or_ip = is_loopback || host == "localhost" || is_ip;
     Ok(ValidatedCloudAccountsEndpoint {
         request_url: normalized.to_string(),
         host,
         is_loopback,
-        is_loopback_or_ip: is_loopback || is_ip,
+        is_loopback_or_ip,
     })
 }
 
@@ -1804,6 +1805,15 @@ mod tests {
             .expect("exact loopback http valid");
         assert!(ok_loop.is_loopback && ok_loop.is_loopback_or_ip);
 
+        // `https://localhost.` keeps strict `is_loopback == false` (so `http://localhost.` stays
+        // rejected) while marking `is_loopback_or_ip == true` so `pdd doctor` never flags the
+        // standard OS `127.0.0.1 localhost` hosts entry.
+        let ok_https_localhost_dot =
+            validate_cloud_accounts_endpoint("https://localhost.").expect("https localhost. valid");
+        assert_eq!(ok_https_localhost_dot.host, "localhost");
+        assert!(!ok_https_localhost_dot.is_loopback);
+        assert!(ok_https_localhost_dot.is_loopback_or_ip);
+
         for invalid in [
             "https://accounts.example.invalid..",
             "http://localhost.:8080",
@@ -2101,5 +2111,26 @@ mod tests {
             "[redacted]tps://ex.invalid/v1?authorization=[redacted]&ok=1"
         );
         assert_eq!(redact_secrets(&ht_auth1, &short_ht), ht_auth1);
+
+        // Whitespace trailing diagnostic after `?authorization=...` with short secret `ht`,
+        // and quoted param followed by `&authorization=...&ok=1 failed`, must stay bounded and
+        // strictly idempotent across repeated passes.
+        let ht_auth_ws1 =
+            redact_secrets("https://ex.invalid/v1?authorization=demo failed", &short_ht);
+        assert_eq!(
+            ht_auth_ws1,
+            "[redacted]tps://ex.invalid/v1?authorization=[redacted] failed"
+        );
+        assert_eq!(redact_secrets(&ht_auth_ws1, &short_ht), ht_auth_ws1);
+
+        let quoted_then_auth = redact_secrets(
+            r#"https://ex.invalid/v1?token="demo"&authorization=s1&ok=1 failed"#,
+            &[],
+        );
+        assert_eq!(
+            quoted_then_auth,
+            "https://ex.invalid/v1?token=[redacted]&authorization=[redacted]&ok=1 failed"
+        );
+        assert_eq!(redact_secrets(&quoted_then_auth, &[]), quoted_then_auth);
     }
 }

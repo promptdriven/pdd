@@ -563,9 +563,14 @@ fn collect_token_pattern_spans(
             let in_url = url_spans
                 .iter()
                 .any(|&(us, ue)| key.start() >= us && key.start() < ue);
-            // URL query/fragment `authorization=...` params are handled cleanly with `&`/`#`
-            // boundaries by the URL and KV matchers without consuming the rest of the line.
-            if in_url && trimmed_key_quote.starts_with('=') {
+            let prev_is_url_delim = matches!(
+                value[..key.start()].chars().next_back(),
+                Some('?' | '&' | '#')
+            );
+            // URL query/fragment `authorization=...` params (even when a prior quote or short
+            // known secret broke the outer URL span) are handled cleanly with `&`/`#` boundaries
+            // by the URL and KV matchers without consuming the rest of the line.
+            if trimmed_key_quote.starts_with('=') && (in_url || prev_is_url_delim) {
                 continue;
             }
             let after_sep = trimmed_key_quote
@@ -636,13 +641,18 @@ fn collect_token_pattern_spans(
         // Only clamp unquoted values to the enclosing URL boundary and `&`/`#` delimiters;
         // quoted values (e.g. `https://ex.invalid/v1?token="opaque-demo"&ok=1`) must retain
         // their full quoted span even when `find_url_spans` stopped at the opening `"`.
+        let prev_is_url_delim = full_tail.trim_start().starts_with('=')
+            && matches!(
+                value[..key.start()].chars().next_back(),
+                Some('?' | '&' | '#')
+            );
         if !is_quoted_val {
             if let Some(ue) = in_url_end {
                 if val_start < ue {
                     end = end.min(ue);
                 }
             }
-            if in_url_end.is_some() {
+            if in_url_end.is_some() || prev_is_url_delim {
                 if let Some(rel) = value[val_start..end].find(['&', '#']) {
                     end = val_start + rel;
                 }

@@ -1468,6 +1468,44 @@ mod tests {
     }
 
     #[test]
+    fn doctor_skips_hosts_check_for_https_localhost_with_trailing_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PDD_ACCOUNTS_URL".to_string(),
+            "https://localhost.".to_string(),
+        );
+        let probe = |_url: &str, _timeout_ms: u64| CloudProbeOutcome::Reachable { status: 200 };
+        let home_str = dir.path().to_string_lossy().into_owned();
+        let (check, findings) = check_cloud_access_health_with_hooks(
+            &env,
+            &home_str,
+            true,
+            1500,
+            Some((hosts.as_path(), Some("/etc/hosts"))),
+            Some(&probe),
+        );
+        assert!(
+            check.hosts_override.is_none(),
+            "https://localhost. must never flag standard 127.0.0.1 localhost: {:?}",
+            check.hosts_override
+        );
+        assert_eq!(check.reachability.status, "ok");
+        assert_ne!(
+            check.status, "warn",
+            "https://localhost. must never produce an actionable warning: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.code != "cloud_accounts_hosts_override"),
+            "unexpected hosts override finding: {findings:?}"
+        );
+    }
+
+    #[test]
     fn validate_runtime_url_origin_rejects_multi_slash_and_abbreviated_loopback() {
         assert!(validate_runtime_url_origin("https://runtime.promptdriven.ai").is_ok());
         assert!(validate_runtime_url_origin("https://runtime.promptdriven.ai/").is_ok());
