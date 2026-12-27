@@ -4,9 +4,9 @@ use super::{find_local_project_root, RunCliOptions};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::{code_jit::*, discovery::discover_project};
 use pdd_runtime::code_jit::{
-    builder::{build_trust, promote, receipt_matches_context, verify_local},
+    builder::{build_trust, promote, receipt_matches_context, verify_local_with_mode},
     frequency::{advisory, consumer, status, Options},
-    patch_store::{accept_pending_patch, patch_dir, pending_review_id, ResultInfo},
+    patch_store::{accept_pending_patch, patch_dir, pending_review_id},
     process::{interpret_only, parse_binding, targets, ProcessAdapter},
 };
 use serde_json::{json, Value};
@@ -30,7 +30,60 @@ pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
         _ => false,
     }
 }
+fn trusted_git_bin(root: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        for candidate in [
+            "/usr/bin/git",
+            "/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+        ] {
+            let p = Path::new(candidate);
+            if pdd_runtime::code_jit::sandbox::is_trusted_system_executable(p, Some(root))
+                || (candidate.starts_with("/opt/homebrew/") && p.is_file())
+            {
+                return Some(p.to_path_buf());
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Some(std::path::PathBuf::from("git"))
+    }
+}
+
+fn safe_git(git: &Path, root: &Path) -> Command {
+    let mut cmd = Command::new(git);
+    cmd.current_dir(root)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", sysroot);
+    }
+    cmd
+}
+
+/// Check whether every scoped unit file is tracked and clean against `HEAD`.
+/// Caller MUST verify `ws.is_approved()?` before invoking any repository subprocess (P0-2).
 fn committed(root: &Path, pin: &Snapshot) -> bool {
+    let Some(git) = trusted_git_bin(root) else {
+        return false;
+    };
     let unit = pin.unit();
     unit.has_owner()
         .then_some(unit.owner())
@@ -43,18 +96,12 @@ fn committed(root: &Path, pin: &Snapshot) -> bool {
                 .map(String::as_str),
         )
         .all(|path| {
-            Command::new("git")
-                .current_dir(root)
+            safe_git(&git, root)
                 .args(["ls-files", "--error-unmatch", "--", path])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
-                && Command::new("git")
-                    .current_dir(root)
+                && safe_git(&git, root)
                     .args(["diff", "--quiet", "HEAD", "--", path])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success())
         })
@@ -170,18 +217,17 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             continue;
         }
         options.compile_hints = advisory(&root, opts.env, &pin);
+        // Enforce workspace approval BEFORE running any repository Git subprocess (P0-2),
+        // and check shared failure suppression under the flight lock inside `verify_local_with_mode` (P1-9).
         let info = if !options.excluded
             && !unbound
             && !pin.unit().owned().is_empty()
             && valid_receipt.is_none()
+            && ws.is_approved()?
             && watchable(&ws, owner)?
             && committed(&root, &pin)
         {
-            if !options.explicit && status(&ws, &pin)?["failure"].is_string() {
-                ResultInfo::skipped()
-            } else {
-                verify_local(&ws, &pin, &adapter)?
-            }
+            verify_local_with_mode(&ws, &pin, &adapter, options.explicit)?
         } else {
             if !unbound && pin.unit().owned().is_empty() {
                 options.excluded = true;

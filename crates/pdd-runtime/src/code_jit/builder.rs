@@ -3,7 +3,10 @@
 use super::{
     cache::{directory, hash, read, revision, Flight},
     frequency::{self, Options},
-    language::{detect_project_languages, extension_language, validate_candidate_languages},
+    language::{
+        detect_project_languages, extension_language, is_package_install_command,
+        validate_candidate_languages,
+    },
     patch_store::{
         artifact_dir, context_digest, context_digest_from, copy_declared, copy_workspace, diff,
         file_hash, is_secret_path, is_story_or_scenario_path, patch_dir, safe, scoped,
@@ -92,72 +95,6 @@ fn is_protected_output(path: &str) -> bool {
 /// Detect whether a command invocation installs or fetches external packages by parsing
 /// the program and subcommand rather than matching arbitrary positional arguments
 /// (so `cargo build --bin add` is NOT misclassified as a package install).
-fn is_package_install_command(argv: &[String]) -> bool {
-    let Some(first) = argv.first() else {
-        return false;
-    };
-    let mut prog = Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first.as_str())
-        .to_ascii_lowercase();
-    let mut idx = 1usize;
-    if matches!(prog.as_str(), "env" | "env.exe") {
-        while let Some(arg) = argv.get(idx) {
-            idx += 1;
-            if arg.starts_with('-') || arg.contains('=') {
-                continue;
-            }
-            prog = Path::new(arg)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(arg.as_str())
-                .to_ascii_lowercase();
-            break;
-        }
-    }
-    let prog = prog
-        .strip_suffix(".exe")
-        .or_else(|| prog.strip_suffix(".cmd"))
-        .or_else(|| prog.strip_suffix(".bat"))
-        .unwrap_or(&prog);
-
-    if prog == "npx" || prog == "pip" || prog == "pip3" || prog.starts_with("pip3.") {
-        return true;
-    }
-
-    // Find the first non-flag subcommand token after the program.
-    let subcmd = argv
-        .get(idx..)
-        .unwrap_or(&[])
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(|s| s.to_ascii_lowercase());
-
-    if prog == "python" || prog == "python3" || prog.starts_with("python3.") {
-        let rest = argv.get(idx..).unwrap_or(&[]);
-        return rest.windows(2).any(|w| {
-            w[0] == "-m"
-                && matches!(
-                    w[1].to_ascii_lowercase().as_str(),
-                    "pip" | "pip3" | "ensurepip"
-                )
-        });
-    }
-
-    let Some(sub) = subcmd.as_deref() else {
-        return false;
-    };
-    match prog {
-        "cargo" => matches!(sub, "install" | "add"),
-        "npm" | "pnpm" | "yarn" | "bun" => matches!(sub, "install" | "i" | "add" | "ci"),
-        "uv" | "poetry" => matches!(sub, "add" | "install" | "sync" | "pip"),
-        "go" => matches!(sub, "get" | "install"),
-        "dotnet" => matches!(sub, "add" | "restore"),
-        _ => false,
-    }
-}
-
 fn require_ownership_header(path: &str, content: &str, owner: &str) -> io::Result<()> {
     let prefix = if path.ends_with(".py") { "#" } else { "//" };
     let header = format!("{prefix} Prompt: {owner}");
@@ -289,6 +226,54 @@ fn validate_pdd_json_diff(
             "pdd.json must define exactly one target entry for the promoted prompt",
         ));
     }
+    if let Some(entry) = extract_owner_target_entry(updated, owner) {
+        validate_owner_target_schema(entry)?;
+    }
+    Ok(())
+}
+
+/// Validate the promoted owner's entry against the supported schema and reject ambiguous
+/// `start` vs `command` aliases (P1-7).
+fn validate_owner_target_schema(entry: &Value) -> io::Result<()> {
+    if entry.is_string() || entry.is_array() {
+        return Ok(());
+    }
+    let Some(obj) = entry.as_object() else {
+        return Err(err(
+            "pdd.json target entry must be an object, array, or string",
+        ));
+    };
+    const ALLOWED_KEYS: &[&str] = &[
+        "kind",
+        "build",
+        "start",
+        "command",
+        "inputs",
+        "env",
+        "url",
+        "ready",
+        "ready_timeout_ms",
+        "headers",
+        "tool",
+        "ports",
+        "timeout_ms",
+        "unowned",
+        "interpret_only",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(err(&format!(
+                "pdd.json target entry contains unsupported key: {key}"
+            )));
+        }
+    }
+    if let (Some(start), Some(command)) = (obj.get("start"), obj.get("command")) {
+        if start != command {
+            return Err(err(
+                "pdd.json target entry cannot define conflicting start and command values",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -376,28 +361,71 @@ pub fn verify_local(
     pin: &Snapshot,
     adapter: &dyn Adapter,
 ) -> io::Result<ResultInfo> {
+    verify_local_with_mode(ws, pin, adapter, true)
+}
+
+pub fn verify_local_with_mode(
+    ws: &Workspace,
+    pin: &Snapshot,
+    adapter: &dyn Adapter,
+    explicit: bool,
+) -> io::Result<ResultInfo> {
     let owner = pin
         .unit()
         .has_owner()
         .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
-    let (ws_inputs, cache_ws_inputs, story_hashes) =
-        snapshot_workspace_state(ws.root(), pin.unit())?;
-    let current_ctx = context_digest_from(&ws_inputs, &story_hashes)?;
-    let config_hash = file_hash(ws.root(), "pdd.json")?;
-    let eff_rev = hash(serde_json::to_vec(&(
-        revision(pin),
-        &story_hashes,
-        &cache_ws_inputs,
-        &config_hash,
-    ))?);
-    let flight_key = hash(serde_json::to_vec(&(
-        ws.id(),
-        revision(pin),
-        &story_hashes,
-        &ws_inputs,
-    ))?);
-    let _flight = Flight::acquire(ws, &flight_key)?;
+
+    // Acquire flight lock and re-snapshot AFTER acquiring so lengthy waits never use stale
+    // workspace/Story context (P1-8).
+    let (flight, ws_inputs, story_hashes, current_ctx, eff_rev) = {
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let (ws_i, cache_ws_i, stories) = snapshot_workspace_state(ws.root(), pin.unit())?;
+            let config_hash = file_hash(ws.root(), "pdd.json")?;
+            let eff = hash(serde_json::to_vec(&(
+                revision(pin),
+                &stories,
+                &cache_ws_i,
+                &config_hash,
+            ))?);
+            let fkey = hash(serde_json::to_vec(&(
+                ws.id(),
+                revision(pin),
+                &stories,
+                &ws_i,
+            ))?);
+            let flight = Flight::acquire(ws, &fkey)?;
+            if !flight.waited() {
+                let ctx = context_digest_from(&ws_i, &stories)?;
+                break (flight, ws_i, stories, ctx, eff);
+            }
+            let (ws_after, cache_after, stories_after) =
+                snapshot_workspace_state(ws.root(), pin.unit())?;
+            let cfg_after = file_hash(ws.root(), "pdd.json")?;
+            let fkey_after = hash(serde_json::to_vec(&(
+                ws.id(),
+                revision(pin),
+                &stories_after,
+                &ws_after,
+            ))?);
+            if fkey_after == fkey && cfg_after == config_hash {
+                let ctx = context_digest_from(&ws_after, &stories_after)?;
+                let eff_after = hash(serde_json::to_vec(&(
+                    revision(pin),
+                    &stories_after,
+                    &cache_after,
+                    &cfg_after,
+                ))?);
+                break (flight, ws_after, stories_after, ctx, eff_after);
+            }
+            if attempts >= 3 {
+                return Err(err("conflict"));
+            }
+        }
+    };
+
     let trust = build_trust(ws, owner, pin)?;
     let context_ok = trust
         .receipt
@@ -406,17 +434,37 @@ pub fn verify_local(
     if trust.route == Route::Local && context_ok {
         return Ok(ResultInfo::new("reuse"));
     }
+    // Check shared flight outcome & persistent failure suppression while holding lock (P1-9).
+    if !explicit && frequency::has_failure(ws, pin, &eff_rev)? {
+        return Ok(ResultInfo::new("skip"));
+    }
+    if flight.waited() {
+        if let Some(failed_reason) = flight.get_failure()? {
+            if !explicit {
+                return Ok(ResultInfo::new("skip"));
+            }
+            return Err(err(&failed_reason));
+        }
+    }
     let eligible_for_local_verify = (trust.route == Route::LocalStories && trust.receipt.is_none())
         || (trust.route == Route::Local && !context_ok);
     if !eligible_for_local_verify || pin.unit().owned().is_empty() {
         return Err(err("local verification requires approved committed code"));
     }
+    // Enforce package-approval boundary on local verification too (P0-7).
+    if let Ok(bound) = ws.binding(owner) {
+        if is_package_install_command(&bound.build) || is_package_install_command(&bound.start) {
+            return Err(err("package approval required"));
+        }
+    }
+    flight.clear_failure()?;
     let tmp = scratch(ws)?;
     copy_workspace(ws.root(), tmp.path(), pin.unit())?;
     let before = scoped(tmp.path(), pin.unit())?;
     let before_ws = snapshot_workspace_inputs(tmp.path(), pin.unit())?;
     let cancel = || !pin.current(ws.root());
     if !pin.current(tmp.path())
+        || before_ws != ws_inputs
         || snapshot_workspace_inputs(ws.root(), pin.unit())? != before_ws
         || snapshot_stories(ws.root(), owner)? != story_hashes
     {
@@ -434,6 +482,7 @@ pub fn verify_local(
     if let Err(e) = verify_res {
         let msg = e.to_string();
         if msg != "conflict" && msg != "workspace approval required" && pin.current(ws.root()) {
+            let _ = flight.put_failure(&msg);
             let _ = frequency::failure_revision(ws, pin, &eff_rev, Some(msg));
         }
         return Err(e);
@@ -456,9 +505,9 @@ pub fn verify_local(
     {
         return Err(err("conflict"));
     }
-    // Derive receipt context strictly from the exact verified snapshot (never re-scan disk).
     let verified_ctx = context_digest_from(&before_ws, &story_hashes)?;
     ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, Some(verified_ctx))?;
+    flight.clear_failure()?;
     frequency::failure_revision(ws, pin, &eff_rev, None)?;
     Ok(ResultInfo::new("verify-local"))
 }
@@ -558,27 +607,70 @@ pub fn promote(
         .has_owner()
         .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
-    let project_languages = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
-    let lang_key: Vec<&'static str> = project_languages.iter().map(|l| l.label()).collect();
-    let (ws_inputs, workspace_inputs, story_hashes) =
-        snapshot_workspace_state(ws.root(), pin.unit())?;
-    let current_ctx = context_digest_from(&ws_inputs, &story_hashes)?;
-    let config_hash = file_hash(ws.root(), "pdd.json")?;
-    let eff_rev = hash(serde_json::to_vec(&(
-        revision(pin),
-        &story_hashes,
-        &workspace_inputs,
-        &config_hash,
-    ))?);
-    let key = hash(serde_json::to_vec(&(
-        &eff_rev,
-        opts.fresh,
-        &opts.model,
-        &opts.effort,
-        ws.binding(owner).ok(),
-        &lang_key,
-    ))?);
-    let flight = Flight::acquire(ws, &key)?;
+    // Acquire flight lock and re-snapshot AFTER acquiring so lengthy waits never use stale
+    // workspace inputs, Stories, or flight keys (P1-8).
+    let (
+        flight,
+        project_languages,
+        ws_inputs,
+        workspace_inputs,
+        story_hashes,
+        current_ctx,
+        eff_rev,
+    ) = {
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let langs = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+            let lkey: Vec<&'static str> = langs.iter().map(|l| l.label()).collect();
+            let (ws_i, cache_ws_i, stories) = snapshot_workspace_state(ws.root(), pin.unit())?;
+            let cfg_h = file_hash(ws.root(), "pdd.json")?;
+            let eff = hash(serde_json::to_vec(&(
+                revision(pin),
+                &stories,
+                &cache_ws_i,
+                &cfg_h,
+            ))?);
+            let key = hash(serde_json::to_vec(&(
+                &eff,
+                opts.fresh,
+                &opts.model,
+                &opts.effort,
+                ws.binding(owner).ok(),
+                &lkey,
+            ))?);
+            let flight = Flight::acquire(ws, &key)?;
+            if !flight.waited() {
+                let ctx = context_digest_from(&ws_i, &stories)?;
+                break (flight, langs, ws_i, cache_ws_i, stories, ctx, eff);
+            }
+            let langs2 = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+            let lkey2: Vec<&'static str> = langs2.iter().map(|l| l.label()).collect();
+            let (ws_i2, cache_ws_i2, stories2) = snapshot_workspace_state(ws.root(), pin.unit())?;
+            let cfg_h2 = file_hash(ws.root(), "pdd.json")?;
+            let eff2 = hash(serde_json::to_vec(&(
+                revision(pin),
+                &stories2,
+                &cache_ws_i2,
+                &cfg_h2,
+            ))?);
+            let key2 = hash(serde_json::to_vec(&(
+                &eff2,
+                opts.fresh,
+                &opts.model,
+                &opts.effort,
+                ws.binding(owner).ok(),
+                &lkey2,
+            ))?);
+            if key2 == key {
+                let ctx = context_digest_from(&ws_i2, &stories2)?;
+                break (flight, langs2, ws_i2, cache_ws_i2, stories2, ctx, eff2);
+            }
+            if attempts >= 3 {
+                return Err(err("conflict"));
+            }
+        }
+    };
     let trust = build_trust(ws, owner, pin)?;
     let receipt_ctx_ok = trust
         .receipt
@@ -706,9 +798,22 @@ pub fn promote(
                 return Ok(ResultInfo::new("reuse"));
             }
             if candidate.source_workspace != ws.id() {
-                // Never publish or emit a local receipt for a second checkout without
-                // verifying the candidate against this checkout's exact Story suite.
-                verify_cached_candidate_for_workspace(ws, owner, &candidate, adapter)?;
+                if !opts.explicit && frequency::has_failure(ws, pin, &eff_rev)? {
+                    return Ok(ResultInfo::new("skip"));
+                }
+                if let Err(e) =
+                    verify_cached_candidate_for_workspace(ws, owner, &candidate, adapter)
+                {
+                    let msg = e.to_string();
+                    if msg != "conflict"
+                        && msg != "workspace approval required"
+                        && pin.current(ws.root())
+                    {
+                        let _ = frequency::failure_revision(ws, pin, &eff_rev, Some(msg));
+                    }
+                    return Err(e);
+                }
+                frequency::failure_revision(ws, pin, &eff_rev, None)?;
                 candidate.source_workspace = ws.id().to_owned();
             }
             return candidate.publish(ws, None);
@@ -765,7 +870,16 @@ pub fn promote(
             .and_then(Receipt::prompt_text)
             .map(String::from)
     };
-    let result = build(ws, pin, old_prompt, opts, adapter, &flight);
+    let result = build(
+        ws,
+        pin,
+        old_prompt,
+        opts,
+        adapter,
+        &flight,
+        &ws_inputs,
+        &story_hashes,
+    );
     let candidate = match result {
         Ok(c) => c,
         Err(e) => {
@@ -789,6 +903,7 @@ pub fn promote(
     candidate.publish(ws, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build(
     ws: &Workspace,
     pin: &Snapshot,
@@ -796,6 +911,8 @@ fn build(
     opts: &Options,
     adapter: &dyn Adapter,
     flight: &Flight,
+    locked_ws: &Files,
+    locked_stories: &Files,
 ) -> io::Result<Candidate> {
     if !ws.is_approved()? {
         return Err(err("workspace approval required"));
@@ -810,6 +927,8 @@ fn build(
     let owner = unit.owner().to_owned();
     let initial_stories = snapshot_stories(copy, &owner)?;
     if !pin.current(copy)
+        || initial_ws != *locked_ws
+        || initial_stories != *locked_stories
         || snapshot_workspace_inputs(ws.root(), pin.unit())? != initial_ws
         || snapshot_stories(ws.root(), &owner)? != initial_stories
     {
@@ -1133,5 +1252,46 @@ mod tests {
             "tsx".into(),
             "index.ts".into()
         ]));
+        assert!(is_package_install_command(&[
+            "npm".into(),
+            "--prefix".into(),
+            "/tmp".into(),
+            "install".into(),
+            "left-pad".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "cargo".into(),
+            "--manifest-path".into(),
+            "Cargo.toml".into(),
+            "install".into(),
+            "ripgrep".into()
+        ]));
+
+        // P1-7: Reject ambiguous start vs command or unknown target schema keys.
+        let owner = "prompts/add.prompt.md";
+        let ambiguous = json!({
+            "code": {
+                "targets": {
+                    owner: {
+                        "kind": "cli",
+                        "start": ["python3", "a.py"],
+                        "command": ["python3", "b.py"]
+                    }
+                }
+            }
+        });
+        assert!(validate_pdd_json_diff(None, &ambiguous, owner).is_err());
+        let unknown_key = json!({
+            "code": {
+                "targets": {
+                    owner: {
+                        "kind": "cli",
+                        "command": ["python3", "a.py"],
+                        "unexpected_exec_hook": "evil"
+                    }
+                }
+            }
+        });
+        assert!(validate_pdd_json_diff(None, &unknown_key, owner).is_err());
     }
 }

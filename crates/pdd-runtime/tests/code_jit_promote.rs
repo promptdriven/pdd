@@ -1789,7 +1789,7 @@ fn ordinary_config_data_files_are_fenced_and_invalidate_receipts() {
 
 #[test]
 fn cached_candidate_enforces_package_approval_on_reuse() {
-    struct PkgCalc;
+    struct PkgCalc(AtomicUsize);
     impl Adapter for PkgCalc {
         fn generate(
             &self,
@@ -1797,6 +1797,7 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
             _r: &Request,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Generated> {
+            self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Generated {
                 files: [(
                     TARGET.into(),
@@ -1828,14 +1829,16 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
         }
     }
 
+    let pkg_calc = PkgCalc(AtomicUsize::new(0));
     let (tmp, ws1, unit) = project();
     let pin1 = unit.capture(ws1.root()).unwrap();
 
     // Without packages_approved, fresh build fails with package approval required.
-    let err = promote(&ws1, &pin1, &explicit(), &PkgCalc)
+    let err = promote(&ws1, &pin1, &explicit(), &pkg_calc)
         .unwrap_err()
         .to_string();
     assert_eq!(err, "package approval required");
+    assert_eq!(pkg_calc.0.load(Ordering::SeqCst), 1);
 
     // With packages_approved: true, build populates machine-local cache and publishes.
     let approved_opts = Options {
@@ -1843,18 +1846,20 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
         ..explicit()
     };
     assert_eq!(
-        promote(&ws1, &pin1, &approved_opts, &PkgCalc)
+        promote(&ws1, &pin1, &approved_opts, &pkg_calc)
             .unwrap()
             .action,
         "publish"
     );
+    assert_eq!(pkg_calc.0.load(Ordering::SeqCst), 2);
 
-    // P0-3: Second checkout hitting the exact same cache key WITHOUT packages_approved
-    // MUST be rejected (explicit) or skipped (consumer), never bypassing package approval!
+    // P0-3 & P2-1: Second checkout with IDENTICAL inputs (`contract = "integer"`) genuinely hits
+    // the exact cache entry — and WITHOUT packages_approved MUST be rejected (explicit) or skipped
+    // (consumer) with ZERO new generation calls (`calls` stays at 2)!
     let other_root = tmp.path().join("second-checkout");
     fs::create_dir_all(other_root.join("prompts")).unwrap();
     fs::write(other_root.join(OWNER), "1\n").unwrap();
-    fs::write(other_root.join("contract"), "v1").unwrap();
+    fs::write(other_root.join("contract"), "integer").unwrap();
     fs::write(other_root.join("helper"), "uncommitted").unwrap();
     fs::write(other_root.join("pdd.json"), "{}").unwrap();
     let ws2 = open(&other_root, &tmp.path().join("home"));
@@ -1862,7 +1867,7 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
     let pin2 = unit.capture(ws2.root()).unwrap();
 
     assert_eq!(
-        promote(&ws2, &pin2, &explicit(), &PkgCalc)
+        promote(&ws2, &pin2, &explicit(), &pkg_calc)
             .unwrap_err()
             .to_string(),
         "package approval required"
@@ -1872,10 +1877,15 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
         ..Default::default()
     };
     assert_eq!(
-        promote(&ws2, &pin2, &consumer_opts, &PkgCalc)
+        promote(&ws2, &pin2, &consumer_opts, &pkg_calc)
             .unwrap()
             .action,
         "skip"
+    );
+    assert_eq!(
+        pkg_calc.0.load(Ordering::SeqCst),
+        2,
+        "second checkout MUST hit cached candidate without re-running generate()"
     );
     assert!(!other_root.join(TARGET).exists());
 }
@@ -2222,4 +2232,186 @@ fn hung_builder_subprocess_times_out_kills_process_tree_and_unblocks_waiters() {
     );
     assert_eq!(r1.unwrap_err().to_string(), "process timed out");
     assert_eq!(r2.unwrap_err().to_string(), "process timed out");
+}
+
+#[test]
+fn tampered_candidate_json_retaining_old_review_id_is_rejected_on_apply() {
+    let (_tmp, ws, unit) = project();
+    let calc = Calculator {
+        config: true,
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    let rev = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(rev.action, "review");
+    let rid = rev.review_id.as_deref().expect("review_id");
+
+    // P0-3: Tamper candidate.json outputs while leaving `review_id` and `verified.diff` untouched!
+    let pending_path = pdd_runtime::code_jit::patch_store::patch_dir(&ws, OWNER)
+        .unwrap()
+        .join("candidate.json");
+    let mut pending_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
+    pending_json["candidate"]["outputs"]["pdd.json"] = serde_json::json!(
+        r#"{"code":{"commands":{"prompts/add.prompt.md":["python3","math/add.py"]}},"tampered":true}"#
+    );
+    fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
+
+    let err = accept_pending_patch(&ws, OWNER, rid)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "review superseded or mismatched");
+    assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
+}
+
+#[test]
+fn hosted_context_collector_excludes_app_configs_and_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path();
+    fs::create_dir_all(copy.join("prompts")).unwrap();
+    fs::create_dir_all(copy.join("src")).unwrap();
+    fs::write(copy.join(OWNER), "# Add\n").unwrap();
+    fs::write(copy.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+    fs::write(copy.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        copy.join("appsettings.json"),
+        r#"{"ConnectionString":"Server=db;Password=supersecret"}"#,
+    )
+    .unwrap();
+    fs::write(
+        copy.join("application_default_credentials.json"),
+        r#"{"client_secret":"gcp-secret"}"#,
+    )
+    .unwrap();
+    fs::write(copy.join(".dev.vars"), "API_KEY=cf-secret\n").unwrap();
+    fs::write(copy.join("auth.json"), r#"{"token":"auth-secret"}"#).unwrap();
+
+    let ctx = pdd_runtime::code_jit::process::collect_bounded_project_context(copy, OWNER).unwrap();
+    let serialized = serde_json::to_string(&ctx).unwrap();
+    assert!(serialized.contains("Cargo.toml"));
+    assert!(serialized.contains("src/lib.rs"));
+    assert!(
+        !serialized.contains("supersecret"),
+        "appsettings.json leaked into hosted context!"
+    );
+    assert!(
+        !serialized.contains("gcp-secret"),
+        "ADC credentials leaked into hosted context!"
+    );
+    assert!(
+        !serialized.contains("cf-secret"),
+        ".dev.vars leaked into hosted context!"
+    );
+    assert!(
+        !serialized.contains("auth-secret"),
+        "auth.json leaked into hosted context!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_answer_cache_and_script_disguised_as_native_binary_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("copy");
+    let answers = tmp.path().join("answers");
+    let outside = tmp.path().join("outside");
+    for d in ["prompts", "user_stories", "tests", "src"] {
+        fs::create_dir_all(copy.join(d)).unwrap();
+    }
+    fs::create_dir_all(&answers).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(answers.join("a.json"), r#"{"ok":true}"#).unwrap();
+    fs::write(copy.join(OWNER), "# Add\n").unwrap();
+    fs::write(
+        copy.join("user_stories/add.md"),
+        "# Add\n\n## Acceptance criteria\n\n1. **ok** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("tests/add.json"),
+        serde_json::json!({"entry_path": OWNER, "steps": [{"id": "s1", "op": "main", "input": {}, "checks": {"ok": [["result", "/exit_code", "=", 0]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        copy.join("src/add.py"),
+        "# Prompt: prompts/add.prompt.md\nprint(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("pdd.json"),
+        serde_json::json!({"code":{"targets":{OWNER:{"kind":"cli","command":["python3","src/add.py"]}}}}).to_string(),
+    )
+    .unwrap();
+    // P0-5: Redirect copy/.pdd/cache/test via symlink to outside directory -> MUST fail closed!
+    fs::create_dir_all(copy.join(".pdd/cache")).unwrap();
+    symlink(&outside, copy.join(".pdd/cache/test")).unwrap();
+    let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: None,
+        pdd: std::path::PathBuf::from("pdd"),
+        repo_root: Some(copy.clone()),
+    };
+    let err = adapter
+        .verify(OWNER, &copy, false, &answers, &|| false)
+        .err()
+        .expect("symlinked answer cache must fail")
+        .to_string();
+    assert!(
+        err.contains("symlink"),
+        "expected symlink error, got: {err}"
+    );
+    assert!(!outside.join("a.json").exists());
+
+    // P1-6: Script placed at target/debug/demo by build (not genuine ELF/Mach-O/PE binary) MUST fail!
+    let copy2 = tmp.path().join("copy2");
+    for d in ["prompts", "user_stories", "tests", "src"] {
+        fs::create_dir_all(copy2.join(d)).unwrap();
+    }
+    fs::write(copy2.join(OWNER), "# Add\n").unwrap();
+    fs::write(
+        copy2.join("user_stories/add.md"),
+        "# Add\n\n## Acceptance criteria\n\n1. **ok** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        copy2.join("tests/add.json"),
+        serde_json::json!({"entry_path": OWNER, "steps": [{"id": "s1", "op": "main", "input": {}, "checks": {"ok": [["result", "/exit_code", "=", 0]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        copy2.join("Cargo.toml"),
+        "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        copy2.join("build.rs"),
+        r##"use std::{fs, os::unix::fs::PermissionsExt};
+fn main() {
+    fs::create_dir_all("target/debug").unwrap();
+    fs::write("target/debug/fakebin", "#!/usr/bin/env python3\nprint(1)\n").unwrap();
+    fs::set_permissions("target/debug/fakebin", fs::Permissions::from_mode(0o755)).unwrap();
+}"##,
+    )
+    .unwrap();
+    fs::write(copy2.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(
+        copy2.join("pdd.json"),
+        serde_json::json!({"code":{"targets":{OWNER:{"kind":"cli","build":["cargo","check"],"command":["target/debug/fakebin"]}}}}).to_string(),
+    )
+    .unwrap();
+    let adapter2 = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: None,
+        pdd: std::path::PathBuf::from("pdd"),
+        repo_root: Some(copy2.clone()),
+    };
+    let err2 = adapter2
+        .verify(OWNER, &copy2, true, &answers, &|| false)
+        .err()
+        .expect("script disguised as native binary must be rejected")
+        .to_string();
+    assert!(
+        err2.contains("build did not produce declared start artifact"),
+        "expected native binary magic rejection, got: {err2}"
+    );
 }

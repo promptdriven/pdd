@@ -2,8 +2,10 @@
 
 use super::{
     builder::{Adapter, Generated, Proof, Request},
-    language::{detect_project_languages, native_start_artifact_path},
-    patch_store::{is_secret_path, is_workspace_input, safe},
+    language::{
+        detect_project_languages, extension_language, manifest_language, native_start_artifact_path,
+    },
+    patch_store::{is_secret_path, safe},
     sandbox::{
         prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
         resolve_hosted_inference_sandbox,
@@ -44,14 +46,24 @@ pub fn interpret_only(target: &Value) -> bool {
 }
 pub fn parse_binding(target: &Value) -> io::Result<Binding> {
     let command = |v: &Value| validate_command_spec(v, false).map_err(io::Error::other);
+    let start_argv = match (target.get("start"), target.get("command")) {
+        (Some(s), Some(c)) => {
+            let sv = command(s)?;
+            let cv = command(c)?;
+            if sv != cv {
+                return Err(io::Error::other(
+                    "target defines conflicting start and command values",
+                ));
+            }
+            sv
+        }
+        (Some(s), None) => command(s)?,
+        (None, Some(c)) => command(c)?,
+        (None, None) => command(target)?,
+    };
     Ok(Binding {
         kind: target["kind"].as_str().unwrap_or("cli").into(),
-        start: command(
-            target
-                .get("start")
-                .or_else(|| target.get("command"))
-                .unwrap_or(target),
-        )?,
+        start: start_argv,
         build: target
             .get("build")
             .filter(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
@@ -83,11 +95,117 @@ fn process_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROCESS_TIMEOUT_SECS))
 }
 
+const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+struct ProcessTreeGuard {
+    pgid: libc::pid_t,
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        // Terminate any lingering descendants on EVERY exit path, including normal success (P1-4).
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut core::ffi::c_void;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub(super) struct ProcessTreeGuard {
+        job: Handle,
+    }
+
+    impl ProcessTreeGuard {
+        pub(super) fn attach(child: &std::process::Child) -> Self {
+            let job = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
+            if !job.is_null() {
+                let mut info: JobObjectExtendedLimitInformation = unsafe { core::mem::zeroed() };
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                unsafe {
+                    let _ = SetInformationJobObject(
+                        job,
+                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                        &info as *const _ as *const core::ffi::c_void,
+                        core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    );
+                    let _ = AssignProcessToJobObject(job, child.as_raw_handle());
+                }
+            }
+            Self { job }
+        }
+    }
+
+    impl Drop for ProcessTreeGuard {
+        fn drop(&mut self) {
+            if !self.job.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.job);
+                }
+            }
+        }
+    }
+}
+
 fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     unsafe {
-        // The child owns its own process group (`process_group(0)` / `setpgid(0, 0)`).
-        // Kill the entire group so grandchild processes never outlive timeout or cancel.
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let _ = child.kill();
@@ -123,6 +241,13 @@ fn run(
         .stdin(stdin)
         .stdout(stdout.try_clone()?)
         .spawn()?;
+    #[cfg(unix)]
+    let _tree_guard = ProcessTreeGuard {
+        pgid: child.id() as libc::pid_t,
+    };
+    #[cfg(windows)]
+    let _tree_guard = win_job::ProcessTreeGuard::attach(&child);
+
     let deadline = Instant::now() + process_timeout();
     loop {
         if cancel() {
@@ -141,33 +266,202 @@ fn run(
         }
         thread::sleep(Duration::from_millis(20));
     }
+    drop(_tree_guard);
     stdout.rewind()?;
     let mut bytes = vec![];
-    stdout.read_to_end(&mut bytes)?;
+    stdout
+        .take(MAX_SUBPROCESS_OUTPUT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SUBPROCESS_OUTPUT_BYTES {
+        return Err(io::Error::other("subprocess output exceeded limit"));
+    }
     Ok(bytes)
 }
 
-fn copy_answers(from: &Path, to: &Path) -> io::Result<()> {
-    if !from.exists() || from == to {
-        return Ok(());
-    }
-    fs::create_dir_all(to)?;
-    for e in fs::read_dir(from)? {
-        let e = e?;
-        let dst = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_answers(&e.path(), &dst)?
-        } else if e.file_type()?.is_file() {
-            fs::copy(e.path(), dst)?;
+const MAX_ANSWER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn ensure_no_symlinks_under(base: &Path, rel: &Path) -> io::Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::other(
+                        "unsafe symlink or non-directory in answer cache path",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
+fn create_dir_all_no_symlinks(base: &Path, rel: &Path) -> io::Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::other(
+                        "unsafe symlink in answer cache destination",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("answer cache entry is not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::other("answer cache entry exceeds size limit"));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::other("answer cache entry exceeds size limit"));
+    }
+    Ok(buf)
+}
+
+fn copy_answers_inner(from: &Path, to: &Path, require_json: bool) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(from) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other("unsafe symlink in answer cache source"));
+    }
+    if from == to {
+        return Ok(());
+    }
+    match fs::symlink_metadata(to) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(io::Error::other(
+                    "unsafe symlink in answer cache destination",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(to)?;
+        }
+        Err(e) => return Err(e),
+    }
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        let ty = e.file_type()?;
+        if ty.is_symlink() {
+            return Err(io::Error::other("symlink rejected inside answer cache"));
+        }
+        let dst = to.join(&name);
+        if ty.is_dir() {
+            copy_answers_inner(&e.path(), &dst, require_json)?;
+        } else if ty.is_file() {
+            let bytes = read_regular_nofollow(&e.path(), MAX_ANSWER_FILE_BYTES)?;
+            if require_json && serde_json::from_slice::<Value>(&bytes).is_err() {
+                continue;
+            }
+            if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+                if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
+                    return Err(io::Error::other(
+                        "unsafe symlink at answer cache destination",
+                    ));
+                }
+            }
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".pdd-ans-")
+                .tempfile_in(to)?;
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&dst).map_err(|err| err.error)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_answers(
+    from_base: &Path,
+    from_rel: &Path,
+    to_base: &Path,
+    to_rel: &Path,
+    require_json: bool,
+) -> io::Result<()> {
+    ensure_no_symlinks_under(from_base, from_rel)?;
+    let from = from_base.join(from_rel);
+    if fs::symlink_metadata(&from).is_err() {
+        return Ok(());
+    }
+    create_dir_all_no_symlinks(to_base, to_rel)?;
+    copy_answers_inner(&from, &to_base.join(to_rel), require_json)
+}
+
 /// Collect a bounded, secret-free snapshot of project layout, detected languages, and key
 /// manifest/source files from `copy` so hosted inference can run inside an EMPTY isolated
 /// directory without direct filesystem access to the repository or host.
-pub(crate) fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::Result<Value> {
+/// Conservative allowlist for files serialized into hosted inference `context_snippets` (P0-4):
+/// ONLY source code, build manifests, `pdd.json`, prompts, and contracts — NEVER ordinary
+/// application configuration/data files (such as `appsettings.json`, `auth.json`, `.dev.vars`,
+/// or `application_default_credentials.json`).
+fn is_hosted_context_snippet_file(rel_slash: &str) -> bool {
+    if !safe(rel_slash) || is_secret_path(rel_slash) {
+        return false;
+    }
+    if extension_language(rel_slash).is_some() {
+        return true;
+    }
+    let lower = rel_slash.to_ascii_lowercase();
+    if lower == "pdd.json"
+        || lower.starts_with("prompts/")
+        || lower.starts_with("contracts/")
+        || lower.ends_with(".prompt.md")
+    {
+        return true;
+    }
+    let Some(filename) = Path::new(rel_slash).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    manifest_language(filename).is_some()
+        || matches!(
+            filename.to_ascii_lowercase().as_str(),
+            "makefile" | "gnumakefile" | "rust-toolchain.toml" | "tsconfig.json" | "jsconfig.json"
+        )
+}
+
+fn contains_inline_secret_marker(text: &str) -> bool {
+    text.contains("-----BEGIN ")
+        || text.contains("PRIVATE KEY")
+        || text.contains("AKIA")
+        || text.contains("ghp_")
+        || text.contains("gho_")
+        || text.contains("github_pat_")
+        || text.contains("sk-ant-")
+        || text.contains("sk-proj-")
+}
+
+pub fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::Result<Value> {
     const MAX_TOTAL_BYTES: usize = 48 * 1024;
     const MAX_FILE_BYTES: usize = 8 * 1024;
     let langs: Vec<&'static str> = detect_project_languages(copy, Some(owner), &[])?
@@ -200,12 +494,17 @@ pub(crate) fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::R
                 if file_list.len() < 200 {
                     file_list.push(rel_slash.clone());
                 }
-                if remaining > 0 && is_workspace_input(&rel_slash) {
-                    if let Ok(bytes) = fs::read(entry.path()) {
-                        if bytes.len() <= MAX_FILE_BYTES && bytes.len() <= remaining {
-                            if let Ok(text) = String::from_utf8(bytes) {
-                                remaining = remaining.saturating_sub(text.len());
-                                snippets.insert(rel_slash, text);
+                if remaining > 0 && is_hosted_context_snippet_file(&rel_slash) {
+                    let limit = MAX_FILE_BYTES.min(remaining);
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.len() as usize <= limit {
+                            if let Ok(bytes) = read_regular_nofollow(&entry.path(), limit as u64) {
+                                if let Ok(text) = String::from_utf8(bytes) {
+                                    if !contains_inline_secret_marker(&text) {
+                                        remaining = remaining.saturating_sub(text.len());
+                                        snippets.insert(rel_slash, text);
+                                    }
+                                }
                             }
                         }
                     }
@@ -259,9 +558,16 @@ impl Adapter for ProcessAdapter {
         if let Some(err) = resolved.error {
             return Err(io::Error::other(err));
         }
-        if resolved.binding.is_none() {
+        let Some(code_binding) = resolved.binding else {
             return Err(io::Error::other(
                 "candidate does not match its Story command",
+            ));
+        };
+        if code_binding.kind != expected.kind
+            || code_binding.command.as_deref() != Some(expected.start.as_slice())
+        {
+            return Err(io::Error::other(
+                "production resolved binding does not match validated candidate binding",
             ));
         }
         Ok(())
@@ -479,6 +785,22 @@ impl Adapter for ProcessAdapter {
                                 return None;
                             }
                         }
+                        // Verify genuine compiled native binary magic (ELF, Mach-O, or PE)
+                        // so a script cannot masquerade as a compiled native artifact (P1-6).
+                        let mut f = fs::File::open(&p).ok()?;
+                        let mut magic = [0u8; 4];
+                        f.read_exact(&mut magic).ok()?;
+                        let is_native_magic = magic == [0x7f, b'E', b'L', b'F']
+                            || magic == [0xfe, 0xed, 0xfa, 0xce]
+                            || magic == [0xce, 0xfa, 0xed, 0xfe]
+                            || magic == [0xfe, 0xed, 0xfa, 0xcf]
+                            || magic == [0xcf, 0xfa, 0xed, 0xfe]
+                            || magic == [0xca, 0xfe, 0xba, 0xbe]
+                            || magic == [0xbe, 0xba, 0xfe, 0xca]
+                            || &magic[..2] == b"MZ";
+                        if !is_native_magic {
+                            return None;
+                        }
                         Some(p)
                     });
                 if produced.is_none() {
@@ -488,46 +810,84 @@ impl Adapter for ProcessAdapter {
                 }
             }
         }
-        let cache = copy.join(".pdd/cache/test");
-        copy_answers(answers, &cache)?;
+        let cache_rel = Path::new(".pdd/cache/test");
+        if let Some(ans_parent) = answers.parent() {
+            let ans_name = answers
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("answers"));
+            copy_answers(ans_parent, Path::new(ans_name), copy, cache_rel, false)?;
+        }
         let target = if local { "code" } else { "both" };
+        let scratch_parent = copy.parent().unwrap_or(copy);
+        let test_scratch = tempfile::Builder::new()
+            .prefix("verify-tmp-")
+            .tempdir_in(scratch_parent)?;
         let mut test_cmd = Command::new(&self.pdd);
         test_cmd.env_clear();
-        for (k, v) in std::env::vars_os() {
-            if let Some(name) = k.to_str() {
-                if name.starts_with("PDD_")
-                    || matches!(
-                        name,
-                        "PATH"
-                            | "HOME"
-                            | "USER"
-                            | "LOGNAME"
-                            | "LANG"
-                            | "LC_ALL"
-                            | "LC_CTYPE"
-                            | "TERM"
-                            | "TZ"
-                            | "TMPDIR"
-                            | "TEMP"
-                            | "TMP"
-                            | "XDG_STATE_HOME"
-                            | "XDG_CONFIG_HOME"
-                            | "XDG_CACHE_HOME"
-                            | "XDG_DATA_HOME"
-                            | "NO_COLOR"
-                            | "CLICOLOR"
-                            | "RUST_BACKTRACE"
-                            | "SSL_CERT_FILE"
-                            | "SSL_CERT_DIR"
-                            | "HTTP_PROXY"
-                            | "HTTPS_PROXY"
-                            | "NO_PROXY"
-                            | "http_proxy"
-                            | "https_proxy"
-                            | "no_proxy"
-                    )
-                {
-                    test_cmd.env(name, v);
+        // Explicit minimal allowlist (never forwarding wildcard `PDD_*` or ambient secrets) (P1-3).
+        const ALLOWED_TEST_ENV: &[&str] = &[
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TZ",
+            "NO_COLOR",
+            "CLICOLOR",
+            "RUST_BACKTRACE",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "PDD_RUNTIME_URL",
+            "PDD_STATE_DIR",
+            "PDD_NO_UPDATE_CHECK",
+            "PDD_RUNTIME_CLIENT_NO_BG_REFRESH",
+            "PDD_RUNTIME_CLIENT_NO_INSTALL",
+            "PDD_RUNTIME_CLIENT_PATH",
+            "PDD_INTERPRETER_URL",
+            "PDD_INTERPRETER_TOKEN",
+            "PDD_NO_REPO_METADATA",
+            "PDD_TELEMETRY",
+        ];
+        for key in ALLOWED_TEST_ENV {
+            if let Some(v) = std::env::var_os(key) {
+                test_cmd.env(key, v);
+            }
+        }
+        if local {
+            let local_home = test_scratch.path().join("home");
+            fs::create_dir_all(&local_home)?;
+            test_cmd
+                .env("HOME", &local_home)
+                .env("XDG_CONFIG_HOME", local_home.join(".config"))
+                .env("XDG_CACHE_HOME", local_home.join(".cache"))
+                .env("XDG_DATA_HOME", local_home.join(".local/share"))
+                .env("TMPDIR", test_scratch.path());
+            if let Some(v) = std::env::var_os("XDG_STATE_HOME") {
+                test_cmd.env("XDG_STATE_HOME", v);
+            }
+        } else {
+            for key in [
+                "HOME",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "XDG_STATE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+            ] {
+                if let Some(v) = std::env::var_os(key) {
+                    test_cmd.env(key, v);
                 }
             }
         }
@@ -536,8 +896,17 @@ impl Adapter for ProcessAdapter {
             .env("CARGO_TARGET_DIR", copy.join("target"))
             .env("PDD_JIT_VERIFY", "1");
         let result = run(&mut test_cmd, copy, &[], cancel);
-        if !local {
-            copy_answers(&cache, answers)?;
+        let cancelled_or_timed_out = matches!(
+            &result,
+            Err(e) if matches!(e.to_string().as_str(), "conflict" | "process timed out")
+        );
+        if !local && !cancelled_or_timed_out {
+            if let Some(ans_parent) = answers.parent() {
+                let ans_name = answers
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("answers"));
+                copy_answers(copy, cache_rel, ans_parent, Path::new(ans_name), true)?;
+            }
         }
         let report: Value = serde_json::from_slice(&result.map_err(|e| {
             if matches!(e.to_string().as_str(), "process timed out" | "conflict") {

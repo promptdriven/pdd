@@ -99,52 +99,75 @@ fn matches_versioned(name: &str, prefix: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn extract_program(argv: &[String]) -> io::Result<Option<(&str, String)>> {
+#[derive(Debug)]
+pub(super) struct NormalizedCommand<'a> {
+    pub raw_program: &'a str,
+    pub normalized: String,
+    pub args: &'a [String],
+    pub has_path_sep: bool,
+}
+
+/// Single canonical command normalizer shared by language validation, package-approval
+/// classification, and execution verification (P0-7, P1-6).
+/// Rejects `env` with arbitrary/ambiguous flags; only bare `env [KEY=VAL...] [--] PROG ...`
+/// is unwrapped identically across all checks.
+pub(super) fn normalize_command_argv(argv: &[String]) -> io::Result<Option<NormalizedCommand<'_>>> {
     let Some(first) = argv.first() else {
         return Ok(None);
     };
+    if first.is_empty() || first.contains('\0') {
+        return Err(io::Error::other("invalid empty or NUL command token"));
+    }
     let mut raw = first.as_str();
-    let mut program = Path::new(raw)
+    let mut arg_start = 1usize;
+    let first_has_sep = raw.contains('/') || raw.contains('\\');
+    let first_base = Path::new(raw)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(raw);
-    let mut idx = 1usize;
-    if matches!(program.to_ascii_lowercase().as_str(), "env" | "env.exe") {
-        let mut found = None;
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    if matches!(first_base.as_str(), "env" | "env.exe") {
+        if first_has_sep {
+            return Err(io::Error::other(
+                "foreign language: path-qualified env wrapper is not allowed",
+            ));
+        }
+        let mut idx = 1usize;
+        let mut found: Option<(&str, usize)> = None;
         while let Some(arg) = argv.get(idx) {
             idx += 1;
-            if arg == "-S" || arg.starts_with("-S") || arg.starts_with("--split-string") {
-                return Err(io::Error::other(
-                    "foreign language: env split-string is not allowed",
-                ));
-            }
-            if arg == "-u" || arg == "--unset" {
-                idx += 1;
-                continue;
-            }
             if arg == "--" {
                 if let Some(next) = argv.get(idx) {
-                    found = Some(next.as_str());
+                    found = Some((next.as_str(), idx + 1));
                 }
                 break;
             }
-            if arg.starts_with('-') || arg.contains('=') {
-                continue;
+            if arg.starts_with('-') {
+                return Err(io::Error::other(
+                    "foreign language: env wrapper flags are not allowed",
+                ));
             }
-            found = Some(arg.as_str());
+            if let Some((k, _)) = arg.split_once('=') {
+                if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    continue;
+                }
+            }
+            found = Some((arg.as_str(), idx));
             break;
         }
-        let Some(wrapped) = found else {
+        let Some((wrapped, next_idx)) = found else {
             return Err(io::Error::other(
                 "foreign language: env wrapper missing target command",
             ));
         };
         raw = wrapped;
-        program = Path::new(raw)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(raw);
+        arg_start = next_idx;
     }
+    let has_path_sep = raw.contains('/') || raw.contains('\\');
+    let program = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw);
     let lower = program.to_ascii_lowercase();
     let normalized = lower
         .strip_suffix(".exe")
@@ -152,7 +175,153 @@ fn extract_program(argv: &[String]) -> io::Result<Option<(&str, String)>> {
         .or_else(|| lower.strip_suffix(".bat"))
         .unwrap_or(&lower)
         .to_string();
-    Ok(Some((raw, normalized)))
+    Ok(Some(NormalizedCommand {
+        raw_program: raw,
+        normalized,
+        args: &argv[arg_start..],
+        has_path_sep,
+    }))
+}
+
+/// Allowlist-based package-installation classifier using the single canonical command
+/// normalizer (P0-7). For package managers, ONLY explicit safe non-install subcommands
+/// without intervening value-taking flags pass without package approval; any install, add,
+/// fetch, upgrade, exec/dlx, or ambiguous option-before-subcommand form requires approval.
+pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
+    let Ok(Some(cmd)) = normalize_command_argv(argv) else {
+        return !argv.is_empty();
+    };
+    let prog = cmd.normalized.as_str();
+    let args = cmd.args;
+
+    // Standalone installers / package-downloading launchers always require package approval.
+    if matches!(
+        prog,
+        "pip"
+            | "pip3"
+            | "pipx"
+            | "easy_install"
+            | "conda"
+            | "mamba"
+            | "brew"
+            | "apt"
+            | "apt-get"
+            | "apk"
+            | "yum"
+            | "dnf"
+            | "pacman"
+            | "choco"
+            | "winget"
+            | "npx"
+            | "pnpx"
+            | "bunx"
+            | "gem"
+            | "bundler"
+            | "bundle"
+            | "composer"
+    ) || matches_versioned(prog, "pip")
+    {
+        return true;
+    }
+
+    // `python -m pip` / `ensurepip` / `easy_install` (even after flags like `-u`, `-B`, `-W arg`).
+    if prog == "python"
+        || prog == "python3"
+        || prog == "pypy"
+        || prog == "pypy3"
+        || matches_versioned(prog, "python")
+    {
+        for w in args.windows(2) {
+            if w[0] == "-m" {
+                let m = w[1].to_ascii_lowercase();
+                if m == "pip" || m.starts_with("pip.") || m == "ensurepip" || m == "easy_install" {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // JS/TS package managers: ONLY explicit safe non-install first-arg subcommands are allowed
+    // without package approval (blocks `--prefix /tmp install`, `-C dir add`, `dlx`, `exec`, etc.).
+    if matches!(prog, "npm" | "pnpm" | "yarn" | "bun") {
+        let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return !matches!(
+            sub.as_str(),
+            "run" | "test" | "build" | "start" | "lint" | "typecheck" | "check"
+        );
+    }
+
+    // Cargo: ONLY explicit safe build/check subcommands (optionally preceded by pure boolean flags).
+    if prog == "cargo" {
+        let mut idx = 0usize;
+        while let Some(arg) = args.get(idx) {
+            if matches!(
+                arg.as_str(),
+                "--offline" | "--locked" | "--frozen" | "--quiet" | "-q" | "--verbose" | "-v"
+            ) {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        let Some(sub) = args.get(idx).map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return !matches!(
+            sub.as_str(),
+            "build" | "check" | "test" | "run" | "clippy" | "fmt" | "doc" | "bench"
+        );
+    }
+
+    // Go: ONLY safe build/test/vet/run/fmt subcommands as the immediate first arg.
+    if prog == "go" {
+        let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return !matches!(sub.as_str(), "build" | "test" | "vet" | "run" | "fmt");
+    }
+
+    // uv: ONLY offline/no-sync run; `uv pip`, `uv add`, `uv sync`, `uv tool` require approval.
+    if prog == "uv" {
+        return !(args.first().is_some_and(|a| a.eq_ignore_ascii_case("run"))
+            && args.iter().any(|a| a == "--offline" || a == "--no-sync"));
+    }
+
+    // poetry: any install/add/update/sync requires approval; only `poetry check` is safe.
+    if prog == "poetry" {
+        return !args
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("check"));
+    }
+
+    // dotnet: ONLY safe build/test/run subcommands as immediate first arg (`add`/`restore`/`tool`/`nuget` require approval).
+    if prog == "dotnet" {
+        let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return !matches!(sub.as_str(), "build" | "test" | "run");
+    }
+
+    // Swift: ONLY `swift build` / `swift test` / `swift run`.
+    if prog == "swift" {
+        let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+            return true;
+        };
+        return !matches!(sub.as_str(), "build" | "test" | "run");
+    }
+
+    // Maven / Gradle: reject explicit dependency-install goals/tasks.
+    if matches!(prog, "mvn" | "mvnw" | "gradle" | "gradlew") {
+        return args.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            l.contains("install-file") || l.contains("dependency:get")
+        });
+    }
+
+    false
 }
 
 fn program_language(normalized: &str) -> Option<Language> {
@@ -221,7 +390,11 @@ fn program_language(normalized: &str) -> Option<Language> {
 }
 
 pub fn command_language(argv: &[String]) -> Option<Language> {
-    let (_, normalized) = extract_program(argv).ok()??;
+    let cmd = normalize_command_argv(argv).ok()??;
+    if cmd.has_path_sep {
+        return None;
+    }
+    let normalized = cmd.normalized;
     program_language(&normalized)
 }
 
@@ -511,18 +684,29 @@ fn validate_command_argv(
     is_build: bool,
     project: &BTreeSet<Language>,
 ) -> io::Result<bool> {
-    let Some((raw, normalized)) = extract_program(argv)? else {
+    let Some(cmd) = normalize_command_argv(argv)? else {
         return Ok(false);
     };
+    let raw = cmd.raw_program;
+    let normalized = cmd.normalized;
     let expected = if project.is_empty() {
         "supported".to_string()
     } else {
         format_languages(project)
     };
-    // Check explicit compiled build-output artifacts (such as `target/debug/node` in a Rust
-    // project) before applying interpreter-name classification.
-    if !is_build && is_build_output_dir_artifact(raw, project) {
-        return Ok(true);
+    // Path-qualified executables (`./python3`, `bin/node`, `target/debug/app`, `/tmp/foo`)
+    // are NEVER classified as trusted system runtimes by basename (P1-6). They are allowed
+    // ONLY as freshly compiled native start artifacts produced by `binding.build`.
+    if cmd.has_path_sep {
+        if !is_build && is_build_output_dir_artifact(raw, project) {
+            return Ok(true);
+        }
+        if !is_build && is_project_compiled_artifact(raw, &normalized, project) {
+            return Ok(true);
+        }
+        return Err(io::Error::other(format!(
+            "foreign language: path-qualified command ({raw}) is not an allowlisted runtime or built native artifact in a {expected} project"
+        )));
     }
     if let Some(lang) = program_language(&normalized) {
         if !project.is_empty() && !project.contains(&lang) {
@@ -538,9 +722,6 @@ fn validate_command_argv(
             "foreign language: disallowed command ({normalized}) in a {expected} project"
         )));
     }
-    if !is_build && is_project_compiled_artifact(raw, &normalized, project) {
-        return Ok(true);
-    }
     Err(io::Error::other(format!(
         "foreign language: unsupported command ({normalized}) in a {expected} project"
     )))
@@ -548,18 +729,19 @@ fn validate_command_argv(
 
 /// If `argv` launches a project-relative compiled native artifact (rather than an
 /// allowlisted interpreter or runtime), returns its normalized relative path inside
-/// the workspace so `validate_binding` can prove the build command produced it freshly.
+/// the workspace so `verify` can prove the build command produced it freshly as a
+/// real native binary (ELF/Mach-O/PE).
 pub(super) fn native_start_artifact_path(
     argv: &[String],
     project: &BTreeSet<Language>,
 ) -> io::Result<Option<String>> {
-    let Some((raw, _)) = extract_program(argv)? else {
+    let Some(cmd) = normalize_command_argv(argv)? else {
         return Ok(None);
     };
     if !validate_command_argv(argv, false, project)? {
         return Ok(None);
     }
-    let normalized = raw.replace('\\', "/");
+    let normalized = cmd.raw_program.replace('\\', "/");
     let stripped = normalized.trim_start_matches("./");
     Ok(Some(stripped.to_owned()))
 }
@@ -735,5 +917,68 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("requires a build command"), "{err}");
+
+        // P1-6: Path-qualified `./python3` in a Python project MUST be rejected (not trusted as system python3).
+        let py_langs = BTreeSet::from([Language::Python]);
+        let py_files = Files::from([(
+            "add.py".into(),
+            "# Prompt: p
+"
+            .into(),
+        )]);
+        let local_py = Binding {
+            kind: "cli".into(),
+            build: vec![],
+            start: vec!["./python3".into(), "add.py".into()],
+            env: vec![],
+        };
+        assert!(validate_candidate_languages(&py_langs, &py_files, &local_py).is_err());
+
+        // P0-7: Flag-before-subcommand package installs are caught by allowlist classifier.
+        assert!(is_package_install_command(&[
+            "npm".into(),
+            "--prefix".into(),
+            "/tmp".into(),
+            "install".into(),
+            "left-pad".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "pip".into(),
+            "--cache-dir".into(),
+            "/tmp".into(),
+            "install".into(),
+            "requests".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "cargo".into(),
+            "--manifest-path".into(),
+            "Cargo.toml".into(),
+            "install".into(),
+            "ripgrep".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-u".into(),
+            "-m".into(),
+            "pip".into(),
+            "install".into(),
+            "requests".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "cargo".into(),
+            "build".into(),
+            "--bin".into(),
+            "add".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "cargo".into(),
+            "--offline".into(),
+            "build".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "npm".into(),
+            "run".into(),
+            "build".into()
+        ]));
     }
 }

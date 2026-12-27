@@ -395,30 +395,43 @@ pub fn resolve_hosted_inference_sandbox(
             add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
         }
     }
-    let codex_home = env::var_os("CODEX_HOME")
+    // Never grant the hosted inference subprocess read/write access to host `~/.codex`
+    // (which holds unrelated session logs/history). Stage ONLY the minimal auth token file
+    // into an isolated scratch directory under `scratch_tmp/codex-home` (P1-2).
+    let host_codex_home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| real_home.map(|h| h.join(".codex")));
-    if let Some(dir) = codex_home {
-        if dir.exists() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
-            let canon = canonical_or_self(&dir);
-            rw.insert(dir.clone());
-            if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
-                rw.insert(canon.clone());
-            }
-            resolved_codex_home = Some(canon);
+    let scratch_codex_home = canonical_or_self(scratch_tmp).join("codex-home");
+    if fs::create_dir_all(&scratch_codex_home).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&scratch_codex_home, fs::Permissions::from_mode(0o700));
         }
-    }
-    if let Some(home) = real_home {
-        let cfg = home.join(".config/codex");
-        if cfg.exists() && !is_forbidden_prefix(&cfg, real_home, real_repo_root) {
-            let canon = canonical_or_self(&cfg);
-            rw.insert(cfg);
-            if !is_forbidden_prefix(&canon, real_home, real_repo_root) {
-                rw.insert(canon);
+        if let Some(dir) = host_codex_home {
+            if dir.is_dir() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
+                let auth_src = dir.join("auth.json");
+                if let Ok(meta) = fs::symlink_metadata(&auth_src) {
+                    if meta.is_file() && meta.len() <= 64 * 1024 {
+                        let auth_dst = scratch_codex_home.join("auth.json");
+                        if fs::copy(&auth_src, &auth_dst).is_ok() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(
+                                    &auth_dst,
+                                    fs::Permissions::from_mode(0o600),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
+        resolved_codex_home = Some(scratch_codex_home);
     }
+    let _ = &mut rw;
 
     BuilderReadLimit {
         copy_dir: canonical_or_self(empty_work_dir),
@@ -1108,6 +1121,40 @@ fn sbpl_escape(path: &Path) -> String {
 
 /// Render the macOS Seatbelt profile restricting filesystem access to narrowed system
 /// subdirs + throwaway copy and enforcing the configured network policy.
+/// Verify that the live repository does not reside inside any required static system
+/// read-only grant directory, failing closed instead of exposing the live repo (P1-2).
+fn verify_no_static_grant_repo_overlap(limit: &BuilderReadLimit) -> io::Result<()> {
+    let Some(repo) = limit.real_repo_root.as_deref() else {
+        return Ok(());
+    };
+    let repo_c = canonical_or_self(repo);
+    #[cfg(target_os = "macos")]
+    let static_dirs: &[&str] = MACOS_SYSTEM_RO_DIRS;
+    #[cfg(not(target_os = "macos"))]
+    let static_dirs: &[&str] = LINUX_USR_SUBDIRS;
+    for dir in static_dirs {
+        let p = Path::new(dir);
+        if repo_c == p || repo_c.starts_with(p) {
+            return Err(io::Error::other(format!(
+                "sandbox isolation unavailable: live repository overlaps static system grant ({dir})"
+            )));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    for dir in LINUX_SYSTEM_ETC_RO
+        .iter()
+        .chain(["/bin", "/sbin", "/lib", "/lib64", "/lib32"].iter())
+    {
+        let p = Path::new(dir);
+        if repo_c == p || repo_c.starts_with(p) {
+            return Err(io::Error::other(format!(
+                "sandbox isolation unavailable: live repository overlaps static system grant ({dir})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn render_builder_seatbelt_profile(limit: &BuilderReadLimit) -> String {
     let mut sb = String::new();
     sb.push_str("(version 1)\n");
@@ -1410,7 +1457,6 @@ mod linux_landlock {
         const AF_INET6: u32 = libc::AF_INET6 as u32;
         const AF_PACKET: u32 = libc::AF_PACKET as u32;
         const SOCK_STREAM: u32 = libc::SOCK_STREAM as u32;
-        const SOCK_DGRAM: u32 = libc::SOCK_DGRAM as u32;
 
         pub(super) unsafe fn install_deny_ip_sockets() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
@@ -1498,13 +1544,14 @@ mod linux_landlock {
             Ok(())
         }
 
-        /// For `HostedInferenceHttpsOnly`, allow only `AF_UNIX` or `AF_INET`/`AF_INET6`
-        /// with `SOCK_STREAM` (restricted to ports 443/53 by Landlock ABI v4+) or
-        /// `SOCK_DGRAM` (DNS), rejecting `SOCK_RAW` and all other socket domains.
+        /// For `HostedInferenceHttpsOnly`, allow ONLY `AF_UNIX` or `AF_INET`/`AF_INET6`
+        /// with `SOCK_STREAM` (restricted in-kernel to TCP ports 443 and 53 by Landlock ABI v4+;
+        /// DNS uses TCP port 53 via `RES_OPTIONS=use-vc`). Denies ALL `SOCK_DGRAM` (UDP),
+        /// `SOCK_RAW`, and all other socket domains (P1-1).
         pub(super) unsafe fn install_hosted_inference_socket_filter() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
             let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
-            let filter: [SockFilter; 15] = [
+            let filter: [SockFilter; 14] = [
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
@@ -1532,7 +1579,7 @@ mod linux_landlock {
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
-                    jf: 9,
+                    jf: 8,
                     k: SYS_SOCKET,
                 },
                 SockFilter {
@@ -1543,7 +1590,7 @@ mod linux_landlock {
                 },
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 7,
+                    jt: 6,
                     jf: 0,
                     k: AF_UNIX,
                 },
@@ -1556,7 +1603,7 @@ mod linux_landlock {
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
-                    jf: 4,
+                    jf: 3,
                     k: AF_INET6,
                 },
                 SockFilter {
@@ -1573,15 +1620,9 @@ mod linux_landlock {
                 },
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 2,
-                    jf: 0,
-                    k: SOCK_STREAM,
-                },
-                SockFilter {
-                    code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
-                    k: SOCK_DGRAM,
+                    k: SOCK_STREAM,
                 },
                 SockFilter {
                     code: BPF_RET | BPF_K,
@@ -1902,6 +1943,10 @@ fn apply_minimal_sandbox_env(cmd: &mut Command, limit: &BuilderReadLimit) -> io:
     if let Some(codex_home) = &limit.codex_home {
         cmd.env("CODEX_HOME", codex_home);
     }
+    #[cfg(target_os = "linux")]
+    if limit.network_policy == NetworkPolicy::HostedInferenceHttpsOnly {
+        cmd.env("RES_OPTIONS", "use-vc");
+    }
     if let Some(rustup_home) = &limit.rustup_home {
         cmd.env("RUSTUP_HOME", rustup_home);
     }
@@ -1919,6 +1964,7 @@ pub fn prepare_builder_command(
     program_args: &[String],
     limit: &BuilderReadLimit,
 ) -> io::Result<Command> {
+    verify_no_static_grant_repo_overlap(limit)?;
     let mut cmd: Command = {
         #[cfg(target_os = "linux")]
         {
@@ -2232,6 +2278,11 @@ name = "privpkg"
                 "except OSError:\n",
                 "    pass\n",
                 "try:\n",
+                "    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n",
+                "    raise SystemExit('OPENED_UDP_SOCKET')\n",
+                "except PermissionError:\n",
+                "    pass\n",
+                "try:\n",
                 "    socket.socket(socket.AF_INET, socket.SOCK_RAW)\n",
                 "    raise SystemExit('OPENED_RAW_SOCKET')\n",
                 "except PermissionError:\n",
@@ -2485,5 +2536,41 @@ try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'h
         assert!(stdout.contains("udp:BLOCKED"), "{stdout}");
         assert!(!stdout.contains("LEAKED"), "{stdout}");
         assert_eq!(fs::read_to_string(&sibling_file).unwrap(), "from-sibling");
+    }
+
+    #[test]
+    fn hosted_sandbox_isolates_codex_auth_and_rejects_static_system_repo_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let empty = tmp.path().join("empty");
+        let scratch = tmp.path().join("scratch");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(home.join(".codex/auth.json"), r#"{"token":"ok"}"#).unwrap();
+        fs::write(home.join(".codex/history.jsonl"), "private-history").unwrap();
+        fs::write(home.join(".codex/sessions/s1.json"), "private-session").unwrap();
+
+        let limit = resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&repo));
+        assert!(
+            limit.extra_rw_paths.is_empty(),
+            "{:?}",
+            limit.extra_rw_paths
+        );
+        let staged_codex = limit.codex_home.as_ref().expect("staged codex_home");
+        assert!(staged_codex.starts_with(canonical_or_self(&scratch)));
+        assert!(staged_codex.join("auth.json").is_file());
+        assert!(!staged_codex.join("history.jsonl").exists());
+        assert!(!staged_codex.join("sessions").exists());
+
+        #[cfg(target_os = "macos")]
+        let overlap_repo = PathBuf::from("/opt/homebrew/opt/my-repo");
+        #[cfg(not(target_os = "macos"))]
+        let overlap_repo = PathBuf::from("/usr/local/lib/my-repo");
+        let bad_limit =
+            resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&overlap_repo));
+        assert!(verify_no_static_grant_repo_overlap(&bad_limit).is_err());
     }
 }

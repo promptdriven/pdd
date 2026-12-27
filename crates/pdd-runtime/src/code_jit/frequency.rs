@@ -100,9 +100,14 @@ pub(super) fn observe_revision(
     transaction(ws, |ledger| {
         let c = ledger.units.entry(key(ws, pin)).or_default();
         if c.revision != effective_rev {
+            let transition_edited = if c.revision.is_empty() {
+                edited
+            } else {
+                edited.max(now)
+            };
             *c = Counter {
                 revision: effective_rev.to_owned(),
-                edited,
+                edited: transition_edited,
                 ..Default::default()
             };
         }
@@ -141,6 +146,15 @@ pub(super) fn observe_revision(
             advisory: c.advisory,
         }
     })
+}
+
+pub(super) fn has_failure(ws: &Workspace, pin: &Snapshot, effective_rev: &str) -> io::Result<bool> {
+    let ledger: Ledger = read(&ws.state_dir().join("frequency.json"))?.unwrap_or_default();
+    Ok(ledger
+        .units
+        .get(&key(ws, pin))
+        .filter(|c| c.revision == effective_rev)
+        .is_some_and(|c| c.failure.is_some()))
 }
 
 pub(super) fn failure_revision(

@@ -23,7 +23,15 @@ pub type Files = BTreeMap<String, String>;
 pub(super) fn artifact_dir(part: &str) -> bool {
     matches!(
         part,
-        ".venv" | "venv" | "__pycache__" | ".pytest_cache" | "dist" | "build"
+        ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | "dist"
+            | "build"
+            | ".build"
+            | "out"
+            | "bin"
     )
 }
 
@@ -87,7 +95,22 @@ pub(super) fn is_secret_path(path: &str) -> bool {
                     | "master.key"
                     | "secret.key"
                     | "private.key"
+                    | "application_default_credentials.json"
+                    | ".dev.vars"
+                    | "auth.json"
+                    | "nuget.config"
+                    | "token.json"
+                    | "tokens.json"
+                    | "secret.json"
+                    | "secret.yaml"
+                    | "secret.yml"
+                    | "secret.toml"
+                    | "terraform.tfvars"
+                    | ".terraform.tfvars"
             )
+            || lower.ends_with(".tfvars")
+            || ((lower.starts_with("service-account") || lower.starts_with("service_account"))
+                && lower.ends_with(".json"))
             || lower.starts_with("id_rsa")
             || lower.starts_with("id_ed25519")
             || lower.starts_with("id_ecdsa")
@@ -340,7 +363,8 @@ pub(super) fn snapshot_artifact_build_inputs(root: &Path) -> io::Result<Files> {
                 if matches!(part_str, ".venv" | "venv" | "__pycache__" | ".pytest_cache") {
                     continue;
                 }
-                let next_in_build = in_build_dir || matches!(part_str, "build" | "dist");
+                let next_in_build =
+                    in_build_dir || matches!(part_str, "build" | "dist" | ".build" | "out" | "bin");
                 dirs.push((rel, next_in_build));
             } else if in_build_dir
                 && ty.is_file()
@@ -1085,9 +1109,21 @@ mod atomic_fs {
         }
         let seq = ROLLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_name = format!(".pdd-rb-{}-{seq}", std::process::id());
-        let staging_c = CString::new(staging_name).map_err(|_| io::Error::other("rollback"))?;
-        if atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &target_c, &staging_c).is_err() {
-            return Ok(());
+        let staging_c =
+            CString::new(staging_name.as_str()).map_err(|_| io::Error::other("rollback"))?;
+        if let Err(rename_err) =
+            atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &target_c, &staging_c)
+        {
+            match read_fd_hash_and_stat(parent_fd.as_raw_fd(), &target_c)? {
+                None => return Ok(()),
+                Some((cur_hash, cur_ino, _))
+                    if cur_hash != ours_hash
+                        || expected_inode.is_some_and(|ino| ino != cur_ino) =>
+                {
+                    return Ok(());
+                }
+                Some(_) => return Err(rename_err),
+            }
         }
         let matches = match read_fd_hash_and_stat(parent_fd.as_raw_fd(), &staging_c) {
             Ok(Some((staged_hash, staged_inode, _))) => {
@@ -1101,9 +1137,13 @@ mod atomic_fs {
                 return Err(io::Error::last_os_error());
             }
         } else {
-            // A concurrent developer save raced into `target` right before our rename.
-            // Atomically restore it to `target` without clobbering any even-newer save.
-            let _ = atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &staging_c, &target_c);
+            if let Err(restore_err) =
+                atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &staging_c, &target_c)
+            {
+                return Err(io::Error::other(format!(
+                    "concurrent developer edit displaced and preserved at sibling {staging_name}: {restore_err}"
+                )));
+            }
         }
         Ok(())
     }
@@ -1478,6 +1518,24 @@ fn rollback_existing_file(root: &Path, entry: &InstalledFile) -> io::Result<()> 
     }
 }
 
+/// Verify a displaced original backup file has not been modified through an already-open
+/// writable file descriptor since exchange (P0-6). Returns `Ok(true)` if intact, `Ok(false)`
+/// if modified by a concurrent in-place writer (in which case the caller MUST preserve it).
+fn displaced_backup_intact(backup_path: &Path, expected_old_hash: &str) -> io::Result<bool> {
+    let bytes = fs::read(backup_path)?;
+    Ok(hash(bytes) == expected_old_hash)
+}
+
+/// Remove a displaced backup ONLY after re-verifying its contents still equal `expected_old_hash`.
+/// Preserves the file on disk and returns `Ok(false)` if an open-descriptor write occurred (P0-6).
+fn finalize_displaced_backup(backup_path: &Path, expected_old_hash: &str) -> io::Result<bool> {
+    if !displaced_backup_intact(backup_path, expected_old_hash)? {
+        return Ok(false);
+    }
+    fs::remove_file(backup_path)?;
+    Ok(true)
+}
+
 /// Write durable original copies + recovery journal under `tx_dir` before replacing any
 /// existing developer files so originals survive crashes or rollback I/O failures.
 fn write_durable_tx_backup(tx_dir: &Path, originals: &Files) -> io::Result<()> {
@@ -1634,11 +1692,21 @@ impl Candidate {
             originals.insert(path.clone(), old);
         }
         let diff_digest = hash(&unified);
+        // Bind immutable review_id to ALL verification-relevant fields (P0-3).
         let review_id = hash(serde_json::to_vec(&(
             &self.pin,
             &self.outputs,
+            &self.binding,
+            &self.workspace_inputs,
+            &self.story_hashes,
+            ws.id(),
             &diff_digest,
         ))?);
+        if let Some(expected_rid) = accept_review_id {
+            if review_id != expected_rid {
+                return Err(io::Error::other("review superseded or mismatched"));
+            }
+        }
         if review {
             info.action = "review";
             info.patch = Some(patch.clone());
@@ -1672,17 +1740,63 @@ impl Candidate {
             {
                 return Err(io::Error::other("conflict"));
             }
+            // Verify no open-descriptor concurrent developer write landed on any displaced
+            // original inode between exchange and commit (P0-6).
+            for entry in &installed {
+                if let Some(bak) = entry.displaced_backup.as_deref() {
+                    if let Some(expected_old) = self.before.get(&entry.rel) {
+                        if !displaced_backup_intact(bak, expected_old)? {
+                            return Err(io::Error::other(format!(
+                                "conflict: concurrent open-descriptor write preserved at {}",
+                                bak.display()
+                            )));
+                        }
+                    }
+                }
+            }
             if review {
                 let live_snap = self
                     .pin
                     .unit()
                     .capture(root)
                     .map_err(|_| io::Error::other("conflict"))?;
-                // Publish `verified.diff` and `candidate.json` ONLY after all checks and
-                // new-file installations succeed, binding acceptance to the immutable review_id.
+                // Snapshot prior review metadata so failure at save OR ws.invalidate restores BOTH (P1-11).
                 let prev_diff = fs::read(&patch).ok();
+                let prev_pending = fs::read(&pending).ok();
+                let restore_review_meta = |prev_d: &Option<Vec<u8>>, prev_p: &Option<Vec<u8>>| {
+                    let mut errs = Vec::new();
+                    match prev_d {
+                        Some(bytes) => {
+                            if let Err(e) = write_bytes_atomic(&patch, bytes) {
+                                errs.push(format!("restore diff: {e}"));
+                            }
+                        }
+                        None => {
+                            if patch.exists() {
+                                if let Err(e) = fs::remove_file(&patch) {
+                                    errs.push(format!("remove diff: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    match prev_p {
+                        Some(bytes) => {
+                            if let Err(e) = write_bytes_atomic(&pending, bytes) {
+                                errs.push(format!("restore candidate: {e}"));
+                            }
+                        }
+                        None => {
+                            if pending.exists() {
+                                if let Err(e) = fs::remove_file(&pending) {
+                                    errs.push(format!("remove candidate: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    errs
+                };
                 write_bytes_atomic(&patch, unified.as_bytes())?;
-                if let Err(err) = save(
+                let meta_and_inv = save(
                     &pending,
                     &serde_json::json!({
                         "live": live_snap,
@@ -1690,15 +1804,18 @@ impl Candidate {
                         "diff_hash": diff_digest,
                         "review_id": review_id,
                     }),
-                ) {
-                    if let Some(prev) = prev_diff {
-                        let _ = write_bytes_atomic(&patch, &prev);
-                    } else {
-                        let _ = fs::remove_file(&patch);
+                )
+                .and_then(|()| ws.invalidate(&[owner.into()]));
+                if let Err(err) = meta_and_inv {
+                    let restore_errs = restore_review_meta(&prev_diff, &prev_pending);
+                    if !restore_errs.is_empty() {
+                        return Err(io::Error::other(format!(
+                            "{err}; review metadata restore failed ({})",
+                            restore_errs.join("; ")
+                        )));
                     }
                     return Err(err);
                 }
-                ws.invalidate(&[owner.into()])?;
             } else {
                 // Derive the receipt context digest strictly from the exact verified snapshot
                 // (never re-scanning disk after checks, so unverified edits can never be certified).
@@ -1760,13 +1877,19 @@ impl Candidate {
             }
             return Err(e);
         }
-        // Transaction fully committed: clean up displaced on-disk backups and tx journal.
+        // Transaction fully committed: delete each displaced backup ONLY if its content still
+        // equals the exact original baseline hash (never deleting an open-descriptor write) (P0-6).
+        let mut preserved_open_fd_writes = false;
         for entry in &installed {
-            if let Some(bak) = &entry.displaced_backup {
-                let _ = fs::remove_file(bak);
+            if let Some(bak) = entry.displaced_backup.as_deref() {
+                if let Some(expected_old) = self.before.get(&entry.rel) {
+                    if !finalize_displaced_backup(bak, expected_old).unwrap_or(false) {
+                        preserved_open_fd_writes = true;
+                    }
+                }
             }
         }
-        if tx_dir.exists() {
+        if !preserved_open_fd_writes && tx_dir.exists() {
             let _ = fs::remove_dir_all(&tx_dir);
         }
         info.written = new;
@@ -2007,5 +2130,55 @@ mod tests {
         let preserved = staged.keep().unwrap().1;
         assert_eq!(fs::read_to_string(&target_path).unwrap(), "dev-save-1");
         assert_eq!(fs::read_to_string(&preserved).unwrap(), "dev-save-2-newer");
+
+        // P0-6 regression: an already-open writable descriptor writing to the original inode
+        // AFTER atomic exchange MUST be detected and preserved, never deleted by cleanup!
+        let open_fd_path = root.join("src/open_fd.rs");
+        fs::write(&open_fd_path, "baseline-v1").unwrap();
+        let mut open_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&open_fd_path)
+            .unwrap();
+        let installed_entry = install(
+            root,
+            "src/open_fd.rs",
+            "generated-v2",
+            Some(&hash("baseline-v1")),
+        )
+        .unwrap();
+        let displaced = installed_entry
+            .displaced_backup
+            .as_ref()
+            .expect("kept displaced backup");
+        assert!(displaced_backup_intact(displaced, &hash("baseline-v1")).unwrap());
+        use std::io::Seek;
+        open_writer.rewind().unwrap();
+        open_writer.set_len(0).unwrap();
+        open_writer.write_all(b"concurrent-open-fd-save").unwrap();
+        open_writer.sync_all().unwrap();
+        drop(open_writer);
+        assert!(
+            !finalize_displaced_backup(displaced, &hash("baseline-v1")).unwrap(),
+            "cleanup MUST preserve displaced backup modified via open descriptor"
+        );
+        assert_eq!(
+            fs::read_to_string(displaced).unwrap(),
+            "concurrent-open-fd-save"
+        );
+
+        // P0-4: Expanded credential-bearing files are recognized as secrets.
+        for extra_secret in [
+            "application_default_credentials.json",
+            ".dev.vars",
+            "auth.json",
+            "NuGet.Config",
+            "prod.tfvars",
+            "service-account-prod.json",
+        ] {
+            assert!(
+                is_secret_path(extra_secret),
+                "{extra_secret} must be treated as secret"
+            );
+        }
     }
 }
