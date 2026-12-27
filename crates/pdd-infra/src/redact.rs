@@ -556,6 +556,20 @@ fn is_placeholder_with_trailing_punct(s: &str) -> bool {
     })
 }
 
+/// Returns `true` only when `key_start` is immediately preceded by `?`, `&`, or `#` inside a
+/// URL-like token containing `://` (including scheme-obscured tokens like `[redacted]tps://...`),
+/// so commented `.env`/shell lines such as `#password = hunter2` are never mistaken for URL params.
+fn prev_is_url_param_delim(value: &str, key_start: usize) -> bool {
+    let prefix = &value[..key_start];
+    if !matches!(prefix.chars().next_back(), Some('?' | '&' | '#')) {
+        return false;
+    }
+    let token_start = prefix
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+        .map_or(0, |i| i + 1);
+    prefix[token_start..].contains("://")
+}
+
 fn collect_token_pattern_spans(
     value: &str,
     url_spans: &[(usize, usize)],
@@ -591,10 +605,7 @@ fn collect_token_pattern_spans(
         let in_url = url_spans
             .iter()
             .any(|&(us, ue)| key.start() >= us && key.start() < ue);
-        let prev_is_url_delim = matches!(
-            value[..key.start()].chars().next_back(),
-            Some('?' | '&' | '#')
-        );
+        let prev_is_url_delim = prev_is_url_param_delim(value, key.start());
         // URL query/fragment `authorization=...` params (even when a prior quote or short
         // known secret broke the outer URL span) are handled cleanly with `&`/`#` boundaries
         // by the URL and KV matchers; advance only past `key.end()` so a subsequent
@@ -671,31 +682,40 @@ fn collect_token_pattern_spans(
         // Only clamp unquoted values to the enclosing URL boundary and `&`/`#` delimiters;
         // quoted values (e.g. `https://ex.invalid/v1?token="opaque-demo"&ok=1`) must retain
         // their full quoted span even when `find_url_spans` stopped at the opening `"`.
-        let prev_is_url_delim = full_tail.trim_start().starts_with('=')
-            && matches!(
-                value[..key.start()].chars().next_back(),
-                Some('?' | '&' | '#')
-            );
-        if (in_url_end.is_some_and(|ue| val_start >= ue) || prev_is_url_delim)
-            && value[key.end()..val_start].chars().any(char::is_whitespace)
-        {
-            search_pos = key.end();
-            continue;
-        }
+        let prev_is_url_delim =
+            full_tail.trim_start().starts_with('=') && prev_is_url_param_delim(value, key.start());
         if !is_quoted_val {
+            if (in_url_end.is_some_and(|ue| val_start >= ue) || prev_is_url_delim)
+                && value[key.end()..val_start].chars().any(char::is_whitespace)
+            {
+                search_pos = key.end();
+                continue;
+            }
             if let Some(ue) = in_url_end {
                 if val_start < ue {
                     end = end.min(ue);
+                }
+                // Inside URL userinfo (`https://token:demo@host/v1`), stop before `@` so the
+                // destination hostname/path is not swallowed while the URL matcher strips userinfo.
+                if full_tail.trim_start().starts_with(':') {
+                    let auth_slice = &value[val_start..end];
+                    let auth_limit = auth_slice
+                        .find(['/', '\\', '?', '#'])
+                        .unwrap_or(auth_slice.len());
+                    if let Some(at_rel) = auth_slice[..auth_limit].rfind('@') {
+                        end = val_start + at_rel;
+                    }
                 }
             }
             if in_url_end.is_some() || prev_is_url_delim {
                 if let Some(rel) = value[val_start..end].find(['&', '#']) {
                     end = val_start + rel;
                 }
-            } else if let Some(rest) = value[val_start..end].strip_prefix(PLACEHOLDER) {
-                // Keep `[redacted]&ok=1` / `[redacted]#...` idempotent across passes even if a
-                // short known secret obscured the leading `https://` scheme on Pass 1.
-                if rest.starts_with(['&', '#']) {
+            }
+            if let Some(rest) = value[val_start..end].strip_prefix(PLACEHOLDER) {
+                // Keep `[redacted]&ok=1`, `[redacted]":ECONNREFUSED`, `[redacted])`, etc.
+                // idempotent across passes even if a short known secret obscured `https://`.
+                if rest.starts_with(['&', '#', '"', '\'', ')', ']', '}', ':']) {
                     end = val_start + PLACEHOLDER.len();
                 }
             }

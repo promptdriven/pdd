@@ -2143,8 +2143,8 @@ mod tests {
                 "https://ex.invalid/v1?token=[redacted]&%74oken=[redacted]&sig=[redacted]&ok=1 failed",
             ),
             (
-                "?authorization=demo Authorization: Token s1",
-                "?authorization=[redacted] Authorization=[redacted]",
+                "https://ex.invalid/v1?authorization=demo Authorization: Token s1",
+                "https://ex.invalid/v1?authorization=[redacted] Authorization=[redacted]",
             ),
             (
                 "https://ex.invalid/v1?token= connection refused",
@@ -2165,5 +2165,38 @@ mod tests {
             "[redacted]tps://ex.invalid/v1?token= connection refused"
         );
         assert_eq!(redact_secrets(&empty_ht1, &short_ht), empty_ht1);
+
+        // Commented `.env`/shell lines (`#password = ...`, `#DB_PASSWORD = ...`, `&secret = ...`)
+        // must still be redacted (never mistaken for URL params).
+        for (input, leaked) in [
+            ("#password = hunter2", "hunter2"),
+            ("#DB_PASSWORD = s3cr3t-db", "s3cr3t-db"),
+            ("#API_KEY= opaque-value", "opaque-value"),
+            (r#"#password = "hunter2""#, "hunter2"),
+            ("#authorization = rawtoken", "rawtoken"),
+            ("&secret = hunter2", "hunter2"),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert!(!p1.contains(leaked), "{input} leaked {leaked} -> {p1}");
+            assert_eq!(redact_secrets(&p1, &[]), p1, "must be idempotent: {p1}");
+        }
+
+        // Quoted URL with obscured scheme followed by `:ECONNREFUSED` must stay idempotent
+        // without erasing the diagnostic error code.
+        let quoted_err1 = redact_secrets(
+            r#"GET "https://ex.invalid/v1?token=demo":ECONNREFUSED"#,
+            &short_ht,
+        );
+        assert_eq!(
+            quoted_err1,
+            r#"GET "[redacted]tps://ex.invalid/v1?token=[redacted]":ECONNREFUSED"#
+        );
+        assert_eq!(redact_secrets(&quoted_err1, &short_ht), quoted_err1);
+
+        // URL userinfo whose username is a keyword (`token:demo@host`) must strip credentials
+        // while keeping the destination host and path intact.
+        let kw_user = redact_secrets("https://token:demo@proxy.example.invalid/v1", &[]);
+        assert_eq!(kw_user, "https://proxy.example.invalid/v1");
+        assert_eq!(redact_secrets(&kw_user, &[]), kw_user);
     }
 }
