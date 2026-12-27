@@ -1,0 +1,262 @@
+From d7c89918de0792b5bdd13a62c37b82c6050f46b0 Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:40:41 +0000
+Subject: [PATCH 1/6] Let a program that waits for a prompt take another call
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pdd-runtime/src/code_jit/door.rs      | 43 +++++++------
+ crates/pdd-runtime/tests/code_jit_door_v2.rs | 63 ++++++++++++++++++++
+ prompts/cli/code-space-jit.prompt.md         |  2 +-
+ runtime-jit/door-v2-js.mjs                   | 10 +++-
+ test/door-v2-js.test.mjs                     | 12 ++++
+ 5 files changed, 110 insertions(+), 20 deletions(-)
+
+diff --git a/crates/pdd-runtime/src/code_jit/door.rs b/crates/pdd-runtime/src/code_jit/door.rs
+index 89b3c83ec..5cb19dce0 100644
+--- a/crates/pdd-runtime/src/code_jit/door.rs
++++ b/crates/pdd-runtime/src/code_jit/door.rs
+@@ -428,8 +428,14 @@ struct Turn<'a> {
+ }
+ 
+ impl Turn<'_> {
+-    fn ensure_setup(&self, door_name: &str, wire: &mut Wire) -> io::Result<()> {
+-        if wire.is_setup_done() {
++    fn wire(&mut self, door_name: &str) -> io::Result<&mut Wire> {
++        self.doors
++            .get_mut(door_name)
++            .ok_or_else(|| error("door-transport-busy"))
++    }
++
++    fn ensure_setup(&mut self, door_name: &str) -> io::Result<()> {
++        if self.wire(door_name)?.is_setup_done() {
+             return Ok(());
+         }
+         let mut setup = self
+@@ -445,6 +451,7 @@ impl Turn<'_> {
+             setup.record = self.config.record;
+         }
+         validate_setup(&setup, self.config.fixed_time.as_deref())?;
++        let wire = self.wire(door_name)?;
+         wire.send(json!({"v": "pdd.door.v2", "setup": setup}))?;
+         let ack = wire.read()?;
+         validate_setup_ack(&ack)?;
+@@ -466,36 +473,33 @@ impl Turn<'_> {
+             .get(&target)
+             .ok_or_else(|| error("door-invoke-denied"))?
+             .clone();
+-        // An active channel cannot consume another call until its final reply.
+-        let mut wire = self
+-            .doors
+-            .remove(&route.door)
+-            .ok_or_else(|| error("door-transport-busy"))?;
+         self.stack.push(target);
++        // The program may already be waiting for a prompt. It answers this call first, then goes on.
+         let result = self
+-            .ensure_setup(&route.door, &mut wire)
+-            .and_then(|()| self.exchange(&mut wire, &route, call));
++            .ensure_setup(&route.door)
++            .and_then(|()| self.exchange(&route, call));
+         self.stack.pop();
+         // Never reuse a channel left waiting for an intermediate response or broken on setup/timeout.
+-        if result.is_ok() {
+-            self.doors.insert(route.door, wire);
++        if result.is_err() {
++            self.doors.remove(&route.door);
+         }
+         result
+     }
+ 
+-    fn exchange(&mut self, wire: &mut Wire, route: &DoorRoute, call: Call) -> io::Result<Reply> {
++    fn exchange(&mut self, route: &DoorRoute, call: Call) -> io::Result<Reply> {
+         *self.sequence += 1;
+         let id = *self.sequence;
+         if id > 9_007_199_254_740_991 {
+             return Err(error("door-id-limit"));
+         }
+-        wire.send(json!({"v": "pdd.door.v2", "id": id, "call": call}))?;
++        self.wire(&route.door)?
++            .send(json!({"v": "pdd.door.v2", "id": id, "call": call}))?;
+         loop {
+             self.frames += 1;
+             if self.frames > 256 {
+                 return Err(error("door-frame-limit"));
+             }
+-            let frame = wire.read()?;
++            let frame = self.wire(&route.door)?.read()?;
+             if frame["id"].as_u64() != Some(id) || frame.as_object().is_none_or(|m| m.len() != 2) {
+                 return Err(error("door-invalid-frame"));
+             }
+@@ -536,7 +540,8 @@ impl Turn<'_> {
+                                 error: None,
+                             });
+                         }
+-                        wire.send(json!({"id": id, "invoke_result": result}))?;
++                        self.wire(&route.door)?
++                            .send(json!({"id": id, "invoke_result": result}))?;
+                     }
+                     Ok(Err(door_err)) => {
+                         self.dbs.savepoint_rollback(&sp)?;
+@@ -551,10 +556,11 @@ impl Turn<'_> {
+                             });
+                         }
+                         if door_err.declared {
+-                            wire.send(json!({"id": id, "error": door_err}))?;
++                            self.wire(&route.door)?
++                                .send(json!({"id": id, "error": door_err}))?;
+                         } else {
+                             self.failed = Some(door_err.code.clone());
+-                            wire.send(json!({
++                            self.wire(&route.door)?.send(json!({
+                                 "id": id,
+                                 "error": {"code": door_err.code, "declared": false}
+                             }))?;
+@@ -568,7 +574,8 @@ impl Turn<'_> {
+                 }
+             } else if let Some(action) = frame.get("port") {
+                 let result = self.port(route, action)?;
+-                wire.send(json!({"id": id, "reply": result}))?;
++                self.wire(&route.door)?
++                    .send(json!({"id": id, "reply": result}))?;
+             } else {
+                 return Err(error("door-invalid-frame"));
+             }
+diff --git a/crates/pdd-runtime/tests/code_jit_door_v2.rs b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+index 46e85cda2..d729a7407 100644
+--- a/crates/pdd-runtime/tests/code_jit_door_v2.rs
++++ b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+@@ -996,3 +996,66 @@ time.sleep(5)
+         "door-invalid-setup"
+     );
+ }
++
++// Shop code calls the pricing prompt, which calls back into the same program. The program remembers its coupon.
++#[test]
++fn a_waiting_program_takes_another_call() {
++    let tmp = tempdir().unwrap();
++    let (shop, prompt) = (tmp.path().join("shop.mjs"), tmp.path().join("prompt.mjs"));
++    fs::write(
++        &shop,
++        "let coupons = [3];
++export const redeem = () => coupons.pop() ?? 0;
++export const total = async (price, ports) => await ports.invoke('pricing.prompt.md', 'quote', price) - redeem();",
++    )
++    .unwrap();
++    fs::write(
++        &prompt,
++        "export const quote = async (price, ports) => price - await ports.invoke('coupon.prompt.md', 'redeem', null);",
++    )
++    .unwrap();
++    let mut cfg = DoorConfig::default();
++    for (prompt, op, door, invokes) in [
++        (
++            "checkout.prompt.md",
++            "total",
++            "shop",
++            Some(("pricing.prompt.md", "quote")),
++        ),
++        (
++            "pricing.prompt.md",
++            "quote",
++            "prompt",
++            Some(("coupon.prompt.md", "redeem")),
++        ),
++        ("coupon.prompt.md", "redeem", "shop", None),
++    ] {
++        cfg.routes.insert(
++            (prompt.into(), op.into()),
++            DoorRoute {
++                door: door.into(),
++                invokes: invokes
++                    .map(|(p, o)| (p.into(), o.into()))
++                    .into_iter()
++                    .collect(),
++                ..Default::default()
++            },
++        );
++    }
++    let (shop, prompt) = (js_door(&shop), js_door(&prompt));
++    let mut pool = DoorPool::new(cfg, "").unwrap();
++    pool.bind("shop".into(), shop.exec()).unwrap();
++    pool.bind("prompt".into(), prompt.exec()).unwrap();
++    let total = || Call {
++        prompt: "checkout.prompt.md".into(),
++        op: "total".into(),
++        input: json!(14),
++    };
++    let case = pool.run_case(vec![total(), total()], false).unwrap();
++    assert_eq!(case.steps[0].result, 11, "one coupon, redeemed once");
++    assert_eq!(case.steps[0].invoked.len(), 2);
++    assert_eq!(
++        case.steps[1].result, 14,
++        "the program still knows the coupon is used"
++    );
++}
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index 242d703c6..a7a62e9ad 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -116,7 +116,7 @@ Use `pdd door check` to test the binding. Ignore host stderr. Before the first `
+ 
+ On stdout, one JSON frame per line carries `{v,id,call}` with increasing positive safe integer `id` and `call` holding `prompt`, `op`, `input`. Match the exact integer on replies. Reject malformed, string or mismatched IDs → `door-invalid-frame`. Give setup or call timeouts their own distinct code → `door-timeout` (never `door-invalid-frame`) so callers and capture know an interrupted write has an unknown outcome and never retry. Finish with `result` or `error`. One persistent door process runs all sequential steps of a case (`setup` once at start, then increasing call IDs preserving in-memory module state until teardown at case end); when `steps` is `2` or more, return `persistent_process: true`.
+ 
+-Allow a declared nested `invoke` with the same call shape, returning `invoke_result` to the parent. Reject cycles (`door-cycle`) and undeclared targets (`door-invoke-denied`). When a nested call fails with an error code in the callee's declared errors (such as `OUT_OF_STOCK`), roll back only that nested call's uncommitted effects and send `{ id, error: { code, declared: true, message?, details? } }` back to the calling adapter so the caller can catch it and continue normally (`declared_error` set to that code, `execute: true` and `transaction: "retain"` unless the caller fails). Undeclared nested errors (`declared: false` or omitted) still fail and roll back the entire run with `execute: false`, `reason: "door-application-error"` and `transaction: "rollback"`.
++Allow a declared nested `invoke` with the same call shape, returning `invoke_result` to the parent. While a program waits for that answer it can receive another `call` with its own `id`, such as checkout code whose pricing prompt calls the shop's coupon code. It answers that call first. Reject cycles (`door-cycle`) and undeclared targets (`door-invoke-denied`). When a nested call fails with an error code in the callee's declared errors (such as `OUT_OF_STOCK`), roll back only that nested call's uncommitted effects and send `{ id, error: { code, declared: true, message?, details? } }` back to the calling adapter so the caller can catch it and continue normally (`declared_error` set to that code, `execute: true` and `transaction: "retain"` unless the caller fails). Undeclared nested errors (`declared: false` or omitted) still fail and roll back the entire run with `execute: false`, `reason: "door-application-error"` and `transaction: "rollback"`.
+ 
+ A `port` carries `op` and `args` and receives `reply` or `error`. Allow declared `key-value.get`, `key-value.set`, `key-value.delete`, `collection.list`, `collection.put`, `collection.delete`, `collection.append`, `clock.now`, `compute`, `sql.execute` and local-test-only `sql.local_query`. A Host session can mount multiple named database resources, each with its own isolated test copy and independent `read`/`write` grants. Both `sql.execute` (defaulting `resource` to `"default"` when omitted) and `sql.local_query` (requiring `resource`) route to that named resource; fail closed on any unknown or ungranted resource → `door-resource-denied`, and refuse queries exceeding the resource's `read` or `write` grant → `door-sql-grant-denied`.
+ 
+diff --git a/runtime-jit/door-v2-js.mjs b/runtime-jit/door-v2-js.mjs
+index 2a535a158..619b154a2 100644
+--- a/runtime-jit/door-v2-js.mjs
++++ b/runtime-jit/door-v2-js.mjs
+@@ -149,7 +149,10 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
+       await send({ v: version, setup_ok: true });
+       continue;
+     }
++    await answer(frame);
++  }
+ 
++  async function answer(frame) {
+     requireFrame(shape(frame, 'v', 'id', 'call') && frame.v === version);
+     seenCall = true;
+     const module = await ensureModule();
+@@ -167,7 +170,12 @@ export async function serveDoor(moduleOrLoader, input, write, options = {}) {
+       const work = tail.then(async () => {
+         requireFrame(!broken);
+         await send({ id, [kind]: payload });
+-        const { value } = await stream.next();
++        let { value } = await stream.next();
++        // A prompt may call this program back before it answers.
++        while (kind === 'invoke' && shape(value, 'v', 'id', 'call')) {
++          await answer(value);
++          ({ value } = await stream.next());
++        }
+         const key = kind === 'invoke' ? 'invoke_result' : 'reply';
+         requireFrame(value?.id === id);
+         if (shape(value, 'id', 'error') && isSafeErrorObject(value.error)) {
+diff --git a/test/door-v2-js.test.mjs b/test/door-v2-js.test.mjs
+index deb76dfbd..7cd73f65d 100644
+--- a/test/door-v2-js.test.mjs
++++ b/test/door-v2-js.test.mjs
+@@ -62,6 +62,18 @@ for (const python of [false, true]) {
+   });
+ }
+ 
++test('a program that waits for a prompt answers another call first', t => {
++  const result = run(t, [call(1), call(2, 'handle_event'), call(3), { id: 2, invoke_result: 1000 }, { id: 2, reply: 'stored' }]);
++  assert.equal(result.status, 0, result.stderr);
++  assert.deepEqual(result.stdout.trim().split('\n').map(x => JSON.parse(x)), [
++    { id: 1, result: 1 },
++    { id: 2, invoke: { prompt: 'tax.prompt.md', op: 'price', input: 9 } },
++    { id: 3, result: 2 },
++    { id: 2, port: { op: 'sql.execute', args: { statement: 'save', params: [1000] } } },
++    { id: 2, result: 'stored' },
++  ]);
++});
++
+ test('invalid IDs, duplicate calls and mismatched replies terminate the wire', t => {
+   for (const frames of [[call('1')], [call(0)], [call(2.3)], [call(1), call(1)],
+     [call(1, 'handle_event'), { id: 2, invoke_result: 10 }]]) {
+-- 
+2.43.0
+

@@ -1,0 +1,567 @@
+From f99a4423662837b2585fa7b1d560b992af1d0b39 Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:44:05 +0000
+Subject: [PATCH 4/6] Give copied databases the fixed time and their latest
+ rows
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pdd-runtime/Cargo.toml                |   2 +-
+ crates/pdd-runtime/src/code_jit/door.rs      |  13 +-
+ crates/pdd-runtime/src/code_jit/door_sql.rs  | 289 +++++--------------
+ crates/pdd-runtime/tests/code_jit_door_v2.rs |  79 +++++
+ prompts/cli/code-space-jit.prompt.md         |   2 +-
+ 5 files changed, 153 insertions(+), 232 deletions(-)
+
+diff --git a/crates/pdd-runtime/Cargo.toml b/crates/pdd-runtime/Cargo.toml
+index 3bee622fa..5bb54b6f9 100644
+--- a/crates/pdd-runtime/Cargo.toml
++++ b/crates/pdd-runtime/Cargo.toml
+@@ -14,7 +14,7 @@ pdd-infra = { path = "../pdd-infra" }
+ percent-encoding.workspace = true
+ regex.workspace = true
+ reqwest.workspace = true
+-rusqlite = { version = "0.32.1", features = ["bundled"] }
++rusqlite = { version = "0.32.1", features = ["bundled", "functions"] }
+ serde.workspace = true
+ serde_json.workspace = true
+ sha2.workspace = true
+diff --git a/crates/pdd-runtime/src/code_jit/door.rs b/crates/pdd-runtime/src/code_jit/door.rs
+index d865fc397..e14e6aa00 100644
+--- a/crates/pdd-runtime/src/code_jit/door.rs
++++ b/crates/pdd-runtime/src/code_jit/door.rs
+@@ -190,19 +190,14 @@ struct State {
+ 
+ impl DoorPool {
+     pub fn new(config: DoorConfig, seed: &str) -> io::Result<Self> {
+-        let fixed_dt = match config.fixed_time.as_deref() {
+-            Some(raw) => Some(parse_fixed_time(raw)?),
++        let fixed_time = match config.fixed_time.as_deref() {
++            Some(raw) => Some((parse_fixed_time(raw)?, raw.to_owned())),
+             None => None,
+         };
+         for setup in config.setups.values() {
+             validate_setup(setup, config.fixed_time.as_deref())?;
+         }
+-        let dbs = DbPool::open(
+-            &config.databases,
+-            seed,
+-            fixed_dt,
+-            config.fixed_time.as_deref(),
+-        )?;
++        let dbs = DbPool::open(&config.databases, seed, fixed_time.as_ref())?;
+         Ok(Self {
+             dbs,
+             config,
+@@ -792,7 +787,6 @@ impl Turn<'_> {
+                     sql,
+                     params,
+                     SqlExecOptions {
+-                        fixed_time: self.dbs.fixed_time.as_ref(),
+                         grants,
+                         enforce_single_stmt: false,
+                         local_query: false,
+@@ -830,7 +824,6 @@ impl Turn<'_> {
+                     sql,
+                     params,
+                     SqlExecOptions {
+-                        fixed_time: self.dbs.fixed_time.as_ref(),
+                         grants,
+                         enforce_single_stmt: true,
+                         local_query: true,
+diff --git a/crates/pdd-runtime/src/code_jit/door_sql.rs b/crates/pdd-runtime/src/code_jit/door_sql.rs
+index eccbf939a..b2512fd11 100644
+--- a/crates/pdd-runtime/src/code_jit/door_sql.rs
++++ b/crates/pdd-runtime/src/code_jit/door_sql.rs
+@@ -3,6 +3,8 @@
+ use super::executor::error;
+ use chrono::{DateTime, Utc};
+ use rusqlite::{
++    functions::FunctionFlags,
++    params_from_iter,
+     types::{Value as Sql, ValueRef},
+     Connection,
+ };
+@@ -14,7 +16,7 @@ use std::{
+     path::{Path, PathBuf},
+     sync::{
+         atomic::{AtomicBool, Ordering},
+-        Arc,
++        Arc, Mutex,
+     },
+     thread,
+     time::Duration,
+@@ -60,7 +62,6 @@ pub(super) struct MountedDb {
+ pub(super) struct DbPool {
+     _scratch: TempDir,
+     pub dbs: BTreeMap<String, MountedDb>,
+-    pub fixed_time: Option<(DateTime<Utc>, String)>,
+ }
+ 
+ pub(super) struct SqlExecution {
+@@ -73,14 +74,13 @@ impl DbPool {
+     pub fn open(
+         resources: &BTreeMap<String, DatabaseResource>,
+         default_seed: &str,
+-        fixed_time: Option<DateTime<Utc>>,
+-        fixed_time_raw: Option<&str>,
++        fixed_time: Option<&(DateTime<Utc>, String)>,
+     ) -> io::Result<Self> {
+         let scratch = tempfile::tempdir()?;
+         let mut dbs = BTreeMap::new();
+         for (name, res) in resources {
+             identifier(name)?;
+-            let conn = open_isolated_db(scratch.path(), name, res, fixed_time, fixed_time_raw)?;
++            let conn = open_isolated_db(scratch.path(), name, res, fixed_time)?;
+             dbs.insert(
+                 name.clone(),
+                 MountedDb {
+@@ -98,13 +98,7 @@ impl DbPool {
+                     write: true,
+                 },
+             };
+-            let conn = open_isolated_db(
+-                scratch.path(),
+-                "default",
+-                &default_res,
+-                fixed_time,
+-                fixed_time_raw,
+-            )?;
++            let conn = open_isolated_db(scratch.path(), "default", &default_res, fixed_time)?;
+             dbs.insert(
+                 "default".into(),
+                 MountedDb {
+@@ -116,9 +110,6 @@ impl DbPool {
+         Ok(Self {
+             _scratch: scratch,
+             dbs,
+-            fixed_time: fixed_time
+-                .zip(fixed_time_raw)
+-                .map(|(dt, raw)| (dt, raw.to_owned())),
+         })
+     }
+ 
+@@ -185,22 +176,29 @@ fn open_isolated_db(
+     scratch: &Path,
+     name: &str,
+     res: &DatabaseResource,
+-    fixed_time: Option<DateTime<Utc>>,
+-    fixed_time_raw: Option<&str>,
++    fixed_time: Option<&(DateTime<Utc>, String)>,
+ ) -> io::Result<Connection> {
+     let conn = if let Some(source) = &res.source_path {
+         let dest = scratch.join(format!("{name}.sqlite"));
+         fs::copy(source, &dest)?;
++        // In WAL mode the latest rows are in a file beside the database.
++        let beside = |path: &Path| {
++            let mut name = path.as_os_str().to_owned();
++            name.push("-wal");
++            PathBuf::from(name)
++        };
++        if beside(source).exists() {
++            fs::copy(beside(source), beside(&dest))?;
++        }
+         Connection::open(&dest).map_err(io::Error::other)?
+     } else {
+         Connection::open_in_memory().map_err(io::Error::other)?
+     };
++    if let Some(fixed) = fixed_time {
++        fix_clock(&conn, fixed).map_err(io::Error::other)?;
++    }
+     if !res.seed.trim().is_empty() {
+-        let seed_sql = match (fixed_time, fixed_time_raw) {
+-            (Some(dt), Some(raw)) => rewrite_sql_clock(&res.seed, dt, raw),
+-            _ => res.seed.clone(),
+-        };
+-        conn.execute_batch(&seed_sql).map_err(io::Error::other)?;
++        conn.execute_batch(&res.seed).map_err(io::Error::other)?;
+     }
+     Ok(conn)
+ }
+@@ -362,204 +360,60 @@ pub fn classify_single_sql(sql: &str) -> io::Result<SqlKind> {
+     }
+ }
+ 
+-fn empty_call_end(bytes: &[u8], start: usize) -> Option<usize> {
+-    let mut j = start;
+-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+-        j += 1;
++/// Makes every SQLite clock give the fixed time, in queries as well as in the column defaults,
++/// triggers and views that a copied database brings along. Each function runs on a second
++/// connection, so SQLite's own rules for modifiers and result types still apply.
++fn fix_clock(conn: &Connection, (fixed, raw): &(DateTime<Utc>, String)) -> rusqlite::Result<()> {
++    let flags = FunctionFlags::SQLITE_UTF8
++        | FunctionFlags::SQLITE_DETERMINISTIC
++        | FunctionFlags::SQLITE_INNOCUOUS;
++    let texts = [
++        ("clock_now", raw.clone()),
++        (
++            "current_timestamp",
++            fixed.format("%Y-%m-%d %H:%M:%S").to_string(),
++        ),
++        ("current_date", fixed.format("%Y-%m-%d").to_string()),
++        ("current_time", fixed.format("%H:%M:%S").to_string()),
++    ];
++    for (name, text) in texts {
++        conn.create_scalar_function(name, 0, flags, move |_| Ok(text.clone()))?;
+     }
+-    if j >= bytes.len() || bytes[j] != b'(' {
+-        return None;
+-    }
+-    j += 1;
+-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+-        j += 1;
+-    }
+-    if j < bytes.len() && bytes[j] == b')' {
+-        Some(j + 1)
+-    } else {
+-        None
+-    }
+-}
+-
+-pub(super) fn rewrite_sql_clock(sql: &str, dt: DateTime<Utc>, raw_iso: &str) -> String {
+-    let iso_lit = format!("'{}'", raw_iso.replace('\'', "''"));
+-    let datetime_lit = format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S"));
+-    let date_lit = format!("'{}'", dt.format("%Y-%m-%d"));
+-    let time_lit = format!("'{}'", dt.format("%H:%M:%S"));
+-    let unix_lit = dt.timestamp().to_string();
+-
+-    let bytes = sql.as_bytes();
+-    let mut out = String::with_capacity(sql.len() + 32);
+-    let mut i = 0;
+-    let mut active_clock_fn_depth: Option<usize> = None;
+-    let mut paren_depth: usize = 0;
+-    let mut pending_clock_fn = false;
+-
+-    while i < bytes.len() {
+-        let b = bytes[i];
+-        // Preserve comments verbatim
+-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+-            let start = i;
+-            i += 2;
+-            while i < bytes.len() && bytes[i] != b'\n' {
+-                i += 1;
++    let plain = Arc::new(Mutex::new(Connection::open_in_memory()?));
++    let now = fixed.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
++    for (name, first_time) in [
++        ("date", 0),
++        ("time", 0),
++        ("datetime", 0),
++        ("julianday", 0),
++        ("unixepoch", 0),
++        ("strftime", 1),
++        ("timediff", 0),
++    ] {
++        let (plain, now) = (Arc::clone(&plain), now.clone());
++        conn.create_scalar_function(name, -1, flags, move |ctx| {
++            let mut args = (0..ctx.len())
++                .map(|i| ctx.get::<Sql>(i))
++                .collect::<rusqlite::Result<Vec<_>>>()?;
++            if args.len() == first_time && name != "timediff" {
++                args.push(Sql::Text(now.clone()));
+             }
+-            out.push_str(&sql[start..i]);
+-            continue;
+-        }
+-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+-            let start = i;
+-            i += 2;
+-            while i + 1 < bytes.len() {
+-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+-                    i += 2;
+-                    break;
+-                }
+-                i += 1;
+-            }
+-            out.push_str(&sql[start..i]);
+-            continue;
+-        }
+-        // Single-quoted string literal: replace 'now' inside SQLite date/time functions
+-        if b == b'\'' {
+-            let start = i;
+-            i += 1;
+-            while i < bytes.len() {
+-                if bytes[i] == b'\'' {
+-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+-                        i += 2;
+-                        continue;
+-                    }
+-                    i += 1;
+-                    break;
++            let times = if name == "timediff" { 2 } else { 1 };
++            for arg in args.iter_mut().skip(first_time).take(times) {
++                if matches!(arg, Sql::Text(t) if t.eq_ignore_ascii_case("now")) {
++                    *arg = Sql::Text(now.clone());
+                 }
+-                i += 1;
+-            }
+-            let lit = &sql[start..i];
+-            if active_clock_fn_depth.is_some() && lit.eq_ignore_ascii_case("'now'") {
+-                out.push_str(&datetime_lit);
+-            } else {
+-                out.push_str(lit);
+             }
+-            pending_clock_fn = false;
+-            continue;
+-        }
+-        // Quoted identifier verbatim
+-        if b == b'"' || b == b'`' || b == b'[' {
+-            let close = if b == b'[' { b']' } else { b };
+-            let start = i;
+-            i += 1;
+-            while i < bytes.len() {
+-                if bytes[i] == close {
+-                    if close != b']' && i + 1 < bytes.len() && bytes[i + 1] == close {
+-                        i += 2;
+-                        continue;
+-                    }
+-                    i += 1;
+-                    break;
+-                }
+-                i += 1;
+-            }
+-            out.push_str(&sql[start..i]);
+-            pending_clock_fn = false;
+-            continue;
+-        }
+-        if b.is_ascii_alphabetic() || b == b'_' {
+-            let start = i;
+-            i += 1;
+-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+-                i += 1;
+-            }
+-            let word = &sql[start..i];
+-            let upper = word.to_ascii_uppercase();
+-            match upper.as_str() {
+-                "CLOCK_NOW" => {
+-                    if let Some(end) = empty_call_end(bytes, i) {
+-                        out.push_str(&iso_lit);
+-                        i = end;
+-                    } else {
+-                        out.push_str(word);
+-                    }
+-                    pending_clock_fn = false;
+-                }
+-                "CURRENT_TIMESTAMP" => {
+-                    out.push_str(&datetime_lit);
+-                    pending_clock_fn = false;
+-                }
+-                "CURRENT_DATE" => {
+-                    out.push_str(&date_lit);
+-                    pending_clock_fn = false;
+-                }
+-                "CURRENT_TIME" => {
+-                    out.push_str(&time_lit);
+-                    pending_clock_fn = false;
+-                }
+-                "DATETIME" | "DATE" | "TIME" | "STRFTIME" | "UNIXEPOCH" | "JULIANDAY" => {
+-                    if let Some(end) = empty_call_end(bytes, i) {
+-                        match upper.as_str() {
+-                            "DATETIME" => {
+-                                out.push_str(&datetime_lit);
+-                                i = end;
+-                            }
+-                            "DATE" => {
+-                                out.push_str(&date_lit);
+-                                i = end;
+-                            }
+-                            "TIME" => {
+-                                out.push_str(&time_lit);
+-                                i = end;
+-                            }
+-                            "UNIXEPOCH" => {
+-                                out.push_str(&unix_lit);
+-                                i = end;
+-                            }
+-                            _ => out.push_str(word),
+-                        }
+-                        pending_clock_fn = false;
+-                    } else {
+-                        out.push_str(word);
+-                        pending_clock_fn = true;
+-                    }
+-                }
+-                _ => {
+-                    out.push_str(word);
+-                    pending_clock_fn = false;
+-                }
+-            }
+-            continue;
+-        }
+-        if b == b'(' {
+-            paren_depth += 1;
+-            if pending_clock_fn && active_clock_fn_depth.is_none() {
+-                active_clock_fn_depth = Some(paren_depth);
+-            }
+-            pending_clock_fn = false;
+-            out.push('(');
+-            i += 1;
+-            continue;
+-        }
+-        if b == b')' {
+-            if active_clock_fn_depth == Some(paren_depth) {
+-                active_clock_fn_depth = None;
+-            }
+-            paren_depth = paren_depth.saturating_sub(1);
+-            pending_clock_fn = false;
+-            out.push(')');
+-            i += 1;
+-            continue;
+-        }
+-        if !b.is_ascii_whitespace() {
+-            pending_clock_fn = false;
+-        }
+-        let ch = sql[i..].chars().next().unwrap();
+-        out.push(ch);
+-        i += ch.len_utf8();
++            let marks = vec!["?"; args.len()].join(",");
++            let plain = plain.lock().unwrap_or_else(|e| e.into_inner());
++            let mut call = plain.prepare_cached(&format!("SELECT {name}({marks})"))?;
++            call.query_row(params_from_iter(args), |row| row.get::<_, Sql>(0))
++        })?;
+     }
+-    out
++    Ok(())
+ }
+ 
+-pub(super) struct SqlExecOptions<'a> {
+-    pub fixed_time: Option<&'a (DateTime<Utc>, String)>,
++pub(super) struct SqlExecOptions {
+     pub grants: DbGrants,
+     pub enforce_single_stmt: bool,
+     pub local_query: bool,
+@@ -570,10 +424,9 @@ pub(super) fn execute_sql(
+     db: &Connection,
+     sql: &str,
+     params: &Value,
+-    opts: SqlExecOptions<'_>,
++    opts: SqlExecOptions,
+ ) -> io::Result<SqlExecution> {
+     let SqlExecOptions {
+-        fixed_time,
+         grants,
+         enforce_single_stmt,
+         local_query,
+@@ -596,10 +449,6 @@ pub(super) fn execute_sql(
+     } else {
+         None
+     };
+-    let effective_sql = match fixed_time {
+-        Some((dt, raw)) => rewrite_sql_clock(sql, *dt, raw),
+-        None => sql.to_owned(),
+-    };
+     let timed_out = Arc::new(AtomicBool::new(false));
+     let done = Arc::new(AtomicBool::new(false));
+     let handle = db.get_interrupt_handle();
+@@ -657,7 +506,7 @@ pub(super) fn execute_sql(
+         }
+     };
+ 
+-    let mut stmt = db.prepare(&effective_sql).map_err(&map_sql_err)?;
++    let mut stmt = db.prepare(sql).map_err(&map_sql_err)?;
+     let kind = if !stmt.readonly() {
+         SqlKind::Write
+     } else {
+diff --git a/crates/pdd-runtime/tests/code_jit_door_v2.rs b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+index f44c2e9fb..2bd707695 100644
+--- a/crates/pdd-runtime/tests/code_jit_door_v2.rs
++++ b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+@@ -1246,3 +1246,82 @@ export async function reserve(lines, ports) {
+     let refused = pool.run(reserve(json!([["tea", 1]])), false).unwrap_err();
+     assert_eq!(refused.to_string(), "OUT_OF_STOCK");
+ }
++
++// The table brings its own `default current_timestamp`, and its latest row is still in the -wal file.
++#[test]
++fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {
++    let tmp = tempdir().unwrap();
++    let source = tmp.path().join("shop.sqlite");
++    let live = Connection::open(&source).unwrap();
++    live.execute_batch(
++        "PRAGMA journal_mode = WAL;
++         CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
++         INSERT INTO orders (state, created_at) VALUES ('old', '2026-01-01 00:00:00');",
++    )
++    .unwrap();
++    let module = tmp.path().join("sql.mjs");
++    fs::write(
++        &module,
++        "export const sql = ([text, params], ports) => ports.call('sql.local_query', { resource: 'shop', sql: text, params });",
++    )
++    .unwrap();
++    let grants = DbGrants {
++        read: true,
++        write: true,
++    };
++    let mut cfg = DoorConfig {
++        local_test_mode: true,
++        fixed_time: Some("2026-01-15T12:00:00Z".into()),
++        ..Default::default()
++    };
++    cfg.databases.insert(
++        "shop".into(),
++        DatabaseResource {
++            source_path: Some(source),
++            grants,
++            ..Default::default()
++        },
++    );
++    cfg.routes.insert(
++        ("shop.prompt.md".into(), "sql".into()),
++        DoorRoute {
++            door: "shop".into(),
++            actions: BTreeSet::from(["sql.local_query".into()]),
++            db_grants: BTreeMap::from([("shop".into(), grants)]),
++            ..Default::default()
++        },
++    );
++    let shop = js_door(&module);
++    let mut pool = DoorPool::new(cfg, "").unwrap();
++    pool.bind("shop".into(), shop.exec()).unwrap();
++    let mut sql = |text: &str, params: Value| {
++        let call = Call {
++            prompt: "shop.prompt.md".into(),
++            op: "sql".into(),
++            input: json!([text, params]),
++        };
++        pool.run(call, false).unwrap().result
++    };
++    sql("INSERT INTO orders (state) VALUES ('new')", json!([]));
++    let orders = sql(
++        "SELECT state, created_at FROM orders ORDER BY id",
++        json!([]),
++    );
++    assert_eq!(
++        orders["rows"],
++        json!([
++            {"state": "old", "created_at": "2026-01-01 00:00:00"},
++            {"state": "new", "created_at": "2026-01-15 12:00:00"}
++        ])
++    );
++    let clocks = sql(
++        "SELECT datetime(?) AS bound, date('now', '+1 day') AS tomorrow, strftime('%Y') AS year, unixepoch() AS seconds,
++                julianday('now') - julianday('2026-01-14 12:00:00') AS days, (unixepoch('2026-01-03') - unixepoch('2026-01-01')) / 86400 AS whole_days",
++        json!(["now"]),
++    );
++    assert_eq!(
++        clocks["rows"][0],
++        json!({"bound": "2026-01-15 12:00:00", "tomorrow": "2026-01-16", "year": "2026", "seconds": 1768478400, "days": 1, "whole_days": 2})
++    );
++    drop(live);
++}
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index e42975b19..c1fb94d6f 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -122,7 +122,7 @@ A `port` carries `op` and `args` and receives `reply` or `error`. Allow declared
+ 
+ `sql.execute` requires an allowlisted statement identifier and separate array or object `params`; reject raw SQL or missing parameters → `door-invalid-action`. `sql.local_query` accepts `{ resource, sql, params }` only when `local_test_mode` is `true` against an isolated test DB copy; refuse it outside local test mode → `door-local-test-only`, reject multi-statement or administrative SQL or missing parameters → `door-invalid-action`, classify single-statement reads vs writes against the resource's grants, and return rows and affected count.
+ 
+-When `fixed_time` (an RFC 3339 UTC timestamp on `door_check` or `setup`) is configured, return that exact timestamp in `clock`, send it in `setup` for the language clock, return it from `clock.now`, and bind it to every mounted test database clock (`clock_now()` and SQL `'now'`/`CURRENT_TIMESTAMP`). When `record` (on `door_check` or `setup`) is `true`, set `recorded: true` and record detailed nested call inputs/outputs/errors, DB query parameters/rows, and per-resource before/after table snapshots; when `record` is `false` or omitted, set `recorded: false` and keep the lightweight summary with zero snapshot overhead. Return `resource` when a named database resource is targeted. The check summarizes the nested target as `invoked` and accepted `actions` in order. Across nested calls, `retain` successful hybrid effects within the scratch session. On failure or comparison-only turns, `rollback` the whole transaction including database writes across all mounted resources.
++When `fixed_time` (an RFC 3339 UTC timestamp on `door_check` or `setup`) is configured, return that exact timestamp in `clock`, send it in `setup` for the language clock, return it from `clock.now`, and make it the clock of every mounted test database: `clock_now()`, `'now'` and `CURRENT_TIMESTAMP`, including the column defaults, triggers and views that a copied database already has. A copy includes the rows still in its `-wal` file. When `record` (on `door_check` or `setup`) is `true`, set `recorded: true` and record detailed nested call inputs/outputs/errors, DB query parameters/rows, and per-resource before/after table snapshots; when `record` is `false` or omitted, set `recorded: false` and keep the lightweight summary with zero snapshot overhead. Return `resource` when a named database resource is targeted. The check summarizes the nested target as `invoked` and accepted `actions` in order. Across nested calls, `retain` successful hybrid effects within the scratch session. On failure or comparison-only turns, `rollback` the whole transaction including database writes across all mounted resources.
+ 
+ ## A save starts reverse sync
+ 
+-- 
+2.43.0
+

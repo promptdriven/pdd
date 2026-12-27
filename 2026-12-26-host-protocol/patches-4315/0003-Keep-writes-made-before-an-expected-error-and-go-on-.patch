@@ -1,0 +1,264 @@
+From 31ed293e2d7a289130e0724d84cd6dd0b4a8bb98 Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:42:30 +0000
+Subject: [PATCH 3/6] Keep writes made before an expected error, and go on with
+ the case
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pdd-runtime/src/code_jit/door.rs      | 42 ++++++++-
+ crates/pdd-runtime/tests/code_jit_door_v2.rs | 98 +++++++++++++++++++-
+ prompts/cli/code-space-jit.prompt.md         |  2 +-
+ 3 files changed, 133 insertions(+), 9 deletions(-)
+
+diff --git a/crates/pdd-runtime/src/code_jit/door.rs b/crates/pdd-runtime/src/code_jit/door.rs
+index ea9c3dfdb..d865fc397 100644
+--- a/crates/pdd-runtime/src/code_jit/door.rs
++++ b/crates/pdd-runtime/src/code_jit/door.rs
+@@ -154,6 +154,9 @@ pub struct DoorConfig {
+ #[derive(Debug, Default, Serialize)]
+ pub struct Check {
+     pub result: Value,
++    /// The expected error that ended the call. What the code wrote before it stays written.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub error: Option<DoorError>,
+     pub invoked: Vec<Target>,
+     pub actions: Vec<String>,
+     pub transaction: &'static str,
+@@ -246,6 +249,7 @@ impl DoorPool {
+         self.run(call, true)
+     }
+ 
++    /// Runs one call. An expected error is an `Err` here, so no caller can take it for an answer.
+     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+         self.run_at(call, comparison_only, self.revision)
+     }
+@@ -265,6 +269,24 @@ impl DoorPool {
+         call: Call,
+         comparison_only: bool,
+         expected_world_revision: u64,
++    ) -> io::Result<Check> {
++        let check = self.turn_at(call, comparison_only, expected_world_revision)?;
++        match &check.error {
++            Some(expected) => Err(error(&expected.code)),
++            None => Ok(check),
++        }
++    }
++
++    /// Runs one call and reports an expected error in the `Check`, together with its record.
++    pub fn turn(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
++        self.turn_at(call, comparison_only, self.revision)
++    }
++
++    pub fn turn_at(
++        &mut self,
++        call: Call,
++        comparison_only: bool,
++        expected_world_revision: u64,
+     ) -> io::Result<Check> {
+         if self.uncertain {
+             return Err(error("uncertain-effect"));
+@@ -311,6 +333,8 @@ impl DoorPool {
+         });
+         let turn_outcome = match &result {
+             Err(_) => Outcome::Unknown,
++            // What the code wrote before an expected error stays, so the world has a new revision.
++            Ok(Err(e)) if e.declared && failed.is_none() && !comparison_only => Outcome::Returned,
+             Ok(Err(_)) => Outcome::DomainError,
+             Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
+             Ok(Ok(_)) => Outcome::Returned,
+@@ -337,6 +361,10 @@ impl DoorPool {
+         }
+         let value = match result {
+             Ok(Ok(val)) => val,
++            Ok(Err(door_err)) if door_err.declared => {
++                report.error = Some(door_err);
++                Value::Null
++            }
+             Ok(Err(door_err)) => {
+                 self.rollback_savepoint("pdd_turn");
+                 return Err(error(&door_err.code));
+@@ -388,14 +416,15 @@ impl DoorPool {
+     /// Run sequential steps of a case against the same persistent door processes.
+     /// Sends `setup` once per door process, preserves in-memory module state and
+     /// intermediate database/state mutations across steps, and tears down all
+-    /// door child processes cleanly before returning.
++    /// door child processes cleanly before returning. A step that ends in an expected
++    /// error reports it, and the next step runs.
+     pub fn run_case(&mut self, steps: Vec<Call>, comparison_only: bool) -> io::Result<CaseReport> {
+         let initial_state = self.state.clone();
+         let initial_revision = self.revision;
+         self.dbs.savepoint_begin("pdd_case")?;
+         let mut reports = Vec::with_capacity(steps.len());
+         for step in steps {
+-            match self.run(step, false) {
++            match self.turn(step, false) {
+                 Ok(check) => reports.push(check),
+                 Err(err) => {
+                     self.rollback_savepoint("pdd_case");
+@@ -570,8 +599,13 @@ impl Turn<'_> {
+                             .send(json!({"id": id, "invoke_result": result}))?;
+                     }
+                     Ok(Err(door_err)) => {
+-                        self.dbs.savepoint_rollback(&sp)?;
+-                        *self.state = saved_state;
++                        // Ordinary code keeps what it wrote before an expected error, and so does a prompt.
++                        if door_err.declared {
++                            self.dbs.savepoint_release(&sp)?;
++                        } else {
++                            self.dbs.savepoint_rollback(&sp)?;
++                            *self.state = saved_state;
++                        }
+                         if let Some(rec) = self.recording.as_mut() {
+                             rec.calls.push(RecordedCall {
+                                 prompt: nested_prompt,
+diff --git a/crates/pdd-runtime/tests/code_jit_door_v2.rs b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+index eab26e317..f44c2e9fb 100644
+--- a/crates/pdd-runtime/tests/code_jit_door_v2.rs
++++ b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+@@ -581,7 +581,7 @@ export async function place_order(input, ports) {
+         &inventory_path,
+         r#"
+ export async function reserve(input, ports) {
+-  // Speculative write that MUST be rolled back when reserve throws a declared error!
++  // Ordinary code keeps this write when it throws a declared error, and so does the Host.
+   await ports.call('sql.local_query', {
+     resource: 'inventory',
+     sql: 'UPDATE stock SET qty = qty - 1 WHERE sku = ?',
+@@ -676,7 +676,7 @@ export async function reserve(input, ports) {
+     };
+ 
+     // 1) Declared OUT_OF_STOCK: caller catches it, run SUCCEEDS and retains caller's DB write,
+-    //    while rolling back inventory's speculative decrement! Also verifies Point 5 recording!
++    //    and inventory keeps the write it made first, as it does on its own. Also verifies Point 5 recording!
+     let mut pool_rec = make_pool(true);
+     let check = pool_rec
+         .run(
+@@ -711,7 +711,7 @@ export async function reserve(input, ports) {
+     assert_eq!(rec.calls[0].error.as_ref().unwrap().code, "OUT_OF_STOCK");
+     assert!(rec.calls[0].error.as_ref().unwrap().declared);
+     assert_eq!(rec.db_calls.len(), 3);
+-    // before_tables had empty orders and qty=3 espresso; after_tables has backordered order and STILL qty=3!
++    // before_tables had empty orders and qty=3 espresso; after_tables has backordered order and qty=2.
+     assert_eq!(rec.before_tables["orders"]["orders"], Vec::<Value>::new());
+     assert_eq!(
+         rec.after_tables["orders"]["orders"],
+@@ -723,7 +723,7 @@ export async function reserve(input, ports) {
+     );
+     assert_eq!(
+         rec.after_tables["inventory"]["stock"],
+-        vec![json!({"sku": "espresso", "qty": 3})]
++        vec![json!({"sku": "espresso", "qty": 2})]
+     );
+ 
+     // 2) Default record=false produces lightweight report (recording == None)
+@@ -1156,3 +1156,93 @@ for line in sys.stdin: print(json.dumps(dict(id=json.loads(line)["id"], result={
+     let another_time = setup(true, Some("2026-01-15T12:00:00Z"));
+     assert_eq!(swapped(another_time), (json!(["src/pricing.rs"]), 2));
+ }
++
++// The cart takes two teas, then finds no milk. On its own, this code leaves one tea.
++#[test]
++fn an_expected_error_keeps_earlier_writes_and_the_case_goes_on() {
++    let tmp = tempdir().unwrap();
++    let shop = tmp.path().join("shop.mjs");
++    fs::write(
++        &shop,
++        r#"
++export async function reserve(lines, ports) {
++  for (const [sku, qty] of lines) {
++    const sql = (text, params) => ports.call('sql.local_query', { resource: 'shop', sql: text, params });
++    const taken = await sql('UPDATE items SET stock = stock - ? WHERE sku = ? AND stock >= ?', [qty, sku, qty]);
++    if (!taken.affectedRows) throw Object.assign(new Error(`no ${sku}`), { code: 'OUT_OF_STOCK' });
++  }
++  return 'reserved';
++}
++"#,
++    )
++    .unwrap();
++    let grants = DbGrants {
++        read: true,
++        write: true,
++    };
++    let mut cfg = DoorConfig {
++        local_test_mode: true,
++        record: true,
++        ..Default::default()
++    };
++    cfg.databases.insert(
++        "shop".into(),
++        DatabaseResource {
++            seed: "CREATE TABLE items (sku TEXT PRIMARY KEY, stock INTEGER);
++                   INSERT INTO items VALUES ('tea', 3), ('milk', 0);"
++                .into(),
++            grants,
++            ..Default::default()
++        },
++    );
++    cfg.routes.insert(
++        ("inventory.prompt.md".into(), "reserve".into()),
++        DoorRoute {
++            door: "shop".into(),
++            actions: BTreeSet::from(["sql.local_query".into()]),
++            errors: BTreeSet::from(["OUT_OF_STOCK".into()]),
++            db_grants: BTreeMap::from([("shop".into(), grants)]),
++            ..Default::default()
++        },
++    );
++    let shop = js_door(&shop);
++    let mut pool = DoorPool::new(cfg, "").unwrap();
++    pool.bind("shop".into(), shop.exec()).unwrap();
++    let reserve = |lines: Value| Call {
++        prompt: "inventory.prompt.md".into(),
++        op: "reserve".into(),
++        input: lines,
++    };
++    let case = pool
++        .run_case(
++            vec![
++                reserve(json!([["tea", 2], ["milk", 1]])),
++                reserve(json!([["tea", 1]])),
++            ],
++            false,
++        )
++        .unwrap();
++    let refused = &case.steps[0];
++    let error = refused.error.as_ref().unwrap();
++    assert_eq!(
++        (error.code.as_str(), error.message.as_deref()),
++        ("OUT_OF_STOCK", Some("no milk"))
++    );
++    let record = refused.recording.as_ref().unwrap();
++    assert_eq!(record.db_calls.len(), 2);
++    let teas = |tables: &TableSnapshots| tables["shop"]["items"][0]["stock"].clone();
++    assert_eq!(
++        (teas(&record.before_tables), teas(&record.after_tables)),
++        (json!(3), json!(1))
++    );
++    let last = &case.steps[1];
++    assert_eq!(
++        (&last.result, last.error.is_none()),
++        (&json!("reserved"), true)
++    );
++    assert_eq!(teas(&last.recording.as_ref().unwrap().after_tables), 0);
++    // A caller that only takes answers gets an error, never an empty answer.
++    pool.bind("shop".into(), shop.exec()).unwrap();
++    let refused = pool.run(reserve(json!([["tea", 1]])), false).unwrap_err();
++    assert_eq!(refused.to_string(), "OUT_OF_STOCK");
++}
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index 4f4073ead..e42975b19 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -116,7 +116,7 @@ Use `pdd door check` to test the binding. Ignore host stderr. Before the first `
+ 
+ On stdout, one JSON frame per line carries `{v,id,call}` with increasing positive safe integer `id` and `call` holding `prompt`, `op`, `input`. Match the exact integer on replies. Reject malformed, string or mismatched IDs → `door-invalid-frame`. Give setup or call timeouts their own distinct code → `door-timeout` (never `door-invalid-frame`) so callers and capture know an interrupted write has an unknown outcome and never retry. Finish with `result` or `error`. One persistent door process runs all sequential steps of a case (`setup` once at start, then increasing call IDs preserving in-memory module state until teardown at case end); when `steps` is `2` or more, return `persistent_process: true`.
+ 
+-Allow a declared nested `invoke` with the same call shape, returning `invoke_result` to the parent. While a program waits for that answer it can receive another `call` with its own `id`, such as checkout code whose pricing prompt calls the shop's coupon code. It answers that call first. Reject cycles (`door-cycle`) and undeclared targets (`door-invoke-denied`). When a nested call fails with an error code in the callee's declared errors (such as `OUT_OF_STOCK`), roll back only that nested call's uncommitted effects and send `{ id, error: { code, declared: true, message?, details? } }` back to the calling adapter so the caller can catch it and continue normally (`declared_error` set to that code, `execute: true` and `transaction: "retain"` unless the caller fails). Undeclared nested errors (`declared: false` or omitted) still fail and roll back the entire run with `execute: false`, `reason: "door-application-error"` and `transaction: "rollback"`.
++Allow a declared nested `invoke` with the same call shape, returning `invoke_result` to the parent. While a program waits for that answer it can receive another `call` with its own `id`, such as checkout code whose pricing prompt calls the shop's coupon code. It answers that call first. Reject cycles (`door-cycle`) and undeclared targets (`door-invoke-denied`). When a nested call fails with an error code in the callee's declared errors (such as `OUT_OF_STOCK`), send `{ id, error: { code, declared: true, message?, details? } }` back to the calling adapter so the caller can catch it and continue normally (`declared_error` set to that code, `execute: true` and `transaction: "retain"` unless the caller fails). Keep what the callee wrote before the error, because ordinary code and hosted prompts keep it too. A reservation that takes two teas and then finds no milk leaves two fewer teas. When a step of a case ends in a declared error, report the error with the step's record and run the next step. Undeclared nested errors (`declared: false` or omitted) still fail and roll back the entire run with `execute: false`, `reason: "door-application-error"` and `transaction: "rollback"`.
+ 
+ A `port` carries `op` and `args` and receives `reply` or `error`. Allow declared `key-value.get`, `key-value.set`, `key-value.delete`, `collection.list`, `collection.put`, `collection.delete`, `collection.append`, `clock.now`, `compute`, `sql.execute` and local-test-only `sql.local_query`. A Host session can mount multiple named database resources, each with its own isolated test copy and independent `read`/`write` grants. Both `sql.execute` (defaulting `resource` to `"default"` when omitted) and `sql.local_query` (requiring `resource`) route to that named resource; fail closed on any unknown or ungranted resource → `door-resource-denied`, and refuse queries exceeding the resource's `read` or `write` grant → `door-sql-grant-denied`.
+ 
+-- 
+2.43.0
+

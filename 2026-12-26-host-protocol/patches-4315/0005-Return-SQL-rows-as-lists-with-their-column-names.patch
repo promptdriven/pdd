@@ -1,0 +1,204 @@
+From 4a49d0c074ea4ceba77dfffc1e8c0e9247125c7f Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:44:44 +0000
+Subject: [PATCH 5/6] Return SQL rows as lists with their column names
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pdd-runtime/src/code_jit/door.rs      |  4 +++
+ crates/pdd-runtime/src/code_jit/door_sql.rs  | 28 ++++++++++++---
+ crates/pdd-runtime/tests/code_jit_door_v2.rs | 38 +++++++++++++++++---
+ prompts/cli/code-space-jit.prompt.md         |  2 +-
+ 4 files changed, 61 insertions(+), 11 deletions(-)
+
+diff --git a/crates/pdd-runtime/src/code_jit/door.rs b/crates/pdd-runtime/src/code_jit/door.rs
+index e14e6aa00..b382d2430 100644
+--- a/crates/pdd-runtime/src/code_jit/door.rs
++++ b/crates/pdd-runtime/src/code_jit/door.rs
+@@ -106,6 +106,8 @@ pub struct RecordedDbCall {
+     pub statement: Option<String>,
+     pub sql: String,
+     pub params: Value,
++    #[serde(default)]
++    pub columns: Vec<String>,
+     pub rows: Vec<Value>,
+     pub row_count: usize,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -801,6 +803,7 @@ impl Turn<'_> {
+                         sql: sql.clone(),
+                         params: params.clone(),
+                         row_count: exec.rows.len(),
++                        columns: exec.columns,
+                         rows: exec.rows,
+                         affected_rows: exec.affected_rows,
+                     });
+@@ -838,6 +841,7 @@ impl Turn<'_> {
+                         sql: sql.to_owned(),
+                         params: params.clone(),
+                         row_count: exec.rows.len(),
++                        columns: exec.columns,
+                         rows: exec.rows,
+                         affected_rows: exec.affected_rows,
+                     });
+diff --git a/crates/pdd-runtime/src/code_jit/door_sql.rs b/crates/pdd-runtime/src/code_jit/door_sql.rs
+index b2512fd11..b7d09b428 100644
+--- a/crates/pdd-runtime/src/code_jit/door_sql.rs
++++ b/crates/pdd-runtime/src/code_jit/door_sql.rs
+@@ -65,6 +65,7 @@ pub(super) struct DbPool {
+ }
+ 
+ pub(super) struct SqlExecution {
++    pub columns: Vec<String>,
+     pub rows: Vec<Value>,
+     pub affected_rows: Option<usize>,
+     pub wire_value: Value,
+@@ -549,11 +550,13 @@ pub(super) fn execute_sql(
+     if stmt.column_count() == 0 {
+         let affected = stmt.raw_execute().map_err(&map_sql_err)?;
+         let wire_value = if local_query {
+-            json!({"rows": [], "rowCount": 0, "affectedRows": affected})
++            json!({"columns": [], "rows": [], "rowCount": 0, "affectedRows": affected,
++                "lastInsertId": db.last_insert_rowid()})
+         } else {
+             json!({"affectedRows": affected})
+         };
+         return Ok(SqlExecution {
++            columns: vec![],
+             rows: vec![],
+             affected_rows: Some(affected),
+             wire_value,
+@@ -569,6 +572,7 @@ pub(super) fn execute_sql(
+             return Err(error("door-result-limit"));
+         }
+         let mut item = serde_json::Map::new();
++        let mut list = Vec::with_capacity(names.len());
+         for (i, name) in names.iter().enumerate() {
+             let val = match row.get_ref(i).map_err(&map_sql_err)? {
+                 ValueRef::Null => Value::Null,
+@@ -578,22 +582,36 @@ pub(super) fn execute_sql(
+                 ValueRef::Blob(b) => json!(b),
+             };
+             approx_bytes += name.len() + 6 + serde_json::to_vec(&val).map_or(0, |b| b.len());
+-            item.insert(name.clone(), val);
++            if local_query {
++                list.push(val);
++            } else {
++                item.insert(name.clone(), val);
++            }
+         }
+         if approx_bytes > MAX_SQL_RESULT_BYTES {
+             return Err(error("door-result-limit"));
+         }
+-        result.push(Value::Object(item));
++        // Two columns can share a name, and Python and Rust read them by position.
++        result.push(if local_query {
++            Value::Array(list)
++        } else {
++            Value::Object(item)
++        });
+     }
++    drop(rows);
+     let row_count = result.len();
++    let affected = (!stmt.readonly()).then(|| db.changes() as usize);
+     let wire_value = if local_query {
+-        json!({"rows": result.clone(), "rowCount": row_count, "affectedRows": 0})
++        let last = affected.map(|_| db.last_insert_rowid());
++        json!({"columns": names.clone(), "rows": result.clone(), "rowCount": row_count,
++            "affectedRows": affected.unwrap_or(0), "lastInsertId": last})
+     } else {
+         Value::Array(result.clone())
+     };
+     Ok(SqlExecution {
++        columns: names,
+         rows: result,
+-        affected_rows: None,
++        affected_rows: affected,
+         wire_value,
+     })
+ }
+diff --git a/crates/pdd-runtime/tests/code_jit_door_v2.rs b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+index 2bd707695..2ab74603c 100644
+--- a/crates/pdd-runtime/tests/code_jit_door_v2.rs
++++ b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+@@ -435,7 +435,7 @@ export async function buy(input, ports) {
+         .unwrap();
+     assert_eq!(
+         res.result["stock"],
+-        json!({"rows": [{"qty": 5}], "rowCount": 1, "affectedRows": 0})
++        json!({"columns": ["qty"], "rows": [[5]], "rowCount": 1, "affectedRows": 0, "lastInsertId": null})
+     );
+     assert_eq!(
+         res.result["listed"],
+@@ -791,7 +791,7 @@ export async function step(input, ports) {
+     jsIso: new Date().toISOString(),
+     jsMs: Date.now(),
+     hostNow,
+-    dbTime: dbTime.rows[0],
++    dbTime: Object.fromEntries(dbTime.columns.map((name, i) => [name, dbTime.rows[0][i]])),
+     logRows: rows.rows,
+   };
+ }
+@@ -1310,8 +1310,8 @@ fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {
+     assert_eq!(
+         orders["rows"],
+         json!([
+-            {"state": "old", "created_at": "2026-01-01 00:00:00"},
+-            {"state": "new", "created_at": "2026-01-15 12:00:00"}
++            ["old", "2026-01-01 00:00:00"],
++            ["new", "2026-01-15 12:00:00"]
+         ])
+     );
+     let clocks = sql(
+@@ -1321,7 +1321,35 @@ fn a_copied_database_keeps_the_fixed_time_and_its_latest_rows() {
+     );
+     assert_eq!(
+         clocks["rows"][0],
+-        json!({"bound": "2026-01-15 12:00:00", "tomorrow": "2026-01-16", "year": "2026", "seconds": 1768478400, "days": 1, "whole_days": 2})
++        json!([
++            "2026-01-15 12:00:00",
++            "2026-01-16",
++            "2026",
++            1768478400,
++            1,
++            2
++        ])
+     );
+     drop(live);
++    // Both columns are named id. A driver that reads by position needs the two values.
++    let pair = sql(
++        "SELECT a.id, b.id FROM orders a JOIN orders b ON b.id = a.id + 1",
++        json!([]),
++    );
++    assert_eq!(
++        (&pair["columns"], &pair["rows"]),
++        (&json!(["id", "id"]), &json!([[1, 2]]))
++    );
++    for text in [
++        "INSERT INTO orders (state) VALUES ('a')",
++        "INSERT INTO orders (state) VALUES ('b') RETURNING state",
++    ] {
++        let added = sql(text, json!([]));
++        assert_eq!(added["affectedRows"], 1, "{text}");
++        assert_eq!(
++            added["lastInsertId"],
++            if text.contains("'a'") { 3 } else { 4 },
++            "{text}"
++        );
++    }
+ }
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index c1fb94d6f..8a66e3800 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -120,7 +120,7 @@ Allow a declared nested `invoke` with the same call shape, returning `invoke_res
+ 
+ A `port` carries `op` and `args` and receives `reply` or `error`. Allow declared `key-value.get`, `key-value.set`, `key-value.delete`, `collection.list`, `collection.put`, `collection.delete`, `collection.append`, `clock.now`, `compute`, `sql.execute` and local-test-only `sql.local_query`. A Host session can mount multiple named database resources, each with its own isolated test copy and independent `read`/`write` grants. Both `sql.execute` (defaulting `resource` to `"default"` when omitted) and `sql.local_query` (requiring `resource`) route to that named resource; fail closed on any unknown or ungranted resource → `door-resource-denied`, and refuse queries exceeding the resource's `read` or `write` grant → `door-sql-grant-denied`.
+ 
+-`sql.execute` requires an allowlisted statement identifier and separate array or object `params`; reject raw SQL or missing parameters → `door-invalid-action`. `sql.local_query` accepts `{ resource, sql, params }` only when `local_test_mode` is `true` against an isolated test DB copy; refuse it outside local test mode → `door-local-test-only`, reject multi-statement or administrative SQL or missing parameters → `door-invalid-action`, classify single-statement reads vs writes against the resource's grants, and return rows and affected count.
++`sql.execute` requires an allowlisted statement identifier and separate array or object `params`; reject raw SQL or missing parameters → `door-invalid-action`. `sql.local_query` accepts `{ resource, sql, params }` only when `local_test_mode` is `true` against an isolated test DB copy; refuse it outside local test mode → `door-local-test-only`, reject multi-statement or administrative SQL or missing parameters → `door-invalid-action`, classify single-statement reads vs writes against the resource's grants, and return `{ columns, rows, rowCount, affectedRows, lastInsertId }`. Each row is a list in the order of `columns`, because two columns can share a name and Python and Rust read them by position. `lastInsertId` is null after a read.
+ 
+ When `fixed_time` (an RFC 3339 UTC timestamp on `door_check` or `setup`) is configured, return that exact timestamp in `clock`, send it in `setup` for the language clock, return it from `clock.now`, and make it the clock of every mounted test database: `clock_now()`, `'now'` and `CURRENT_TIMESTAMP`, including the column defaults, triggers and views that a copied database already has. A copy includes the rows still in its `-wal` file. When `record` (on `door_check` or `setup`) is `true`, set `recorded: true` and record detailed nested call inputs/outputs/errors, DB query parameters/rows, and per-resource before/after table snapshots; when `record` is `false` or omitted, set `recorded: false` and keep the lightweight summary with zero snapshot overhead. Return `resource` when a named database resource is targeted. The check summarizes the nested target as `invoked` and accepted `actions` in order. Across nested calls, `retain` successful hybrid effects within the scratch session. On failure or comparison-only turns, `rollback` the whole transaction including database writes across all mounted resources.
+ 
+-- 
+2.43.0
+

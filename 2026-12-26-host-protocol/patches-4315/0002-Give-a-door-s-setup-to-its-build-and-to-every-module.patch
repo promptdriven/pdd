@@ -1,0 +1,456 @@
+From 335b1ce04e5e20c99c5781c8779bae73cd5c9860 Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:42:01 +0000
+Subject: [PATCH 2/6] Give a door's setup to its build and to every module of a
+ case
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/pdd-runtime/src/code_jit/door.rs      |  50 ++++++++-
+ crates/pdd-runtime/src/code_jit/executor.rs  |  66 +++++++++---
+ crates/pdd-runtime/tests/code_jit.rs         |   7 +-
+ crates/pdd-runtime/tests/code_jit_door_v2.rs | 107 ++++++++++++++++++-
+ prompts/cli/code-space-jit.prompt.md         |   4 +-
+ 5 files changed, 205 insertions(+), 29 deletions(-)
+
+diff --git a/crates/pdd-runtime/src/code_jit/door.rs b/crates/pdd-runtime/src/code_jit/door.rs
+index 5cb19dce0..ea9c3dfdb 100644
+--- a/crates/pdd-runtime/src/code_jit/door.rs
++++ b/crates/pdd-runtime/src/code_jit/door.rs
+@@ -36,9 +36,28 @@ pub struct Substitution {
+     pub resource: Option<String>,
+ }
+ 
++/// One module that a program answers for, or that a prompt or a database answers for it.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct DoorModule {
++    pub file: String,
++    /// Function name to its parameter names, in order.
++    #[serde(default)]
++    pub operations: BTreeMap<String, Vec<String>>,
++    /// Set when a prompt or a database answers instead of this file.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub swap: Option<Substitution>,
++    /// Error code to what the code raises and its callers catch, as `file#name`.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub errors: BTreeMap<String, String>,
++}
++
+ #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct DoorSetup {
++    /// Every module of the case, by prompt path, so that one program can run them all.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub modules: BTreeMap<String, DoorModule>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub file: Option<String>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -195,6 +214,10 @@ impl DoorPool {
+ 
+     pub fn bind(&mut self, name: String, executor: Executor) -> io::Result<()> {
+         let timeout = self.config.timeout.unwrap_or(Duration::from_secs(5));
++        if let Some(setup) = executor.setup() {
++            validate_setup(setup, self.config.fixed_time.as_deref())?;
++            self.setups.insert(name.clone(), setup.clone());
++        }
+         self.doors
+             .insert(name, Wire::with_timeout(executor, "door", timeout)?);
+         Ok(())
+@@ -438,12 +461,15 @@ impl Turn<'_> {
+         if self.wire(door_name)?.is_setup_done() {
+             return Ok(());
+         }
+-        let mut setup = self
++        let setup = self
+             .setups
+             .get(door_name)
+-            .or_else(|| self.config.setups.get(door_name))
+-            .cloned()
+-            .unwrap_or_default();
++            .or_else(|| self.config.setups.get(door_name));
++        // A program written before the setup frame existed takes only calls.
++        if setup.is_none() && self.config.fixed_time.is_none() {
++            return Ok(());
++        }
++        let mut setup = setup.cloned().unwrap_or_default();
+         if setup.fixed_time.is_none() {
+             setup.fixed_time = self.config.fixed_time.clone();
+         }
+@@ -873,7 +899,21 @@ fn validate_setup(setup: &DoorSetup, config_fixed_time: Option<&str>) -> io::Res
+             return Err(error("door-invalid-setup"));
+         }
+     }
+-    for (spec, sub) in &setup.substitutions {
++    for module in setup.modules.values() {
++        let names = module.operations.keys().chain(module.errors.values());
++        if std::iter::once(&module.file)
++            .chain(names)
++            .any(|s| s.is_empty() || s.contains('\0'))
++            || !module.errors.keys().all(|code| is_valid_error_code(code))
++        {
++            return Err(error("door-invalid-setup"));
++        }
++    }
++    let swaps = setup
++        .modules
++        .values()
++        .filter_map(|m| Some((&m.file, m.swap.as_ref()?)));
++    for (spec, sub) in setup.substitutions.iter().chain(swaps) {
+         if spec.is_empty() || spec.contains('\0') {
+             return Err(error("door-invalid-setup"));
+         }
+diff --git a/crates/pdd-runtime/src/code_jit/executor.rs b/crates/pdd-runtime/src/code_jit/executor.rs
+index 8c5484956..c42283c4b 100644
+--- a/crates/pdd-runtime/src/code_jit/executor.rs
++++ b/crates/pdd-runtime/src/code_jit/executor.rs
+@@ -1,5 +1,6 @@
+ // Prompt: prompts/cli/code-space-jit.prompt.md
+ 
++use super::door::DoorSetup;
+ use pdd_core::code_jit::{reverse_sync::Outcome, *};
+ use reqwest::blocking::Client;
+ use serde_json::{json, Value};
+@@ -134,8 +135,31 @@ pub enum Use {
+     Unowned,
+     Development,
+ }
++/// A workspace, with a door's setup if it has one. The build needs the setup too, because a
++/// compiled language can only swap modules there.
++pub struct Opening {
++    workspace: Workspace,
++    setup: Option<DoorSetup>,
++}
++impl From<Workspace> for Opening {
++    fn from(workspace: Workspace) -> Self {
++        Self {
++            workspace,
++            setup: None,
++        }
++    }
++}
++impl From<(Workspace, DoorSetup)> for Opening {
++    fn from((workspace, setup): (Workspace, DoorSetup)) -> Self {
++        Self {
++            workspace,
++            setup: Some(setup),
++        }
++    }
++}
+ pub struct Executor {
+     workspace: Workspace,
++    setup: Option<DoorSetup>,
+     units: Vec<Required>,
+     usage: Use,
+     env: BTreeMap<String, String>,
+@@ -143,29 +167,32 @@ pub struct Executor {
+     artifact: Option<String>,
+ }
+ impl Executor {
+-    pub fn verified(workspace: Workspace, units: Vec<Required>) -> io::Result<Self> {
+-        Self::open(workspace, units, Use::Verified)
++    pub fn verified(opening: impl Into<Opening>, units: Vec<Required>) -> io::Result<Self> {
++        Self::open(opening.into(), units, Use::Verified)
+     }
+-    pub fn stories(workspace: Workspace, unit: Required) -> io::Result<Self> {
+-        Self::open(workspace, vec![unit], Use::Stories)
++    pub fn stories(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
++        Self::open(opening.into(), vec![unit], Use::Stories)
+     }
+-    pub fn unowned(workspace: Workspace, unit: Required) -> io::Result<Self> {
+-        Self::open(workspace, vec![unit], Use::Unowned)
++    pub fn unowned(opening: impl Into<Opening>, unit: Required) -> io::Result<Self> {
++        Self::open(opening.into(), vec![unit], Use::Unowned)
+     }
+     pub fn development(
+-        workspace: Workspace,
++        opening: impl Into<Opening>,
+         unit: Required,
+         outcome: &Outcome,
+     ) -> io::Result<Self> {
++        let opening = opening.into();
++        let workspace = &opening.workspace;
+         if workspace.history(&unit.stem)?.as_ref() != Some(&outcome.snapshot)
+             || outcome.snapshot.unit != unit.stem
+             || !outcome.development_allowed(&unit.snapshot.code_revision())
+         {
+             return Err(error("permission"));
+         }
+-        Self::open(workspace, vec![unit], Use::Development)
++        Self::open(opening, vec![unit], Use::Development)
+     }
+-    fn open(workspace: Workspace, units: Vec<Required>, usage: Use) -> io::Result<Self> {
++    fn open(opening: Opening, units: Vec<Required>, usage: Use) -> io::Result<Self> {
++        let Opening { workspace, setup } = opening;
+         let first = units.first().ok_or_else(|| error("missing-binding"))?;
+         let binding = workspace.binding(&first.stem)?;
+         validate(binding)?;
+@@ -175,10 +202,16 @@ impl Executor {
+             .iter()
+             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
+             .collect();
+-        let env = try_environment(&binding.env, &ambient, scratch.path());
++        let mut env = try_environment(&binding.env, &ambient, scratch.path());
++        if let Some(setup) = &setup {
++            let path = scratch.path().join("door-setup.json");
++            fs::write(&path, serde_json::to_vec(setup)?)?;
++            env.insert("PDD_DOOR_SETUP".into(), path.to_string_lossy().into_owned());
++        }
+         let mut host = Self {
+             artifact: None,
+             workspace,
++            setup,
+             units,
+             usage,
+             env,
+@@ -189,6 +222,9 @@ impl Executor {
+         host.check()?;
+         Ok(host)
+     }
++    pub fn setup(&self) -> Option<&DoorSetup> {
++        self.setup.as_ref()
++    }
+     pub fn usage(&self) -> Use {
+         self.usage
+     }
+@@ -323,10 +359,16 @@ impl Executor {
+             .iter()
+             .map(|unit| (&unit.stem, &unit.snapshot.proof_hash))
+             .collect();
++        // The proof hash does not cover the setup. The time and the record change nothing in a build.
++        let setup = self.setup.clone().map(|setup| DoorSetup {
++            fixed_time: None,
++            record: false,
++            ..setup
++        });
+         let marker = dir.join("build.json");
+         if let Ok(bytes) = fs::read(&marker) {
+             if let Ok(artifact) = self.artifact_digest() {
+-                if serde_json::to_vec(&(&proofs, &artifact))? == bytes {
++                if serde_json::to_vec(&(&proofs, &setup, &artifact))? == bytes {
+                     return Ok(artifact);
+                 }
+             }
+@@ -344,7 +386,7 @@ impl Executor {
+         }
+         self.check()?;
+         let artifact = self.artifact_digest()?;
+-        fs::write(marker, serde_json::to_vec(&(&proofs, &artifact))?)?;
++        fs::write(marker, serde_json::to_vec(&(&proofs, &setup, &artifact))?)?;
+         Ok(artifact)
+     }
+     fn start(&self, kind: &str) -> io::Result<Command> {
+diff --git a/crates/pdd-runtime/tests/code_jit.rs b/crates/pdd-runtime/tests/code_jit.rs
+index 236679cbf..efd4ad983 100644
+--- a/crates/pdd-runtime/tests/code_jit.rs
++++ b/crates/pdd-runtime/tests/code_jit.rs
+@@ -384,9 +384,6 @@ export async function all(_,p){
+             "-c",
+             r#"
+ import sys,json
+-setup=json.loads(next(sys.stdin))
+-assert setup["v"]=="pdd.door.v2" and "setup" in setup
+-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
+ for n,line in enumerate(sys.stdin,1):
+     frame=json.loads(line)
+     print("python noise",file=sys.stderr)
+@@ -478,7 +475,7 @@ fn hostile_door_frames() {
+             &[
+                 "python3",
+                 "-c",
+-                "import sys;input();print('{\"setup_ok\":true}',flush=True);input();print(sys.argv[1])",
++                "import sys;input();print(sys.argv[1])",
+                 &frame.to_string(),
+             ],
+         ));
+@@ -643,7 +640,7 @@ fn duplicate_id_and_undeclared_action_are_refused() {
+             &[
+                 "python3",
+                 "-c",
+-                "import sys;input();print('{\"setup_ok\":true}',flush=True);input();print(sys.argv[1])",
++                "import sys;input();print(sys.argv[1])",
+                 raw,
+             ],
+         ));
+diff --git a/crates/pdd-runtime/tests/code_jit_door_v2.rs b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+index d729a7407..eab26e317 100644
+--- a/crates/pdd-runtime/tests/code_jit_door_v2.rs
++++ b/crates/pdd-runtime/tests/code_jit_door_v2.rs
+@@ -73,6 +73,22 @@ impl DoorProject {
+         }
+     }
+ 
++    fn rebind(&mut self, b: Binding) {
++        let bytes = serde_json::to_vec(&b).unwrap();
++        fs::write(self._root.path().join("pdd.json"), bytes).unwrap();
++        let bindings = BTreeMap::from([("unit".into(), b)]);
++        self.ws = Workspace::at(self._root.path(), self._state.path(), bindings).unwrap();
++        self.required.snapshot = self
++            .required
++            .snapshot
++            .unit()
++            .capture(self._root.path())
++            .unwrap();
++        self.ws
++            .record_pass("unit", &self.required.snapshot, Origin::LocalPddBuild)
++            .unwrap();
++    }
++
+     fn exec(&self) -> Executor {
+         Executor::verified(self.ws.clone(), vec![self.required.clone()]).unwrap()
+     }
+@@ -157,6 +173,7 @@ export async function checkout(input, ports) {
+         ]),
+         fixed_time: None, // inherits from DoorConfig
+         record: false,
++        ..Default::default()
+     };
+ 
+     let proj = js_door(&cart_path);
+@@ -241,7 +258,9 @@ print(json.dumps({"id": call["id"], "result": "ok"}), flush=True)
+         },
+     );
+     let mut pool3 = DoorPool::new(cfg3, "").unwrap();
+-    pool3.bind("cart".into(), ready_py.exec()).unwrap();
++    pool3
++        .bind_with_setup("cart".into(), ready_py.exec(), DoorSetup::default())
++        .unwrap();
+     assert_eq!(
+         pool3
+             .run(
+@@ -272,7 +291,9 @@ print(json.dumps({"id": call["id"], "result": "ok"}), flush=True)
+         },
+     );
+     let mut pool4 = DoorPool::new(cfg4, "").unwrap();
+-    pool4.bind("cart".into(), bad_ack_py.exec()).unwrap();
++    pool4
++        .bind_with_setup("cart".into(), bad_ack_py.exec(), DoorSetup::default())
++        .unwrap();
+     assert_eq!(
+         pool4
+             .run(
+@@ -874,8 +895,6 @@ export async function step(input, ports) {
+         "-c",
+         r#"
+ import sys, json, time
+-next(sys.stdin)
+-print(json.dumps({"setup_ok": True}), flush=True)
+ call = json.loads(next(sys.stdin))
+ # Perform a write then hang past timeout!
+ print(json.dumps({"id": call["id"], "port": {"op": "sql.local_query", "args": {"resource": "events", "sql": "INSERT INTO log (seq, note, ts) VALUES (?, ?, ?)", "params": [99, "hang", "t"]}}}), flush=True)
+@@ -951,7 +970,9 @@ time.sleep(5)
+         },
+     );
+     let mut spool = DoorPool::new(scfg, "").unwrap();
+-    spool.bind("slow".into(), slow_setup.exec()).unwrap();
++    spool
++        .bind_with_setup("slow".into(), slow_setup.exec(), DoorSetup::default())
++        .unwrap();
+     assert_eq!(
+         spool
+             .run(
+@@ -1059,3 +1080,79 @@ export const total = async (price, ports) => await ports.invoke('pricing.prompt.
+         "the program still knows the coupon is used"
+     );
+ }
++
++// Rust swaps modules when it builds. This build writes the module names it was told to swap into the program.
++#[test]
++fn a_build_reads_the_setup_and_runs_again_when_it_changes() {
++    let mut project = DoorProject::new(&["python3", "door.py"]);
++    let root = project._root.path().to_owned();
++    fs::write(
++        root.join("build.py"),
++        r#"
++import json, os
++setup = json.load(open(os.environ["PDD_DOOR_SETUP"]))
++swapped = [m["file"] for m in setup["modules"].values() if "swap" in m]
++open("builds.log", "a").write("built\n")
++open("door.py", "w").write(f"""
++import json, os, sys
++assert json.loads(next(sys.stdin))["setup"]["modules"] == json.load(open(os.environ["PDD_DOOR_SETUP"]))["modules"]
++print(json.dumps(dict(setup_ok=True)), flush=True)
++for line in sys.stdin: print(json.dumps(dict(id=json.loads(line)["id"], result={swapped!r})), flush=True)
++""")
++"#,
++    )
++    .unwrap();
++    let mut b = binding("door", &["python3", "door.py"]);
++    b.build = words(&["python3", "build.py"]);
++    project.rebind(b);
++    let setup = |pricing_is_a_prompt: bool, time: Option<&str>| DoorSetup {
++        modules: BTreeMap::from([(
++            "prompts/pricing.prompt.md".into(),
++            DoorModule {
++                file: "src/pricing.rs".into(),
++                operations: BTreeMap::from([("quote".into(), vec!["lines".into()])]),
++                swap: pricing_is_a_prompt.then(|| Substitution {
++                    kind: "prompt".into(),
++                    prompt: Some("prompts/pricing.prompt.md".into()),
++                    resource: None,
++                }),
++                ..Default::default()
++            },
++        )]),
++        fixed_time: time.map(String::from),
++        ..Default::default()
++    };
++    let swapped = |setup: DoorSetup| {
++        let mut cfg = DoorConfig {
++            fixed_time: setup.fixed_time.clone(),
++            ..Default::default()
++        };
++        cfg.routes.insert(
++            ("checkout.prompt.md".into(), "total".into()),
++            DoorRoute {
++                door: "shop".into(),
++                ..Default::default()
++            },
++        );
++        let program =
++            Executor::verified((project.ws.clone(), setup), vec![project.required.clone()])
++                .unwrap();
++        let mut pool = DoorPool::new(cfg, "").unwrap();
++        pool.bind("shop".into(), program).unwrap();
++        let call = Call {
++            prompt: "checkout.prompt.md".into(),
++            op: "total".into(),
++            input: Value::Null,
++        };
++        let builds = fs::read_to_string(root.join("builds.log")).unwrap();
++        (
++            pool.run(call, false).unwrap().result,
++            builds.lines().count(),
++        )
++    };
++    assert_eq!(swapped(setup(false, None)), (json!([]), 1));
++    // Nothing in the project changed, so the proof hash is the same. Only pricing's answer moved.
++    assert_eq!(swapped(setup(true, None)), (json!(["src/pricing.rs"]), 2));
++    let another_time = setup(true, Some("2026-01-15T12:00:00Z"));
++    assert_eq!(swapped(another_time), (json!(["src/pricing.rs"]), 2));
++}
+diff --git a/prompts/cli/code-space-jit.prompt.md b/prompts/cli/code-space-jit.prompt.md
+index a7a62e9ad..4f4073ead 100644
+--- a/prompts/cli/code-space-jit.prompt.md
++++ b/prompts/cli/code-space-jit.prompt.md
+@@ -101,7 +101,7 @@ Prompt Space Try starts with an empty `environment`. Copy just the present ambie
+ 
+ Use the same executor for both JITs. A warm artifact can start a fresh session. Its inputs are the current tracker results for every required unit and the trusted target binding. Empty, missing or changed bindings cannot start a process. Reconcile disk changes before using the plan. Any other state disables the fast path. Respect each unit's route in mixed sessions, including transactional writes. A local unowned binding or pinned development permission never confers verified status.
+ 
+-Run `build` once per `proof_hash` when needed, for example `cargo build`, `go build`, `tsc` or `gradle assemble`. A successful cold plan lists build then direct `start` in `commands`. A warm artifact skips build. Start the binary, jar or script directly. Reject `cargo run`, `go run`, `npm run` and `gradle run` as starts → `indirect-start`. A failed build stops before start. Reuse a running session process until its lifetime ends.
++Run `build` once per `proof_hash` and door setup when needed, for example `cargo build`, `go build`, `tsc` or `gradle assemble`. A door's build and program both find its setup in the JSON file that `PDD_DOOR_SETUP` names, because Rust and other compiled languages can swap a module only when they build. `fixed_time` and `record` alone never cause a build. A successful cold plan lists build then direct `start` in `commands`. A warm artifact skips build. Start the binary, jar or script directly. Reject `cargo run`, `go run`, `npm run` and `gradle run` as starts → `indirect-start`. A failed build stops before start. Reuse a running session process until its lifetime ends.
+ 
+ | v1 kind | Lifetime | Transport and behavior |
+ |---|---|---|
+@@ -112,7 +112,7 @@ Run `build` once per `proof_hash` when needed, for example `cargo build`, `go bu
+ 
+ Reserve `page` for v1.1 Playwright/DOM → `reserved-page`. Reject unknown kinds → `unsupported-boundary`. Every refusal has `execute: false`, empty `commands` and no fast path. On success `execute` is `true`. For local execution `network` and `server_flag` are `false` (no hosted contact). Always return `plugin: false`. #4256 is the JavaScript side of the same door for JS/TS, Python (`pythonDoorRunnerSource()`), Rust, Go, Java, C#, C++, Swift and Kotlin. No language-specific plugins.
+ 
+-Use `pdd door check` to test the binding. Ignore host stderr. Before the first `call` frame on a door process, the Host sends one `setup` frame carrying `{ v: "pdd.door.v2", setup }` with target `file`, `export`, ordered `params`, `imports`, module `substitutions` (swapping a module for a `prompt` or `database` resource), pinned SHA-256 `file_hashes`, optional UTC `fixed_time` and `record` opt-in. The adapter acknowledges with `setup_ok` or `ready` before accepting `call` frames. Reject an invalid, refused or repeated setup → `door-invalid-frame`, or report the adapter's setup error such as `door-hash-mismatch`. When `setup` is sent and acknowledged, return `setup_sent: true`.
++Use `pdd door check` to test the binding. Ignore host stderr. Before the first `call` frame on a door process that has a setup or a fixed time, the Host sends one `setup` frame carrying `{ v: "pdd.door.v2", setup }` with target `file`, `export`, ordered `params`, `imports`, module `substitutions` (swapping a module for a `prompt` or `database` resource), pinned SHA-256 `file_hashes`, optional UTC `fixed_time` and `record` opt-in. A program written before this frame existed gets only `call` frames. `modules` lists every module of the case by prompt path, so that one program can run them all: its `file`, its `operations` with their parameter names in order, a `swap` when a prompt or a database answers instead, and `errors` from each code to what the code raises, such as `{ "OUT_OF_STOCK": "shop/errors.py#OutOfStock" }`. The adapter raises that error for its callers, and turns it back into the code when the project's own code raises it. The adapter acknowledges with `setup_ok` or `ready` before accepting `call` frames. Reject an invalid, refused or repeated setup → `door-invalid-frame`, or report the adapter's setup error such as `door-hash-mismatch`. When `setup` is sent and acknowledged, return `setup_sent: true`.
+ 
+ On stdout, one JSON frame per line carries `{v,id,call}` with increasing positive safe integer `id` and `call` holding `prompt`, `op`, `input`. Match the exact integer on replies. Reject malformed, string or mismatched IDs → `door-invalid-frame`. Give setup or call timeouts their own distinct code → `door-timeout` (never `door-invalid-frame`) so callers and capture know an interrupted write has an unknown outcome and never retry. Finish with `result` or `error`. One persistent door process runs all sequential steps of a case (`setup` once at start, then increasing call IDs preserving in-memory module state until teardown at case end); when `steps` is `2` or more, return `persistent_process: true`.
+ 
+-- 
+2.43.0
+

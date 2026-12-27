@@ -1,0 +1,238 @@
+From 3ecf68d7fef54e9b0dbcd694884ce022a87f7210 Mon Sep 17 00:00:00 2001
+From: Greg Tanaka <24632716+gltanaka@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 23:57:54 +0000
+Subject: [PATCH 6/6] Let a Story step on local code expect an error
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../js_port_runtime_cli_2/code_jit_router.rs  | 75 +++++++++++++++++--
+ crates/pdd-runtime/src/code_jit/session.rs    | 58 ++++++++------
+ crates/pdd-runtime/tests/code_jit.rs          |  3 -
+ 3 files changed, 103 insertions(+), 33 deletions(-)
+
+diff --git a/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs b/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
+index 7978ae2d7..01443a2e3 100644
+--- a/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
++++ b/crates/pdd-cli/tests/js_port_runtime_cli_2/code_jit_router.rs
+@@ -477,9 +477,6 @@ export async function save({disk},ports) {
+     .unwrap();
+     fs::write(repo.join("read.py"),r#"# Prompt: prompts/read.prompt.md
+ import sys,json
+-setup=json.loads(next(sys.stdin))
+-assert setup["v"]=="pdd.door.v2" and "setup" in setup
+-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
+ for line in sys.stdin:
+     i=json.loads(line)["id"]
+     print(json.dumps(dict(id=i,port=dict(op="sql.execute",args=dict(statement="all",params=[])))),flush=True)
+@@ -691,9 +688,6 @@ fn target_code_flag_precedence_and_affected_with_start_bindings() {
+         repo.join("inc.py"),
+         r#"# Prompt: prompts/inc.prompt.md
+ import sys, json
+-setup = json.loads(next(sys.stdin))
+-assert setup["v"] == "pdd.door.v2" and "setup" in setup
+-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+ for line in sys.stdin:
+     req = json.loads(line)
+     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
+@@ -884,3 +878,72 @@ for line in sys.stdin:
+         );
+     }
+ }
++
++// The code takes the last tea, then says OUT_OF_STOCK. The Story expects both.
++#[test]
++fn a_story_step_can_expect_an_error() {
++    let home = tempfile::tempdir().unwrap();
++    let repo = home.path().join("project");
++    for dir in ["prompts", "tests", "user_stories"] {
++        fs::create_dir_all(repo.join(dir)).unwrap();
++    }
++    passed(
++        &Command::new("git")
++            .current_dir(&repo)
++            .args(["init", "-q"])
++            .output()
++            .unwrap(),
++    );
++    let owner = "prompts/stock.prompt.md";
++    let files = [
++        (owner, "# Stock\n\nTake one tea. With none left, stop with OUT_OF_STOCK.\n".to_string()),
++        (
++            "stock.py",
++            r#"# Prompt: prompts/stock.prompt.md
++import json, sys
++left = 1
++for line in sys.stdin:
++    reply = {"result": "taken"} if left else {"error": {"code": "OUT_OF_STOCK"}}
++    left = 0
++    print(json.dumps({"id": json.loads(line)["id"], **reply}), flush=True)
++"#
++            .into(),
++        ),
++        (
++            "pdd.json",
++            json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "stock.py"], "errors": ["OUT_OF_STOCK"]}}}}).to_string(),
++        ),
++        (
++            "user_stories/stock.md",
++            "# Stock\n\n## Acceptance criteria\n\n1. **taken** Takes the last tea.\n2. **none** Says when there is none left.\n".into(),
++        ),
++    ];
++    for (path, text) in files {
++        fs::write(repo.join(path), text).unwrap();
++    }
++    for (code, passes) in [("OUT_OF_STOCK", true), ("SOLD", false)] {
++        let step = |id: &str, checks| json!({"id": id, "entry_path": owner, "op": "take", "input": {}, "checks": checks});
++        let steps = [
++            step("take", json!({"taken": [["result", "", "=", "taken"]]})),
++            step("again", json!({"none": [["error", "/code", "=", code]]})),
++        ];
++        let story = json!({"entry_path": owner, "steps": steps}).to_string();
++        fs::write(repo.join("tests/stock.json"), story).unwrap();
++        let state = tempfile::tempdir().unwrap();
++        let tested = Command::new(BIN)
++            .args(["test", "--approve-workspace"])
++            .current_dir(&repo)
++            .env_clear()
++            .env("HOME", state.path())
++            .env("PATH", test_path())
++            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
++            .output()
++            .unwrap();
++        assert_eq!(
++            tested.status.success(),
++            passes,
++            "{code}: {}",
++            stderr(&tested)
++        );
++    }
++}
+diff --git a/crates/pdd-runtime/src/code_jit/session.rs b/crates/pdd-runtime/src/code_jit/session.rs
+index 6b6e212cd..bd0a8109a 100644
+--- a/crates/pdd-runtime/src/code_jit/session.rs
++++ b/crates/pdd-runtime/src/code_jit/session.rs
+@@ -99,6 +99,8 @@ enum Session {
+     Mcp(Mcp),
+     Door(DoorPool),
+ }
++/// What a step ended in: its result, or the expected error.
++type Ending = Result<Value, Value>;
+ impl Session {
+     fn invoke(
+         &mut self,
+@@ -106,7 +108,7 @@ impl Session {
+         op: &str,
+         input: Value,
+         observed: impl FnOnce(),
+-    ) -> io::Result<Value> {
++    ) -> io::Result<Ending> {
+         match self {
+             Self::Cli(host) => {
+                 let args: Vec<String> =
+@@ -116,20 +118,22 @@ impl Session {
+                     Some(v) => v.as_str().ok_or_else(|| error("invalid-stdin"))?,
+                 };
+                 let out = host.cli(&args, stdin.as_bytes())?;
+-                Ok(
++                Ok(Ok(
+                     json!({"stdout":String::from_utf8_lossy(&out.stdout),"stderr":String::from_utf8_lossy(&out.stderr),"exit_code":out.status.code()}),
+-                )
++                ))
++            }
++            Self::Door(pool) => {
++                let call = Call {
++                    prompt: owner.into(),
++                    op: op.into(),
++                    input,
++                };
++                let check = pool.turn(call, false)?;
++                Ok(match check.error {
++                    Some(expected) => Err(serde_json::to_value(expected)?),
++                    None => Ok(check.result),
++                })
+             }
+-            Self::Door(pool) => Ok(pool
+-                .run(
+-                    Call {
+-                        prompt: owner.into(),
+-                        op: op.into(),
+-                        input,
+-                    },
+-                    false,
+-                )?
+-                .result),
+             Self::Mcp(client) => {
+                 let reply = client.request("tools/call", json!({"name":op,"arguments":input}))?;
+                 if reply.get("error").is_some() || reply["result"]["isError"] == true {
+@@ -137,12 +141,12 @@ impl Session {
+                     observed();
+                     return Err(error("tool-error"));
+                 }
+-                Ok(reply["result"]
++                Ok(Ok(reply["result"]
+                     .get("structuredContent")
+                     .unwrap_or(&reply["result"])
+-                    .clone())
++                    .clone()))
+             }
+-            Self::Http(server) => server.request(&format!("/{op}"), Some(&input)),
++            Self::Http(server) => server.request(&format!("/{op}"), Some(&input)).map(Ok),
+         }.inspect(|_| observed())
+     }
+ }
+@@ -269,16 +273,15 @@ pub fn run_local_stories(
+                 .get_mut(owner)
+                 .or(door.as_mut())
+                 .ok_or_else(|| error("missing-session"))?;
+-            let result =
+-                ExactValue::from_serde(
+-                    &session.invoke(owner, op, input.to_serde(), || observed(owner))?,
+-                );
++            let ending = session.invoke(owner, op, input.to_serde(), || observed(owner))?;
++            let failed_as_expected = ending.is_err();
++            let value = ExactValue::from_serde(&ending.unwrap_or_else(|expected| expected));
+             let grade = grade_step_checks(
+                 step,
+                 &StepObservation {
+-                    result: Some(&result),
+-                    error: None,
+-                    has_error: false,
++                    result: (!failed_as_expected).then_some(&value),
++                    error: failed_as_expected.then_some(&value),
++                    has_error: failed_as_expected,
+                     input: &input,
+                     world: None,
+                     calls: None,
+@@ -297,7 +300,14 @@ pub fn run_local_stories(
+                 .get("checks")
+                 .and_then(ExactValue::as_array)
+                 .is_some_and(|a| !a.is_empty());
+-            prior.insert(id.into(), PriorStepOutcome::Result(result));
++            prior.insert(
++                id.into(),
++                if failed_as_expected {
++                    PriorStepOutcome::Error(value)
++                } else {
++                    PriorStepOutcome::Result(value)
++                },
++            );
+             turns += 1;
+         }
+         if !checked {
+diff --git a/crates/pdd-runtime/tests/code_jit.rs b/crates/pdd-runtime/tests/code_jit.rs
+index efd4ad983..2f9b26386 100644
+--- a/crates/pdd-runtime/tests/code_jit.rs
++++ b/crates/pdd-runtime/tests/code_jit.rs
+@@ -670,9 +670,6 @@ fn lost_sql_reply_halts_the_pool_at_the_last_committed_revision() {
+             "-c",
+             r#"
+ import json,sys
+-setup=json.loads(next(sys.stdin))
+-assert setup["v"]=="pdd.door.v2" and "setup" in setup
+-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
+ for line in sys.stdin:
+     req=json.loads(line)
+     i=req["id"]
+-- 
+2.43.0
+
