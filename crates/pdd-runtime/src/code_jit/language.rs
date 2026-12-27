@@ -8,9 +8,6 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -706,21 +703,26 @@ fn is_disallowed_shell_or_foreign_tool(normalized: &str) -> bool {
         || matches_versioned(normalized, "lua")
 }
 
+fn normalize_relative_artifact_path(raw_program: &str) -> Option<String> {
+    if raw_program.starts_with('/') || raw_program.starts_with('\\') || raw_program.contains(':') {
+        return None;
+    }
+    let normalized = raw_program.replace('\\', "/");
+    if !normalized.contains('/') {
+        return None;
+    }
+    let rel = normalized.strip_prefix("./").unwrap_or(&normalized);
+    is_canonical_repo_path(rel).then(|| rel.to_owned())
+}
+
 fn is_build_output_dir_artifact(raw_program: &str, project: &BTreeSet<Language>) -> bool {
     if !project.is_empty() && !project.iter().any(|l| l.is_compiled_native()) {
         return false;
     }
-    if raw_program.starts_with('/')
-        || raw_program.starts_with('\\')
-        || raw_program.contains(':')
-        || !raw_program.contains('/')
-    {
+    let Some(rel) = normalize_relative_artifact_path(raw_program) else {
         return false;
-    }
-    let rel = raw_program.strip_prefix("./").unwrap_or(raw_program);
-    if !is_canonical_repo_path(rel) {
-        return false;
-    }
+    };
+    let rel = rel.as_str();
     let Some(first_dir) = rel.split('/').next() else {
         return false;
     };
@@ -769,17 +771,10 @@ fn is_project_compiled_artifact(
     if !project.is_empty() && !project.iter().any(|l| l.is_compiled_native()) {
         return false;
     }
-    if raw_program.starts_with('/')
-        || raw_program.starts_with('\\')
-        || raw_program.contains(':')
-        || !raw_program.contains('/')
-    {
+    let Some(rel) = normalize_relative_artifact_path(raw_program) else {
         return false;
-    }
-    let rel = raw_program.strip_prefix("./").unwrap_or(raw_program);
-    if !is_canonical_repo_path(rel) {
-        return false;
-    }
+    };
+    let rel = rel.as_str();
     if program_language(normalized).is_some() || is_disallowed_shell_or_foreign_tool(normalized) {
         return false;
     }
@@ -1054,87 +1049,6 @@ pub fn validate_candidate_languages(
     validate_binding_languages(project, binding)
 }
 
-fn stat_token(path: &Path) -> Option<(PathBuf, u64, u128)> {
-    let canon = fs::canonicalize(path).ok()?;
-    let meta = fs::metadata(&canon).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some((canon, meta.len(), mtime_nanos))
-}
-
-fn probe_tool_version_line(exe: &Path, tool_name: &str) -> String {
-    type VersionCacheMap = BTreeMap<(PathBuf, u64, u128), String>;
-    static CACHE: OnceLock<Mutex<VersionCacheMap>> = OnceLock::new();
-    let Some(key) = stat_token(exe) else {
-        return format!("{tool_name}:missing");
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(&key) {
-            return cached.clone();
-        }
-    }
-    let version_arg = if tool_name == "go" || matches_versioned(tool_name, "go") {
-        "version"
-    } else if tool_name == "java" || matches_versioned(tool_name, "java") {
-        "-version"
-    } else {
-        "--version"
-    };
-    let mut cmd = Command::new(&key.0);
-    cmd.arg(version_arg)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
-        cmd.env("SYSTEMROOT", sysroot);
-    }
-    if let Some(parent) = key.0.parent() {
-        cmd.env("PATH", parent);
-    }
-    let mut line = String::new();
-    if let Ok(mut child) = cmd.spawn() {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    let mut out = String::new();
-                    if let Some(s) = child.stdout.take() {
-                        let _ = s.take(4096).read_to_string(&mut out);
-                    }
-                    if out.trim().is_empty() {
-                        if let Some(s) = child.stderr.take() {
-                            let _ = s.take(4096).read_to_string(&mut out);
-                        }
-                    }
-                    line = out.lines().next().unwrap_or("").trim().to_owned();
-                    break;
-                }
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-    }
-    let identity = format!("{}:{}:{}:{}", key.0.to_string_lossy(), key.1, key.2, line);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, identity.clone());
-    }
-    identity
-}
-
 fn find_safe_tool_in_path(tool: &str, repo_root: &Path) -> Option<PathBuf> {
     if tool.is_empty() || tool.contains('/') || tool.contains('\\') {
         return None;
@@ -1220,14 +1134,14 @@ pub fn verification_toolchain_fingerprint(
     }
     let mut resolved_tools = BTreeMap::new();
     for tool in tool_names {
+        // Pure metadata + script-hash identity (ZERO subprocess execution before approval and
+        // sub-millisecond cold/warm latency across independent CLI invocations) (P1-2, P1-12).
         let entry = find_safe_tool_in_path(&tool, root)
-            .map(|p| probe_tool_version_line(&p, &tool))
+            .and_then(|p| pdd_core::code_jit::jit_file_stat_token(&p))
             .unwrap_or_else(|| "missing".into());
         resolved_tools.insert(tool, entry);
     }
-    let pdd_id = pdd_bin
-        .and_then(stat_token)
-        .map(|(p, len, mt)| format!("{}:{}:{}", p.to_string_lossy(), len, mt));
+    let pdd_id = pdd_bin.and_then(pdd_core::code_jit::jit_file_stat_token);
     let core_id = pdd_core::code_jit::jit_binding_toolchain_identity(root, binding);
     super::cache::hash(serde_json::to_vec(&(core_id, pdd_id, resolved_tools)).unwrap_or_default())
 }
@@ -1568,5 +1482,45 @@ mod tests {
             "-o".into(),
             "package".into()
         ]));
+    }
+
+    #[test]
+    fn windows_relative_native_artifact_paths_normalize_before_validation() {
+        let rust = BTreeSet::from([Language::Rust]);
+        let win_rel = Binding {
+            kind: "cli".into(),
+            build: vec!["cargo".into(), "build".into()],
+            start: vec![r"target\debug\demo.exe".into()],
+            env: vec![],
+        };
+        assert!(validate_binding_languages(&rust, &win_rel).is_ok());
+        assert_eq!(
+            native_start_artifact_path(&win_rel.start, &rust).unwrap(),
+            Some("target/debug/demo.exe".into())
+        );
+
+        let win_dot = Binding {
+            kind: "cli".into(),
+            build: vec!["cargo".into(), "build".into()],
+            start: vec![r".\target\debug\demo.exe".into()],
+            env: vec![],
+        };
+        assert!(validate_binding_languages(&rust, &win_dot).is_ok());
+
+        let win_abs = Binding {
+            kind: "cli".into(),
+            build: vec!["cargo".into(), "build".into()],
+            start: vec![r"C:\target\debug\demo.exe".into()],
+            env: vec![],
+        };
+        assert!(validate_binding_languages(&rust, &win_abs).is_err());
+
+        let win_unc = Binding {
+            kind: "cli".into(),
+            build: vec!["cargo".into(), "build".into()],
+            start: vec![r"\\server\share\demo.exe".into()],
+            env: vec![],
+        };
+        assert!(validate_binding_languages(&rust, &win_unc).is_err());
     }
 }

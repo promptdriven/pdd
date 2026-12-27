@@ -874,7 +874,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "Subcommands:\n",
             "  pdd jit status [PROMPT] [--json]       Show status and pending changes\n",
             "  pdd jit compile [PROMPT] [options]     Generate and verify code now\n",
-            "  pdd jit apply PROMPT                   Accept a verified patch\n",
+            "  pdd jit apply PROMPT --review-id ID    Accept a verified patch\n",
             "  pdd jit invalidate [PROMPT] [--all]    Drop cached Client JIT artifacts\n",
             "\n",
             "Examples:\n",

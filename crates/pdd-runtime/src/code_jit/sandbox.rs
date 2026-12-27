@@ -996,6 +996,66 @@ pub fn resolve_build_sandbox(
     }
 }
 
+/// Resolve sandbox grants for an explicitly authorized dependency-preparation phase
+/// (`PDD_JIT_APPROVE_PACKAGES=1`) (P1-5):
+/// - Preserves strict READ-ONLY `copy_dir` (`writable_copy: false`) so prompts, contracts,
+///   Stories, scenarios, `pdd.json`, and source files remain kernel-enforced immutable.
+/// - Grants write access only to `scratch_tmp` and empty/absent dependency and output
+///   directories (`node_modules`, `.venv`, `venv`, `target`, `build`, `dist`, `.build`, `out`, `bin`).
+/// - Removes offline-only env pins and enables HTTPS-only + DNS egress
+///   (`NetworkPolicy::HostedInferenceHttpsOnly`) while still denying live repo access,
+///   host `$HOME` secrets, ambient credentials, and arbitrary non-HTTPS network ports.
+pub fn resolve_package_install_sandbox(
+    copy_dir: &Path,
+    scratch_tmp: &Path,
+    program: &str,
+    real_home: Option<&Path>,
+    real_repo_root: Option<&Path>,
+) -> BuilderReadLimit {
+    let mut limit =
+        resolve_build_sandbox(copy_dir, scratch_tmp, program, real_home, real_repo_root);
+    let mut ro: BTreeSet<PathBuf> = limit.extra_ro_paths.into_iter().collect();
+    for tool in [
+        "pip", "pip3", "uv", "poetry", "python3", "python", "node", "npm", "pnpm", "yarn", "bun",
+        "deno", "cargo", "go", "mvn", "gradle", "dotnet", "swift",
+    ] {
+        if let Some(found) = find_in_path_safe(tool, real_repo_root) {
+            add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
+        }
+    }
+    limit.extra_ro_paths = ro.into_iter().collect();
+
+    let mut rw: BTreeSet<PathBuf> = limit.extra_rw_paths.into_iter().collect();
+    for dep_dir in ["node_modules", ".venv", "venv"] {
+        let candidate = limit.copy_dir.join(dep_dir);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if fs::create_dir(&candidate).is_ok() {
+                    rw.insert(candidate);
+                }
+            }
+            Ok(meta)
+                if meta.is_dir()
+                    && fs::read_dir(&candidate)
+                        .ok()
+                        .is_some_and(|mut it| it.next().is_none()) =>
+            {
+                rw.insert(candidate);
+            }
+            _ => {}
+        }
+    }
+    limit.extra_rw_paths = rw.into_iter().collect();
+    limit.extra_env.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "CARGO_NET_OFFLINE" | "npm_config_offline" | "GOPROXY"
+        )
+    });
+    limit.network_policy = NetworkPolicy::HostedInferenceHttpsOnly;
+    limit
+}
+
 /// Narrowed read-only Linux system runtime subdirectories (never `/usr` or `/usr/local` wholesale,
 /// so live repositories under `/usr/local` stay unreachable).
 const LINUX_USR_SUBDIRS: &[&str] = &[

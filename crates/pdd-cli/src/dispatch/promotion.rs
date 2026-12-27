@@ -16,11 +16,12 @@ use std::{
     fs, io,
     path::Path,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
-const CONSUMER_BOOKKEEPING_TIMEOUT: Duration = Duration::from_secs(15);
+const CONSUMER_BOOKKEEPING_TOTAL_BUDGET: Duration = Duration::from_secs(5);
+const MAX_BACKGROUND_SPAWNS: usize = 4;
 
 pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
     match plan.command_id.as_str() {
@@ -142,9 +143,29 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
     }
 
     let mut results = vec![];
+    let mut deferred_reason: Option<String> = None;
+    let is_consumer_bookkeeping = opts.env.contains_key("PDD_JIT_CONSUMER_BOOKKEEPING");
     for owner in found.visible().iter().filter(|p| {
         p.ends_with(".prompt.md") && (plan.operands.is_empty() || plan.operands.contains(p))
     }) {
+        // P1-11: If an earlier owner in this multi-prompt compile created a pending review
+        // (or wrote a brand-new `pdd.json`), defer remaining owners cleanly so the earlier
+        // review stays 100% valid and immediately applicable instead of invalidating itself.
+        if plan.command_id == "jit.compile" {
+            if let Some(reason) = deferred_reason.as_deref() {
+                results.push(json!({
+                    "owner": owner,
+                    "result": {
+                        "action": "defer",
+                        "written": [],
+                        "saved": [],
+                        "patch": null,
+                        "reason": reason,
+                    }
+                }));
+                continue;
+            }
+        }
         let (target_map, ws) = open_workspace_for_root(&root)?;
         if ws.commands_fingerprint() != initial_commands {
             return Err(io::Error::other(
@@ -205,14 +226,30 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             continue;
         }
         options.compile_hints = advisory(&root, opts.env, &pin);
+        // P1-12: Validated workspace-scoped warm hit returns immediately without redundant
+        // language discovery, workspace re-hashing, or flight lock contention.
         let info = if !options.excluded
+            && !options.fresh
+            && decision.state == State::Ready
+            && valid_receipt.is_some()
+        {
+            pdd_runtime::code_jit::patch_store::ResultInfo::reuse()
+        } else if !is_consumer_bookkeeping
+            && !options.excluded
             && !unbound
             && !pin.unit().owned().is_empty()
             && valid_receipt.is_none()
+            && !decision.reverse
+            && !matches!(decision.state, State::Conflict)
+            && (trust.receipt.is_none() || trust.receipt.as_ref().is_some_and(|r| r.matches(&pin)))
             && ws.is_approved()?
             && watchable(&ws, owner)?
             && committed(&root, &pin)
         {
+            // P1-1 & P1-4: Route ONLY first-time committed teammate verification and
+            // matching unit-scoped/stale-context receipt migration to `verify_local_with_mode`;
+            // committed code-only edits (`decision.reverse`) and committed prompt edits
+            // (`!r.matches(&pin)`) flow cleanly to `promote()`.
             verify_local_with_mode(&ws, &pin, &adapter, options.explicit)?
         } else {
             if !unbound && pin.unit().owned().is_empty() {
@@ -220,6 +257,17 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             }
             promote(&ws, &pin, &options, &adapter)?
         };
+        if plan.command_id == "jit.compile" {
+            if info.action == "review" {
+                deferred_reason = Some(format!(
+                    "pending review created for {owner}; apply it before compiling remaining prompts"
+                ));
+            } else if info.action == "publish" && info.written.iter().any(|p| p == "pdd.json") {
+                deferred_reason = Some(format!(
+                    "pdd.json created by {owner}; inspect generated commands and re-run with --trust-workspace for remaining prompts"
+                ));
+            }
+        }
         results.push(json!({"owner":owner,"result":info}));
     }
     if results.is_empty() {
@@ -285,7 +333,20 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
     }
     let model = plan.options.get("--model").and_then(OptionValue::as_str);
     let effort = plan.options.get("--effort").and_then(OptionValue::as_str);
+    let is_consumer = consumer(opts.env, opts.stdin_is_tty);
+    // P1-8: Enforce a SINGLE shared foreground budget across ALL owners in consumer mode
+    // (never `N * timeout`), keep heavy local Story verification out of synchronous bookkeeping,
+    // and bound detached background spawns for interactive invocations.
+    let fg_deadline = Instant::now() + CONSUMER_BOOKKEEPING_TOTAL_BUDGET;
+    let mut spawned = 0usize;
     for owner in owners {
+        if is_consumer {
+            if Instant::now() >= fg_deadline {
+                break;
+            }
+        } else if spawned >= MAX_BACKGROUND_SPAWNS {
+            break;
+        }
         let mut cmd = Command::new(bin);
         cmd.current_dir(&root).args(["jit", "compile", &owner]);
         if let Some(m) = model {
@@ -301,12 +362,16 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
         if opts.stdin_is_tty {
             cmd.env("PDD_JIT_INTERACTIVE", "1");
         }
-        // Consumers never generate. Finish their local bookkeeping within a strict bounded
-        // deadline so a stalled subprocess can never block the foreground command (P1-10).
-        if consumer(opts.env, opts.stdin_is_tty) {
-            let _ = run_bounded_status(&mut cmd, CONSUMER_BOOKKEEPING_TIMEOUT);
+        if is_consumer {
+            cmd.env("PDD_JIT_CONSUMER_BOOKKEEPING", "1");
+            let remaining = fg_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = run_bounded_status(&mut cmd, remaining);
         } else {
             let _ = cmd.spawn();
+            spawned += 1;
         }
     }
 }

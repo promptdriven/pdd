@@ -41,6 +41,10 @@ pub fn consumer(env: &BTreeMap<String, String>, interactive: bool) -> bool {
 struct Ledger {
     units: BTreeMap<String, Counter>,
     spent: BTreeMap<String, u64>,
+    /// Revision-specific persistent failure map keyed by `<ws>/<owner>/<effective_rev>` so
+    /// out-of-order older flights can never overwrite a newer revision's counter state (P1-7).
+    #[serde(default)]
+    failed_revisions: BTreeMap<String, String>,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Counter {
@@ -71,6 +75,9 @@ fn transaction<T>(ws: &Workspace, f: impl FnOnce(&mut Ledger) -> T) -> io::Resul
 fn key(ws: &Workspace, pin: &Snapshot) -> String {
     format!("{}/{}", ws.id(), pin.unit().owner())
 }
+fn rev_key(ws: &Workspace, pin: &Snapshot, effective_rev: &str) -> String {
+    format!("{}/{}/{}", ws.id(), pin.unit().owner(), effective_rev)
+}
 
 pub fn observe(
     ws: &Workspace,
@@ -96,8 +103,9 @@ pub(super) fn observe_revision(
     edited: u64,
     reserve: bool,
 ) -> io::Result<Gate> {
-    let base_rev = revision(pin);
+    let rkey = rev_key(ws, pin, effective_rev);
     transaction(ws, |ledger| {
+        let rev_failed = ledger.failed_revisions.get(&rkey).cloned();
         let c = ledger.units.entry(key(ws, pin)).or_default();
         if c.revision != effective_rev {
             // Preserve the real edit timestamp whenever filesystem mtimes actually advanced
@@ -127,7 +135,11 @@ pub(super) fn observe_revision(
             "skip"
         } else if options.explicit {
             "build"
-        } else if options.disabled || options.consumer || c.failure.is_some() {
+        } else if options.disabled
+            || options.consumer
+            || c.failure.is_some()
+            || rev_failed.is_some()
+        {
             "skip"
         } else if c.runs.len() < 3 || now.saturating_sub(c.edited) < 30 {
             "wait"
@@ -137,28 +149,20 @@ pub(super) fn observe_revision(
         if reserve && action == "build" {
             *spent = spent.saturating_add(1)
         }
-        // Always update advisory on every observation, defaulting to 0 when no matching hint exists.
+        // P2-1: Bind advisory strictly to `effective_rev` so helper/Story edits never display
+        // stale advisory counts from an earlier effective revision.
         c.advisory = options
             .compile_hints
             .as_ref()
-            .filter(|h| h.revision == effective_rev || h.revision == base_rev)
+            .filter(|h| h.revision == effective_rev)
             .map_or(0, |h| h.count);
         Gate {
             action,
             count: c.runs.len(),
-            failure: c.failure.clone(),
+            failure: c.failure.clone().or(rev_failed),
             advisory: c.advisory,
         }
     })
-}
-
-pub(super) fn has_failure(ws: &Workspace, pin: &Snapshot, effective_rev: &str) -> io::Result<bool> {
-    let ledger: Ledger = read(&ws.state_dir().join("frequency.json"))?.unwrap_or_default();
-    Ok(ledger
-        .units
-        .get(&key(ws, pin))
-        .filter(|c| c.revision == effective_rev)
-        .is_some_and(|c| c.failure.is_some()))
 }
 
 pub(super) fn failure_revision(
@@ -167,16 +171,54 @@ pub(super) fn failure_revision(
     effective_rev: &str,
     reason: Option<String>,
 ) -> io::Result<()> {
-    transaction(ws, |l| {
-        let c = l.units.entry(key(ws, pin)).or_default();
-        if c.revision != effective_rev {
-            *c = Counter {
-                revision: effective_rev.to_owned(),
-                ..Default::default()
-            };
+    let ukey = key(ws, pin);
+    let rkey = rev_key(ws, pin, effective_rev);
+    let prefix = format!("{ukey}/");
+    transaction(ws, |ledger| {
+        match &reason {
+            Some(msg) => {
+                ledger.failed_revisions.insert(rkey.clone(), msg.clone());
+                // Bound stored historical failures per unit to 64 entries.
+                let unit_keys: Vec<String> = ledger
+                    .failed_revisions
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix) && *k != &rkey)
+                    .cloned()
+                    .collect();
+                if unit_keys.len() >= 64 {
+                    let drop_n = unit_keys.len() - 63;
+                    for old_k in unit_keys.into_iter().take(drop_n) {
+                        ledger.failed_revisions.remove(&old_k);
+                    }
+                }
+            }
+            None => {
+                ledger.failed_revisions.remove(&rkey);
+            }
         }
-        c.failure = reason;
+        // P1-7: Update active Counter ONLY if it belongs to this exact `effective_rev` (or is
+        // brand-new), NEVER overwriting a newer revision's run history or edit timestamp!
+        let c = ledger.units.entry(ukey).or_default();
+        if c.revision.is_empty() {
+            c.revision = effective_rev.to_owned();
+            c.failure = reason;
+        } else if c.revision == effective_rev {
+            c.failure = reason;
+        }
     })
+}
+
+pub(super) fn has_failure(ws: &Workspace, pin: &Snapshot, effective_rev: &str) -> io::Result<bool> {
+    let path = ws.state_dir().join("frequency.json");
+    let ledger: Ledger = read(&path)?.unwrap_or_default();
+    let rkey = rev_key(ws, pin, effective_rev);
+    if ledger.failed_revisions.contains_key(&rkey) {
+        return Ok(true);
+    }
+    Ok(ledger
+        .units
+        .get(&key(ws, pin))
+        .is_some_and(|c| c.revision == effective_rev && c.failure.is_some()))
 }
 
 pub fn last_edit(ws: &Workspace, pin: &Snapshot) -> io::Result<u64> {
@@ -350,6 +392,68 @@ mod tests {
         opts.run_id = Some("v3-4".into());
         let g =
             observe_revision(&ws, &pin, "rev3", State::PromptOnly, &opts, 530, 120, false).unwrap();
+        assert_eq!(g.action, "build");
+    }
+
+    #[test]
+    fn out_of_order_older_flight_failure_never_overwrites_newer_revision_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(root.join("prompts/add.prompt.md"), "# Add\n").unwrap();
+        let ws = Workspace::at(
+            &root,
+            &state,
+            BTreeMap::from([(
+                "prompts/add.prompt.md".into(),
+                Binding {
+                    kind: "cli".into(),
+                    build: vec![],
+                    start: vec!["python3".into(), "add.py".into()],
+                    env: vec![],
+                },
+            )]),
+        )
+        .unwrap();
+        let unit = Unit::new(
+            Some("prompts/add.prompt.md".into()),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        let pin = unit.capture(&root).unwrap();
+
+        // Revision 2 starts and records 2 distinct runs.
+        for id in ["r1", "r2"] {
+            let opts = Options {
+                run_id: Some(id.into()),
+                ..Default::default()
+            };
+            observe_revision(&ws, &pin, "rev2", State::PromptOnly, &opts, 200, 100, false).unwrap();
+        }
+        // Out-of-order older flight for `rev1` finishes with an error!
+        failure_revision(&ws, &pin, "rev1", Some("stories".into())).unwrap();
+
+        // `rev1` is remembered as failed, AND `rev2` keeps its 2 distinct runs & non-failed status!
+        assert!(has_failure(&ws, &pin, "rev1").unwrap());
+        assert!(!has_failure(&ws, &pin, "rev2").unwrap());
+        let g = observe_revision(
+            &ws,
+            &pin,
+            "rev2",
+            State::PromptOnly,
+            &Options {
+                run_id: Some("r3".into()),
+                ..Default::default()
+            },
+            200,
+            100,
+            false,
+        )
+        .unwrap();
+        assert_eq!(g.count, 3);
         assert_eq!(g.action, "build");
     }
 }

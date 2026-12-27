@@ -404,7 +404,7 @@ print(json.dumps(out))
         );
         assert_eq!(
             rows[0]["result"]["saved"],
-            json!(["pdd.json", "src/lib.rs"])
+            json!(["src/lib.rs", "pdd.json"])
         );
         // Shared src/lib.rs stays untouched until apply and never gets a Prompt header.
         assert_eq!(
@@ -1032,4 +1032,432 @@ raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
         !ws_after.is_approved().unwrap(),
         "drifted pdd.json commands MUST NOT be silently approved!"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_code_only_edit_queues_reverse_sync_and_unapproved_status_spawns_zero_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let spy_bin = tmp.path().join("spy-bin");
+    for d in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&spy_bin).unwrap();
+
+    let spy_marker = tmp.path().join("python3-spy-ran");
+    let real_py = Command::new("which")
+        .arg("python3")
+        .output()
+        .expect("which python3");
+    let real_py = String::from_utf8_lossy(&real_py.stdout).trim().to_owned();
+    let spy_py = spy_bin.join("python3");
+    fs::write(
+        &spy_py,
+        format!(
+            "#!/bin/sh\necho RAN > {:?}\nexec {:?} \"$@\"\n",
+            spy_marker, real_py
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&spy_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        root.join("prompts/a.prompt.md"),
+        "# A\nPrint input plus one.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **a** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "a": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("a.py"),
+        "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    "prompts/a.prompt.md": {
+                        "kind": "cli",
+                        "build": [],
+                        "command": ["python3", "a.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let run_git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-qm", "init"]);
+
+    let spy_path = format!(
+        "{}:{}",
+        spy_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // P1-2: Unapproved `jit status` and `jit compile` MUST NOT execute ANY tool on PATH!
+    let status_out = Command::new(BIN)
+        .args(["jit", "status", "prompts/a.prompt.md"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &spy_path)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "status failed: {status_out:?}");
+    assert!(
+        !spy_marker.exists(),
+        "P1-2: unapproved `jit status` must execute ZERO toolchain subprocesses!"
+    );
+
+    let unapproved_compile = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PATH", &spy_path)
+        .output()
+        .unwrap();
+    if unapproved_compile.status.success() {
+        let urows: Value = serde_json::from_slice(&unapproved_compile.stdout).unwrap();
+        assert_eq!(urows[0]["result"]["action"], "skip");
+    }
+    assert!(
+        !spy_marker.exists(),
+        "P1-2: unapproved `jit compile` must execute ZERO toolchain subprocesses!"
+    );
+
+    // Approve & locally verify committed code (`verify-local`).
+    let first = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "initial verify-local failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(rows[0]["result"]["action"], "verify-local");
+
+    // P1-1: Developer edits ONLY owned code `a.py` and commits it.
+    // `pdd jit compile` MUST route to `promote()` and queue `reverse-sync` (NOT error out in verify-local!).
+    fs::write(
+        root.join("a.py"),
+        "# Prompt: prompts/a.prompt.md\nimport sys\n# edited\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    run_git(&["add", "a.py"]);
+    run_git(&["commit", "-qm", "code-only edit"]);
+
+    let rev = Command::new(BIN)
+        .args(["jit", "compile", "prompts/a.prompt.md", "--trust-workspace"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(
+        rev.status.success(),
+        "P1-1: committed code-only edit must queue reverse-sync instead of failing: stderr={}",
+        String::from_utf8_lossy(&rev.stderr)
+    );
+    let rev_rows: Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(rev_rows[0]["result"]["action"], "reverse-sync");
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_prompt_compile_defers_remaining_prompts_and_toolchain_swap_blocks_apply() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (origin, _seen) = super::fake_runtime(|_doc| {
+        (
+            "passed".to_string(),
+            json!({
+                "samples": [{
+                    "steps": [{
+                        "step_id": "one",
+                        "checks": [
+                            {"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true},
+                            {"criterion_id": "ok", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true}
+                        ]
+                    }]
+                }]
+            }),
+        )
+    });
+    let sb = super::sandbox();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    for d in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    super::init_git(&root);
+
+    fs::write(
+        root.join("prompts/a.prompt.md"),
+        "# A\nPrint input plus one.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("prompts/b.prompt.md"),
+        "# B\nPrint input plus two.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "ok": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/b.md"),
+        "# B\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/b.json"),
+        json!({
+            "entry_path": "prompts/b.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["40"], "stdin": ""},
+                "checks": {
+                    "ok": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Prompt B is already bound and committed; Prompt A is unbound and will update `pdd.json`
+    // into a pending review while keeping B's binding intact.
+    fs::write(
+        root.join("b.py"),
+        "# Prompt: prompts/b.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 2)\n",
+    )
+    .unwrap();
+    let initial_cfg = json!({
+        "code": {
+            "targets": {
+                "prompts/b.prompt.md": {
+                    "kind": "cli",
+                    "build": [],
+                    "command": ["python3", "b.py"]
+                }
+            }
+        }
+    })
+    .to_string()
+        + "\n";
+    fs::write(root.join("pdd.json"), &initial_cfg).unwrap();
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-qm", "init"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    let builder = tmp.path().join("multi-builder.py");
+    fs::write(
+        &builder,
+        r##"#!/usr/bin/env python3
+import json, pathlib, sys
+req = json.load(sys.stdin)
+owner = req["owner"]
+cfg = json.loads(pathlib.Path("pdd.json").read_text()) if pathlib.Path("pdd.json").exists() else {}
+cfg.setdefault("code", {}).setdefault("targets", {})
+if owner == "prompts/a.prompt.md":
+    cfg["code"]["targets"][owner] = {"kind": "cli", "build": [], "command": ["python3", "a.py"]}
+    out = {
+        "files": {
+            "a.py": "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+            "pdd.json": json.dumps(cfg) + "\n",
+        },
+        "binding": {"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []},
+        "needs_package": False,
+    }
+else:
+    raise SystemExit("PROMPT_B_SHOULD_BE_DEFERRED_NOT_BUILT")
+print(json.dumps(out))
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_cli = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let path = format!(
+            "{}:{}",
+            sb.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
+            .current_dir(&root)
+            .env("HOME", &sb.home)
+            .env("XDG_STATE_HOME", &sb.state)
+            .env("XDG_CONFIG_HOME", sb.home.join("config"))
+            .env("PDD_STATE_DIR", &sb.state)
+            .env("PDD_RUNTIME_URL", &origin)
+            .envs(super::mock_lint::HOSTED_TEST_ENV)
+            .env("PATH", path)
+            .env("PDD_NO_UPDATE_CHECK", "1")
+            .env("PDD_JIT_BUILDER", &builder)
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // P1-11: Multi-prompt `pdd jit compile --trust-workspace` compiles A -> `review` and cleanly
+    // defers B (`action: "defer"`) so A's pending review stays valid and immediately applicable!
+    let first = run_cli(&["jit", "compile", "--trust-workspace"], &[]);
+    assert!(
+        first.status.success(),
+        "multi-prompt compile failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["owner"], "prompts/a.prompt.md");
+    assert_eq!(rows[0]["result"]["action"], "review");
+    let rid_a = rows[0]["result"]["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(rows[1]["owner"], "prompts/b.prompt.md");
+    assert_eq!(rows[1]["result"]["action"], "defer");
+
+    // P1-3: Changing the active toolchain (`PYENV_VERSION`) between verification and `jit apply`
+    // MUST fail closed instead of certifying an unverified toolchain!
+    let swapped = run_cli(
+        &["jit", "apply", "prompts/a.prompt.md", "--review-id", &rid_a],
+        &[("PYENV_VERSION", "3.99.0-swapped")],
+    );
+    assert!(
+        !swapped.status.success(),
+        "P1-3: toolchain change before apply MUST fail: stdout={}",
+        String::from_utf8_lossy(&swapped.stdout)
+    );
+    let swapped_err = String::from_utf8_lossy(&swapped.stderr);
+    assert!(
+        swapped_err.contains("toolchain changed") || swapped_err.contains("conflict"),
+        "expected toolchain conflict, got: {swapped_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("pdd.json")).unwrap(),
+        initial_cfg
+    );
+
+    // With the original verified toolchain intact, `jit apply` on Prompt A succeeds cleanly!
+    let applied_a = run_cli(
+        &["jit", "apply", "prompts/a.prompt.md", "--review-id", &rid_a],
+        &[],
+    );
+    assert!(
+        applied_a.status.success(),
+        "P1-11: apply on Prompt A must succeed: stderr={}",
+        String::from_utf8_lossy(&applied_a.stderr)
+    );
+    assert!(fs::read_to_string(root.join("pdd.json"))
+        .unwrap()
+        .contains("prompts/a.prompt.md"));
+
+    assert!(Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-qm", "apply A"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    // Second multi-prompt compile now reuses A (`reuse`) and verifies B locally (`verify-local`)!
+    let second = run_cli(&["jit", "compile", "--trust-workspace"], &[]);
+    assert!(
+        second.status.success(),
+        "second multi-prompt compile failed: stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let rows2: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(rows2[0]["result"]["action"], "reuse");
+    assert_eq!(rows2[1]["result"]["action"], "verify-local");
 }

@@ -1,7 +1,14 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
 use pdd_core::code_jit::{Snapshot, Workspace};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct FlightFailure {
+    pub reason: String,
+    #[serde(default)]
+    pub requires_package_approval: bool,
+}
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -69,6 +76,15 @@ pub struct Flight {
     dir: PathBuf,
     waited: bool,
 }
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // Explicitly release the kernel open-file-description flock before closing the FD so a
+        // concurrent thread calling `fork()` before `exec()` (O_CLOEXEC) cannot transiently extend
+        // lock ownership into a subsequent caller.
+        let _ = self._guard.unlock();
+    }
+}
 impl Flight {
     pub(super) fn dir(&self) -> &Path {
         &self.dir
@@ -131,18 +147,39 @@ impl Flight {
     }
 
     pub(super) fn get_failure(&self) -> io::Result<Option<String>> {
-        let Some((checksum, reason)) = read::<(String, String)>(&self.dir.join("failed.json"))?
-        else {
+        Ok(self.get_failure_info()?.map(|f| f.reason))
+    }
+
+    pub(super) fn get_failure_info(&self) -> io::Result<Option<FlightFailure>> {
+        let path = self.dir.join("failed.json");
+        let Ok(bytes) = fs::read(&path) else {
             return Ok(None);
         };
-        if hash(&reason) != checksum {
-            return Ok(None);
+        if let Ok((checksum, payload)) = serde_json::from_slice::<(String, String)>(&bytes) {
+            if hash(&payload) != checksum {
+                return Ok(None);
+            }
+            if let Ok(info) = serde_json::from_str::<FlightFailure>(&payload) {
+                return Ok(Some(info));
+            }
+            return Ok(Some(FlightFailure {
+                requires_package_approval: payload == "package approval required",
+                reason: payload,
+            }));
         }
-        Ok(Some(reason))
+        Ok(None)
     }
 
     pub(super) fn put_failure(&self, reason: &str) -> io::Result<()> {
-        save(&self.dir.join("failed.json"), &(hash(reason), reason))
+        self.put_failure_info(&FlightFailure {
+            requires_package_approval: reason == "package approval required",
+            reason: reason.to_owned(),
+        })
+    }
+
+    pub(super) fn put_failure_info(&self, failure: &FlightFailure) -> io::Result<()> {
+        let payload = serde_json::to_string(failure)?;
+        save(&self.dir.join("failed.json"), &(hash(&payload), payload))
     }
 
     pub(super) fn clear_failure(&self) -> io::Result<()> {

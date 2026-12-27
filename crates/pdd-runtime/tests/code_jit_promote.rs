@@ -130,6 +130,7 @@ impl Adapter for Calculator {
         _owner: &str,
         copy: &Path,
         local: bool,
+        _packages_approved: bool,
         answers: &Path,
         _: &dyn Fn() -> bool,
     ) -> io::Result<Proof> {
@@ -381,23 +382,36 @@ fn ten_concurrent_consumers_one_build_and_local_teammate_proof() {
             w.join().unwrap();
         }
     });
-    let now = Instant::now();
     assert_eq!(
         promote(&ws, &pin, &explicit(), &calc).unwrap().action,
         "reuse"
     );
-    let elapsed = now.elapsed();
-    eprintln!("10/10 verified, warm hit {elapsed:?}");
-    // P2-2: Assert deterministic zero-build/zero-suite cache reuse (no flaky 5ms wall-clock check).
     assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
     assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "unexpectedly slow warm hit: {elapsed:?}"
-    );
-    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
     unit.add_owned(TARGET.into());
     let pin = unit.capture(ws.root()).unwrap();
+    let ws_verified = ws.rebound(OWNER, binding()).unwrap();
+    // P1-12: Measure actual verified local receipt reuse (median of 5 hits < 5ms).
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let t = Instant::now();
+        assert_eq!(
+            promote(&ws_verified, &pin, &explicit(), &calc)
+                .unwrap()
+                .action,
+            "reuse"
+        );
+        samples.push(t.elapsed());
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    eprintln!("10/10 verified, warm hit median {median:?} (all={samples:?})");
+    assert!(
+        median < Duration::from_millis(5),
+        "P1-12: warm hit median must be < 5ms, got {median:?} (all={samples:?})"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
     let other = open(ws.root(), &tmp.path().join("second-user"));
     assert!(verify_local(&other, &pin, &calc).is_err());
     other.approve().unwrap();
@@ -898,6 +912,7 @@ fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
             _owner: &str,
             copy: &Path,
             _local: bool,
+            _packages_approved: bool,
             _answers: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -968,7 +983,7 @@ fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
     .unwrap();
     assert_eq!(review.action, "review");
     assert_eq!(review.written, ["src/add.rs"]);
-    assert_eq!(review.saved, ["pdd.json", "src/lib.rs"]);
+    assert_eq!(review.saved, ["src/lib.rs", "pdd.json"]);
     assert_eq!(
         fs::read_to_string(ws.root().join("src/lib.rs")).unwrap(),
         "pub mod existing;\n"
@@ -991,7 +1006,7 @@ fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
 
     let applied = accept_pending_patch(&ws, OWNER, rid).unwrap();
     assert_eq!(applied.action, "publish");
-    assert_eq!(applied.written, ["src/add.rs", "pdd.json", "src/lib.rs"]);
+    assert_eq!(applied.written, ["src/add.rs", "src/lib.rs", "pdd.json"]);
     assert_eq!(
         fs::read_to_string(ws.root().join("src/lib.rs")).unwrap(),
         "pub mod existing;\npub mod add;\n"
@@ -1120,6 +1135,7 @@ fn pdd_json_must_preserve_other_targets_and_noop_shared_files_are_dropped() {
             _owner: &str,
             _copy: &Path,
             _local: bool,
+            _packages_approved: bool,
             _answers: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -1432,6 +1448,7 @@ fn pdd_json_rejects_global_edits_and_unrelated_commands_and_versioned_foreign_st
             _owner: &str,
             _copy: &Path,
             _local: bool,
+            _packages_approved: bool,
             _answers: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -1590,6 +1607,7 @@ fn concurrent_explicit_waiters_share_failed_flight_and_subsequent_retry_runs_fre
             _owner: &str,
             _copy: &Path,
             _local: bool,
+            _packages_approved: bool,
             _answers: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -1684,6 +1702,7 @@ fn newly_declared_artifact_input_edited_during_generation_triggers_conflict_and_
             _owner: &str,
             _copy: &Path,
             _local: bool,
+            _packages_approved: bool,
             _answers: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -1826,6 +1845,7 @@ fn cached_candidate_enforces_package_approval_on_reuse() {
             _: &str,
             _: &Path,
             _: bool,
+            _packages_approved: bool,
             _: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -2032,6 +2052,7 @@ fn failed_verify_local_persists_failure_for_automatic_suppression() {
             _: &str,
             _: &Path,
             _: bool,
+            _packages_approved: bool,
             _: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -2108,6 +2129,7 @@ fn commands_section_inputs_receive_identical_validation_and_fencing() {
             _: &str,
             copy: &Path,
             _: bool,
+            _packages_approved: bool,
             _: &Path,
             _: &dyn Fn() -> bool,
         ) -> io::Result<Proof> {
@@ -2201,7 +2223,14 @@ fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
         timeout: None,
     };
     let err = adapter
-        .verify(OWNER, &copy, true, &copy.join(".pdd/cache/test"), &|| false)
+        .verify(
+            OWNER,
+            &copy,
+            true,
+            false,
+            &copy.join(".pdd/cache/test"),
+            &|| false,
+        )
         .err()
         .expect("expected verification error")
         .to_string();
@@ -2213,7 +2242,14 @@ fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
     // Removing the pre-existing binary and running a build that does NOT produce target/debug/demo MUST also fail!
     fs::remove_file(&pre).unwrap();
     let err2 = adapter
-        .verify(OWNER, &copy, true, &copy.join(".pdd/cache/test"), &|| false)
+        .verify(
+            OWNER,
+            &copy,
+            true,
+            false,
+            &copy.join(".pdd/cache/test"),
+            &|| false,
+        )
         .err()
         .expect("expected verification error")
         .to_string();
@@ -2378,7 +2414,7 @@ fn symlinked_answer_cache_and_script_disguised_as_native_binary_are_rejected() {
         timeout: None,
     };
     let err = adapter
-        .verify(OWNER, &copy, false, &answers, &|| false)
+        .verify(OWNER, &copy, false, false, &answers, &|| false)
         .err()
         .expect("symlinked answer cache must fail")
         .to_string();
@@ -2432,7 +2468,7 @@ fn main() {
         timeout: None,
     };
     let err2 = adapter2
-        .verify(OWNER, &copy2, true, &answers, &|| false)
+        .verify(OWNER, &copy2, true, false, &answers, &|| false)
         .err()
         .expect("script disguised as native binary must be rejected")
         .to_string();
@@ -2622,7 +2658,7 @@ fn verify_rejects_unix_exe_fallback_and_ignores_repo_local_git_on_path() {
         timeout: Some(Duration::from_secs(30)),
     };
     let err = adapter
-        .verify(OWNER, &copy, true, &answers, &|| false)
+        .verify(OWNER, &copy, true, false, &answers, &|| false)
         .err()
         .expect("Unix must not accept .exe sibling as start artifact")
         .to_string();
@@ -2695,5 +2731,446 @@ fn run_bounded_status_terminates_stalled_subprocess_within_deadline() {
         start.elapsed() < Duration::from_secs(3),
         "bounded status hung past deadline: {:?}",
         start.elapsed()
+    );
+}
+
+#[test]
+fn unit_scoped_receipt_migrates_via_local_verification_with_zero_ai_calls() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("math")).unwrap();
+    fs::write(
+        ws.root().join(TARGET),
+        "# Prompt: prompts/add.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    unit.add_owned(TARGET.into());
+    ws.approve().unwrap();
+    let pin = unit.capture(ws.root()).unwrap();
+
+    // Record a unit-scoped receipt via 3-arg `record_pass` (ContextScope::Unit).
+    ws.record_pass(OWNER, &pin, Origin::LocalStoryRun).unwrap();
+
+    // P1-4: `build_trust` and `promote` MUST agree that a unit-scoped receipt is not yet
+    // workspace-scoped (`Route::LocalStories`), and `promote` MUST migrate it cleanly via
+    // local verification (`verify-local`) with ZERO AI generation calls!
+    let trust = build_trust(&ws, OWNER, &pin).unwrap();
+    assert_eq!(trust.route, Route::LocalStories);
+    assert!(trust
+        .receipt
+        .as_ref()
+        .is_some_and(|r| !r.is_workspace_scoped()));
+
+    let calc = Calculator::default();
+    let migrated = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(migrated.action, "verify-local");
+    assert_eq!(
+        calc.calls.load(Ordering::SeqCst),
+        0,
+        "migration must invoke zero AI builds"
+    );
+    assert_eq!(
+        calc.suites.load(Ordering::SeqCst),
+        1,
+        "migration must run local Stories once"
+    );
+
+    // Subsequent trust + promote now reuse with workspace-scoped proof and zero extra runs!
+    let trust_after = build_trust(&ws, OWNER, &pin).unwrap();
+    assert_eq!(trust_after.route, Route::Local);
+    assert!(trust_after
+        .receipt
+        .as_ref()
+        .is_some_and(|r| r.is_workspace_scoped()));
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "reuse"
+    );
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn process_adapter_verify_honors_explicit_package_approval_and_blocks_package_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("py-pkg-copy");
+    let answers = tmp.path().join("answers");
+    fs::create_dir_all(copy.join("prompts")).unwrap();
+    fs::create_dir_all(copy.join("user_stories")).unwrap();
+    fs::create_dir_all(copy.join("tests")).unwrap();
+    fs::create_dir_all(&answers).unwrap();
+    fs::write(copy.join(OWNER), "# Add\nReturn n + 1.\n").unwrap();
+    fs::write(
+        copy.join("add.py"),
+        "# Prompt: prompts/add.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("user_stories/add.md"),
+        "# Add\n\n## Acceptance criteria\n\n1. **ok** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("tests/add.json"),
+        r#"{"entry_path":"prompts/add.prompt.md","story_paths":["user_stories/add.md"],"steps":[{"id":"ok","op":"add","input":{},"checks":{"ok":[["result","/ok","=",true]]}}]}"#,
+    )
+    .unwrap();
+
+    // Fake `pdd` test harness that writes valid Story verification output for local code proof.
+    let fake_pdd = tmp.path().join("fake-pdd.py");
+    fs::write(
+        &fake_pdd,
+        r##"#!/usr/bin/env python3
+import json, pathlib
+out_dir = pathlib.Path(".pdd/code-test")
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "latest.json").write_text(json.dumps({
+    "stories": [{"steps": [{"scenario": "tests/add.json", "status": "passed", "checks": [{"status": "passed"}]}]}]
+}))
+print(json.dumps({
+    "stories": [{"story": "user_stories/add.md", "status": "passed"}],
+    "summary": {"disagree": 0, "not_compared": 0, "compared": 1}
+}))
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_pdd, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Binding with a package-manager build command (`python3 -m pip --version` is classified
+    // as a Python package-install invocation by our fail-closed grammar and requires zero network).
+    fs::write(
+        copy.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    OWNER: {
+                        "kind": "cli",
+                        "build": ["python3", "-m", "pip", "--version"],
+                        "command": ["python3", "add.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: None,
+        pdd: fake_pdd.clone(),
+        repo_root: Some(tmp.path().join("live-repo")),
+        timeout: Some(Duration::from_secs(30)),
+    };
+
+    // P1-5a: Without package approval, real `ProcessAdapter::verify` MUST reject!
+    let unapproved_err = adapter
+        .verify(OWNER, &copy, true, false, &answers, &|| false)
+        .err()
+        .expect("unapproved package build must fail")
+        .to_string();
+    assert_eq!(unapproved_err, "package approval required");
+
+    // P1-5b: With explicit `packages_approved: true`, real `ProcessAdapter::verify` runs the
+    // dependency-preparation phase inside the isolated sandbox and completes verification!
+    let copy_approved = tmp.path().join("py-pkg-copy-approved");
+    fs::create_dir_all(copy_approved.join("prompts")).unwrap();
+    fs::create_dir_all(copy_approved.join("user_stories")).unwrap();
+    fs::create_dir_all(copy_approved.join("tests")).unwrap();
+    for rel in [
+        OWNER,
+        "add.py",
+        "user_stories/add.md",
+        "tests/add.json",
+        "pdd.json",
+    ] {
+        fs::copy(copy.join(rel), copy_approved.join(rel)).unwrap();
+    }
+    let proof = adapter
+        .verify(OWNER, &copy_approved, true, true, &answers, &|| false)
+        .expect("explicitly approved package build must succeed in isolated dep-prep sandbox");
+    assert_eq!(proof.stories, 1);
+    assert_eq!(proof.passed, 1);
+
+    // P1-5c: Even WITH `packages_approved: true`, a package-installing `start` command is ALWAYS rejected!
+    let copy_bad_start = tmp.path().join("py-pkg-copy-bad-start");
+    fs::create_dir_all(copy_bad_start.join("prompts")).unwrap();
+    fs::create_dir_all(copy_bad_start.join("user_stories")).unwrap();
+    fs::create_dir_all(copy_bad_start.join("tests")).unwrap();
+    for rel in [OWNER, "add.py", "user_stories/add.md", "tests/add.json"] {
+        fs::copy(copy.join(rel), copy_bad_start.join(rel)).unwrap();
+    }
+    fs::write(
+        copy_bad_start.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    OWNER: {
+                        "kind": "cli",
+                        "build": [],
+                        "command": ["python3", "-m", "pip", "install", "demo"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_start_err = adapter
+        .verify(OWNER, &copy_bad_start, true, true, &answers, &|| false)
+        .err()
+        .expect("package-installing start command must always be rejected")
+        .to_string();
+    assert_eq!(bad_start_err, "start command cannot install packages");
+}
+
+#[test]
+fn concurrent_package_approval_failures_share_flight_without_duplicate_generation() {
+    struct SlowPkgBuilder {
+        calls: AtomicUsize,
+    }
+    impl Adapter for SlowPkgBuilder {
+        fn generate(&self, _: &Path, _: &Request, _: &dyn Fn() -> bool) -> io::Result<Generated> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(
+                TARGET.into(),
+                "# Prompt: prompts/add.prompt.md\nprint(1)\n".into(),
+            );
+            Ok(Generated {
+                files,
+                binding: binding(),
+                needs_package: true,
+            })
+        }
+        fn verify(
+            &self,
+            _: &str,
+            _: &Path,
+            _: bool,
+            _: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (_tmp, ws, unit) = project();
+    let pin = unit.capture(ws.root()).unwrap();
+    let adapter = SlowPkgBuilder {
+        calls: AtomicUsize::new(0),
+    };
+
+    // P1-6: 4 simultaneous unapproved explicit callers MUST share the single leader's
+    // `package approval required` outcome with ZERO duplicate generation!
+    let outcomes: Vec<String> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    promote(&ws, &pin, &explicit(), &adapter)
+                        .unwrap_err()
+                        .to_string()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(
+        outcomes.iter().all(|e| e == "package approval required"),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        adapter.calls.load(Ordering::SeqCst),
+        1,
+        "concurrent unapproved callers must share in-flight package-approval denial with 1 build"
+    );
+
+    // An explicitly package-approved caller MUST still be able to build cleanly!
+    let approved = Options {
+        explicit: true,
+        packages_approved: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &approved, &adapter).unwrap().action,
+        "publish"
+    );
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn legitimate_source_dirs_src_bin_bin_and_tools_build_are_copied_and_tracked() {
+    struct CheckDirsAdapter {
+        saw_all: std::sync::atomic::AtomicBool,
+    }
+    impl Adapter for CheckDirsAdapter {
+        fn generate(
+            &self,
+            copy: &Path,
+            _: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            assert!(
+                copy.join("src/bin/tool.rs").is_file(),
+                "src/bin/tool.rs must be copied"
+            );
+            assert!(
+                copy.join("bin/launcher.py").is_file(),
+                "bin/launcher.py must be copied"
+            );
+            assert!(
+                copy.join("tools/build/helper.py").is_file(),
+                "tools/build/helper.py must be copied"
+            );
+            assert!(
+                !copy.join("build/compiled.o").exists(),
+                "compiled object in top-level build/ must be excluded"
+            );
+            self.saw_all.store(true, Ordering::SeqCst);
+            let mut files = std::collections::BTreeMap::new();
+            files.insert(
+                TARGET.into(),
+                "# Prompt: prompts/add.prompt.md\nprint(1)\n".into(),
+            );
+            Ok(Generated {
+                files,
+                binding: binding(),
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _: &str,
+            _: &Path,
+            _: bool,
+            _: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("src/bin")).unwrap();
+    fs::create_dir_all(ws.root().join("bin")).unwrap();
+    fs::create_dir_all(ws.root().join("tools/build")).unwrap();
+    fs::create_dir_all(ws.root().join("build")).unwrap();
+    fs::write(ws.root().join("src/bin/tool.rs"), "fn main() {}\n").unwrap();
+    fs::write(ws.root().join("bin/launcher.py"), "print('hi')\n").unwrap();
+    fs::write(ws.root().join("tools/build/helper.py"), "VAL = 1\n").unwrap();
+    fs::write(ws.root().join("build/compiled.o"), [0x7f, b'E', b'L', b'F']).unwrap();
+
+    let adapter = CheckDirsAdapter {
+        saw_all: std::sync::atomic::AtomicBool::new(false),
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &adapter).unwrap().action,
+        "publish"
+    );
+    assert!(adapter.saw_all.load(Ordering::SeqCst));
+
+    unit.add_owned(TARGET.into());
+    let pin_after = unit.capture(ws.root()).unwrap();
+    let ws_after = ws.rebound(OWNER, binding()).unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::Local
+    );
+
+    // Editing ANY of the undeclared source files in `src/bin/`, `bin/`, or `tools/build/`
+    // MUST immediately invalidate the receipt (P1-10)!
+    fs::write(ws.root().join("tools/build/helper.py"), "VAL = 2\n").unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::LocalStories
+    );
+    fs::write(ws.root().join("tools/build/helper.py"), "VAL = 1\n").unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::Local
+    );
+
+    fs::write(ws.root().join("bin/launcher.py"), "print('changed')\n").unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::LocalStories
+    );
+    fs::write(ws.root().join("bin/launcher.py"), "print('hi')\n").unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::Local
+    );
+
+    fs::write(
+        ws.root().join("src/bin/tool.rs"),
+        "fn main() { println!(\"x\"); }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        build_trust(&ws_after, OWNER, &pin_after).unwrap().route,
+        Route::LocalStories
+    );
+}
+
+#[test]
+fn warm_cache_validated_reuse_meets_5ms_budget_on_multifile_repo() {
+    let (tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("pkg")).unwrap();
+    for i in 0..50 {
+        fs::write(
+            ws.root().join(format!("pkg/mod_{i:02}.py")),
+            format!("VALUE_{i} = {i}\n"),
+        )
+        .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    unit.add_owned(TARGET.into());
+    let pin_after = unit.capture(ws.root()).unwrap();
+
+    // Re-open workspace freshly from disk with the published binding (simulating a separate
+    // invocation reading the persisted receipt and ContextFastManifest with cold in-memory state).
+    let fresh_ws = open(ws.root(), &tmp.path().join("home"));
+
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let t = Instant::now();
+        let res = promote(&fresh_ws, &pin_after, &explicit(), &calc).unwrap();
+        let dt = t.elapsed();
+        assert_eq!(res.action, "reuse");
+        samples.push(dt);
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        median < Duration::from_millis(5),
+        "P1-12: 50-file fresh-workspace warm hit median must be < 5ms, got {median:?} (all={samples:?})"
+    );
+
+    // Racy same-second edit of identical length MUST still invalidate the receipt immediately!
+    fs::write(ws.root().join("pkg/mod_00.py"), "VALUE_0 = 9\n").unwrap();
+    assert_eq!(
+        build_trust(&fresh_ws, OWNER, &pin_after).unwrap().route,
+        Route::LocalStories,
+        "same-second same-size edit MUST never be masked by fast stat manifest"
     );
 }

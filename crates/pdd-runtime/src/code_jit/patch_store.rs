@@ -18,6 +18,61 @@ use std::{
 static TX_SEQ: AtomicU64 = AtomicU64::new(0);
 use tempfile::NamedTempFile;
 
+/// Generate a globally unique transaction identifier using nanosecond timestamp, PID,
+/// process-local sequence counter, and 128 bits of OS CSPRNG entropy so PID reuse across
+/// restarts can NEVER collide with or overwrite earlier retained developer edits (P0-1).
+fn unique_tx_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut rand_bytes = [0u8; 16];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut rand_bytes).is_ok() {
+                filled = true;
+            }
+        }
+    }
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u128(nanos);
+        h1.write_u64(seq);
+        let a = h1.finish().to_le_bytes();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u32(std::process::id());
+        h2.write_u64(seq.wrapping_add(1));
+        let b = h2.finish().to_le_bytes();
+        rand_bytes[..8].copy_from_slice(&a);
+        rand_bytes[8..].copy_from_slice(&b);
+    }
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("tx-{nanos}-{}-{seq}-{rand_hex}", std::process::id())
+}
+
+/// Compute the complete live toolchain identity bound to a candidate's project languages and
+/// target binding (pure metadata + script hash, zero subprocesses) (P1-3).
+pub(super) fn compute_candidate_toolchain_id(
+    root: &Path,
+    owner: &str,
+    owned: &[String],
+    binding: &Binding,
+) -> io::Result<String> {
+    let langs = super::language::detect_project_languages(root, Some(owner), owned)?;
+    Ok(super::language::verification_toolchain_fingerprint(
+        root,
+        &langs,
+        Some(binding),
+        None,
+    ))
+}
+
 pub type Files = BTreeMap<String, String>;
 
 pub(super) fn artifact_dir(part: &str) -> bool {
@@ -81,12 +136,15 @@ pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Resul
                 if entry.file_name().to_str().is_some_and(artifact_dir) {
                     continue;
                 }
-                fs::create_dir(copy.join(&rel))?;
                 dirs.push(rel);
             } else if ty.is_file()
                 && (is_workspace_input(&rel_slash) || is_story_or_scenario_path(&rel_slash))
             {
-                if let Err(e) = fs::copy(entry.path(), copy.join(rel)) {
+                let dst = copy.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if let Err(e) = fs::copy(entry.path(), dst) {
                     if e.kind() != io::ErrorKind::NotFound {
                         return Err(e);
                     }
@@ -161,7 +219,7 @@ pub(super) fn snapshot_artifact_build_inputs(root: &Path) -> io::Result<Files> {
             if ty.is_dir() {
                 let part = entry.file_name();
                 let part_str = part.to_str().unwrap_or("");
-                if matches!(part_str, ".venv" | "venv" | "__pycache__" | ".pytest_cache") {
+                if artifact_dir(part_str) {
                     continue;
                 }
                 let next_in_build =
@@ -626,6 +684,8 @@ pub struct Candidate {
     pub(super) source_workspace: String,
     #[serde(default)]
     pub(super) needs_package: bool,
+    #[serde(default)]
+    pub(super) toolchain_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -661,6 +721,10 @@ impl ResultInfo {
 
     pub fn skipped() -> Self {
         Self::new("skip")
+    }
+
+    pub fn reuse() -> Self {
+        Self::new("reuse")
     }
 }
 
@@ -826,9 +890,10 @@ mod atomic_fs {
         }
     }
 
-    pub(super) fn atomic_rename_noreplace_at(
-        parent_fd: RawFd,
+    pub(super) fn atomic_rename_noreplace_between(
+        from_parent_fd: RawFd,
         from: &CStr,
+        to_parent_fd: RawFd,
         to: &CStr,
     ) -> io::Result<()> {
         #[cfg(target_os = "linux")]
@@ -837,9 +902,9 @@ mod atomic_fs {
             unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
-                    parent_fd,
+                    from_parent_fd,
                     from.as_ptr(),
-                    parent_fd,
+                    to_parent_fd,
                     to.as_ptr(),
                     RENAME_NOREPLACE,
                 )
@@ -850,9 +915,9 @@ mod atomic_fs {
             const RENAME_EXCL: libc::c_uint = 0x0000_0004;
             unsafe {
                 renameatx_np(
-                    parent_fd,
+                    from_parent_fd,
                     from.as_ptr(),
-                    parent_fd,
+                    to_parent_fd,
                     to.as_ptr(),
                     RENAME_EXCL,
                 )
@@ -863,6 +928,63 @@ mod atomic_fs {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    pub(super) fn atomic_rename_noreplace_at(
+        parent_fd: RawFd,
+        from: &CStr,
+        to: &CStr,
+    ) -> io::Result<()> {
+        atomic_rename_noreplace_between(parent_fd, from, parent_fd, to)
+    }
+
+    pub(super) fn move_file_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+        let src_parent = src
+            .parent()
+            .ok_or_else(|| io::Error::other("missing source parent"))?;
+        let src_name = src
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing source filename"))?;
+        let dst_parent = dst
+            .parent()
+            .ok_or_else(|| io::Error::other("missing destination parent"))?;
+        let dst_name = dst
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing destination filename"))?;
+
+        let src_parent_c = CString::new(src_parent.as_os_str().as_bytes())?;
+        let dst_parent_c = CString::new(dst_parent.as_os_str().as_bytes())?;
+        let src_name_c = CString::new(src_name.as_bytes())?;
+        let dst_name_c = CString::new(dst_name.as_bytes())?;
+
+        let src_fd_raw = unsafe {
+            libc::open(
+                src_parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if src_fd_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let src_fd = unsafe { OwnedFd::from_raw_fd(src_fd_raw) };
+
+        let dst_fd_raw = unsafe {
+            libc::open(
+                dst_parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dst_fd_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_fd_raw) };
+
+        atomic_rename_noreplace_between(
+            src_fd.as_raw_fd(),
+            &src_name_c,
+            dst_fd.as_raw_fd(),
+            &dst_name_c,
+        )
     }
 
     /// Recover after an initial atomic exchange displaced an unexpected developer edit into
@@ -900,13 +1022,16 @@ mod atomic_fs {
         }
     }
 
-    /// Safely roll back a newly installed file without racing a concurrent developer save.
+    /// Safely roll back a newly installed file without racing a concurrent developer save OR
+    /// discarding late writes made through an already-open writable file descriptor (P0-2).
     pub(super) fn rollback_new_file(
-        root: &Path,
+        ws: &super::Workspace,
+        rollback_tx_id: &str,
         rel: &str,
         ours_hash: &str,
         expected_inode: Option<(u64, u64)>,
     ) -> io::Result<()> {
+        let root = ws.root();
         let (parent_fd, target_c) = open_verified_parent(root, rel)?;
         let Some((current_hash, current_inode, _)) =
             read_fd_hash_and_stat(parent_fd.as_raw_fd(), &target_c)?
@@ -917,7 +1042,7 @@ mod atomic_fs {
             return Ok(());
         }
         let seq = ROLLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging_name = format!(".pdd-rb-{}-{seq}", std::process::id());
+        let staging_name = format!(".pdd-rb-{}-{seq}", super::unique_tx_id());
         let staging_c =
             CString::new(staging_name.as_str()).map_err(|_| io::Error::other("rollback"))?;
         if let Err(rename_err) =
@@ -941,10 +1066,15 @@ mod atomic_fs {
             _ => false,
         };
         if matches {
-            let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), staging_c.as_ptr(), 0) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            // NEVER unlink the staged inode during rollback: an editor could hold an already-open
+            // writable descriptor to it and finish writing after rollback completes. Move the exact
+            // same inode into durable displaced recovery storage instead (P0-2).
+            let staging_path = root
+                .join(rel)
+                .parent()
+                .ok_or_else(|| io::Error::other("missing rollback parent"))?
+                .join(&staging_name);
+            super::retain_displaced_backup(ws, rollback_tx_id, rel, &staging_path, ours_hash)?;
         } else {
             if let Err(restore_err) =
                 atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &staging_c, &target_c)
@@ -1266,8 +1396,15 @@ fn install(
 }
 
 /// Atomically restore an existing file from its kept on-disk displaced backup during
-/// multi-file rollback, verifying we never clobber a concurrent developer edit.
-fn rollback_existing_file(root: &Path, entry: &InstalledFile) -> io::Result<()> {
+/// multi-file rollback, verifying we never clobber a concurrent developer edit AND retaining
+/// the displaced inode instead of unlinking it so late open-descriptor writes are never lost (P0-2).
+fn rollback_existing_file(
+    ws: &Workspace,
+    rollback_tx_id: &str,
+    entry: &InstalledFile,
+    expected_old_hash: &str,
+) -> io::Result<()> {
+    let root = ws.root();
     let Some(backup_path) = entry.displaced_backup.as_deref() else {
         return Err(io::Error::other(format!(
             "missing displaced backup for {}",
@@ -1296,24 +1433,33 @@ fn rollback_existing_file(root: &Path, entry: &InstalledFile) -> io::Result<()> 
                 None => false,
             };
         if !target_still_ours {
-            // Developer saved concurrently on target; preserve their edit and keep backup.
+            // Developer saved concurrently on target; preserve their edit on target and move the
+            // displaced pre-install backup into durable recovery storage outside Git.
+            let _ = retain_displaced_backup(
+                ws,
+                rollback_tx_id,
+                &entry.rel,
+                backup_path,
+                expected_old_hash,
+            );
             return Ok(());
         }
         atomic_fs::atomic_exchange_at(parent_fd.as_raw_fd(), &backup_c, &target_c)?;
-        let safe_to_remove =
-            match atomic_fs::read_fd_hash_and_stat(parent_fd.as_raw_fd(), &backup_c)? {
-                Some((post_hash, post_ino, _)) => {
-                    post_hash == entry.ours_hash && post_ino == ours_inode
-                }
-                None => false,
-            };
-        if safe_to_remove {
-            let _ = fs::remove_file(backup_path);
-        }
+        // NEVER unlink `backup_path` after swapping it back out: it holds `ours_inode` (or a late
+        // developer edit that raced the swap), and an editor may still hold an open writable FD to
+        // that inode. Retain it via same-inode noreplace rename under displaced recovery storage (P0-2).
+        retain_displaced_backup(
+            ws,
+            rollback_tx_id,
+            &entry.rel,
+            backup_path,
+            &entry.ours_hash,
+        )?;
         Ok(())
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = (rollback_tx_id, expected_old_hash);
         windows_fs::rollback_existing_from_backup(
             &root.join(&entry.rel),
             backup_path,
@@ -1322,7 +1468,7 @@ fn rollback_existing_file(root: &Path, entry: &InstalledFile) -> io::Result<()> 
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (root, backup_path);
+        let _ = (root, backup_path, rollback_tx_id, expected_old_hash);
         Err(io::Error::other("rollback unsupported on this platform"))
     }
 }
@@ -1370,6 +1516,43 @@ struct RetainedDisplacedMeta {
 /// Because `rename` preserves the exact inode (link count >= 1), any concurrent developer editor
 /// holding an already-open writable file descriptor continues writing directly into the retained
 /// inode and zero edits can ever be discarded when the descriptor closes.
+fn move_backup_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        atomic_fs::move_file_noreplace(src, dst)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_fs::move_noclobber(src, dst)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "retained backup already exists",
+            ));
+        }
+        fs::rename(src, dst)
+    }
+}
+
+fn create_exclusive_tx_dir(base: &Path, parent_parts: &[&str]) -> io::Result<(String, PathBuf)> {
+    let parent = ensure_dir_no_symlinks(base, parent_parts)?;
+    for _ in 0..16 {
+        let tx_id = unique_tx_id();
+        let candidate = parent.join(&tx_id);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok((tx_id, candidate)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other(
+        "unable to allocate unique transaction directory",
+    ))
+}
+
 fn retain_displaced_backup(
     ws: &Workspace,
     tx_id: &str,
@@ -1382,42 +1565,76 @@ fn retain_displaced_backup(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // Ensure a collision-free unique entry stem AND enforce kernel-level NOREPLACE rename so
+    // no existing retained developer edit can EVER be overwritten (P0-1).
     let state_dir = ensure_dir_no_symlinks(ws.state_dir(), &["displaced", ws.id(), tx_id])?;
-    let state_dst = state_dir.join(format!("{file_key}.orig"));
-
-    let retained_path = match fs::rename(backup_path, &state_dst) {
-        Ok(()) => {
-            let meta_path = state_dir.join(format!("{file_key}.meta.json"));
-            let _ = save(
-                &meta_path,
-                &RetainedDisplacedMeta {
-                    rel: rel.to_owned(),
-                    expected_old_hash: expected_old_hash.to_owned(),
-                    retained_at: now_secs,
-                },
-            );
-            state_dst
+    let mut state_err: Option<io::Error> = None;
+    let mut retained_path: Option<PathBuf> = None;
+    for _ in 0..16 {
+        let entry_stem = format!("{file_key}-{}", unique_tx_id());
+        let state_dst = state_dir.join(format!("{entry_stem}.orig"));
+        match move_backup_noreplace(backup_path, &state_dst) {
+            Ok(()) => {
+                let meta_path = state_dir.join(format!("{entry_stem}.meta.json"));
+                let _ = save(
+                    &meta_path,
+                    &RetainedDisplacedMeta {
+                        rel: rel.to_owned(),
+                        expected_old_hash: expected_old_hash.to_owned(),
+                        retained_at: now_secs,
+                    },
+                );
+                retained_path = Some(state_dst);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                state_err = Some(e);
+                break;
+            }
         }
-        Err(_) => {
-            // Cross-device mount (`EXDEV`): keep the exact displaced inode on the SAME filesystem
-            // under `.pdd/jit-displaced/<tx_id>/` (excluded from workspace snapshots & builds)
-            // rather than ever unlinking an inode that could still have an open writer.
+    }
+
+    let retained_path = match retained_path {
+        Some(p) => p,
+        None => {
+            // Cross-device mount (`EXDEV`) or state_dir error: keep the exact displaced inode on
+            // the SAME filesystem under `.pdd/jit-displaced/<tx_id>/` using NOREPLACE rename
+            // rather than ever unlinking or overwriting an inode that could still have an open writer.
             let local_dir = ensure_dir_no_symlinks(ws.root(), &[".pdd", "jit-displaced", tx_id])?;
-            let local_dst = local_dir.join(format!("{file_key}.orig"));
-            fs::rename(backup_path, &local_dst)?;
-            let meta_path = local_dir.join(format!("{file_key}.meta.json"));
-            let _ = save(
-                &meta_path,
-                &RetainedDisplacedMeta {
-                    rel: rel.to_owned(),
-                    expected_old_hash: expected_old_hash.to_owned(),
-                    retained_at: now_secs,
-                },
-            );
-            local_dst
+            let mut local_saved: Option<PathBuf> = None;
+            let mut last_err = state_err;
+            for _ in 0..16 {
+                let entry_stem = format!("{file_key}-{}", unique_tx_id());
+                let local_dst = local_dir.join(format!("{entry_stem}.orig"));
+                match move_backup_noreplace(backup_path, &local_dst) {
+                    Ok(()) => {
+                        let meta_path = local_dir.join(format!("{entry_stem}.meta.json"));
+                        let _ = save(
+                            &meta_path,
+                            &RetainedDisplacedMeta {
+                                rel: rel.to_owned(),
+                                expected_old_hash: expected_old_hash.to_owned(),
+                                retained_at: now_secs,
+                            },
+                        );
+                        local_saved = Some(local_dst);
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            local_saved.ok_or_else(|| {
+                last_err.unwrap_or_else(|| io::Error::other("unable to retain displaced backup"))
+            })?
         }
     };
     prune_aged_displaced_backups(&ws.state_dir().join("displaced").join(ws.id()), now_secs);
+    prune_aged_displaced_backups(&ws.root().join(".pdd").join("jit-displaced"), now_secs);
     Ok(retained_path)
 }
 
@@ -1482,7 +1699,7 @@ fn write_durable_tx_backup(tx_dir: &Path, originals: &Files) -> io::Result<()> {
         return Ok(());
     }
     let orig_dir = tx_dir.join("originals");
-    fs::create_dir_all(&orig_dir)?;
+    fs::create_dir(&orig_dir)?;
     let mut entries = Vec::with_capacity(originals.len());
     for (idx, (rel, content)) in originals.iter().enumerate() {
         let bak_name = format!("{idx}.bak");
@@ -1562,11 +1779,18 @@ impl Candidate {
         }
         let live = self.live(root)?;
         let live_ws = snapshot_workspace_inputs(root, self.pin.unit())?;
-        let (existing, new): (Vec<_>, Vec<_>) = self
+        let (mut existing, new): (Vec<_>, Vec<_>) = self
             .outputs
             .keys()
             .cloned()
             .partition(|p| self.before.contains_key(p));
+        // P2-3: Match Story contract (`shared-rust-lib-review`, `mixed-files`): source/shared
+        // files appear in deterministic sorted order before `pdd.json`.
+        existing.sort_by(|a, b| {
+            (a == "pdd.json")
+                .cmp(&(b == "pdd.json"))
+                .then_with(|| a.cmp(b))
+        });
         let mut info = ResultInfo::new("publish");
         let review = !accept && !existing.is_empty();
         let mut accepted_saved_diff: Option<(Vec<u8>, String)> = None;
@@ -1591,6 +1815,7 @@ impl Candidate {
                 || stored_candidate.before != self.before
                 || stored_candidate.workspace_inputs != self.workspace_inputs
                 || stored_candidate.story_hashes != self.story_hashes
+                || stored_candidate.toolchain_id != self.toolchain_id
             {
                 return Err(io::Error::other("conflict"));
             }
@@ -1627,6 +1852,19 @@ impl Candidate {
         if !ws.is_approved()? {
             return Err(io::Error::other("workspace approval required"));
         }
+        // P1-3: Recompute and verify the live toolchain identity under lock before writing
+        // files or recording a receipt, so a compiler/interpreter swap between verification
+        // and acceptance can never certify an unverified environment.
+        if self.toolchain_id.is_empty() {
+            return Err(io::Error::other(
+                "conflict: missing verified toolchain identity",
+            ));
+        }
+        let live_toolchain_id =
+            compute_candidate_toolchain_id(root, owner, self.pin.unit().owned(), &self.binding)?;
+        if live_toolchain_id != self.toolchain_id {
+            return Err(io::Error::other("conflict: verification toolchain changed"));
+        }
         let mut originals = Files::new();
         let mut unified = String::new();
         for path in &existing {
@@ -1638,13 +1876,14 @@ impl Candidate {
             originals.insert(path.clone(), old);
         }
         let diff_digest = hash(&unified);
-        // Bind immutable review_id to ALL verification-relevant fields (P0-3).
+        // Bind immutable review_id to ALL verification-relevant fields including toolchain_id (P0-3, P1-3).
         let review_id = hash(serde_json::to_vec(&(
             &self.pin,
             &self.outputs,
             &self.binding,
             &self.workspace_inputs,
             &self.story_hashes,
+            &self.toolchain_id,
             ws.id(),
             &diff_digest,
         ))?);
@@ -1669,15 +1908,13 @@ impl Candidate {
             info.saved = existing.clone();
             info.review_id = Some(review_id.clone());
         }
-        let tx_id = format!(
-            "tx-{}-{}",
-            std::process::id(),
-            TX_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let tx_dir = dir.join(&tx_id);
-        if accept {
-            write_durable_tx_backup(&tx_dir, &originals)?;
-        }
+        let (tx_id, tx_dir) = if accept && !originals.is_empty() {
+            let (id, d) = create_exclusive_tx_dir(&dir, &[])?;
+            write_durable_tx_backup(&d, &originals)?;
+            (id, Some(d))
+        } else {
+            (unique_tx_id(), None)
+        };
         let mut installed: Vec<InstalledFile> = vec![];
         let result = (|| {
             if self.live(root)? != live
@@ -1797,16 +2034,27 @@ impl Candidate {
             Ok::<_, io::Error>(())
         })();
         if let Err(e) = result {
+            let rollback_tx_id = create_exclusive_tx_dir(ws.state_dir(), &["displaced", ws.id()])
+                .map(|(id, _)| id)
+                .unwrap_or_else(|_| format!("rb-{}", unique_tx_id()));
             let mut rollback_errors = Vec::new();
             for entry in installed.iter().rev() {
                 if originals.contains_key(&entry.rel) {
-                    if let Err(rb_err) = rollback_existing_file(root, entry) {
+                    let expected_old = self
+                        .before
+                        .get(&entry.rel)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if let Err(rb_err) =
+                        rollback_existing_file(ws, &rollback_tx_id, entry, expected_old)
+                    {
                         rollback_errors.push(format!("{}: {rb_err}", entry.rel));
                     }
                 } else {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     if let Err(rb_err) = atomic_fs::rollback_new_file(
-                        root,
+                        ws,
+                        &rollback_tx_id,
                         &entry.rel,
                         &entry.ours_hash,
                         entry.ours_inode,
@@ -1828,33 +2076,47 @@ impl Candidate {
                 }
             }
             if !rollback_errors.is_empty() {
+                let tx_note = tx_dir
+                    .as_ref()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| dir.display().to_string());
                 return Err(io::Error::other(format!(
-                    "{e}; rollback failed ({}); durable originals preserved at {}",
+                    "{e}; rollback failed ({}); durable originals preserved at {tx_note}",
                     rollback_errors.join("; "),
-                    tx_dir.display()
                 )));
             }
-            if tx_dir.exists() {
-                let _ = fs::remove_dir_all(&tx_dir);
+            if let Some(d) = tx_dir.as_ref() {
+                if d.exists() {
+                    let _ = fs::remove_dir_all(d);
+                }
             }
             return Err(e);
         }
         // Transaction fully committed: NEVER unlink displaced original inodes during publication
         // (an already-open writable developer file descriptor could write after any hash check).
-        // Atomically rename each displaced inode into durable recovery storage outside Git so
-        // late writes to open descriptors are preserved on disk (P0-2).
+        // Atomically rename each displaced inode into durable recovery storage outside Git using
+        // kernel NOREPLACE semantics so late writes to open descriptors are preserved on disk (P0-1, P0-2).
         let mut retention_failed = false;
+        let retain_tx_id = create_exclusive_tx_dir(ws.state_dir(), &["displaced", ws.id()])
+            .map(|(id, _)| id)
+            .unwrap_or_else(|_| tx_id.clone());
         for entry in &installed {
             if let Some(bak) = entry.displaced_backup.as_deref() {
                 if let Some(expected_old) = self.before.get(&entry.rel) {
-                    if retain_displaced_backup(ws, &tx_id, &entry.rel, bak, expected_old).is_err() {
+                    if retain_displaced_backup(ws, &retain_tx_id, &entry.rel, bak, expected_old)
+                        .is_err()
+                    {
                         retention_failed = true;
                     }
                 }
             }
         }
-        if !retention_failed && tx_dir.exists() {
-            let _ = fs::remove_dir_all(&tx_dir);
+        if !retention_failed {
+            if let Some(d) = tx_dir.as_ref() {
+                if d.exists() {
+                    let _ = fs::remove_dir_all(d);
+                }
+            }
         }
         info.written = new;
         if accept {
@@ -2013,31 +2275,76 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let rb_state = tempfile::tempdir().unwrap();
+        let rb_ws = Workspace::at(root, rb_state.path(), BTreeMap::new()).unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
 
-        // New file install returns inode; unmodified file rolls back cleanly.
+        // New file install returns inode; unmodified file rolls back cleanly while retaining the
+        // displaced inode so late writes through an already-open FD are NEVER lost (P0-2).
         let entry1 = install(root, "src/new.rs", "generated", None).unwrap();
         let inode = entry1.ours_inode.expect("inode");
         assert_eq!(
             fs::read_to_string(root.join("src/new.rs")).unwrap(),
             "generated"
         );
-        atomic_fs::rollback_new_file(root, "src/new.rs", &hash("generated"), Some(inode)).unwrap();
+        let mut late_new_fd = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("src/new.rs"))
+            .unwrap();
+        let rb_tx_1 = format!("rb-test-{}", unique_tx_id());
+        atomic_fs::rollback_new_file(
+            &rb_ws,
+            &rb_tx_1,
+            "src/new.rs",
+            &hash("generated"),
+            Some(inode),
+        )
+        .unwrap();
         assert!(!root.join("src/new.rs").exists());
+        use std::io::Seek as _;
+        late_new_fd.rewind().unwrap();
+        late_new_fd.set_len(0).unwrap();
+        late_new_fd
+            .write_all(b"late-edit-across-rollback-new")
+            .unwrap();
+        late_new_fd.sync_all().unwrap();
+        drop(late_new_fd);
+        let displaced_new_dir = rb_ws
+            .state_dir()
+            .join("displaced")
+            .join(rb_ws.id())
+            .join(&rb_tx_1);
+        let retained_new_contents: Vec<String> = fs::read_dir(&displaced_new_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("orig"))
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert!(
+            retained_new_contents.iter().any(|s| s == "late-edit-across-rollback-new"),
+            "P0-2: open-FD write after rollback_new_file must survive in displaced recovery storage: {retained_new_contents:?}"
+        );
 
         // If developer overwrites the newly installed file before rollback, rollback preserves it!
         let entry2 = install(root, "src/edited.rs", "generated", None).unwrap();
         let inode2 = entry2.ours_inode.expect("inode");
         fs::write(root.join("src/edited.rs"), "developer save").unwrap();
-        atomic_fs::rollback_new_file(root, "src/edited.rs", &hash("generated"), Some(inode2))
-            .unwrap();
+        atomic_fs::rollback_new_file(
+            &rb_ws,
+            &format!("rb-test-{}", unique_tx_id()),
+            "src/edited.rs",
+            &hash("generated"),
+            Some(inode2),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "developer save"
         );
 
         // Existing file atomic exchange keeps displaced backup alive until commit, and
-        // rollback_existing_file restores the original atomically from that backup!
+        // rollback_existing_file restores the original atomically AND retains the swapped-out
+        // inode so late open-FD writes survive (P0-2)!
         let old_hash = hash("developer save");
         assert!(install(root, "src/edited.rs", "v2", Some(&hash("stale"))).is_err());
         assert_eq!(
@@ -2049,17 +2356,44 @@ mod tests {
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "v2"
         );
+        let mut late_existing_fd = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("src/edited.rs"))
+            .unwrap();
         let bak = replaced
             .displaced_backup
             .as_ref()
             .expect("kept displaced backup");
         assert_eq!(fs::read_to_string(bak).unwrap(), "developer save");
-        rollback_existing_file(root, &replaced).unwrap();
+        let rb_tx_2 = format!("rb-test-{}", unique_tx_id());
+        rollback_existing_file(&rb_ws, &rb_tx_2, &replaced, &old_hash).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "developer save"
         );
         assert!(!bak.exists());
+        late_existing_fd.rewind().unwrap();
+        late_existing_fd.set_len(0).unwrap();
+        late_existing_fd
+            .write_all(b"late-edit-across-rollback-existing")
+            .unwrap();
+        late_existing_fd.sync_all().unwrap();
+        drop(late_existing_fd);
+        let displaced_existing_dir = rb_ws
+            .state_dir()
+            .join("displaced")
+            .join(rb_ws.id())
+            .join(&rb_tx_2);
+        let retained_existing_contents: Vec<String> = fs::read_dir(&displaced_existing_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("orig"))
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert!(
+            retained_existing_contents.iter().any(|s| s == "late-edit-across-rollback-existing"),
+            "P0-2: open-FD write after rollback_existing_file must survive in displaced recovery storage: {retained_existing_contents:?}"
+        );
 
         // P0 #1 regression: inject a SECOND developer save between recovery check and recovery
         // exchange; recover_displaced_exchange MUST return false so the newer save in `tmp_c`
@@ -2115,7 +2449,6 @@ mod tests {
             .as_ref()
             .expect("kept displaced backup");
         assert!(displaced_backup_intact(displaced, &hash("baseline-v1")).unwrap());
-        use std::io::Seek;
         open_writer.rewind().unwrap();
         open_writer.set_len(0).unwrap();
         open_writer.write_all(b"concurrent-open-fd-save").unwrap();
@@ -2139,6 +2472,34 @@ mod tests {
             fs::read_to_string(&retained).unwrap(),
             "concurrent-open-fd-save"
         );
+
+        // P0-1 regression: even if the exact same (ws, tx_id, rel) is retained twice (simulating
+        // PID reuse across restarts), unique per-entry stems + NOREPLACE rename NEVER overwrite
+        // an earlier retained developer edit!
+        let second_bak = root.join("src/.pdd-tmp-second");
+        fs::write(&second_bak, "second-displaced-edit").unwrap();
+        let retained2 = retain_displaced_backup(
+            &ws,
+            "tx-test",
+            "src/open_fd.rs",
+            &second_bak,
+            &hash("baseline-v1"),
+        )
+        .unwrap();
+        assert_ne!(
+            retained, retained2,
+            "retained backup paths must be globally unique"
+        );
+        assert_eq!(
+            fs::read_to_string(&retained).unwrap(),
+            "concurrent-open-fd-save",
+            "earlier retained edit must NEVER be overwritten"
+        );
+        assert_eq!(
+            fs::read_to_string(&retained2).unwrap(),
+            "second-displaced-edit"
+        );
+        assert_ne!(unique_tx_id(), unique_tx_id());
 
         // P0-4: Expanded credential-bearing files are recognized as secrets.
         for extra_secret in [

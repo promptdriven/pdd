@@ -10,7 +10,8 @@ use super::{
     patch_store::{artifact_dir, is_secret_path, is_workspace_input, safe, snapshot_stories},
     sandbox::{
         prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
-        resolve_hosted_inference_sandbox, safe_git_command, trusted_git_bin,
+        resolve_hosted_inference_sandbox, resolve_package_install_sandbox, safe_git_command,
+        trusted_git_bin,
     },
 };
 use crate::compiled_test::binding::{
@@ -360,7 +361,79 @@ fn terminate_unix_process_tree(root_pid: libc::pid_t, root_pgid: libc::pid_t) {
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_listchildpids(
+                ppid: libc::pid_t,
+                buffer: *mut libc::c_void,
+                buffersize: libc::c_int,
+            ) -> libc::c_int;
+        }
+        let collect_macos_tree = |seed: libc::pid_t| -> Vec<libc::pid_t> {
+            let mut visited = BTreeSet::new();
+            let mut queue = std::collections::VecDeque::new();
+            if seed > 1 {
+                visited.insert(seed);
+                queue.push_back(seed);
+            }
+            while let Some(ppid) = queue.pop_front() {
+                let mut cap = 64usize;
+                loop {
+                    let mut buf: Vec<libc::pid_t> = vec![0; cap];
+                    let bytes = (cap * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+                    let nbytes = unsafe {
+                        proc_listchildpids(ppid, buf.as_mut_ptr() as *mut libc::c_void, bytes)
+                    };
+                    if nbytes <= 0 {
+                        break;
+                    }
+                    let count = (nbytes as usize) / std::mem::size_of::<libc::pid_t>();
+                    if count >= cap && cap < 4096 {
+                        cap *= 2;
+                        continue;
+                    }
+                    for &child_pid in &buf[..count.min(buf.len())] {
+                        if child_pid > 1 && visited.insert(child_pid) {
+                            queue.push_back(child_pid);
+                        }
+                    }
+                    break;
+                }
+            }
+            visited.into_iter().collect()
+        };
+        if root_pgid > 0 {
+            unsafe {
+                libc::kill(-root_pgid, libc::SIGSTOP);
+            }
+        }
+        let first = collect_macos_tree(root_pid);
+        for &pid in &first {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, libc::SIGSTOP);
+                }
+            }
+        }
+        let second = collect_macos_tree(root_pid);
+        let mut all = BTreeSet::new();
+        all.extend(first);
+        all.extend(second);
+        if root_pgid > 0 {
+            unsafe {
+                libc::kill(-root_pgid, libc::SIGKILL);
+            }
+        }
+        for pid in all {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         if root_pgid > 0 {
             unsafe {
@@ -532,6 +605,7 @@ fn kill_child_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+#[derive(Debug)]
 struct RunOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
@@ -585,100 +659,105 @@ fn run_capturing(
     #[cfg(windows)]
     let _tree_guard = win_job::ProcessTreeGuard::attach_and_resume(&mut child)?;
 
-    let stdin_handle = if has_input {
+    #[cfg(unix)]
+    let root_pid = child.id() as libc::pid_t;
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if has_input {
         let mut child_stdin = child.stdin.take();
         let data = input.to_vec();
-        Some(thread::spawn(move || {
+        thread::spawn(move || {
             if let Some(mut s) = child_stdin.take() {
                 let _ = s.write_all(&data);
             }
-        }))
+            let _ = stdin_tx.send(());
+        });
     } else {
-        None
-    };
+        let _ = stdin_tx.send(());
+    }
 
     let stdout_exceeded = Arc::new(AtomicBool::new(false));
     let exceeded_flag = Arc::clone(&stdout_exceeded);
     let child_stdout = child.stdout.take();
-    let stdout_handle = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let Some(mut pipe) = child_stdout else {
-            return Ok(out);
-        };
-        let mut buf = [0u8; 8192];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if out.len().saturating_add(n) > MAX_SUBPROCESS_OUTPUT_BYTES {
-                        exceeded_flag.store(true, Ordering::Release);
-                        break;
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    thread::spawn(move || {
+        let res = (|| -> io::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let Some(mut pipe) = child_stdout else {
+                return Ok(out);
+            };
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len().saturating_add(n) > MAX_SUBPROCESS_OUTPUT_BYTES {
+                            exceeded_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        out.extend_from_slice(&buf[..n]);
                     }
-                    out.extend_from_slice(&buf[..n]);
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
             }
-        }
-        Ok(out)
+            Ok(out)
+        })();
+        let _ = stdout_tx.send(res);
     });
 
     let stderr_exceeded = Arc::new(AtomicBool::new(false));
     let stderr_flag = Arc::clone(&stderr_exceeded);
     let child_stderr = child.stderr.take();
-    let stderr_handle = thread::spawn(move || {
-        let Some(mut pipe) = child_stderr else {
-            return;
-        };
-        let mut buf = [0u8; 8192];
-        let mut total = 0usize;
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total = total.saturating_add(n);
-                    if total > MAX_SUBPROCESS_STDERR_BYTES {
-                        stderr_flag.store(true, Ordering::Release);
-                        break;
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        if let Some(mut pipe) = child_stderr {
+            let mut buf = [0u8; 8192];
+            let mut total = 0usize;
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total = total.saturating_add(n);
+                        if total > MAX_SUBPROCESS_STDERR_BYTES {
+                            stderr_flag.store(true, Ordering::Release);
+                            break;
+                        }
+                        let _ = io::stderr().write_all(&buf[..n]);
                     }
-                    let _ = io::stderr().write_all(&buf[..n]);
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
             }
         }
+        let _ = stderr_tx.send(());
     });
 
     let deadline = Instant::now() + timeout;
+    let drain_briefly = |rx_out: &std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+                         rx_err: &std::sync::mpsc::Receiver<()>,
+                         rx_in: &std::sync::mpsc::Receiver<()>| {
+        let brief = Instant::now() + Duration::from_millis(150);
+        let _ = rx_out.recv_timeout(brief.saturating_duration_since(Instant::now()));
+        let _ = rx_err.recv_timeout(brief.saturating_duration_since(Instant::now()));
+        let _ = rx_in.recv_timeout(brief.saturating_duration_since(Instant::now()));
+    };
     let status = loop {
         if cancel() {
             kill_child_tree(&mut child);
             drop(_tree_guard);
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            drain_briefly(&stdout_rx, &stderr_rx, &stdin_rx);
             return Err(io::Error::other("conflict"));
         }
         if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
             kill_child_tree(&mut child);
             drop(_tree_guard);
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            drain_briefly(&stdout_rx, &stderr_rx, &stdin_rx);
             return Err(io::Error::other("subprocess output exceeded limit"));
         }
         if Instant::now() >= deadline {
             kill_child_tree(&mut child);
             drop(_tree_guard);
-            if let Some(h) = stdin_handle {
-                let _ = h.join();
-            }
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            drain_briefly(&stdout_rx, &stderr_rx, &stdin_rx);
             return Err(io::Error::other("process timed out"));
         }
         if let Some(st) = child.try_wait()? {
@@ -686,14 +765,59 @@ fn run_capturing(
         }
         thread::sleep(Duration::from_millis(15));
     };
+    // Drop `_tree_guard` BEFORE draining pipes so any lingering descendants that inherited
+    // stdout/stderr descriptors are terminated immediately (P1-9).
     drop(_tree_guard);
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
+
+    // Wait for pipe EOF strictly within the overall `deadline` and `cancel` budget; NEVER block
+    // unboundedly on `.join()` if an escaped descendant retained a pipe descriptor (P1-9).
+    let bytes = loop {
+        if cancel() {
+            #[cfg(unix)]
+            terminate_unix_process_tree(root_pid, root_pid);
+            return Err(io::Error::other("conflict"));
+        }
+        if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            terminate_unix_process_tree(root_pid, root_pid);
+            return Err(io::Error::other("subprocess output exceeded limit"));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            #[cfg(unix)]
+            terminate_unix_process_tree(root_pid, root_pid);
+            return Err(io::Error::other("process timed out"));
+        }
+        match stdout_rx.recv_timeout(rem.min(Duration::from_millis(25))) {
+            Ok(res) => break res?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("stdout reader thread panicked"));
+            }
+        }
+    };
+    loop {
+        if cancel() {
+            #[cfg(unix)]
+            terminate_unix_process_tree(root_pid, root_pid);
+            return Err(io::Error::other("conflict"));
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            #[cfg(unix)]
+            terminate_unix_process_tree(root_pid, root_pid);
+            return Err(io::Error::other("process timed out"));
+        }
+        match stderr_rx.recv_timeout(rem.min(Duration::from_millis(25))) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        }
     }
-    let bytes = stdout_handle
-        .join()
-        .map_err(|_| io::Error::other("stdout reader thread panicked"))??;
-    let _ = stderr_handle.join();
+    let _ = stdin_rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100)),
+    );
     if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
         return Err(io::Error::other("subprocess output exceeded limit"));
     }
@@ -1377,6 +1501,7 @@ impl Adapter for ProcessAdapter {
         owner: &str,
         copy: &Path,
         local: bool,
+        packages_approved: bool,
         answers: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<Proof> {
@@ -1457,8 +1582,15 @@ impl Adapter for ProcessAdapter {
         if let Some(bound) = binding(copy, owner)? {
             let project_langs = detect_project_languages(copy, Some(owner), &[])?;
             validate_binding_languages(&project_langs, &bound)?;
-            if is_package_install_command(&bound.build) || is_package_install_command(&bound.start)
-            {
+            if is_package_install_command(&bound.start) {
+                return Err(io::Error::other(if packages_approved {
+                    "start command cannot install packages"
+                } else {
+                    "package approval required"
+                }));
+            }
+            let build_installs_packages = is_package_install_command(&bound.build);
+            if build_installs_packages && !packages_approved {
                 return Err(io::Error::other("package approval required"));
             }
             let native_artifact = native_start_artifact_path(&bound.start, &project_langs)?;
@@ -1506,13 +1638,27 @@ impl Adapter for ProcessAdapter {
                     temp_cargo_lock_symlink = Some(link_path);
                 }
 
-                let limit = resolve_build_sandbox(
-                    copy,
-                    build_scratch.path(),
-                    program,
-                    dirs::home_dir().as_deref(),
-                    self.repo_root.as_deref(),
-                );
+                // P1-5: Explicitly authorized package-installation builds run in the dedicated
+                // dependency-preparation sandbox (RO copy, empty dep/output dirs writable,
+                // HTTPS-only egress, zero host secrets/repo access); ordinary builds stay strictly
+                // offline (`NetworkPolicy::DenyAll`).
+                let limit = if build_installs_packages {
+                    resolve_package_install_sandbox(
+                        copy,
+                        build_scratch.path(),
+                        program,
+                        dirs::home_dir().as_deref(),
+                        self.repo_root.as_deref(),
+                    )
+                } else {
+                    resolve_build_sandbox(
+                        copy,
+                        build_scratch.path(),
+                        program,
+                        dirs::home_dir().as_deref(),
+                        self.repo_root.as_deref(),
+                    )
+                };
                 let mut build = prepare_builder_command(program, &build_args, &limit)?;
                 let build_res = run_with_timeout(&mut build, copy, &[], timeout, cancel);
                 if let Some(link_path) = temp_cargo_lock_symlink {
@@ -1893,5 +2039,32 @@ mod tests {
             err.contains("output exceeded limit"),
             "expected output limit error, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_capturing_enforces_deadline_when_grandchild_holds_stdout_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 30) & echo child-done; exit 0"]);
+        let start = Instant::now();
+        let res = run_capturing(
+            &mut cmd,
+            tmp.path(),
+            &[],
+            Duration::from_millis(500),
+            &|| false,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "P1-9: run_capturing must never hang waiting for a grandchild holding stdout open (took {elapsed:?}, res={res:?})"
+        );
+        // Either ProcessTreeGuard terminated the grandchild promptly and returned stdout,
+        // or the deadline interrupted pipe draining cleanly without hanging.
+        match res {
+            Ok(out) => assert!(String::from_utf8_lossy(&out.stdout).contains("child-done")),
+            Err(e) => assert_eq!(e.to_string(), "process timed out"),
+        }
     }
 }
