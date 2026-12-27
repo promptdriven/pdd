@@ -8,3 +8,8 @@ pub use door_sql::{
     classify_single_sql, scratch_db_filename, DatabaseResource, DbGrants, SqlKind, TableSnapshots,
 };
 pub use executor::*;
+
+pub mod router;
+pub use router::*;
+mod session;
+pub use session::*;

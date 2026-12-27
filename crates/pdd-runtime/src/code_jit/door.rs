@@ -6,6 +6,7 @@ use super::{
         DatabaseResource, DbGrants, DbPool, SqlExecOptions, TableSnapshots,
     },
     executor::{error, Executor, Wire},
+    router::{advance_session_turn, Outcome, Transition},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -163,6 +164,23 @@ pub struct CaseReport {
     pub persistent_process: bool,
 }
 
+/// Rich outcome of a single Door step execution, including declared domain errors,
+/// post-turn world state (committed or rolled-back), and observed port/nested calls.
+#[derive(Debug, Serialize)]
+pub struct DoorStepResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DoorError>,
+    pub invoked: Vec<Target>,
+    pub actions: Vec<String>,
+    pub transaction: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<ExecutionRecording>,
+    pub world: Value,
+    pub calls: Value,
+}
+
 pub struct DoorPool {
     dbs: Option<DbPool>,
     seed: String,
@@ -172,13 +190,18 @@ pub struct DoorPool {
     setups: BTreeMap<String, DoorSetup>,
     doors: BTreeMap<String, Wire>,
     sequence: u64,
+    revision: u64,
+    uncertain: bool,
     state: State,
+    extra_world: BTreeMap<String, Value>,
+    last_failed_invoked: Vec<String>,
 }
 
 #[derive(Default, Clone)]
 struct State {
     values: BTreeMap<String, Value>,
     collections: BTreeMap<String, BTreeMap<String, Value>>,
+    pruned_extra: BTreeSet<String>,
     next: u64,
     approx_bytes: usize,
 }
@@ -322,7 +345,11 @@ impl DoorPool {
             setups: BTreeMap::new(),
             doors: BTreeMap::new(),
             sequence: 0,
+            revision: 0,
+            uncertain: false,
             state: State::default(),
+            extra_world: BTreeMap::new(),
+            last_failed_invoked: Vec::new(),
         })
     }
 
@@ -419,6 +446,528 @@ impl DoorPool {
     }
 
     pub fn run(&mut self, call: Call, comparison_only: bool) -> io::Result<Check> {
+        self.run_at(call, comparison_only, self.revision)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn take_last_failed_invoked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.last_failed_invoked)
+    }
+
+    pub fn current_world(&mut self) -> io::Result<Value> {
+        let tables = self.ensure_dbs()?.snapshot_tables()?;
+        Ok(self.world_snapshot(&tables))
+    }
+
+    /// Advance only the session revision after a pure hosted turn that did not mutate
+    /// the authoritative world, avoiding unnecessary SQLite/collection reloads.
+    pub fn advance_revision_only(&mut self, revision: u64) -> io::Result<()> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
+    /// Synchronize authoritative world state and revision from a hosted turn back
+    /// into this local DoorPool before executing the next local Door turn.
+    pub fn sync_hosted_state(&mut self, world: Option<&Value>, revision: u64) -> io::Result<()> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        let mut staged_state: Option<State> = None;
+        let mut staged_extra: Option<BTreeMap<String, Value>> = None;
+        if let Some(world_val) = world {
+            let Some(map) = world_val.as_object() else {
+                return Err(error("door-db-operation-failed"));
+            };
+            let current_tables = self.ensure_dbs()?.snapshot_tables()?;
+            let current_default = current_tables.get("default");
+            let mounted_default_tables: BTreeSet<String> = current_default
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let mut next = State {
+                next: self.state.next,
+                ..Default::default()
+            };
+            let raw_values = match map.get("values") {
+                Some(Value::Object(vals)) => Some(vals),
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => None,
+            };
+            let raw_entries = match map.get("collection_entries") {
+                Some(Value::Object(obj)) => Some(obj),
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => None,
+            };
+            let raw_colls = match map.get("collections") {
+                Some(Value::Object(obj)) => Some(obj),
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => None,
+            };
+            let mut known_collections: BTreeSet<String> =
+                self.state.collections.keys().cloned().collect();
+            if let Some(obj) = raw_entries {
+                known_collections.extend(obj.keys().cloned());
+            }
+            if let Some(obj) = raw_colls {
+                known_collections.extend(obj.keys().cloned());
+            }
+            // Reconcile `values.<k>` and top-level `<k>` diff-aware against `self.state.values`
+            // so a hosted turn that mutates only the top-level alias (e.g. `world.disk = "B"`)
+            // updates KV state instead of being overwritten by the echoed `values.disk`.
+            let mut all_kv_keys: BTreeSet<String> = self.state.values.keys().cloned().collect();
+            if let Some(vals) = raw_values {
+                all_kv_keys.extend(vals.keys().cloned());
+            }
+            let mut deleted_kv_keys: BTreeSet<String> = BTreeSet::new();
+            for k in all_kv_keys {
+                let cur = self.state.values.get(&k);
+                let top_eligible = !matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) && !mounted_default_tables.contains(&k)
+                    && !known_collections.contains(&k);
+                let from_top = if top_eligible { map.get(&k) } else { None };
+                if let Some(vals) = raw_values {
+                    match (vals.get(&k), from_top) {
+                        (Some(v_val), Some(t_val)) => {
+                            let v_changed = cur != Some(v_val);
+                            let t_changed = cur != Some(t_val);
+                            let chosen = match (v_changed, t_changed) {
+                                (true, false) | (false, false) => v_val,
+                                (false, true) => t_val,
+                                (true, true) => {
+                                    if v_val != t_val {
+                                        return Err(error("door-db-operation-failed"));
+                                    }
+                                    v_val
+                                }
+                            };
+                            next.set_kv(&k, chosen.clone())?;
+                        }
+                        (Some(v_val), None) => {
+                            next.set_kv(&k, v_val.clone())?;
+                        }
+                        (None, Some(t_val)) => {
+                            if cur != Some(t_val) {
+                                return Err(error("door-db-operation-failed"));
+                            }
+                            deleted_kv_keys.insert(k);
+                        }
+                        (None, None) => {
+                            deleted_kv_keys.insert(k);
+                        }
+                    }
+                } else if let Some(t_val) = from_top {
+                    next.set_kv(&k, t_val.clone())?;
+                } else if let Some(cur_val) = cur {
+                    next.set_kv(&k, cur_val.clone())?;
+                }
+            }
+
+            let map_array_preserving_keys = |items: &[Value],
+                                             cur_map: Option<&BTreeMap<String, Value>>,
+                                             seq: &mut u64|
+             -> io::Result<BTreeMap<String, Value>> {
+                let cur_entries: Vec<(&String, &Value)> =
+                    cur_map.map(|m| m.iter().collect()).unwrap_or_default();
+                let mut consumed = vec![false; cur_entries.len()];
+                let mut used_keys: BTreeSet<String> = BTreeSet::new();
+                let mut assigned: Vec<Option<String>> = vec![None; items.len()];
+                for (idx, item) in items.iter().enumerate() {
+                    if let Some(pos) = cur_entries
+                        .iter()
+                        .enumerate()
+                        .position(|(i, (_, v))| !consumed[i] && *v == item)
+                    {
+                        consumed[pos] = true;
+                        let existing_key = cur_entries[pos].0.clone();
+                        if let Ok(parsed) = existing_key.parse::<u64>() {
+                            if parsed > *seq {
+                                *seq = parsed;
+                            }
+                        }
+                        used_keys.insert(existing_key.clone());
+                        assigned[idx] = Some(existing_key);
+                    }
+                }
+                // If the hosted array explicitly reordered existing items or inserted before an
+                // existing item, re-key sequentially so `BTreeMap` iteration preserves order.
+                let matched_keys: Vec<&str> =
+                    assigned.iter().filter_map(|k| k.as_deref()).collect();
+                let inserted_before_existing = assigned.iter().enumerate().any(|(i, k)| {
+                    k.is_none() && assigned[i + 1..].iter().any(|later| later.is_some())
+                });
+                let reordered =
+                    inserted_before_existing || matched_keys.windows(2).any(|w| w[0] > w[1]);
+                let has_named_matched = matched_keys
+                    .iter()
+                    .any(|k| k.len() != 20 || !k.bytes().all(|b| b.is_ascii_digit()));
+                let mut out = BTreeMap::new();
+                if reordered {
+                    for item in items {
+                        *seq = seq
+                            .checked_add(1)
+                            .ok_or_else(|| error("door-db-operation-failed"))?;
+                        out.insert(format!("{:020}", *seq), item.clone());
+                    }
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        let key = match assigned[idx].take() {
+                            Some(existing) => existing,
+                            None => loop {
+                                *seq = seq
+                                    .checked_add(1)
+                                    .ok_or_else(|| error("door-db-operation-failed"))?;
+                                let cand = if has_named_matched {
+                                    format!("~{:020}", *seq)
+                                } else {
+                                    format!("{:020}", *seq)
+                                };
+                                if used_keys.insert(cand.clone()) {
+                                    break cand;
+                                }
+                            },
+                        };
+                        out.insert(key, item.clone());
+                    }
+                }
+                Ok(out)
+            };
+
+            let mut deleted_collection_keys: BTreeSet<String> = BTreeSet::new();
+            let mut all_cnames = known_collections.clone();
+            if raw_entries.is_none() && raw_colls.is_none() {
+                for cname in all_cnames {
+                    let cur_map = self.state.collections.get(&cname);
+                    let top_eligible = !matches!(
+                        cname.as_str(),
+                        "values" | "collections" | "collection_entries" | "tables" | "databases"
+                    ) && !mounted_default_tables.contains(&cname);
+                    let chosen = if top_eligible {
+                        match map.get(&cname) {
+                            Some(Value::Array(items)) => {
+                                map_array_preserving_keys(items, cur_map, &mut next.next)?
+                            }
+                            Some(Value::Object(obj)) => {
+                                obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            }
+                            Some(_) => return Err(error("door-db-operation-failed")),
+                            None => cur_map.cloned().unwrap_or_default(),
+                        }
+                    } else {
+                        cur_map.cloned().unwrap_or_default()
+                    };
+                    for (k, v) in chosen {
+                        next.put_collection(&cname, k, v)?;
+                    }
+                }
+            } else {
+                // Reconcile `collection_entries` (keyed map), `collections` (array/map), and
+                // top-level `<cname>` alias diff-aware against `self.state.collections` while
+                // preserving existing entry keys for unchanged array items.
+                if let Some(obj) = raw_entries {
+                    all_cnames.extend(obj.keys().cloned());
+                }
+                if let Some(obj) = raw_colls {
+                    all_cnames.extend(obj.keys().cloned());
+                }
+                for cname in all_cnames {
+                    let cur_map = self.state.collections.get(&cname);
+                    let cur_values: Vec<Value> = cur_map
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+
+                    let entries_parsed: Option<BTreeMap<String, Value>> =
+                        match raw_entries.and_then(|o| o.get(&cname)) {
+                            None => None,
+                            Some(Value::Object(obj)) => {
+                                Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            }
+                            Some(_) => return Err(error("door-db-operation-failed")),
+                        };
+                    type ParsedCollection = (BTreeMap<String, Value>, Vec<Value>);
+                    let mut colls_seq = next.next;
+                    let mut top_seq = next.next;
+                    let parse_coll_val =
+                        |val: Option<&Value>,
+                         seq: &mut u64|
+                         -> io::Result<Option<ParsedCollection>> {
+                            match val {
+                                None => Ok(None),
+                                Some(Value::Object(obj)) => {
+                                    let m: BTreeMap<String, Value> =
+                                        obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                    let vals: Vec<Value> = m.values().cloned().collect();
+                                    Ok(Some((m, vals)))
+                                }
+                                Some(Value::Array(items)) => Ok(Some((
+                                    map_array_preserving_keys(items, cur_map, seq)?,
+                                    items.clone(),
+                                ))),
+                                Some(_) => Err(error("door-db-operation-failed")),
+                            }
+                        };
+                    let colls_parsed =
+                        parse_coll_val(raw_colls.and_then(|o| o.get(&cname)), &mut colls_seq)?;
+                    let top_eligible = !matches!(
+                        cname.as_str(),
+                        "values" | "collections" | "collection_entries" | "tables" | "databases"
+                    ) && !mounted_default_tables.contains(&cname);
+                    let top_parsed = if top_eligible {
+                        parse_coll_val(map.get(&cname), &mut top_seq)?
+                    } else {
+                        None
+                    };
+
+                    // Collect every alias that mutated relative to `cur_map` / `cur_values`.
+                    let mut mutated: Vec<(bool, BTreeMap<String, Value>, Vec<Value>)> = Vec::new();
+                    if let Some(e_map) = &entries_parsed {
+                        let e_changed =
+                            cur_map.map_or(!e_map.is_empty(), |existing| existing != e_map);
+                        if e_changed {
+                            let e_vals: Vec<Value> = e_map.values().cloned().collect();
+                            mutated.push((true, e_map.clone(), e_vals));
+                        }
+                    } else if raw_entries.is_some() && cur_map.is_some_and(|m| !m.is_empty()) {
+                        mutated.push((true, BTreeMap::new(), Vec::new()));
+                    }
+                    if let Some((c_map, c_vals)) = &colls_parsed {
+                        if c_vals != &cur_values {
+                            mutated.push((false, c_map.clone(), c_vals.clone()));
+                        }
+                    } else if raw_colls.is_some() && cur_map.is_some_and(|m| !m.is_empty()) {
+                        mutated.push((false, BTreeMap::new(), Vec::new()));
+                    }
+                    if let Some((t_map, t_vals)) = &top_parsed {
+                        if t_vals != &cur_values {
+                            mutated.push((false, t_map.clone(), t_vals.clone()));
+                        }
+                    }
+
+                    let chosen = if mutated.is_empty() {
+                        if let Some(e_map) = entries_parsed {
+                            e_map
+                        } else if let Some((c_map, _)) = colls_parsed {
+                            c_map
+                        } else if let Some((t_map, _)) = top_parsed {
+                            t_map
+                        } else {
+                            BTreeMap::new()
+                        }
+                    } else {
+                        let first_vals = &mutated[0].2;
+                        if mutated.iter().any(|(_, _, vals)| vals != first_vals) {
+                            return Err(error("door-db-operation-failed"));
+                        }
+                        // Prefer explicit keyed `collection_entries` when consistent.
+                        if let Some((_, e_map, _)) =
+                            mutated.iter().find(|(is_entries, _, _)| *is_entries)
+                        {
+                            e_map.clone()
+                        } else {
+                            mutated.into_iter().next().unwrap().1
+                        }
+                    };
+                    if chosen.is_empty() {
+                        deleted_collection_keys.insert(cname);
+                    } else {
+                        for (k, v) in chosen {
+                            if let Ok(parsed) = k.parse::<u64>() {
+                                if parsed > next.next {
+                                    next.next = parsed;
+                                }
+                            }
+                            next.put_collection(&cname, k, v)?;
+                        }
+                    }
+                }
+            }
+            let mut snapshots: TableSnapshots = BTreeMap::new();
+            // Validate & collect non-default named databases directly from `world.databases`.
+            match map.get("databases") {
+                Some(Value::Object(dbs)) => {
+                    for (res, res_val) in dbs {
+                        let Some(tbl_obj) = res_val.as_object() else {
+                            return Err(error("door-db-operation-failed"));
+                        };
+                        if res == "default" {
+                            continue;
+                        }
+                        let mut tbl_map = BTreeMap::new();
+                        for (tname, rows_val) in tbl_obj {
+                            let Some(rows) = rows_val.as_array() else {
+                                return Err(error("door-db-operation-failed"));
+                            };
+                            tbl_map.insert(tname.clone(), rows.clone());
+                        }
+                        if !tbl_map.is_empty() {
+                            snapshots.insert(res.clone(), tbl_map);
+                        }
+                    }
+                }
+                Some(_) => return Err(error("door-db-operation-failed")),
+                None => {}
+            }
+            if let Some(tbls_val) = map.get("tables") {
+                if !tbls_val.is_object() {
+                    return Err(error("door-db-operation-failed"));
+                }
+            }
+
+            let mut default_candidates: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+            if let Some(tbl_obj) = map
+                .get("databases")
+                .and_then(Value::as_object)
+                .and_then(|dbs| dbs.get("default"))
+                .and_then(Value::as_object)
+            {
+                for (tname, rows_val) in tbl_obj {
+                    let Some(rows) = rows_val.as_array() else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(tname.clone())
+                        .or_default()
+                        .push(rows.clone());
+                }
+            }
+            if let Some(tbl_obj) = map.get("tables").and_then(Value::as_object) {
+                for (tname, rows_val) in tbl_obj {
+                    let Some(rows) = rows_val.as_array() else {
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(tname.clone())
+                        .or_default()
+                        .push(rows.clone());
+                }
+            }
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) {
+                    continue;
+                }
+                let is_mounted_table = current_default.is_some_and(|m| m.contains_key(k));
+                if is_mounted_table {
+                    let Some(rows) = v.as_array() else {
+                        // A mounted SQLite table key with a non-array value (e.g. `null`)
+                        // is a malformed hosted snapshot and must fail closed.
+                        return Err(error("door-db-operation-failed"));
+                    };
+                    default_candidates
+                        .entry(k.clone())
+                        .or_default()
+                        .push(rows.clone());
+                } else if let Some(rows) = v.as_array() {
+                    if !map.contains_key("databases") && !map.contains_key("tables") {
+                        default_candidates
+                            .entry(k.clone())
+                            .or_default()
+                            .push(rows.clone());
+                    }
+                }
+            }
+            let mut default_tbl_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for (tname, candidates) in default_candidates {
+                let cur = current_default.and_then(|m| m.get(&tname));
+                let mutated: Vec<&Vec<Value>> = candidates
+                    .iter()
+                    .filter(|cand| cur.is_none_or(|existing| existing != *cand))
+                    .collect();
+                let chosen = if mutated.is_empty() {
+                    candidates[0].clone()
+                } else {
+                    if mutated.iter().any(|m| *m != mutated[0]) {
+                        return Err(error("door-db-operation-failed"));
+                    }
+                    mutated[0].clone()
+                };
+                default_tbl_map.insert(tname, chosen);
+            }
+            if !default_tbl_map.is_empty() {
+                snapshots.insert("default".into(), default_tbl_map);
+            }
+            let mut next_extra = BTreeMap::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "values" | "collections" | "collection_entries" | "tables" | "databases"
+                ) || mounted_default_tables.contains(k)
+                    || next.values.contains_key(k)
+                    || deleted_kv_keys.contains(k)
+                    || next.collections.contains_key(k)
+                    || deleted_collection_keys.contains(k)
+                {
+                    continue;
+                }
+                next_extra.insert(k.clone(), v.clone());
+            }
+            if !snapshots.is_empty() {
+                self.ensure_dbs()?.apply_table_snapshots(&snapshots)?;
+            }
+            staged_state = Some(next);
+            staged_extra = Some(next_extra);
+        }
+        if let Some(next) = staged_state {
+            self.state = next;
+        }
+        if let Some(extra) = staged_extra {
+            self.extra_world = extra;
+        }
+        self.revision = revision;
+        Ok(())
+    }
+
+    fn rollback_savepoint(&mut self, name: &str) {
+        if self.dbs.as_mut().is_some_and(|dbs| {
+            dbs.savepoint_rollback(name).is_err() || dbs.ensure_healthy().is_err()
+        }) {
+            self.uncertain = true;
+        }
+    }
+
+    fn is_deterministic_host_error(err: &io::Error) -> bool {
+        matches!(
+            err.to_string().as_str(),
+            "door-result-limit"
+                | "door-action-denied"
+                | "door-statement-denied"
+                | "door-resource-denied"
+                | "door-local-test-only"
+                | "door-db-operation-failed"
+                | "door-sql-denied"
+                | "door-sql-read-only"
+                | "door-sql-write-only"
+                | "door-sql-timeout"
+                | "door-invalid-action"
+                | "door-invoke-denied"
+                | "door-depth-limit"
+                | "door-frame-limit"
+                | "door-invalid-setup"
+                | "door-compute-denied"
+                | "door-application-error"
+        )
+    }
+
+    pub fn run_at(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+    ) -> io::Result<Check> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        if self.revision != expected_world_revision || self.revision == u64::MAX {
+            return Err(error("revision-mismatch"));
+        }
         self.ensure_dbs()?.ensure_healthy()?;
         self.has_executed = true;
         let record_enabled = self.record_enabled();
@@ -462,6 +1011,7 @@ impl DoorPool {
                 recording,
                 recording_bytes,
                 nested_counter: 0,
+                side_effect_started: false,
             };
             let result = turn.invoke(call);
             (
@@ -470,43 +1020,75 @@ impl DoorPool {
                 turn.report,
                 turn.recording,
                 turn.recording_bytes,
+                turn.side_effect_started,
             )
         };
 
-        let (result, failed, mut report, mut recording, mut recording_bytes) = outcome;
-        let dbs = self.dbs.as_mut().expect("dbs initialized");
+        let (result, failed, mut report, mut recording, mut recording_bytes, side_effect_started) =
+            outcome;
+        let turn_outcome = match &result {
+            Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
+            Err(_) => Outcome::Unknown,
+            Ok(Err(_)) => Outcome::DomainError,
+            Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
+            Ok(Ok(_)) => Outcome::Returned,
+        };
+        let advance = advance_session_turn(Transition {
+            world: Value::Null,
+            world_revision: self.revision,
+            expected_world_revision,
+            outcome: turn_outcome,
+            side_effect_started,
+            next_world: None,
+        });
+        if advance.error_code == Some("uncertain-effect") {
+            let _ = self
+                .dbs
+                .as_mut()
+                .expect("dbs initialized")
+                .savepoint_rollback("pdd_turn");
+            self.uncertain = true;
+            return Err(error("uncertain-effect"));
+        }
         let value = match result {
             Ok(Ok(val)) => val,
             Ok(Err(door_err)) => {
-                let _ = dbs.savepoint_rollback("pdd_turn");
-                // An earlier undeclared nested failure is terminal and cannot be masked
-                // by the caller throwing its own declared error.
+                self.rollback_savepoint("pdd_turn");
                 if let Some(code) = failed {
                     return Err(error(&code));
                 }
                 return Err(error(&door_err.code));
             }
             Err(err) => {
-                let _ = dbs.savepoint_rollback("pdd_turn");
+                self.rollback_savepoint("pdd_turn");
                 return Err(err);
             }
         };
         if let Some(code) = failed {
-            let _ = dbs.savepoint_rollback("pdd_turn");
+            self.rollback_savepoint("pdd_turn");
             return Err(error(&code));
+        }
+        if let Some(code) = advance.error_code {
+            self.rollback_savepoint("pdd_turn");
+            return Err(error(code));
         }
 
         if let Some(rec) = recording.as_mut() {
-            let after_tables = match dbs.snapshot_tables() {
+            let after_tables = match self
+                .dbs
+                .as_ref()
+                .expect("dbs initialized")
+                .snapshot_tables()
+            {
                 Ok(tables) => tables,
                 Err(err) => {
-                    let _ = dbs.savepoint_rollback("pdd_turn");
+                    self.rollback_savepoint("pdd_turn");
                     return Err(err);
                 }
             };
             let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
             let Some(after_bytes) = estimate_snapshots_bytes(&after_tables, rem) else {
-                let _ = dbs.savepoint_rollback("pdd_turn");
+                self.rollback_savepoint("pdd_turn");
                 return Err(error("door-result-limit"));
             };
             recording_bytes = recording_bytes.saturating_add(after_bytes);
@@ -519,16 +1101,310 @@ impl DoorPool {
         report.recording = recording;
 
         if comparison_only {
+            let dbs = self.dbs.as_mut().expect("dbs initialized");
             let validation = dbs.validate_outermost_constraints();
-            dbs.savepoint_rollback("pdd_turn")?;
+            if let Err(err) = dbs.savepoint_rollback("pdd_turn") {
+                self.uncertain = true;
+                return Err(err);
+            }
             validation?;
             report.transaction = "rollback";
         } else {
-            dbs.savepoint_release("pdd_turn")?;
+            let dbs = self.dbs.as_mut().expect("dbs initialized");
+            if let Err(err) = dbs.savepoint_release("pdd_turn") {
+                if dbs.ensure_healthy().is_err() {
+                    self.uncertain = true;
+                }
+                return Err(err);
+            }
+            for k in &staged.pruned_extra {
+                self.extra_world.remove(k);
+            }
+            staged.pruned_extra.clear();
             self.state = staged;
+            self.revision = advance.world_revision;
             report.transaction = "retain";
         }
         Ok(report)
+    }
+
+    pub fn run_step(&mut self, call: Call, comparison_only: bool) -> io::Result<DoorStepResult> {
+        self.run_step_at(call, comparison_only, self.revision)
+    }
+
+    fn world_snapshot(&self, tables: &TableSnapshots) -> Value {
+        let mut root = serde_json::Map::new();
+        for (k, v) in &self.extra_world {
+            root.insert(k.clone(), v.clone());
+        }
+        let default_tables = tables.get("default").cloned().unwrap_or_default();
+        for (table, rows) in &default_tables {
+            root.insert(table.clone(), Value::Array(rows.clone()));
+        }
+        let mut collections = serde_json::Map::new();
+        let mut collection_entries = serde_json::Map::new();
+        for (name, entries) in &self.state.collections {
+            let items: Vec<Value> = entries.values().cloned().collect();
+            collections.insert(name.clone(), Value::Array(items.clone()));
+            collection_entries.insert(
+                name.clone(),
+                serde_json::to_value(entries).unwrap_or_else(|_| json!({})),
+            );
+            if !default_tables.contains_key(name) {
+                root.insert(name.clone(), Value::Array(items));
+            }
+        }
+        for (k, v) in &self.state.values {
+            if !default_tables.contains_key(k) && !self.state.collections.contains_key(k) {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+        root.insert(
+            "values".into(),
+            serde_json::to_value(&self.state.values).unwrap_or_else(|_| json!({})),
+        );
+        root.insert("collections".into(), Value::Object(collections));
+        root.insert(
+            "collection_entries".into(),
+            Value::Object(collection_entries),
+        );
+        root.insert(
+            "tables".into(),
+            serde_json::to_value(&default_tables).unwrap_or_else(|_| json!({})),
+        );
+        root.insert(
+            "databases".into(),
+            serde_json::to_value(tables).unwrap_or_else(|_| json!({})),
+        );
+        Value::Object(root)
+    }
+
+    pub fn run_step_at(
+        &mut self,
+        call: Call,
+        comparison_only: bool,
+        expected_world_revision: u64,
+    ) -> io::Result<DoorStepResult> {
+        if self.uncertain {
+            return Err(error("uncertain-effect"));
+        }
+        if self.revision != expected_world_revision || self.revision == u64::MAX {
+            return Err(error("revision-mismatch"));
+        }
+        self.ensure_dbs()?.ensure_healthy()?;
+        self.has_executed = true;
+        let owner = call.prompt.clone();
+        let route_actions = self
+            .config
+            .routes
+            .get(&(call.prompt.clone(), call.op.clone()))
+            .map(|r| r.actions.clone())
+            .unwrap_or_default();
+        let record_enabled = self.record_enabled();
+        let mut recording_bytes = 0usize;
+        let before_tables = if record_enabled {
+            let bt = self
+                .dbs
+                .as_ref()
+                .expect("dbs initialized")
+                .snapshot_tables()?;
+            let bt_bytes = estimate_snapshots_bytes(&bt, MAX_TURN_RECORDING_BYTES)
+                .ok_or_else(|| error("door-result-limit"))?;
+            recording_bytes = recording_bytes.saturating_add(bt_bytes);
+            Some(bt)
+        } else {
+            None
+        };
+        self.dbs
+            .as_mut()
+            .expect("dbs initialized")
+            .savepoint_begin("pdd_turn")?;
+        let mut staged = self.state.clone();
+        let recording = before_tables.map(|bt| ExecutionRecording {
+            before_tables: bt,
+            ..Default::default()
+        });
+        let outcome = {
+            let mut turn = Turn {
+                dbs: self.dbs.as_mut().expect("dbs initialized"),
+                config: &self.config,
+                fixed_time: self.fixed_time.as_deref(),
+                record_enabled,
+                setups: &self.setups,
+                doors: &mut self.doors,
+                sequence: &mut self.sequence,
+                state: &mut staged,
+                stack: vec![],
+                frames: 0,
+                failed: None,
+                report: Check::default(),
+                recording,
+                recording_bytes,
+                nested_counter: 0,
+                side_effect_started: false,
+            };
+            let result = turn.invoke(call);
+            (
+                result,
+                turn.failed,
+                turn.report,
+                turn.recording,
+                turn.recording_bytes,
+                turn.side_effect_started,
+            )
+        };
+
+        let (result, failed, report, mut recording, recording_bytes, side_effect_started) = outcome;
+        if result.is_err() || failed.is_some() {
+            self.last_failed_invoked = report.invoked.iter().map(|(p, _)| p.clone()).collect();
+        } else {
+            self.last_failed_invoked.clear();
+        }
+        let turn_outcome = match &result {
+            Err(err) if Self::is_deterministic_host_error(err) => Outcome::DomainError,
+            Err(_) => Outcome::Unknown,
+            Ok(Err(_)) => Outcome::DomainError,
+            Ok(Ok(_)) if failed.is_some() || comparison_only => Outcome::DomainError,
+            Ok(Ok(_)) => Outcome::Returned,
+        };
+        let advance = advance_session_turn(Transition {
+            world: Value::Null,
+            world_revision: self.revision,
+            expected_world_revision,
+            outcome: turn_outcome,
+            side_effect_started,
+            next_world: None,
+        });
+        if advance.error_code == Some("uncertain-effect") {
+            let _ = self
+                .dbs
+                .as_mut()
+                .expect("dbs initialized")
+                .savepoint_rollback("pdd_turn");
+            self.uncertain = true;
+            return Err(error("uncertain-effect"));
+        }
+        match result {
+            Ok(Ok(val)) => {
+                if let Some(code) = failed {
+                    self.rollback_savepoint("pdd_turn");
+                    return Err(error(&code));
+                }
+                if let Some(code) = advance.error_code {
+                    self.rollback_savepoint("pdd_turn");
+                    return Err(error(code));
+                }
+                let after_tables = match self
+                    .dbs
+                    .as_ref()
+                    .expect("dbs initialized")
+                    .snapshot_tables()
+                {
+                    Ok(tables) => tables,
+                    Err(err) => {
+                        self.rollback_savepoint("pdd_turn");
+                        return Err(err);
+                    }
+                };
+                if let Some(rec) = recording.as_mut() {
+                    let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(recording_bytes);
+                    if estimate_snapshots_bytes(&after_tables, rem).is_none() {
+                        self.rollback_savepoint("pdd_turn");
+                        return Err(error("door-result-limit"));
+                    }
+                    rec.after_tables = after_tables.clone();
+                }
+                let transaction = if comparison_only {
+                    let dbs = self.dbs.as_mut().expect("dbs initialized");
+                    let validation = dbs.validate_outermost_constraints();
+                    if let Err(err) = dbs.savepoint_rollback("pdd_turn") {
+                        self.uncertain = true;
+                        return Err(err);
+                    }
+                    validation?;
+                    "rollback"
+                } else {
+                    let dbs = self.dbs.as_mut().expect("dbs initialized");
+                    if let Err(err) = dbs.savepoint_release("pdd_turn") {
+                        if dbs.ensure_healthy().is_err() {
+                            self.uncertain = true;
+                        }
+                        return Err(err);
+                    }
+                    for k in &staged.pruned_extra {
+                        self.extra_world.remove(k);
+                    }
+                    staged.pruned_extra.clear();
+                    self.state = staged;
+                    self.revision = advance.world_revision;
+                    "retain"
+                };
+                let effective_tables = if comparison_only {
+                    self.dbs
+                        .as_ref()
+                        .expect("dbs initialized")
+                        .snapshot_tables()?
+                } else {
+                    after_tables
+                };
+                let world = self.world_snapshot(&effective_tables);
+                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
+                Ok(DoorStepResult {
+                    result: Some(val),
+                    error: None,
+                    invoked: report.invoked,
+                    actions: report.actions,
+                    transaction,
+                    recording,
+                    world,
+                    calls,
+                })
+            }
+            Ok(Err(door_err)) => {
+                if let Err(err) = self
+                    .dbs
+                    .as_mut()
+                    .expect("dbs initialized")
+                    .savepoint_rollback("pdd_turn")
+                {
+                    self.uncertain = true;
+                    return Err(err);
+                }
+                if let Some(code) = failed {
+                    return Err(error(&code));
+                }
+                if !door_err.declared {
+                    return Err(error(&door_err.code));
+                }
+                if let Some(code) = advance.error_code {
+                    return Err(error(code));
+                }
+                let after_tables = self
+                    .dbs
+                    .as_ref()
+                    .expect("dbs initialized")
+                    .snapshot_tables()?;
+                if let Some(rec) = recording.as_mut() {
+                    rec.after_tables = after_tables.clone();
+                }
+                let world = self.world_snapshot(&after_tables);
+                let calls = build_door_calls(&owner, &route_actions, &report, recording.as_ref());
+                Ok(DoorStepResult {
+                    result: None,
+                    error: Some(door_err),
+                    invoked: report.invoked,
+                    actions: report.actions,
+                    transaction: "rollback",
+                    recording,
+                    world,
+                    calls,
+                })
+            }
+            Err(err) => {
+                self.rollback_savepoint("pdd_turn");
+                Err(err)
+            }
+        }
     }
 
     /// Run sequential steps of a case against the same persistent door processes.
@@ -549,6 +1425,7 @@ impl DoorPool {
         self.ensure_dbs()?.ensure_healthy()?;
         self.has_executed = true;
         let initial_state = self.state.clone();
+        let initial_revision = self.revision;
         self.dbs
             .as_mut()
             .expect("dbs initialized")
@@ -560,24 +1437,18 @@ impl DoorPool {
                 Ok(check) => {
                     let rem = MAX_CASE_RECORDING_BYTES.saturating_sub(case_report_bytes);
                     let Some(step_bytes) = estimate_check_bytes(&check, rem) else {
-                        let _ = self
-                            .dbs
-                            .as_mut()
-                            .expect("dbs initialized")
-                            .savepoint_rollback("pdd_case");
+                        self.rollback_savepoint("pdd_case");
                         self.state = initial_state;
+                        self.revision = initial_revision;
                         return Err(error("door-result-limit"));
                     };
                     case_report_bytes = case_report_bytes.saturating_add(step_bytes);
                     reports.push(check);
                 }
                 Err(err) => {
-                    let _ = self
-                        .dbs
-                        .as_mut()
-                        .expect("dbs initialized")
-                        .savepoint_rollback("pdd_case");
+                    self.rollback_savepoint("pdd_case");
                     self.state = initial_state;
+                    self.revision = initial_revision;
                     return Err(err);
                 }
             }
@@ -585,13 +1456,21 @@ impl DoorPool {
         let dbs = self.dbs.as_mut().expect("dbs initialized");
         let transaction = if comparison_only {
             self.state = initial_state;
+            self.revision = initial_revision;
             let validation = dbs.validate_outermost_constraints();
-            dbs.savepoint_rollback("pdd_case")?;
+            if let Err(err) = dbs.savepoint_rollback("pdd_case") {
+                self.uncertain = true;
+                return Err(err);
+            }
             validation?;
             "rollback"
         } else {
             if let Err(err) = dbs.savepoint_release("pdd_case") {
+                if dbs.ensure_healthy().is_err() {
+                    self.uncertain = true;
+                }
                 self.state = initial_state;
+                self.revision = initial_revision;
                 return Err(err);
             }
             "retain"
@@ -623,6 +1502,7 @@ struct Turn<'a> {
     recording: Option<ExecutionRecording>,
     recording_bytes: usize,
     nested_counter: u64,
+    side_effect_started: bool,
 }
 
 impl Turn<'_> {
@@ -917,9 +1797,16 @@ impl Turn<'_> {
             "key-value.get" => self.state.values.get(key).cloned().unwrap_or_default(),
             "key-value.set" => {
                 self.state.set_kv(key, value.clone())?;
+                self.state.pruned_extra.insert(key.to_owned());
+                self.side_effect_started = true;
                 Value::Null
             }
-            "key-value.delete" => json!(self.state.delete_kv(key)),
+            "key-value.delete" => {
+                let deleted = self.state.delete_kv(key);
+                self.state.pruned_extra.insert(key.to_owned());
+                self.side_effect_started = true;
+                json!(deleted)
+            }
             "collection.list" => json!(self
                 .state
                 .collections
@@ -930,12 +1817,23 @@ impl Turn<'_> {
             "collection.put" => {
                 self.state
                     .put_collection(collection, key.into(), value.clone())?;
+                self.state.pruned_extra.insert(collection.to_owned());
+                self.side_effect_started = true;
                 Value::Null
             }
-            "collection.delete" => json!(self.state.delete_collection(collection, key)),
+            "collection.delete" => {
+                let deleted = self.state.delete_collection(collection, key);
+                self.state.pruned_extra.insert(collection.to_owned());
+                self.side_effect_started = true;
+                json!(deleted)
+            }
             "collection.append" => {
                 let id = loop {
-                    self.state.next += 1;
+                    self.state.next = self
+                        .state
+                        .next
+                        .checked_add(1)
+                        .ok_or_else(|| error("door-db-operation-failed"))?;
                     let candidate = format!("{:020}", self.state.next);
                     let exists = self
                         .state
@@ -948,6 +1846,8 @@ impl Turn<'_> {
                 };
                 self.state
                     .put_collection(collection, id.clone(), value.clone())?;
+                self.state.pruned_extra.insert(collection.to_owned());
+                self.side_effect_started = true;
                 json!(id)
             }
             "clock.now" => match self.fixed_time {
@@ -997,6 +1897,7 @@ impl Turn<'_> {
                 self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
+                    self.side_effect_started = true;
                 }
                 if self.recording.is_some() {
                     let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
@@ -1055,6 +1956,7 @@ impl Turn<'_> {
                 self.report.resource = Some(resource.to_owned());
                 if exec.did_write {
                     self.dbs.mark_dirty(resource);
+                    self.side_effect_started = true;
                 }
                 if self.recording.is_some() {
                     let rem = MAX_TURN_RECORDING_BYTES.saturating_sub(self.recording_bytes);
@@ -1347,6 +2249,88 @@ fn estimate_recording_bytes(rec: &ExecutionRecording, max_remaining: usize) -> O
         used = used.checked_add(db)?;
     }
     (used <= max_remaining).then_some(used)
+}
+
+fn prompt_stem(path: &str) -> &str {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    base.strip_suffix(".prompt.md").unwrap_or(base)
+}
+
+fn action_resource_key(stem: &str, action: &str) -> String {
+    if let Some((a, b)) = action.split_once('.') {
+        format!("{stem}-{a}-{b}")
+    } else {
+        format!("{stem}-{action}")
+    }
+}
+
+fn build_door_calls(
+    owner: &str,
+    route_actions: &BTreeSet<String>,
+    report: &Check,
+    recording: Option<&ExecutionRecording>,
+) -> Value {
+    const STANDARD_ACTIONS: &[&str] = &[
+        "sql.execute",
+        "sql.local_query",
+        "key-value.get",
+        "key-value.set",
+        "key-value.delete",
+        "collection.list",
+        "collection.put",
+        "collection.delete",
+        "collection.append",
+        "clock.now",
+        "compute",
+    ];
+    let stem = prompt_stem(owner);
+    let mut actions = BTreeMap::<String, u64>::new();
+    let mut resources = BTreeMap::<String, u64>::new();
+    let mut statements = BTreeMap::<String, u64>::new();
+    let mut internal = BTreeMap::<String, u64>::new();
+    for action in STANDARD_ACTIONS
+        .iter()
+        .copied()
+        .chain(route_actions.iter().map(String::as_str))
+    {
+        actions.entry(action.to_owned()).or_insert(0);
+        resources
+            .entry(action_resource_key(stem, action))
+            .or_insert(0);
+    }
+    for action in &report.actions {
+        *actions.entry(action.clone()).or_insert(0) += 1;
+        *resources
+            .entry(action_resource_key(stem, action))
+            .or_insert(0) += 1;
+    }
+    if let Some(rec) = recording {
+        for db_call in &rec.db_calls {
+            if let Some(stmt) = &db_call.statement {
+                *statements.entry(stmt.clone()).or_insert(0) += 1;
+                *resources.entry(format!("{stem}-sql-{stmt}")).or_insert(0) += 1;
+            }
+        }
+    }
+    for (nested_prompt, nested_op) in &report.invoked {
+        let nested_stem = prompt_stem(nested_prompt);
+        *internal.entry(nested_stem.to_owned()).or_insert(0) += 1;
+        *internal
+            .entry(format!("{nested_stem}.{nested_op}"))
+            .or_insert(0) += 1;
+        *resources
+            .entry(format!("{stem}-{nested_stem}-{nested_op}"))
+            .or_insert(0) += 1;
+    }
+    let mut obj = serde_json::Map::new();
+    for (act, cnt) in &actions {
+        obj.insert(act.clone(), json!(cnt));
+    }
+    obj.insert("actions".into(), json!(actions));
+    obj.insert("resources".into(), json!(resources));
+    obj.insert("statements".into(), json!(statements));
+    obj.insert("internal".into(), json!(internal));
+    Value::Object(obj)
 }
 
 fn exact_keys(map: &serde_json::Map<String, Value>, expected: &[&str]) -> bool {

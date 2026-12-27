@@ -967,6 +967,265 @@ impl DbPool {
         }
         Ok(out)
     }
+
+    /// Replace rows in existing mounted scratch tables from an authoritative hosted
+    /// world snapshot so subsequent local Door turns observe hosted mutations without
+    /// re-firing triggers or cascading deletes onto unchanged child tables.
+    pub fn apply_table_snapshots(&mut self, tables: &TableSnapshots) -> io::Result<()> {
+        self.ensure_healthy()?;
+        let current_tables = self.snapshot_tables()?;
+        // Pre-compute changed tables per mounted resource so we can suspend SQLite
+        // foreign_keys BEFORE starting the savepoint (PRAGMA foreign_keys is a no-op
+        // inside a transaction) and then verify PRAGMA foreign_key_check before commit.
+        type ResourceReload = (String, Vec<(String, Vec<Value>)>);
+        let mut plan: Vec<ResourceReload> = Vec::new();
+        for (resource, table_map) in tables {
+            let Some(mounted) = self.dbs.get_mut(resource) else {
+                continue;
+            };
+            let mut existing_tables = BTreeSet::new();
+            {
+                let mut stmt = mounted
+                    .conn
+                    .prepare(
+                        "SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+                    )
+                    .map_err(|_| error("door-db-operation-failed"))?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|_| error("door-db-operation-failed"))?;
+                while let Some(row) = rows.next().map_err(|_| error("door-db-operation-failed"))? {
+                    let name: String = row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+                    existing_tables.insert(name);
+                }
+            }
+            let has_any_change = table_map.iter().any(|(table, row_values)| {
+                existing_tables.contains(table)
+                    && current_tables
+                        .get(resource)
+                        .and_then(|res_map| res_map.get(table))
+                        != Some(row_values)
+            });
+            if !has_any_change {
+                continue;
+            }
+            let autocommit = mounted.conn.is_autocommit();
+            let to_reload: Vec<(String, Vec<Value>)> = table_map
+                .iter()
+                .filter(|(table, row_values)| {
+                    existing_tables.contains(*table)
+                        && (!autocommit
+                            || current_tables
+                                .get(resource)
+                                .and_then(|res_map| res_map.get(*table))
+                                != Some(*row_values))
+                })
+                .map(|(t, rows)| (t.clone(), rows.clone()))
+                .collect();
+            if !to_reload.is_empty() {
+                plan.push((resource.clone(), to_reload));
+            }
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+
+        let mut fk_disabled: Vec<String> = Vec::new();
+        for (resource, _) in &plan {
+            if let Some(mounted) = self.dbs.get_mut(resource) {
+                if mounted.conn.is_autocommit() {
+                    let fk_on: i64 = mounted
+                        .conn
+                        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    if fk_on != 0 {
+                        mounted
+                            .conn
+                            .execute_batch("PRAGMA foreign_keys = OFF;")
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        fk_disabled.push(resource.clone());
+                    }
+                }
+            }
+        }
+
+        let restore_fks = |dbs: &mut BTreeMap<String, MountedDb>, disabled: &[String]| {
+            for resource in disabled {
+                if let Some(mounted) = dbs.get_mut(resource) {
+                    let _ = mounted.conn.execute_batch("PRAGMA foreign_keys = ON;");
+                }
+            }
+        };
+
+        if let Err(err) = self.savepoint_begin("pdd_world_sync") {
+            restore_fks(&mut self.dbs, &fk_disabled);
+            return Err(err);
+        }
+        let mut dirty_resources = Vec::new();
+        let res = (|| -> io::Result<()> {
+            for (resource, changed_tables) in &plan {
+                let Some(mounted) = self.dbs.get_mut(resource) else {
+                    continue;
+                };
+                // Suspend user triggers while bulk-loading an authoritative hosted world
+                // snapshot so re-inserting existing rows never re-fires AFTER INSERT/DELETE
+                // triggers and duplicates side-effect log rows. The surrounding savepoint
+                // restores triggers and rows atomically if any error occurs.
+                let mut saved_triggers: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = mounted
+                        .conn
+                        .prepare(
+                            "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY rowid",
+                        )
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    while let Some(row) =
+                        rows.next().map_err(|_| error("door-db-operation-failed"))?
+                    {
+                        let name: String =
+                            row.get(0).map_err(|_| error("door-db-operation-failed"))?;
+                        let sql: String =
+                            row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+                        saved_triggers.push((name, sql));
+                    }
+                }
+                for (tname, _) in &saved_triggers {
+                    let esc = tname.replace('"', "\"\"");
+                    mounted
+                        .conn
+                        .execute(&format!("DROP TRIGGER \"{esc}\""), [])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                }
+                for (table, row_values) in changed_tables {
+                    let escaped_table = table.replace('"', "\"\"");
+                    let mut all_cols = BTreeSet::new();
+                    let mut writable_cols = BTreeSet::new();
+                    {
+                        let pragma = format!("PRAGMA main.table_xinfo(\"{escaped_table}\")");
+                        let mut stmt = mounted
+                            .conn
+                            .prepare(&pragma)
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        let mut rows = stmt
+                            .query([])
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        while let Some(row) =
+                            rows.next().map_err(|_| error("door-db-operation-failed"))?
+                        {
+                            let col: String =
+                                row.get(1).map_err(|_| error("door-db-operation-failed"))?;
+                            let hidden: i64 =
+                                row.get(6).map_err(|_| error("door-db-operation-failed"))?;
+                            all_cols.insert(col.clone());
+                            if hidden == 0 {
+                                writable_cols.insert(col);
+                            }
+                        }
+                    }
+                    mounted
+                        .conn
+                        .execute(&format!("DELETE FROM main.\"{escaped_table}\""), [])
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                    for row_val in row_values {
+                        let Some(obj) = row_val.as_object() else {
+                            return Err(error("door-db-operation-failed"));
+                        };
+                        if obj.is_empty() || obj.keys().any(|k| !all_cols.contains(k)) {
+                            return Err(error("door-db-operation-failed"));
+                        }
+                        let cols: Vec<(&String, &Value)> = obj
+                            .iter()
+                            .filter(|(k, _)| writable_cols.contains(k.as_str()))
+                            .collect();
+                        if cols.is_empty() {
+                            return Err(error("door-db-operation-failed"));
+                        }
+                        let col_list = cols
+                            .iter()
+                            .map(|(k, _)| format!("\"{}\"", k.replace('"', "\"\"")))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let placeholders = (1..=cols.len())
+                            .map(|i| format!("?{i}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let insert_sql = format!(
+                            "INSERT INTO main.\"{escaped_table}\" ({col_list}) VALUES ({placeholders})"
+                        );
+                        let mut stmt = mounted
+                            .conn
+                            .prepare(&insert_sql)
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                        for (idx, (_, v)) in cols.iter().enumerate() {
+                            let sql_v = match v {
+                                Value::Null => Sql::Null,
+                                Value::Bool(b) => Sql::Integer(i64::from(*b)),
+                                Value::String(s) => Sql::Text(s.clone()),
+                                Value::Number(n) if n.is_i64() => Sql::Integer(n.as_i64().unwrap()),
+                                Value::Number(n) if n.is_f64() => Sql::Real(n.as_f64().unwrap()),
+                                Value::Array(items)
+                                    if items
+                                        .iter()
+                                        .all(|item| item.as_u64().is_some_and(|b| b <= 255)) =>
+                                {
+                                    let bytes: Vec<u8> = items
+                                        .iter()
+                                        .map(|item| item.as_u64().unwrap() as u8)
+                                        .collect();
+                                    Sql::Blob(bytes)
+                                }
+                                other => Sql::Text(other.to_string()),
+                            };
+                            stmt.raw_bind_parameter(idx + 1, sql_v)
+                                .map_err(|_| error("door-db-operation-failed"))?;
+                        }
+                        stmt.raw_execute()
+                            .map_err(|_| error("door-db-operation-failed"))?;
+                    }
+                    dirty_resources.push(resource.clone());
+                }
+                for (_, sql) in &saved_triggers {
+                    mounted
+                        .conn
+                        .execute_batch(sql)
+                        .map_err(|_| error("door-db-operation-failed"))?;
+                }
+                // Verify referential integrity of the resulting snapshot before commit.
+                let mut fk_stmt = mounted
+                    .conn
+                    .prepare("PRAGMA foreign_key_check")
+                    .map_err(|_| error("door-db-operation-failed"))?;
+                let mut fk_rows = fk_stmt
+                    .query([])
+                    .map_err(|_| error("door-db-operation-failed"))?;
+                if fk_rows
+                    .next()
+                    .map_err(|_| error("door-db-operation-failed"))?
+                    .is_some()
+                {
+                    return Err(error("door-db-operation-failed"));
+                }
+            }
+            Ok(())
+        })();
+        let final_res = match res {
+            Ok(()) => {
+                for resource in dirty_resources {
+                    self.mark_dirty(&resource);
+                }
+                self.savepoint_release("pdd_world_sync")
+            }
+            Err(err) => {
+                let _ = self.savepoint_rollback("pdd_world_sync");
+                Err(err)
+            }
+        };
+        restore_fks(&mut self.dbs, &fk_disabled);
+        final_res
+    }
 }
 
 fn is_strict_rfc3339_utc_syntax(raw: &str) -> bool {

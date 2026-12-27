@@ -15,9 +15,10 @@ mod scope;
 pub(crate) mod verification;
 
 pub use call::{
-    classify_plain_ui_serve, plan_headless_call, run_call, validate_max_calls_budget, CallRequest,
-    HeadlessCallPlanRequest, HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput,
-    PlainUiServeMode, CHECK_MAX_CALLS, TRY_MAX_CALLS,
+    classify_plain_ui_serve, plan_headless_call, run_call, run_call_captured,
+    run_call_captured_with_world, validate_max_calls_budget, CallRequest, HeadlessCallPlanRequest,
+    HeadlessCallPlanResult, MaxCallsBudgetResult, PlainUiServeInput, PlainUiServeMode,
+    CHECK_MAX_CALLS, TRY_MAX_CALLS,
 };
 pub use metadata::{
     normalize_remote_to_repo_slug, repo_metadata_opted_out, resolve_repo_metadata,
@@ -765,7 +766,13 @@ fn spawn_runner(
     suppress_stdout: bool,
     inherit_all_stdio: bool,
 ) -> i32 {
-    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    // The Rust router has already selected hosted execution. The separate
+    // opt-in Client JIT bridge is the only caller that may install a compiler.
+    let mut payload = payload.clone();
+    if matches!(subcommand, "check" | "try" | "call" | "mcp") {
+        payload["interpreter_only"] = Value::Bool(true);
+    }
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
     let mut cmd = Command::new(&bridge.node);
     cmd.arg(&bridge.runner)
         .arg(subcommand)
@@ -1037,14 +1044,75 @@ pub fn run_check_ext(
     code
 }
 
+/// Run a hosted `pdd test --json` batch while capturing its JSON stdout instead
+/// of writing it directly, so mixed local+hosted runs can emit one combined JSON envelope.
+pub fn run_check_ext_captured(
+    cwd: &Path,
+    words: &[String],
+    ext: &CheckOptionsExt,
+    env: &BTreeMap<String, String>,
+) -> (i32, Option<String>) {
+    let verification = if is_verification(ext) {
+        git_root(cwd).and_then(|root| {
+            let exclude_fixture_projects = words.is_empty();
+            let runtime_policy = load_runtime_upload_policy(&root).ok()?;
+            let found = discover_project_with_runtime_policy(
+                &root,
+                exclude_fixture_projects,
+                &runtime_policy,
+            )
+            .ok()?;
+            Some(VerificationRun::capture(
+                &found,
+                found.tests(),
+                false,
+                exclude_fixture_projects,
+            ))
+        })
+    } else {
+        None
+    };
+    let receipt = verification.as_ref().and_then(|_| {
+        let path =
+            std::env::temp_dir().join(format!("pdd-verification-{}.json", uuid::Uuid::new_v4()));
+        write_private_payload_file(&path, b"").ok()?;
+        Some(PayloadTempFile(path))
+    });
+    let mut silent = ext.clone();
+    silent.suppress_stdout = true;
+    let output = CheckOutput::default();
+    let code = run_check_command(
+        cwd,
+        words,
+        &silent,
+        env,
+        receipt.as_ref(),
+        Some((output.clone(), None)),
+    );
+    if code == 0 {
+        if let (Some(verification), Some(receipt)) = (verification, receipt) {
+            let tests: BTreeSet<String> = fs::read(&receipt.0)
+                .ok()
+                .and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default();
+            verification.save_passed(VerificationScope::Prompt, &tests);
+        }
+    }
+    let captured = Arc::into_inner(output)
+        .and_then(|slot| slot.into_inner().ok())
+        .flatten();
+    (code, captured)
+}
+
 fn run_check_command(
     cwd: &Path,
     words: &[String],
     ext: &CheckOptionsExt,
     env: &BTreeMap<String, String>,
     receipt: Option<&PayloadTempFile>,
-    check_output: Option<(CheckOutput, CheckOutput)>,
+    check_output: Option<(CheckOutput, Option<CheckOutput>)>,
 ) -> i32 {
+    let refusal_slot = check_output.as_ref().map(|(s, _)| s.clone());
     if ext.retry_unresolved.is_some() {
         write_err(RETRY_UNRESOLVED_UNSUPPORTED);
         return 2;
@@ -1141,7 +1209,7 @@ fn run_check_command(
     };
     if let Some((summary, measured)) = check_output {
         bridge.check_output = Some(summary);
-        bridge.measured_output = Some(measured);
+        bridge.measured_output = measured;
     }
     let (options_map, extra_word) = build_check_options_json(ext);
     let mut final_words = words.to_vec();
@@ -1293,7 +1361,16 @@ fn run_check_command(
                             report["partial_story"] = json!(!partial_tests.is_empty());
                             report["summary_line"] = json!("Check did not complete.");
                         }
-                        let _ = write_stdout_epipe_safe(&format!("{report}\n"));
+                        let rendered = format!("{report}\n");
+                        if ext.suppress_stdout {
+                            if let Some(slot) = &refusal_slot {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = Some(rendered);
+                                }
+                            }
+                        } else {
+                            let _ = write_stdout_epipe_safe(&rendered);
+                        }
                     } else {
                         for problem in problems {
                             write_err(&format!(

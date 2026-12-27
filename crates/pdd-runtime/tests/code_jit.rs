@@ -662,3 +662,734 @@ fn duplicate_id_and_undeclared_action_are_refused() {
         );
     }
 }
+
+#[test]
+fn lost_sql_reply_halts_the_pool_at_the_last_committed_revision() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-c",
+            r#"
+import json,sys
+setup=json.loads(next(sys.stdin))
+assert setup["v"]=="pdd.door.v2" and "setup" in setup
+print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
+for line in sys.stdin:
+    req=json.loads(line)
+    i=req["id"]
+    if req["call"]["op"]=="read":
+        print(json.dumps(dict(id=i,result=7)),flush=True)
+        continue
+    print(json.dumps(dict(id=i,port={"op":"sql.execute","args":{"statement":"insert","params":{"amount":4}}})),flush=True)
+    input()
+    break
+"#,
+        ],
+    ));
+    project.pass();
+    let mut doors = pool();
+    doors.bind("cart".into(), project.exec()).unwrap();
+    assert_eq!(
+        doors
+            .run_at(call("read", Value::Null), false, 0)
+            .unwrap()
+            .result,
+        7
+    );
+    assert_eq!(doors.revision(), 1);
+    assert_eq!(
+        doors
+            .run_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "revision-mismatch"
+    );
+    assert_eq!(
+        doors
+            .run_at(call("save", Value::Null), false, 1)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(
+        doors
+            .run(call("read", Value::Null), false)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(doors.revision(), 1);
+}
+
+#[test]
+fn timeout_after_write_returns_uncertain_effect_on_run_step_and_halts_pool() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys, time
+setup = json.loads(next(sys.stdin))
+assert setup["v"] == "pdd.door.v2" and "setup" in setup
+print(json.dumps(dict(v="pdd.door.v2", setup_ok=True)), flush=True)
+req = json.loads(next(sys.stdin))
+i = req["id"]
+print(json.dumps(dict(id=i, port={"op":"sql.execute","args":{"statement":"insert","params":{"amount":9}}})), flush=True)
+next(sys.stdin)
+time.sleep(5)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig {
+        timeout: Some(std::time::Duration::from_millis(400)),
+        ..Default::default()
+    };
+    cfg.statements.insert(
+        "insert".into(),
+        "INSERT INTO items(amount) VALUES(:amount)".into(),
+    );
+    cfg.routes.insert(
+        ("cart.prompt.md".into(), "save".into()),
+        DoorRoute {
+            door: "cart".into(),
+            actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+            ..Default::default()
+        },
+    );
+    let mut doors = DoorPool::new(cfg, "CREATE TABLE items(amount INTEGER)").unwrap();
+    doors.bind("cart".into(), project.exec()).unwrap();
+    assert_eq!(
+        doors
+            .run_step_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(
+        doors
+            .run_step_at(call("save", Value::Null), false, 0)
+            .unwrap_err()
+            .to_string(),
+        "uncertain-effect"
+    );
+    assert_eq!(doors.revision(), 0);
+}
+
+#[test]
+fn hosted_sync_preserves_triggers_and_rolls_back_atomically_on_sql_error() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "init":
+        print(json.dumps({"id": i, "port": {"op": "key-value.set", "args": {"key": "k", "value": "v1"}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "check":
+        print(json.dumps({"id": i, "port": {"op": "key-value.get", "args": {"key": "k"}}}), flush=True)
+        kv = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "counts", "params": {}}}}), flush=True)
+        row = json.loads(next(sys.stdin))["reply"][0]
+        print(json.dumps({"id": i, "result": {"kv": kv, "blobs": row["b"], "logs": row["l"]}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO blobs (id, raw) VALUES (:id, X'AA')".into(),
+    );
+    cfg.statements.insert(
+        "counts".into(),
+        "SELECT (SELECT COUNT(*) FROM blobs) AS b, (SELECT COUNT(*) FROM trig_log) AS l".into(),
+    );
+    for op in ["init", "check"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "key-value.set".into(),
+                    "key-value.get".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE blobs (id INTEGER PRIMARY KEY, raw BLOB NOT NULL); CREATE TABLE trig_log (n INTEGER NOT NULL); CREATE TRIGGER tr_ins AFTER INSERT ON blobs BEGIN INSERT INTO trig_log (n) VALUES (1); END;",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    pool.run_step_at(call("init", Value::Null), false, 0)
+        .unwrap();
+    assert_eq!(pool.revision(), 1);
+
+    // R3 P1 #3: Failed SQL sync (duplicate PK) must NOT mutate in-memory KV or revision!
+    let bad_world = json!({
+        "values": {"k": "corrupted"},
+        "blobs": [
+            {"id": 1, "raw": [170]},
+            {"id": 1, "raw": [187]}
+        ]
+    });
+    assert!(pool.sync_hosted_state(Some(&bad_world), 2).is_err());
+    assert_eq!(pool.revision(), 1);
+    let after_fail = pool.current_world().unwrap();
+    assert_eq!(after_fail["values"]["k"], "v1");
+
+    // R3 P1 #2: Valid hosted sync adding row 2 while keeping 1 trig_log row must NOT re-fire `tr_ins`!
+    let good_world = json!({
+        "values": {"k": "v2"},
+        "blobs": [
+            {"id": 1, "raw": [170]},
+            {"id": 2, "raw": [187]}
+        ],
+        "trig_log": [{"n": 1}]
+    });
+    pool.sync_hosted_state(Some(&good_world), 2).unwrap();
+    assert_eq!(pool.revision(), 2);
+    let res = pool
+        .run_step_at(call("check", Value::Null), false, 2)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(res["kv"], "v2");
+    assert_eq!(res["blobs"], 2);
+    assert_eq!(
+        res["logs"], 1,
+        "triggers must not re-fire during hosted world import"
+    );
+}
+
+#[test]
+fn hosted_sync_preserves_on_delete_cascade_children_and_arbitrary_hosted_world_fields() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins_p", "params": {"id": 1, "label": "old"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins_c", "params": {"id": 10, "pid": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "pure":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "counts", "params": {}}}}), flush=True)
+        row = json.loads(next(sys.stdin))["reply"][0]
+        print(json.dumps({"id": i, "result": row}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins_p".into(),
+        "INSERT INTO parents (id, label) VALUES (:id, :label)".into(),
+    );
+    cfg.statements.insert(
+        "ins_c".into(),
+        "INSERT INTO children (id, pid) VALUES (:id, :pid)".into(),
+    );
+    cfg.statements.insert(
+        "counts".into(),
+        "SELECT (SELECT label FROM parents WHERE id = 1) AS label, (SELECT COUNT(*) FROM children) AS kids".into(),
+    );
+    for op in ["seed", "pure"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY, label TEXT NOT NULL); CREATE TABLE children (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL REFERENCES parents(id) ON DELETE CASCADE);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    assert_eq!(pool.revision(), 1);
+
+    let hosted_world = json!({
+        "disk": "B",
+        "db": {"moves": 0},
+        "parents": [{"id": 1, "label": "updated"}],
+        "children": [{"id": 10, "pid": 1}]
+    });
+    pool.sync_hosted_state(Some(&hosted_world), 2).unwrap();
+    let step = pool
+        .run_step_at(call("pure", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(step.result.as_ref().unwrap()["label"], "updated");
+    assert_eq!(
+        step.result.as_ref().unwrap()["kids"],
+        1,
+        "ON DELETE CASCADE must not delete unchanged child rows during hosted sync"
+    );
+    assert_eq!(
+        step.world["disk"], "B",
+        "arbitrary hosted top-level fields must survive pure local Door turns"
+    );
+    assert_eq!(step.world["db"]["moves"], 0);
+
+    let broken_fk = json!({
+        "disk": "BROKEN",
+        "parents": [],
+        "children": [{"id": 10, "pid": 1}]
+    });
+    assert!(pool.sync_hosted_state(Some(&broken_fk), 3).is_err());
+    assert_eq!(pool.revision(), 3);
+    assert_eq!(pool.current_world().unwrap()["disk"], "B");
+}
+
+#[test]
+fn hosted_sync_reconciles_alias_mutation_and_rejects_malformed_row_columns() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1, "val": "one"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "list":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "all", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO items (id, val) VALUES (:id, :val)".into(),
+    );
+    cfg.statements
+        .insert("all".into(), "SELECT id, val FROM items ORDER BY id".into());
+    for op in ["seed", "list"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from(["sql.execute".into()]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+
+    let mut alias_mut = snap.clone();
+    alias_mut["items"] = json!([{"id": 1, "val": "one"}, {"id": 2, "val": "two"}]);
+    pool.sync_hosted_state(Some(&alias_mut), 2).unwrap();
+    let res = pool
+        .run_step_at(call("list", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(
+        res.result.as_ref().unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let bad = json!({"items": [{"wrong": 1}]});
+    assert!(pool.sync_hosted_state(Some(&bad), 4).is_err());
+    assert_eq!(pool.revision(), 3);
+    let after = pool
+        .run_step_at(call("list", Value::Null), false, 3)
+        .unwrap();
+    assert_eq!(
+        after.result.as_ref().unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn hosted_sync_reconciles_collections_alias_and_rejects_null_table_value() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "collection.put", "args": {"collection": "bag", "key": "alpha", "value": {"v": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "del":
+        print(json.dumps({"id": i, "port": {"op": "collection.delete", "args": {"collection": "bag", "key": "alpha"}}}), flush=True)
+        existed = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"existed": existed}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements
+        .insert("ins".into(), "INSERT INTO items (id) VALUES (:id)".into());
+    for op in ["seed", "del"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "collection.put".into(),
+                    "collection.delete".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(cfg, "CREATE TABLE items (id INTEGER PRIMARY KEY);").unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+
+    let bad = json!({"items": null});
+    assert!(pool.sync_hosted_state(Some(&bad), 2).is_err());
+    assert_eq!(pool.revision(), 1);
+
+    let mut emptied = snap.clone();
+    emptied["collections"]["bag"] = json!([]);
+    pool.sync_hosted_state(Some(&emptied), 2).unwrap();
+    let res = pool
+        .run_step_at(call("del", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(res.result.as_ref().unwrap()["existed"], false);
+}
+
+#[test]
+fn round8_world_sync_generated_columns_kv_top_level_and_collection_keys() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "seed":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1, "val": "abc"}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "key-value.set", "args": {"key": "disk", "value": "A"}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "collection.put", "args": {"collection": "bag", "key": "alpha", "value": {"v": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "read_sql":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "sel", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+    elif op == "get_kv":
+        print(json.dumps({"id": i, "port": {"op": "key-value.get", "args": {"key": "disk"}}}), flush=True)
+        val = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"disk": val}}), flush=True)
+    elif op == "del_alpha":
+        print(json.dumps({"id": i, "port": {"op": "collection.delete", "args": {"collection": "bag", "key": "alpha"}}}), flush=True)
+        existed = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"existed": existed}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO gen_items (id, val) VALUES (:id, :val)".into(),
+    );
+    cfg.statements.insert(
+        "sel".into(),
+        "SELECT id, val, size, v_size FROM gen_items ORDER BY id".into(),
+    );
+    for op in ["seed", "read_sql", "get_kv", "del_alpha"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "sql.execute".into(),
+                    "key-value.set".into(),
+                    "key-value.get".into(),
+                    "collection.put".into(),
+                    "collection.delete".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE gen_items (id INTEGER PRIMARY KEY, val TEXT NOT NULL, size INT GENERATED ALWAYS AS (length(val)) STORED, v_size INT GENERATED ALWAYS AS (length(val) * 2) VIRTUAL);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+    // R10 P1 #2: Initial extra_world key overwritten by local `key-value.set` publishes new value at top level too.
+    pool.sync_hosted_state(Some(&json!({"disk": "OLD"})), 0)
+        .unwrap();
+    assert_eq!(pool.current_world().unwrap()["disk"], json!("OLD"));
+    pool.run_step_at(call("seed", Value::Null), false, 0)
+        .unwrap();
+    let snap = pool.current_world().unwrap();
+    assert_eq!(snap["disk"], json!("A"));
+    assert_eq!(snap["values"]["disk"], json!("A"));
+
+    // 1. R7 P1 #5: SQLite snapshots with STORED & VIRTUAL generated columns round-trip cleanly.
+    let mut gen_mut = snap.clone();
+    gen_mut["gen_items"] = json!([{"id": 1, "val": "hello", "size": 5, "v_size": 10}]);
+    pool.sync_hosted_state(Some(&gen_mut), 2).unwrap();
+    let rows = pool
+        .run_step_at(call("read_sql", Value::Null), false, 2)
+        .unwrap();
+    assert_eq!(
+        rows.result.as_ref().unwrap()["rows"],
+        json!([{"id": 1, "val": "hello", "size": 5, "v_size": 10}])
+    );
+    // Unknown columns still fail closed.
+    let bad_col = json!({"gen_items": [{"id": 1, "val": "x", "bogus": 1}]});
+    assert!(pool.sync_hosted_state(Some(&bad_col), 4).is_err());
+    assert_eq!(pool.revision(), 3);
+
+    // 2. R7 P1 #3: Hosted update to top-level KV field (`world.disk = "B"`) is honored
+    // even when echoed `world.values.disk` stays `"A"`, and conflicting updates fail closed.
+    let snap2 = pool.current_world().unwrap();
+    let mut kv_top = snap2.clone();
+    kv_top["disk"] = json!("B");
+    pool.sync_hosted_state(Some(&kv_top), 4).unwrap();
+    let kv_res = pool
+        .run_step_at(call("get_kv", Value::Null), false, 4)
+        .unwrap();
+    assert_eq!(kv_res.result.as_ref().unwrap()["disk"], json!("B"));
+    let snap3 = pool.current_world().unwrap();
+    assert_eq!(snap3["disk"], json!("B"));
+    assert_eq!(snap3["values"]["disk"], json!("B"));
+    // Omitted `values` with top-level KV update also works.
+    pool.sync_hosted_state(Some(&json!({"disk": "C"})), 6)
+        .unwrap();
+    let kv_res2 = pool
+        .run_step_at(call("get_kv", Value::Null), false, 6)
+        .unwrap();
+    assert_eq!(kv_res2.result.as_ref().unwrap()["disk"], json!("C"));
+    // Contradictory mutation of both `values.disk` and top-level `disk` fails closed.
+    let mut kv_conflict = pool.current_world().unwrap();
+    kv_conflict["disk"] = json!("D");
+    kv_conflict["values"]["disk"] = json!("E");
+    assert!(pool.sync_hosted_state(Some(&kv_conflict), 8).is_err());
+
+    // 3. R7 P1 #4 + R11 #2: Updating `collections.bag` via array preserves existing key `"alpha"`
+    // AND preserves list order [{"v": 1}, {"v": 2}].
+    let mut coll_mut = pool.current_world().unwrap();
+    coll_mut["collections"]["bag"] = json!([{"v": 1}, {"v": 2}]);
+    pool.sync_hosted_state(Some(&coll_mut), 8).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!([{"v": 1}, {"v": 2}])
+    );
+    let del_res = pool
+        .run_step_at(call("del_alpha", Value::Null), false, 8)
+        .unwrap();
+    assert_eq!(del_res.result.as_ref().unwrap()["existed"], json!(true));
+    let final_world = pool.current_world().unwrap();
+    assert_eq!(final_world["collections"]["bag"], json!([{"v": 2}]));
+    // R11 #3: u64::MAX collection key must fail cleanly on overflow instead of looping forever.
+    pool.sync_hosted_state(
+        Some(&json!({"collection_entries": {"bag": {"18446744073709551615": {"v": 1}}}})),
+        10,
+    )
+    .unwrap();
+    assert!(pool
+        .sync_hosted_state(
+            Some(&json!({"collections": {"bag": [{"v": 1}, {"v": 2}]}})),
+            11
+        )
+        .is_err());
+}
+
+#[test]
+fn round9_collection_append_order_and_main_table_temp_shadow() {
+    let project = Project::new(binding(
+        "door",
+        &[
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "setup" in req:
+        print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
+        continue
+    i = req["id"]
+    op = req["call"]["op"]
+    if op == "append":
+        print(json.dumps({"id": i, "port": {"op": "collection.append", "args": {"collection": "bag", "value": req["call"]["input"]["v"]}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "port": {"op": "collection.list", "args": {"collection": "bag"}}}), flush=True)
+        items = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"items": items}}), flush=True)
+    elif op == "seed_sql":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "ins", "params": {"id": 1}}}}), flush=True)
+        json.loads(next(sys.stdin))
+        print(json.dumps({"id": i, "result": {"ok": True}}), flush=True)
+    elif op == "read_main":
+        print(json.dumps({"id": i, "port": {"op": "sql.execute", "args": {"statement": "sel", "params": {}}}}), flush=True)
+        rows = json.loads(next(sys.stdin))["reply"]
+        print(json.dumps({"id": i, "result": {"rows": rows}}), flush=True)
+"#,
+        ],
+    ));
+    project.pass();
+    let mut cfg = DoorConfig::default();
+    cfg.statements.insert(
+        "ins".into(),
+        "INSERT INTO main.sqlitefoo (id) VALUES (:id)".into(),
+    );
+    cfg.statements.insert(
+        "sel".into(),
+        "SELECT id FROM main.sqlitefoo ORDER BY id".into(),
+    );
+    for op in ["append", "seed_sql", "read_main"] {
+        cfg.routes.insert(
+            ("cart.prompt.md".into(), op.into()),
+            DoorRoute {
+                door: "cart".into(),
+                actions: std::collections::BTreeSet::from([
+                    "collection.append".into(),
+                    "collection.list".into(),
+                    "sql.execute".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+    }
+    // Seed creates both `main.sqlitefoo` AND a shadowing `TEMP TABLE sqlitefoo`.
+    let mut pool = DoorPool::new(
+        cfg,
+        "CREATE TABLE sqlitefoo (id INTEGER PRIMARY KEY); CREATE TEMP TABLE sqlitefoo (id INTEGER PRIMARY KEY); INSERT INTO temp.sqlitefoo (id) VALUES (99);",
+    )
+    .unwrap();
+    pool.bind("cart".into(), project.exec()).unwrap();
+
+    // 1. R8 P1 #2: Local append "A", hosted array append "B", local append "C" -> ["A","B","C"].
+    pool.run_step_at(call("append", json!({"v": "A"})), false, 0)
+        .unwrap();
+    let mut snap = pool.current_world().unwrap();
+    snap["collections"]["bag"] = json!(["A", "B"]);
+    pool.sync_hosted_state(Some(&snap), 2).unwrap();
+    let after_c = pool
+        .run_step_at(call("append", json!({"v": "C"})), false, 2)
+        .unwrap();
+    assert_eq!(
+        after_c.result.as_ref().unwrap()["items"],
+        json!(["A", "B", "C"])
+    );
+    // R9 P1 #3: Hosted array reordering ["C","A","B"] is preserved across sync and subsequent append.
+    let mut snap_reord = pool.current_world().unwrap();
+    snap_reord["collections"]["bag"] = json!(["C", "A", "B"]);
+    pool.sync_hosted_state(Some(&snap_reord), 4).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!(["C", "A", "B"])
+    );
+    // R10 P1 #1: Hosted array prepend ["X","C","A","B"] preserves insertion order.
+    let mut snap_pre = pool.current_world().unwrap();
+    snap_pre["collections"]["bag"] = json!(["X", "C", "A", "B"]);
+    pool.sync_hosted_state(Some(&snap_pre), 5).unwrap();
+    assert_eq!(
+        pool.current_world().unwrap()["collections"]["bag"],
+        json!(["X", "C", "A", "B"])
+    );
+
+    // 2. R8 P1 #3 + R9 P1 #1 verification: Hosted SQLite sync targets `main.sqlitefoo` even when `temp.sqlitefoo` exists,
+    // and honors `world.tables` updates too.
+    pool.run_step_at(call("seed_sql", Value::Null), false, 5)
+        .unwrap();
+    let mut snap2 = pool.current_world().unwrap();
+    snap2["tables"]["sqlitefoo"] = json!([{"id": 2}]);
+    pool.sync_hosted_state(Some(&snap2), 7).unwrap();
+    let rows = pool
+        .run_step_at(call("read_main", Value::Null), false, 7)
+        .unwrap();
+    assert_eq!(rows.result.as_ref().unwrap()["rows"], json!([{"id": 2}]));
+}

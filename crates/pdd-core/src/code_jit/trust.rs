@@ -10,7 +10,7 @@ use super::{
 use crate::verification_records::read;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -37,6 +37,8 @@ struct Grant {
     commands: String,
     approved: bool,
     generation: u64,
+    #[serde(default)]
+    verified_stems: BTreeSet<String>,
 }
 type Grants = BTreeMap<String, Grant>;
 
@@ -52,6 +54,8 @@ struct Record {
     origin: Origin,
     passed: bool,
     baseline: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_passed_baseline: Option<Snapshot>,
 }
 #[derive(Clone, Debug)]
 pub struct Receipt(Record);
@@ -59,11 +63,20 @@ impl Receipt {
     pub fn matches(&self, s: &Snapshot) -> bool {
         self.0.passed && self.0.prompt_hash == s.prompt_hash && self.0.proof_hash == s.proof_hash
     }
+    pub fn failed(&self, snapshot: &Snapshot) -> bool {
+        !self.0.passed && self.0.baseline == *snapshot
+    }
     pub fn baseline(&self) -> &Snapshot {
-        &self.0.baseline
+        self.0
+            .prior_passed_baseline
+            .as_ref()
+            .unwrap_or(&self.0.baseline)
     }
     pub fn origin(&self) -> Origin {
         self.0.origin
+    }
+    pub fn passed(&self) -> bool {
+        self.0.passed
     }
 }
 
@@ -90,6 +103,9 @@ pub struct Trust {
     pub ask: bool,
     pub route: Route,
     pub receipt: Option<Receipt>,
+    pub prior_baseline: Option<Snapshot>,
+    pub lost_baseline: bool,
+    pub failed_contract: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Workspace {
@@ -125,6 +141,28 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 }
 
 impl Workspace {
+    /// Read-only check whether this workspace already has stored trust state on disk
+    /// (without creating directories), so removing every binding from `pdd.json` still
+    /// triggers stored freshness/conflict/lost-baseline checks without touching fresh repos.
+    pub fn has_stored_state(root: &Path) -> bool {
+        let Ok(canon) = root.canonicalize() else {
+            return false;
+        };
+        let Some(home) = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|p| p.join(".local/state")))
+        else {
+            return false;
+        };
+        let path = home.join("pdd/code-jit/trust.json");
+        let Ok(Some(grants)) = load::<Grants>(&path) else {
+            return false;
+        };
+        let id = digest(canon.as_os_str().as_encoded_bytes());
+        grants.contains_key(&id)
+    }
+
     pub fn open(root: &Path, bindings: BTreeMap<String, Binding>) -> io::Result<Self> {
         let home = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -238,6 +276,9 @@ impl Workspace {
                 commands: self.commands.clone(),
                 approved: approve,
                 generation: old.map_or(1, |g| g.generation + 1),
+                // Preserve prior verified stems across command changes so a deleted
+                // receipt cannot be disguised as a clean first run by editing pdd.json.
+                verified_stems: old.map_or_else(BTreeSet::new, |g| g.verified_stems.clone()),
             }
         } else {
             let mut g = old.unwrap().clone();
@@ -258,14 +299,76 @@ impl Workspace {
         self.binding(stem)?;
         let _lock = self.lock()?;
         let (grant, ask) = self.grant(false)?;
+        self.evaluate_trust(stem, now, &grant, ask)
+    }
+
+    /// Inspect stored receipt, prior baseline, lost-baseline evidence, and reverse-sync
+    /// history for a unit even when it has no executable local binding (e.g. `interpret_only`),
+    /// so higher-priority guards (`failed-contract`, `conflict`, `unknown`, `ci-stale`) cannot
+    /// be bypassed by toggling `"interpret_only": true`.
+    pub fn inspect_stored_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
+        let _lock = self.lock()?;
+        let path = self.dir.join("trust.json");
+        let grants: Grants = load(&path)?.unwrap_or_default();
+        let grant = grants.get(&self.id).cloned().unwrap_or(Grant {
+            commands: self.commands.clone(),
+            approved: false,
+            generation: 1,
+            verified_stems: BTreeSet::new(),
+        });
+        self.evaluate_trust(stem, now, &grant, false)
+    }
+
+    fn evaluate_trust(
+        &self,
+        stem: &str,
+        now: &Snapshot,
+        grant: &Grant,
+        ask: bool,
+    ) -> io::Result<Trust> {
+        let stored_record =
+            load::<Record>(&self.path(stem))?.filter(|r| r.workspace == self.id && r.stem == stem);
+        let has_any_record = stored_record.is_some();
+        // A known failed contract on the exact same prompt + owned implementation bytes
+        // must remain blocked even if `pdd.json` commands/env changed before re-approval.
+        let failed_contract = stored_record
+            .as_ref()
+            .is_some_and(|r| !r.passed && r.baseline.same_contract_inputs(now));
+        let prior_baseline = stored_record.as_ref().and_then(|r| {
+            if r.passed {
+                Some(r.baseline.clone())
+            } else {
+                r.prior_passed_baseline.clone()
+            }
+        });
+        let history = self.history(stem)?;
+        let lost_baseline =
+            !has_any_record && history.is_none() && grant.verified_stems.contains(stem);
+        if lost_baseline {
+            return Ok(Trust {
+                ask: false,
+                route: Route::Blocked,
+                receipt: None,
+                prior_baseline,
+                lost_baseline: true,
+                failed_contract: false,
+            });
+        }
         if !grant.approved {
             return Ok(Trust {
                 ask,
-                route: Route::Interpreter,
+                route: if failed_contract {
+                    Route::Blocked
+                } else {
+                    Route::Interpreter
+                },
                 receipt: None,
+                prior_baseline,
+                lost_baseline: false,
+                failed_contract,
             });
         }
-        if let Some(h) = self.history(stem)? {
+        if let Some(h) = &history {
             if matches!(h.phase, Phase::Blocked | Phase::Conflict | Phase::Held)
                 || matches!(
                     h.state,
@@ -276,31 +379,55 @@ impl Workspace {
                     ask: false,
                     route: Route::Blocked,
                     receipt: None,
+                    prior_baseline,
+                    lost_baseline: false,
+                    failed_contract,
                 });
             }
         }
-        let receipt = load::<Record>(&self.path(stem))?
+        let receipt = stored_record
             .filter(|r| {
-                r.passed
-                    && r.workspace == self.id
-                    && r.stem == stem
+                (r.passed || r.baseline == *now || r.prior_passed_baseline.is_some())
                     && r.commands == self.commands
                     && r.generation == grant.generation
             })
             .map(Receipt);
-        let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
+        let is_failed = failed_contract || receipt.as_ref().is_some_and(|r| r.failed(now));
+        let ready = !is_failed
+            && receipt.as_ref().is_some_and(|r| r.matches(now))
+            && now.current(&self.root);
         Ok(Trust {
             ask: false,
-            route: if ready {
+            route: if is_failed {
+                Route::Blocked
+            } else if ready {
                 Route::Local
             } else {
                 Route::LocalStories
             },
             receipt,
+            prior_baseline,
+            lost_baseline: false,
+            failed_contract: is_failed,
         })
     }
     /// Host callback after a passing build or local Stories, never a development turn.
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
+        self.record_result(stem, pinned, origin, true)
+    }
+
+    /// Keep the failed contract pinned to these exact bytes and local grant.
+    pub fn record_failure(&self, stem: &str, pinned: &Snapshot) -> io::Result<()> {
+        self.record_result(stem, pinned, Origin::LocalStoryRun, false)
+    }
+
+    fn record_result(
+        &self,
+        stem: &str,
+        pinned: &Snapshot,
+        origin: Origin,
+        passed: bool,
+    ) -> io::Result<()> {
         self.binding(stem)?;
         let _lock = self.lock()?;
         if !pinned.current(&self.root) {
@@ -313,6 +440,22 @@ impl Workspace {
         if !grant.approved {
             return Err(io::Error::other("permission"));
         }
+        let prior_passed_baseline = if passed {
+            None
+        } else {
+            // Preserve the last passing baseline even across command re-approvals
+            // (`commands` / `generation` changes) so a failed run after re-approval
+            // cannot erase freshness or conflict baselines.
+            load::<Record>(&self.path(stem))?
+                .filter(|old| old.workspace == self.id && old.stem == stem)
+                .and_then(|old| {
+                    if old.passed {
+                        Some(old.baseline)
+                    } else {
+                        old.prior_passed_baseline
+                    }
+                })
+        };
         write(
             &self.path(stem),
             &Record {
@@ -326,15 +469,39 @@ impl Workspace {
                     .duration_since(UNIX_EPOCH)
                     .map_err(io::Error::other)?
                     .as_secs(),
-                passed: true,
+                passed,
                 origin,
                 baseline: pinned.clone(),
+                prior_passed_baseline,
             },
-        )
+        )?;
+        if passed && !grant.verified_stems.contains(stem) {
+            let grant_path = self.dir.join("trust.json");
+            let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+            if let Some(entry) = grants.get_mut(&self.id) {
+                if entry.generation == grant.generation {
+                    entry.verified_stems.insert(stem.to_owned());
+                    write(&grant_path, &grants)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn invalidate(&self, stems: &[String]) -> io::Result<()> {
         let _lock = self.lock()?;
-        self.remove_receipts(stems)
+        self.remove_receipts(stems)?;
+        let grant_path = self.dir.join("trust.json");
+        let mut grants: Grants = load(&grant_path)?.unwrap_or_default();
+        if let Some(entry) = grants.get_mut(&self.id) {
+            let mut changed = false;
+            for stem in stems {
+                changed |= entry.verified_stems.remove(stem);
+            }
+            if changed {
+                write(&grant_path, &grants)?;
+            }
+        }
+        Ok(())
     }
     fn remove_receipts(&self, stems: &[String]) -> io::Result<()> {
         for stem in stems {

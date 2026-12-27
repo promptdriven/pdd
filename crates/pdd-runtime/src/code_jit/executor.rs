@@ -628,7 +628,20 @@ impl Executor {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(error("tty-required"));
         }
-        self.start("cli")?.args(argv).status()
+        let mut cmd = self.start("cli")?;
+        cmd.args(argv);
+        let mut child = cmd.spawn()?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if self.check().is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error("stale-session"));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     pub fn mcp(self) -> io::Result<Mcp> {
         Ok(Mcp {
@@ -1025,7 +1038,7 @@ impl Process {
         self.reaped = true;
         Ok(status)
     }
-    fn terminate_until(&mut self, deadline: Instant) {
+    fn kill_process_group_before_reap(&mut self) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
             job.terminate();
@@ -1033,8 +1046,7 @@ impl Process {
         if self.reaped {
             return;
         }
-        let Some(child) = self.child.as_mut() else {
-            self.reaped = true;
+        let Some(child) = self.child.as_ref() else {
             return;
         };
         let pid = child.id();
@@ -1047,6 +1059,18 @@ impl Process {
                 }
             }
         }
+    }
+    fn terminate_until(&mut self, deadline: Instant) {
+        self.kill_process_group_before_reap();
+        if self.reaped {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
+            self.reaped = true;
+            return;
+        };
+        #[cfg(windows)]
+        let pid = child.id();
         #[cfg(windows)]
         {
             if let Ok(mut killer) = Command::new("taskkill")
@@ -1109,6 +1133,22 @@ pub struct Http {
     base: String,
 }
 impl Http {
+    pub(super) fn wait(self) -> io::Result<i32> {
+        loop {
+            {
+                let mut proc = self.child.lock().map_err(|_| error("http-exited"))?;
+                if proc.has_exited()? {
+                    // Kill any surviving worker processes in the server's process group
+                    // BEFORE reaping the parent leader (while its pgid cannot be recycled).
+                    proc.kill_process_group_before_reap();
+                    return Ok(proc.reap_exited()?.code().unwrap_or(1));
+                }
+            }
+            self.host.check()?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     fn url(&self, path: &str) -> io::Result<String> {
         self.host.check()?;
         if !path.starts_with('/') {
@@ -1136,6 +1176,27 @@ impl Http {
             .map_err(io::Error::other)?;
         let bytes = read_bounded_with_code(resp, MAX_HTTP_RESPONSE_BYTES, "http-response-limit")?;
         serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+    pub fn request_raw(&self, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
+        if self
+            .child
+            .lock()
+            .map_err(|_| error("http-exited"))?
+            .has_exited()?
+        {
+            return Err(error("http-exited"));
+        }
+        let url = self.url(path)?;
+        let request = match body {
+            Some(v) => self.client.post(url).json(v),
+            None => self.client.get(url),
+        };
+        let resp = request.send().map_err(io::Error::other)?;
+        let status = resp.status().as_u16();
+        let bytes = read_bounded_with_code(resp, MAX_HTTP_RESPONSE_BYTES, "http-response-limit")?;
+        let body_val = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        Ok((status, body_val))
     }
     pub fn load(&self, state: &Value) -> io::Result<Value> {
         self.request("/state.load", Some(state))
@@ -1426,13 +1487,24 @@ pub struct Mcp {
     id: u64,
 }
 impl Mcp {
+    pub fn send_raw(&mut self, frame: Value) -> io::Result<()> {
+        self.wire.send(frame)
+    }
     pub fn notify(&mut self, method: &str, params: Value) -> io::Result<()> {
         self.wire
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
     pub fn request(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.request_with_events(method, params, |_, _| Ok(()))
+    }
+    pub fn request_with_events(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_event: impl FnMut(&Value, &mut dyn FnMut(Value) -> io::Result<()>) -> io::Result<()>,
+    ) -> io::Result<Value> {
         self.id += 1;
-        let deadline = Instant::now() + self.wire.timeout();
+        let mut deadline = Instant::now() + self.wire.timeout();
         self.wire.send_until(
             json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}),
             deadline,
@@ -1442,7 +1514,14 @@ impl Mcp {
             if reply["jsonrpc"] != "2.0" {
                 break;
             }
-            if reply.get("id").is_none() && reply["method"].is_string() {
+            if reply["method"].is_string() {
+                let wire = &mut self.wire;
+                let mut send_back = |msg: Value| -> io::Result<()> {
+                    let dl = Instant::now() + wire.timeout();
+                    wire.send_until(msg, dl)
+                };
+                on_event(&reply, &mut send_back)?;
+                deadline = Instant::now() + self.wire.timeout();
                 continue;
             }
             if reply["id"] == self.id
@@ -1453,5 +1532,207 @@ impl Mcp {
             break;
         }
         Err(error("invalid-json-rpc"))
+    }
+    /// Full-duplex JSON-RPC 2.0 relay between parent stdio and the local MCP server.
+    /// Supports concurrent/out-of-order client requests, server->client requests, and
+    /// server notifications without deadlocking while supervising workspace freshness.
+    pub fn relay(mut self) -> io::Result<i32> {
+        use std::io::BufRead;
+        let is_valid_frame = |frame: &Value| -> bool {
+            if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                return false;
+            }
+            if frame.get("method").and_then(Value::as_str).is_some() {
+                true
+            } else {
+                frame.get("id").is_some()
+                    && (frame.get("result").is_some() ^ frame.get("error").is_some())
+            }
+        };
+        let (stdin_tx, stdin_rx) = mpsc::channel::<io::Result<String>>();
+        thread::spawn(move || {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                if stdin_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut pending_ids: Vec<Value> = Vec::new();
+        let mut pending_writes: std::collections::VecDeque<Vec<u8>> =
+            std::collections::VecDeque::new();
+        let mut write_in_flight = false;
+        let mut stdin_eof = false;
+        let mut eof_deadline: Option<Instant> = None;
+        let mut drain_deadline: Option<Instant> = None;
+        loop {
+            self.wire.host.check()?;
+            let mut progressed = false;
+
+            if !stdin_eof {
+                loop {
+                    match stdin_rx.try_recv() {
+                        Ok(Ok(line)) => {
+                            progressed = true;
+                            let frame: Value = serde_json::from_str(&line)?;
+                            if !is_valid_frame(&frame) {
+                                return Err(error("invalid-json-rpc"));
+                            }
+                            if frame.get("method").and_then(Value::as_str).is_some() {
+                                if let Some(id) = frame.get("id") {
+                                    pending_ids.push(id.clone());
+                                }
+                            }
+                            let mut writer = BoundedVecWriter::new(MAX_WIRE_FRAME_BYTES);
+                            serde_json::to_writer(&mut writer, &frame)
+                                .map_err(|_| error("door-invalid-frame"))?;
+                            writer.write_all(b"\n")?;
+                            pending_writes.push_back(writer.buf);
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            stdin_eof = true;
+                            if pending_ids.is_empty()
+                                && pending_writes.is_empty()
+                                && !write_in_flight
+                            {
+                                self.wire.write_tx.take();
+                                drain_deadline = Some(Instant::now() + self.wire.timeout());
+                            } else {
+                                eof_deadline = Some(Instant::now() + self.wire.timeout());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pump queued client writes asynchronously so a large outbound request can never
+            // deadlock against a large inbound server reply on bounded OS pipes.
+            if write_in_flight {
+                let ack_res = match self.wire.write_ack.as_ref() {
+                    Some(ack) => ack.try_recv(),
+                    None => Err(mpsc::TryRecvError::Disconnected),
+                };
+                match ack_res {
+                    Ok(Ok(())) => {
+                        write_in_flight = false;
+                        progressed = true;
+                    }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        self.wire.broken = true;
+                        return Err(error("door-invalid-frame"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if !write_in_flight {
+                if let Some(bytes) = pending_writes.pop_front() {
+                    let Some(tx) = self.wire.write_tx.as_ref() else {
+                        self.wire.broken = true;
+                        return Err(error("door-invalid-frame"));
+                    };
+                    match tx.try_send(bytes) {
+                        Ok(()) => {
+                            write_in_flight = true;
+                            progressed = true;
+                        }
+                        Err(mpsc::TrySendError::Full(bytes)) => {
+                            pending_writes.push_front(bytes);
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            self.wire.broken = true;
+                            return Err(error("door-invalid-frame"));
+                        }
+                    }
+                }
+            }
+            if stdin_eof
+                && pending_ids.is_empty()
+                && pending_writes.is_empty()
+                && !write_in_flight
+                && drain_deadline.is_none()
+            {
+                self.wire.write_tx.take();
+                drain_deadline = Some(Instant::now() + self.wire.timeout());
+            }
+
+            loop {
+                let recv = match self.wire.lines.as_ref() {
+                    Some(rx) => rx.try_recv(),
+                    None => Err(mpsc::TryRecvError::Disconnected),
+                };
+                match recv {
+                    Ok(Ok(frame)) => {
+                        progressed = true;
+                        if !is_valid_frame(&frame) {
+                            return Err(error("invalid-json-rpc"));
+                        }
+                        if frame.get("method").is_none() {
+                            if let Some(id) = frame.get("id") {
+                                if let Some(pos) = pending_ids.iter().position(|p| p == id) {
+                                    pending_ids.remove(pos);
+                                }
+                            }
+                        }
+                        println!("{frame}");
+                        io::stdout().flush()?;
+                        if stdin_eof
+                            && pending_ids.is_empty()
+                            && pending_writes.is_empty()
+                            && !write_in_flight
+                            && drain_deadline.is_none()
+                        {
+                            self.wire.write_tx.take();
+                            drain_deadline = Some(Instant::now() + self.wire.timeout());
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if !pending_ids.is_empty() || !pending_writes.is_empty() || write_in_flight
+                        {
+                            return Err(error("door-invalid-frame"));
+                        }
+                        let wait_deadline = Instant::now() + self.wire.timeout();
+                        while Instant::now() < wait_deadline {
+                            if self.wire.process.has_exited().unwrap_or(false) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        if self.wire.process.has_exited().unwrap_or(false) {
+                            self.wire.process.kill_process_group_before_reap();
+                            let status = self.wire.process.reap_exited()?;
+                            return Ok(status.code().unwrap_or(1));
+                        }
+                        if !stdin_eof {
+                            return Err(error("mcp-closed"));
+                        }
+                        return Ok(0);
+                    }
+                }
+            }
+
+            if stdin_eof {
+                if pending_ids.is_empty() && pending_writes.is_empty() && !write_in_flight {
+                    if !progressed && drain_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        if self.wire.process.has_exited().unwrap_or(false) {
+                            self.wire.process.kill_process_group_before_reap();
+                            let status = self.wire.process.reap_exited()?;
+                            return Ok(status.code().unwrap_or(1));
+                        }
+                        return Ok(0);
+                    }
+                } else if eof_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(self.wire.abort_on_timeout());
+                }
+            }
+
+            if !progressed {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }
