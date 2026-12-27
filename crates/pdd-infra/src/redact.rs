@@ -361,16 +361,17 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
 
         let mut url_end = line_end;
         let mut in_interior_dquote = false;
+        let mut in_interior_squote = false;
         for (rel, ch) in value[scheme_end..line_end].char_indices() {
             let pos = scheme_end + rel;
             if ch.is_whitespace() {
-                if in_interior_dquote {
+                if in_interior_dquote || in_interior_squote {
                     continue;
                 }
                 url_end = pos;
                 break;
             }
-            if ch == '"' {
+            if ch == '"' && !in_interior_squote {
                 if double_quoted {
                     url_end = pos;
                     break;
@@ -398,9 +399,25 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
             if last_auth_at.is_some_and(|at| pos < at) {
                 continue;
             }
+            if single_quoted {
+                url_end = pos;
+                break;
+            }
+            if in_interior_squote {
+                // Closing quote of an interior single-quoted query value/literal like
+                // `?token='demo value'&sig=s2` or `?$filter=startswith(name,'Alice')&sig=s2`:
+                // keep it inside the URL span so subsequent query params remain covered.
+                in_interior_squote = false;
+                continue;
+            }
+            let prev_ch = value[scheme_end..pos].chars().next_back();
+            let has_closing_squote = value[pos + 1..line_end].contains('\'');
+            if matches!(prev_ch, Some('=' | ',' | '(')) && has_closing_squote {
+                in_interior_squote = true;
+                continue;
+            }
             let next_ch = value[pos + 1..line_end].chars().next();
-            let looks_closing = single_quoted
-                || next_ch.is_none()
+            let looks_closing = next_ch.is_none()
                 || next_ch.is_some_and(|n| {
                     n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | '.' | ':')
                 });
@@ -583,7 +600,8 @@ fn prev_is_url_param_delim(value: &str, key_start: usize) -> bool {
         .rev()
         .find(|&(_, c)| c.is_whitespace() || matches!(c, '<' | '>'))
         .map_or(0, |(i, c)| i + c.len_utf8());
-    prefix[token_start..].contains("://")
+    let token = &prefix[token_start..];
+    token.contains("://") || token.starts_with(PLACEHOLDER)
 }
 
 /// If `pos` sits inside the userinfo section (before `@`) of any detected URL authority,
@@ -695,12 +713,22 @@ fn collect_token_pattern_spans(
         spans.push((m.start(), m.end(), RedactReplacement::Placeholder));
     }
 
-    let bearer_re = BEARER_RE
-        .get_or_init(|| Regex::new(r"(?i)\b(?:Bearer|Basic)\s+(\S+)").expect("valid regex"));
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+([^\s"',;})<>]+)"#).expect("valid regex")
+    });
     for caps in bearer_re.captures_iter(value) {
         if let (Some(full), Some(arg)) = (caps.get(0), caps.get(1)) {
             if !is_auth_scheme_prose_word(arg.as_str()) && !arg.as_str().contains(PLACEHOLDER) {
-                spans.push((full.start(), full.end(), RedactReplacement::Placeholder));
+                let mut end = full.end();
+                while end > arg.start()
+                    && value[..end].ends_with(']')
+                    && !value[arg.start()..end].contains('[')
+                {
+                    end -= 1;
+                }
+                if end > arg.start() {
+                    spans.push((full.start(), end, RedactReplacement::Placeholder));
+                }
             }
         }
     }
@@ -727,11 +755,24 @@ fn collect_token_pattern_spans(
         let is_quoted_val = after_sep_full.starts_with('"') || after_sep_full.starts_with('\'');
 
         let mut end = full.end();
-        let in_url_end = url_spans
+        let in_url_span = url_spans
             .iter()
-            .filter(|&&(us, ue)| key.start() >= us && key.start() < ue)
-            .map(|&(_, ue)| ue)
-            .min();
+            .copied()
+            .filter(|&(us, ue)| key.start() >= us && key.start() < ue)
+            .min_by_key(|&(_, ue)| ue);
+        let in_url_end = in_url_span.map(|(_, ue)| ue);
+        // If `val_start` lands right on the closing quote of an enclosing quoted URL
+        // (e.g. `GET "https://ex.invalid/?token=" password="pw"`), that quote terminates the
+        // URL rather than opening a quoted value for `token=`.
+        let closes_quoted_url = in_url_span.is_some_and(|(us, ue)| {
+            val_start == ue
+                && ((value[..us].ends_with('"') && after_sep_full.starts_with('"'))
+                    || (value[..us].ends_with('\'') && after_sep_full.starts_with('\'')))
+        });
+        if closes_quoted_url {
+            search_pos = key.end();
+            continue;
+        }
 
         // Only clamp unquoted values to the enclosing URL boundary and `&`/`#` delimiters;
         // quoted values (e.g. `https://ex.invalid/v1?token="opaque-demo"&ok=1`) must retain

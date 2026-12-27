@@ -2236,5 +2236,44 @@ mod tests {
             "https://proxy.example.invalid/v1 connection refused"
         );
         assert_eq!(redact_secrets(&auth_user, &[]), auth_user);
+
+        // Single-quoted query values with spaces and OData apostrophe literals must keep
+        // subsequent `%74oken` and `sig` params inside the URL span and stay idempotent.
+        for (input, expected) in [
+            (
+                "https://ex.invalid/v1?token='demo value'&%74oken=s1&sig=s2&ok=1 failed",
+                "https://ex.invalid/v1?token=[redacted]&%74oken=[redacted]&sig=[redacted]&ok=1 failed",
+            ),
+            (
+                "https://ex.invalid/v1?$filter=startswith(name,'Alice')&sig=s2",
+                "https://ex.invalid/v1?$filter=startswith(name,'Alice')&sig=[redacted]",
+            ),
+            (
+                r#"GET "https://ex.invalid/?token=" password="fixture-pw" failed"#,
+                r#"GET "https://ex.invalid/?token=" password=[redacted] failed"#,
+            ),
+            (
+                r#"{"message":"Bearer opaque_demo","other":"[redacted]"}"#,
+                r#"{"message":"[redacted]","other":"[redacted]"}"#,
+            ),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert_eq!(p1, expected, "pass1 mismatch for {input}");
+            let p2 = redact_secrets(&p1, &[]);
+            assert_eq!(p2, expected, "pass2 must be idempotent for {input}");
+        }
+
+        // Known secret matching an entire URL prefix (`https://ex.invalid/v1`) must still keep
+        // `?authorization=... connection refused` strictly idempotent across passes.
+        let url_prefix_secret = vec!["https://ex.invalid/v1".to_string()];
+        let prefix_p1 = redact_secrets(
+            "https://ex.invalid/v1?authorization=demo connection refused",
+            &url_prefix_secret,
+        );
+        assert_eq!(
+            prefix_p1,
+            "[redacted]?authorization=[redacted] connection refused"
+        );
+        assert_eq!(redact_secrets(&prefix_p1, &url_prefix_secret), prefix_p1);
     }
 }
