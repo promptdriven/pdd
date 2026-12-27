@@ -150,13 +150,14 @@ pub(super) fn failure_revision(
     reason: Option<String>,
 ) -> io::Result<()> {
     transaction(ws, |l| {
-        if let Some(c) = l
-            .units
-            .get_mut(&key(ws, pin))
-            .filter(|c| c.revision == effective_rev)
-        {
-            c.failure = reason;
+        let c = l.units.entry(key(ws, pin)).or_default();
+        if c.revision != effective_rev {
+            *c = Counter {
+                revision: effective_rev.to_owned(),
+                ..Default::default()
+            };
         }
+        c.failure = reason;
     })
 }
 

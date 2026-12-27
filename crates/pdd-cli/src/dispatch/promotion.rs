@@ -6,7 +6,7 @@ use pdd_core::{code_jit::*, discovery::discover_project};
 use pdd_runtime::code_jit::{
     builder::{build_trust, promote, receipt_matches_context, verify_local},
     frequency::{advisory, consumer, status, Options},
-    patch_store::{accept_pending_patch, patch_dir},
+    patch_store::{accept_pending_patch, patch_dir, pending_review_id, ResultInfo},
     process::{interpret_only, parse_binding, targets, ProcessAdapter},
 };
 use serde_json::{json, Value};
@@ -45,12 +45,18 @@ fn committed(root: &Path, pin: &Snapshot) -> bool {
         .all(|path| {
             Command::new("git")
                 .current_dir(root)
-                .args(["show", &format!("HEAD:{path}")])
-                .output()
-                .is_ok_and(|o| {
-                    o.status.success()
-                        && fs::read(root.join(path)).is_ok_and(|bytes| bytes == o.stdout)
-                })
+                .args(["ls-files", "--error-unmatch", "--", path])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+                && Command::new("git")
+                    .current_dir(root)
+                    .args(["diff", "--quiet", "HEAD", "--", path])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
         })
 }
 fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>> {
@@ -108,7 +114,12 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             .collect::<io::Result<_>>()?;
         let ws = Workspace::open(&root, bindings)?;
         if plan.command_id == "jit.apply" {
-            results.push(serde_json::to_value(accept_pending_patch(&ws, owner)?)?);
+            let review_id = text("--review-id")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| io::Error::other("missing --review-id"))?;
+            results.push(serde_json::to_value(accept_pending_patch(
+                &ws, owner, &review_id,
+            )?)?);
             continue;
         }
         let mut inputs: Vec<String> = target["inputs"]
@@ -154,18 +165,23 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             });
         if plan.command_id == "jit.status" {
             let dir = patch_dir(&ws, owner)?;
-            results.push(json!({"owner":owner,"decision":decision,"frequency":status(&ws,&pin)?,"patch":dir.join("candidate.json").exists().then(||dir.join("verified.diff"))}));
+            let rev_id = pending_review_id(&ws, owner)?;
+            results.push(json!({"owner":owner,"decision":decision,"frequency":status(&ws,&pin)?,"patch":dir.join("candidate.json").exists().then(||dir.join("verified.diff")),"review_id":rev_id}));
             continue;
         }
         options.compile_hints = advisory(&root, opts.env, &pin);
         let info = if !options.excluded
             && !unbound
             && !pin.unit().owned().is_empty()
-            && trust.receipt.is_none()
+            && valid_receipt.is_none()
             && watchable(&ws, owner)?
             && committed(&root, &pin)
         {
-            verify_local(&ws, &pin, &adapter)?
+            if !options.explicit && status(&ws, &pin)?["failure"].is_string() {
+                ResultInfo::skipped()
+            } else {
+                verify_local(&ws, &pin, &adapter)?
+            }
         } else {
             if !unbound && pin.unit().owned().is_empty() {
                 options.excluded = true;

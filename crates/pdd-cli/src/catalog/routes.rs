@@ -408,8 +408,8 @@ pub(crate) const PUBLIC_ROUTES: &[RouteSpec] = &[
         passthrough: false,
         topics: &[],
         operands: &[OperandSpec { name: "prompt", ty: OperandType::Text, optional: false, repeat: false }],
-        options: &[OptionSpec::flag("--json")],
-        forms: &[HelpForm { form: "pdd jit apply PROMPT [--json]", description: "Accept the verified patch after rechecking the live workspace." }],
+        options: &[OptionSpec::text("--review-id"), OptionSpec::flag("--json")],
+        forms: &[HelpForm { form: "pdd jit apply PROMPT --review-id ID [--json]", description: "Accept the exact verified patch identified by ID after rechecking the live workspace." }],
         hidden_forms: &[],
     },
     RouteSpec {

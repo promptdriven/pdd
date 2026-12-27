@@ -510,9 +510,9 @@ fn validate_command_argv(
     argv: &[String],
     is_build: bool,
     project: &BTreeSet<Language>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Some((raw, normalized)) = extract_program(argv)? else {
-        return Ok(());
+        return Ok(false);
     };
     let expected = if project.is_empty() {
         "supported".to_string()
@@ -522,7 +522,7 @@ fn validate_command_argv(
     // Check explicit compiled build-output artifacts (such as `target/debug/node` in a Rust
     // project) before applying interpreter-name classification.
     if !is_build && is_build_output_dir_artifact(raw, project) {
-        return Ok(());
+        return Ok(true);
     }
     if let Some(lang) = program_language(&normalized) {
         if !project.is_empty() && !project.contains(&lang) {
@@ -531,7 +531,7 @@ fn validate_command_argv(
                 lang.label()
             )));
         }
-        return Ok(());
+        return Ok(false);
     }
     if is_disallowed_shell_or_foreign_tool(&normalized) {
         return Err(io::Error::other(format!(
@@ -539,11 +539,29 @@ fn validate_command_argv(
         )));
     }
     if !is_build && is_project_compiled_artifact(raw, &normalized, project) {
-        return Ok(());
+        return Ok(true);
     }
     Err(io::Error::other(format!(
         "foreign language: unsupported command ({normalized}) in a {expected} project"
     )))
+}
+
+/// If `argv` launches a project-relative compiled native artifact (rather than an
+/// allowlisted interpreter or runtime), returns its normalized relative path inside
+/// the workspace so `validate_binding` can prove the build command produced it freshly.
+pub(super) fn native_start_artifact_path(
+    argv: &[String],
+    project: &BTreeSet<Language>,
+) -> io::Result<Option<String>> {
+    let Some((raw, _)) = extract_program(argv)? else {
+        return Ok(None);
+    };
+    if !validate_command_argv(argv, false, project)? {
+        return Ok(None);
+    }
+    let normalized = raw.replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./");
+    Ok(Some(stripped.to_owned()))
 }
 
 pub fn validate_candidate_languages(
@@ -568,7 +586,12 @@ pub fn validate_candidate_languages(
         }
     }
     validate_command_argv(&binding.build, true, project)?;
-    validate_command_argv(&binding.start, false, project)?;
+    let start_is_native = validate_command_argv(&binding.start, false, project)?;
+    if start_is_native && binding.build.is_empty() {
+        return Err(io::Error::other(
+            "native start artifact requires a build command",
+        ));
+    }
     Ok(())
 }
 
@@ -696,5 +719,21 @@ mod tests {
             env: vec![],
         };
         assert!(validate_candidate_languages(&rust_langs, &rs_files, &rust_node_bin).is_ok());
+        assert_eq!(
+            native_start_artifact_path(&rust_node_bin.start, &rust_langs).unwrap(),
+            Some("target/debug/node".to_owned())
+        );
+
+        // Native compiled start artifact without a build command MUST be rejected.
+        let unbuilt_native = Binding {
+            kind: "cli".into(),
+            build: vec![],
+            start: vec!["target/debug/node".into()],
+            env: vec![],
+        };
+        let err = validate_candidate_languages(&rust_langs, &rs_files, &unbuilt_native)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires a build command"), "{err}");
     }
 }

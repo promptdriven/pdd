@@ -435,24 +435,198 @@ pub fn resolve_hosted_inference_sandbox(
     }
 }
 
-fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive_no_symlinks(&entry.path(), &dst_path)?;
-        } else if ty.is_file() {
-            fs::copy(entry.path(), dst_path)?;
-        }
+const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const MAX_CRATE_TARBALL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CRATE_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+fn is_crates_io_cache_dir_name(name: &str) -> bool {
+    name.starts_with("index.crates.io-") || name == "github.com-1ecc6299db9ec823"
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let trimmed = std::str::from_utf8(field)
+        .ok()?
+        .trim_matches(|c: char| c == '\0' || c == ' ');
+    if trimmed.is_empty() {
+        return Some(0);
     }
-    Ok(())
+    u64::from_str_radix(trimmed, 8).ok()
+}
+
+fn verify_tar_header_checksum(header: &[u8; 512]) -> bool {
+    let Some(expected) = parse_tar_octal(&header[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum: u64 = 0;
+    let mut signed_sum: i64 = 0;
+    for (idx, &b) in header.iter().enumerate() {
+        let effective = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += effective as u64;
+        signed_sum += (effective as i8) as i64;
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum as u64 == expected)
+}
+
+fn read_cstr(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned)
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space = rest.find(' ')?;
+        let len: usize = rest[..space].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            return None;
+        }
+        let record = &rest[space + 1..len];
+        if let Some(val) = record.strip_prefix("path=") {
+            return Some(val.trim_end_matches('\n').to_owned());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn safe_crate_rel_path(raw: &str, expected_prefix: &str) -> Option<String> {
+    let stripped = raw.trim_start_matches("./").strip_prefix(expected_prefix)?;
+    if stripped.is_empty() {
+        return None;
+    }
+    if stripped.starts_with('/') || stripped.contains('\\') || stripped.contains('\0') {
+        return None;
+    }
+    let mut clean_parts = Vec::new();
+    for part in stripped.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        clean_parts.push(part);
+    }
+    if clean_parts.is_empty() {
+        return None;
+    }
+    Some(clean_parts.join("/"))
+}
+
+/// Extract a SHA-256-verified `.crate` gzip-tarball into `dst_dir`, rejecting symlinks,
+/// hardlinks, special files, and path traversal, and returning real per-file SHA-256 digests
+/// for `.cargo-checksum.json`.
+fn extract_verified_crate_tarball(
+    crate_bytes: &[u8],
+    expected_folder: &str,
+    dst_dir: &Path,
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(crate_bytes);
+    let mut tar_bytes = Vec::new();
+    let mut limited = (&mut decoder).take(MAX_CRATE_EXTRACTED_BYTES + 1);
+    limited.read_to_end(&mut tar_bytes)?;
+    if tar_bytes.len() as u64 > MAX_CRATE_EXTRACTED_BYTES {
+        return Err(io::Error::other(
+            "crate archive exceeds maximum unpacked size",
+        ));
+    }
+
+    let expected_prefix = format!("{expected_folder}/");
+    let mut files = std::collections::BTreeMap::new();
+    let mut offset = 0usize;
+    let mut pax_override_path: Option<String> = None;
+    let mut gnu_long_name: Option<String> = None;
+
+    fs::create_dir_all(dst_dir)?;
+    while offset + 512 <= tar_bytes.len() {
+        let header: &[u8; 512] = tar_bytes[offset..offset + 512]
+            .try_into()
+            .map_err(|_| io::Error::other("short tar header"))?;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_header_checksum(header) {
+            return Err(io::Error::other("invalid tar header checksum"));
+        }
+        let size = parse_tar_octal(&header[124..136])
+            .ok_or_else(|| io::Error::other("invalid tar entry size"))? as usize;
+        let typeflag = header[156];
+        let data_start = offset + 512;
+        let data_end = data_start
+            .checked_add(size)
+            .filter(|&end| end <= tar_bytes.len())
+            .ok_or_else(|| io::Error::other("truncated tar entry"))?;
+        let data = &tar_bytes[data_start..data_end];
+        let padded = size.div_ceil(512) * 512;
+        offset = data_start
+            .checked_add(padded)
+            .ok_or_else(|| io::Error::other("tar offset overflow"))?;
+
+        match typeflag {
+            b'x' => {
+                pax_override_path = parse_pax_path(data);
+                continue;
+            }
+            b'g' => continue,
+            b'L' => {
+                gnu_long_name = read_cstr(data);
+                continue;
+            }
+            b'0' | b'\0' | b'5' => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "disallowed tar entry type in crate archive: {typeflag}"
+                )));
+            }
+        }
+
+        let raw_name = if let Some(p) = pax_override_path.take().or_else(|| gnu_long_name.take()) {
+            p
+        } else {
+            let name = read_cstr(&header[0..100])
+                .ok_or_else(|| io::Error::other("non-utf8 tar entry name"))?;
+            let prefix = read_cstr(&header[345..500]).unwrap_or_default();
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        if typeflag == b'5' {
+            if let Some(rel) = safe_crate_rel_path(&raw_name, &expected_prefix) {
+                fs::create_dir_all(dst_dir.join(&rel))?;
+            }
+            continue;
+        }
+
+        let rel = safe_crate_rel_path(&raw_name, &expected_prefix)
+            .ok_or_else(|| io::Error::other("unsafe path inside crate archive"))?;
+        let out_path = dst_dir.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out_path, data)?;
+        files.insert(rel, sha256_hex(data));
+    }
+
+    if files.is_empty() {
+        return Err(io::Error::other("crate archive contained no files"));
+    }
+    Ok(files)
 }
 
 /// Populate a credential-free, offline vendor directory inside `scratch_cargo_home` containing
-/// ONLY the exact locked crates.io packages referenced by `copy_dir/Cargo.lock` that are already
-/// unpacked in the host Cargo registry cache (never exposing `~/.cargo/credentials*`).
+/// ONLY exact locked crates.io `.crate` tarballs from the canonical crates.io cache directory
+/// whose actual SHA-256 matches `copy_dir/Cargo.lock`, unpacked with real per-file SHA-256
+/// checksums (never exposing `~/.cargo/credentials*` or trusting unverified `registry/src`).
 fn populate_offline_cargo_vendor(
     copy_dir: &Path,
     scratch_cargo_home: &Path,
@@ -465,42 +639,71 @@ fn populate_offline_cargo_vendor(
     let Some(host_cargo) = host_cargo_home else {
         return;
     };
-    let registry_src = host_cargo.join("registry/src");
-    if !registry_src.is_dir() {
+    let registry_cache = host_cargo.join("registry/cache");
+    if !registry_cache.is_dir() {
         return;
     }
     let needed = parse_cargo_lock_crates_io(&lock_text);
     if needed.is_empty() {
         return;
     }
-    let Ok(index_dirs) = fs::read_dir(&registry_src) else {
+    let Ok(index_dirs) = fs::read_dir(&registry_cache) else {
         return;
     };
-    let index_roots: Vec<PathBuf> = index_dirs
+    let crates_io_cache_roots: Vec<PathBuf> = index_dirs
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(is_crates_io_cache_dir_name)
+        })
         .map(|e| e.path())
         .collect();
+    if crates_io_cache_roots.is_empty() {
+        return;
+    }
     let vendor_dir = scratch_cargo_home.join("vendor");
     let mut vendored_any = false;
-    for (name, version, checksum) in &needed {
+    for (name, version, expected_checksum) in &needed {
         let folder = format!("{name}-{version}");
+        let crate_file = format!("{folder}.crate");
         let dst = vendor_dir.join(&folder);
         if dst.exists() {
             continue;
         }
-        for idx in &index_roots {
-            let src = idx.join(&folder);
-            if src.is_dir() && copy_dir_recursive_no_symlinks(&src, &dst).is_ok() {
-                if !dst.join(".cargo-checksum.json").exists() {
-                    let body = match checksum {
-                        Some(h) => format!(r#"{{"files":{{}},"package":"{h}"}}"#),
-                        None => r#"{"files":{}}"#.to_owned(),
-                    };
-                    let _ = fs::write(dst.join(".cargo-checksum.json"), body);
+        for idx in &crates_io_cache_roots {
+            let tarball = idx.join(&crate_file);
+            let Ok(meta) = fs::symlink_metadata(&tarball) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_CRATE_TARBALL_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&tarball) else {
+                continue;
+            };
+            // Cryptographically verify exact package identity against Cargo.lock's SHA-256.
+            if sha256_hex(&bytes) != *expected_checksum {
+                continue;
+            }
+            match extract_verified_crate_tarball(&bytes, &folder, &dst) {
+                Ok(file_hashes) => {
+                    let checksum_json = serde_json::json!({
+                        "files": file_hashes,
+                        "package": expected_checksum,
+                    });
+                    if let Ok(body) = serde_json::to_vec(&checksum_json) {
+                        if fs::write(dst.join(".cargo-checksum.json"), body).is_ok() {
+                            vendored_any = true;
+                            break;
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&dst);
                 }
-                vendored_any = true;
-                break;
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&dst);
+                }
             }
         }
     }
@@ -516,23 +719,23 @@ fn populate_offline_cargo_vendor(
     }
 }
 
-fn parse_cargo_lock_crates_io(lock_text: &str) -> Vec<(String, String, Option<String>)> {
+fn parse_cargo_lock_crates_io(lock_text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut in_package = false;
     let mut name: Option<String> = None;
     let mut version: Option<String> = None;
     let mut source: Option<String> = None;
     let mut checksum: Option<String> = None;
-    let flush = |out: &mut Vec<(String, String, Option<String>)>,
+    let flush = |out: &mut Vec<(String, String, String)>,
                  name: &mut Option<String>,
                  version: &mut Option<String>,
                  source: &mut Option<String>,
                  checksum: &mut Option<String>| {
         let (n, v, s, c) = (name.take(), version.take(), source.take(), checksum.take());
-        let (Some(n), Some(v), Some(s)) = (n, v, s) else {
+        let (Some(n), Some(v), Some(s), Some(c)) = (n, v, s, c) else {
             return;
         };
-        if s != "registry+https://github.com/rust-lang/crates.io-index" {
+        if s != CRATES_IO_SOURCE {
             return;
         }
         let safe_name = !n.is_empty()
@@ -542,9 +745,9 @@ fn parse_cargo_lock_crates_io(lock_text: &str) -> Vec<(String, String, Option<St
             && v.chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
             && !v.contains("..");
-        let safe_chk = c.filter(|h| !h.is_empty() && h.chars().all(|ch| ch.is_ascii_hexdigit()));
-        if safe_name && safe_ver {
-            out.push((n, v, safe_chk));
+        let safe_chk = c.len() == 64 && c.chars().all(|ch| ch.is_ascii_hexdigit());
+        if safe_name && safe_ver && safe_chk {
+            out.push((n, v, c.to_ascii_lowercase()));
         }
     };
     for raw_line in lock_text.lines() {
@@ -987,10 +1190,16 @@ pub fn build_bwrap_read_limit_args(
     program: &str,
     program_args: &[String],
 ) -> Vec<String> {
-    let mut args = vec!["--unshare-user".to_string(), "--unshare-pid".to_string()];
-    if limit.network_policy == NetworkPolicy::DenyAll {
-        args.push("--unshare-net".to_string());
-    }
+    debug_assert_eq!(
+        limit.network_policy,
+        NetworkPolicy::DenyAll,
+        "bwrap backend only supports DenyAll network isolation"
+    );
+    let mut args = vec![
+        "--unshare-user".to_string(),
+        "--unshare-pid".to_string(),
+        "--unshare-net".to_string(),
+    ];
     args.extend([
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
@@ -1083,18 +1292,35 @@ enum LinuxSandboxBackend {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn linux_seccomp_supported() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn select_linux_backend(
     abi: Option<u32>,
+    seccomp_supported: bool,
     trusted_bwrap: Option<PathBuf>,
+    policy: NetworkPolicy,
 ) -> io::Result<LinuxSandboxBackend> {
-    if let Some(v) = abi.filter(|&v| v >= MIN_LANDLOCK_ABI) {
-        Ok(LinuxSandboxBackend::Landlock(v))
-    } else if let Some(bwrap) = trusted_bwrap {
-        Ok(LinuxSandboxBackend::Bwrap(bwrap))
-    } else {
-        Err(io::Error::other(
-            "builder sandbox isolation unavailable (requires Landlock ABI >= 4 or trusted bwrap)",
-        ))
+    if seccomp_supported {
+        if let Some(v) = abi.filter(|&v| v >= MIN_LANDLOCK_ABI) {
+            return Ok(LinuxSandboxBackend::Landlock(v));
+        }
+    }
+    match policy {
+        NetworkPolicy::DenyAll => {
+            if let Some(bwrap) = trusted_bwrap {
+                Ok(LinuxSandboxBackend::Bwrap(bwrap))
+            } else {
+                Err(io::Error::other(
+                    "builder sandbox isolation unavailable (requires Landlock ABI >= 4 with seccomp-BPF or trusted bwrap --unshare-net)",
+                ))
+            }
+        }
+        NetworkPolicy::HostedInferenceHttpsOnly => Err(io::Error::other(
+            "hosted inference HTTPS-only isolation requires Landlock ABI >= 4 with seccomp-BPF on Linux",
+        )),
     }
 }
 
@@ -1163,6 +1389,8 @@ mod linux_landlock {
         const BPF_LD: u16 = 0x00;
         const BPF_W: u16 = 0x00;
         const BPF_ABS: u16 = 0x20;
+        const BPF_ALU: u16 = 0x04;
+        const BPF_AND: u16 = 0x50;
         const BPF_JMP: u16 = 0x05;
         const BPF_JEQ: u16 = 0x10;
         const BPF_K: u16 = 0x00;
@@ -1177,9 +1405,12 @@ mod linux_landlock {
         const AUDIT_ARCH: u32 = 0xc000_00b7;
 
         const SYS_SOCKET: u32 = libc::SYS_socket as u32;
+        const AF_UNIX: u32 = libc::AF_UNIX as u32;
         const AF_INET: u32 = libc::AF_INET as u32;
         const AF_INET6: u32 = libc::AF_INET6 as u32;
         const AF_PACKET: u32 = libc::AF_PACKET as u32;
+        const SOCK_STREAM: u32 = libc::SOCK_STREAM as u32;
+        const SOCK_DGRAM: u32 = libc::SOCK_DGRAM as u32;
 
         pub(super) unsafe fn install_deny_ip_sockets() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
@@ -1238,6 +1469,119 @@ mod linux_landlock {
                     jt: 0,
                     jf: 1,
                     k: AF_PACKET,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eacces,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_ALLOW,
+                },
+            ];
+            let prog = SockFprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr(),
+            };
+            let rc = libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &prog as *const SockFprog,
+            );
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// For `HostedInferenceHttpsOnly`, allow only `AF_UNIX` or `AF_INET`/`AF_INET6`
+        /// with `SOCK_STREAM` (restricted to ports 443/53 by Landlock ABI v4+) or
+        /// `SOCK_DGRAM` (DNS), rejecting `SOCK_RAW` and all other socket domains.
+        pub(super) unsafe fn install_hosted_inference_socket_filter() -> io::Result<()> {
+            let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
+            let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
+            let filter: [SockFilter; 15] = [
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 4,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 1,
+                    jf: 0,
+                    k: AUDIT_ARCH,
+                },
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eperm,
+                },
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 9,
+                    k: SYS_SOCKET,
+                },
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 16,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 7,
+                    jf: 0,
+                    k: AF_UNIX,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 1,
+                    jf: 0,
+                    k: AF_INET,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 0,
+                    jf: 4,
+                    k: AF_INET6,
+                },
+                SockFilter {
+                    code: BPF_LD | BPF_W | BPF_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 24,
+                },
+                SockFilter {
+                    code: BPF_ALU | BPF_AND | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: 0xF,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 2,
+                    jf: 0,
+                    k: SOCK_STREAM,
+                },
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 1,
+                    jf: 0,
+                    k: SOCK_DGRAM,
                 },
                 SockFilter {
                     code: BPF_RET | BPF_K,
@@ -1447,10 +1791,17 @@ mod linux_landlock {
                 if rc != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if net_policy == NetworkPolicy::DenyAll {
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    seccomp_net::install_deny_ip_sockets()?;
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                match net_policy {
+                    NetworkPolicy::DenyAll => seccomp_net::install_deny_ip_sockets()?,
+                    NetworkPolicy::HostedInferenceHttpsOnly => {
+                        seccomp_net::install_hosted_inference_socket_filter()?
+                    }
                 }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                return Err(io::Error::other(
+                    "seccomp network filter unavailable on this architecture",
+                ));
                 Ok(())
             });
         }
@@ -1571,26 +1922,42 @@ pub fn prepare_builder_command(
     let mut cmd: Command = {
         #[cfg(target_os = "linux")]
         {
+            use std::os::unix::process::CommandExt;
             let backend = select_linux_backend(
                 linux_landlock::probe_abi(),
+                linux_seccomp_supported(),
                 find_trusted_bwrap(limit.real_repo_root.as_deref()),
+                limit.network_policy,
             )?;
             match backend {
                 LinuxSandboxBackend::Landlock(abi) => {
                     let mut c = Command::new(program);
                     c.args(program_args);
+                    unsafe {
+                        c.pre_exec(|| {
+                            let _ = libc::setpgid(0, 0);
+                            Ok(())
+                        });
+                    }
                     linux_landlock::apply(&mut c, limit, abi)?;
                     c
                 }
                 LinuxSandboxBackend::Bwrap(bwrap) => {
                     let mut c = Command::new(bwrap);
                     c.args(build_bwrap_read_limit_args(limit, program, program_args));
+                    unsafe {
+                        c.pre_exec(|| {
+                            let _ = libc::setpgid(0, 0);
+                            Ok(())
+                        });
+                    }
                     c
                 }
             }
         }
         #[cfg(target_os = "macos")]
         {
+            use std::os::unix::process::CommandExt;
             let profile = render_builder_seatbelt_profile(limit);
             let mut c = Command::new("/usr/bin/sandbox-exec");
             c.arg("-p")
@@ -1598,6 +1965,12 @@ pub fn prepare_builder_command(
                 .arg("--")
                 .arg(program)
                 .args(program_args);
+            unsafe {
+                c.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
             c
         }
     };
@@ -1612,7 +1985,9 @@ pub fn prepare_builder_command(
     _program_args: &[String],
     _limit: &BuilderReadLimit,
 ) -> io::Result<Command> {
-    Err(io::Error::other("builder read isolation unavailable"))
+    Err(io::Error::other(
+        "Code Space JIT sandboxed generation is currently supported on Linux and macOS only",
+    ))
 }
 
 #[cfg(test)]
@@ -1641,19 +2016,246 @@ mod tests {
         let trusted = PathBuf::from("/usr/bin/bwrap");
         for low_abi in [None, Some(1), Some(2), Some(3)] {
             assert_eq!(
-                select_linux_backend(low_abi, Some(trusted.clone())).unwrap(),
+                select_linux_backend(low_abi, true, Some(trusted.clone()), NetworkPolicy::DenyAll)
+                    .unwrap(),
                 LinuxSandboxBackend::Bwrap(trusted.clone()),
-                "ABI {low_abi:?} must fall back to trusted bwrap"
+                "ABI {low_abi:?} must fall back to trusted bwrap for DenyAll"
             );
             assert!(
-                select_linux_backend(low_abi, None).is_err(),
+                select_linux_backend(low_abi, true, None, NetworkPolicy::DenyAll).is_err(),
                 "ABI {low_abi:?} without bwrap must fail closed"
+            );
+            assert!(
+                select_linux_backend(
+                    low_abi,
+                    true,
+                    Some(trusted.clone()),
+                    NetworkPolicy::HostedInferenceHttpsOnly
+                )
+                .is_err(),
+                "HostedInferenceHttpsOnly must never fall back to unrestricted bwrap"
             );
         }
         assert_eq!(
-            select_linux_backend(Some(4), Some(trusted)).unwrap(),
+            select_linux_backend(
+                Some(4),
+                false,
+                Some(trusted.clone()),
+                NetworkPolicy::DenyAll
+            )
+            .unwrap(),
+            LinuxSandboxBackend::Bwrap(trusted.clone())
+        );
+        assert!(select_linux_backend(Some(4), false, None, NetworkPolicy::DenyAll).is_err());
+        assert!(select_linux_backend(
+            Some(4),
+            false,
+            Some(trusted.clone()),
+            NetworkPolicy::HostedInferenceHttpsOnly
+        )
+        .is_err());
+        assert_eq!(
+            select_linux_backend(Some(4), true, Some(trusted.clone()), NetworkPolicy::DenyAll)
+                .unwrap(),
             LinuxSandboxBackend::Landlock(4)
         );
+        assert_eq!(
+            select_linux_backend(
+                Some(4),
+                true,
+                Some(trusted),
+                NetworkPolicy::HostedInferenceHttpsOnly
+            )
+            .unwrap(),
+            LinuxSandboxBackend::Landlock(4)
+        );
+    }
+
+    #[test]
+    fn offline_cargo_vendor_verifies_crate_tarball_sha256_and_rejects_tampered_or_private_cache() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        fn build_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+            let mut tar = Vec::new();
+            for (name, typeflag, data) in entries {
+                let mut hdr = [0u8; 512];
+                let name_bytes = name.as_bytes();
+                hdr[..name_bytes.len()].copy_from_slice(name_bytes);
+                hdr[100..107].copy_from_slice(b"0000644");
+                hdr[108..115].copy_from_slice(b"0000000");
+                hdr[116..123].copy_from_slice(b"0000000");
+                let size_str = format!("{:011o}", data.len());
+                hdr[124..135].copy_from_slice(size_str.as_bytes());
+                hdr[136..147].copy_from_slice(b"00000000000");
+                hdr[148..156].fill(b' ');
+                hdr[156] = *typeflag;
+                hdr[257..263].copy_from_slice(b"ustar\0");
+                hdr[263..265].copy_from_slice(b"00");
+                let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+                let cksum_str = format!("{cksum:06o}\0 ");
+                hdr[148..156].copy_from_slice(cksum_str.as_bytes());
+                tar.extend_from_slice(&hdr);
+                tar.extend_from_slice(data);
+                let rem = data.len() % 512;
+                if rem != 0 {
+                    tar.extend(std::iter::repeat_n(0u8, 512 - rem));
+                }
+            }
+            tar.extend(std::iter::repeat_n(0u8, 1024));
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&tar).unwrap();
+            enc.finish().unwrap()
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("copy");
+        let host_cargo = tmp.path().join("host-cargo");
+        let scratch_cargo = tmp.path().join("scratch-cargo");
+        fs::create_dir_all(&copy).unwrap();
+        fs::create_dir_all(&scratch_cargo).unwrap();
+
+        let good_crate = build_tar_gz(&[
+            (
+                "demo-1.0.0/Cargo.toml",
+                b'0',
+                br#"[package]
+name = "demo"
+version = "1.0.0"
+"#,
+            ),
+            ("demo-1.0.0/src/lib.rs", b'0', b"pub fn ok() -> i32 { 7 }\n"),
+        ]);
+        let good_sha = sha256_hex(&good_crate);
+
+        let evil_symlink_crate = build_tar_gz(&[
+            (
+                "evil-1.0.0/Cargo.toml",
+                b'0',
+                br#"[package]
+name = "evil"
+"#,
+            ),
+            ("evil-1.0.0/link", b'2', b""),
+        ]);
+        let evil_sha = sha256_hex(&evil_symlink_crate);
+
+        let private_crate = build_tar_gz(&[(
+            "privpkg-1.0.0/Cargo.toml",
+            b'0',
+            br#"[package]
+name = "privpkg"
+"#,
+        )]);
+        let priv_sha = sha256_hex(&private_crate);
+
+        let crates_io_cache = host_cargo.join("registry/cache/index.crates.io-test");
+        let private_cache = host_cargo.join("registry/cache/private.example.com-test");
+        fs::create_dir_all(&crates_io_cache).unwrap();
+        fs::create_dir_all(&private_cache).unwrap();
+        fs::write(crates_io_cache.join("demo-1.0.0.crate"), &good_crate).unwrap();
+        fs::write(
+            crates_io_cache.join("tampered-1.0.0.crate"),
+            b"not-the-right-bytes",
+        )
+        .unwrap();
+        fs::write(
+            crates_io_cache.join("evil-1.0.0.crate"),
+            &evil_symlink_crate,
+        )
+        .unwrap();
+        fs::write(private_cache.join("privpkg-1.0.0.crate"), &private_crate).unwrap();
+
+        let lock = format!(
+            "version = 4\n\n\
+             [[package]]\nname = \"demo\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO_SOURCE}\"\nchecksum = \"{good_sha}\"\n\n\
+             [[package]]\nname = \"tampered\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO_SOURCE}\"\nchecksum = \"{good_sha}\"\n\n\
+             [[package]]\nname = \"evil\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO_SOURCE}\"\nchecksum = \"{evil_sha}\"\n\n\
+             [[package]]\nname = \"privpkg\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO_SOURCE}\"\nchecksum = \"{priv_sha}\"\n"
+        );
+        fs::write(copy.join("Cargo.lock"), lock).unwrap();
+
+        populate_offline_cargo_vendor(&copy, &scratch_cargo, Some(&host_cargo));
+
+        let checksum_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(scratch_cargo.join("vendor/demo-1.0.0/.cargo-checksum.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(checksum_json["package"], good_sha);
+        assert_eq!(
+            checksum_json["files"]["src/lib.rs"],
+            sha256_hex(b"pub fn ok() -> i32 { 7 }\n")
+        );
+        assert!(!scratch_cargo.join("vendor/tampered-1.0.0").exists());
+        assert!(!scratch_cargo.join("vendor/evil-1.0.0").exists());
+        assert!(!scratch_cargo.join("vendor/privpkg-1.0.0").exists());
+        assert!(scratch_cargo.join("config.toml").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hosted_inference_sandbox_blocks_non_443_tcp_and_raw_sockets_and_repo_reads() {
+        if linux_landlock::probe_abi().is_none_or(|v| v < MIN_LANDLOCK_ABI) {
+            return;
+        }
+        let Some(python) = find_in_path_safe("python3", None) else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        let scratch = tmp.path().join("scratch");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("secret.txt"), "top-secret").unwrap();
+
+        let mut limit = resolve_hosted_inference_sandbox(&empty, &scratch, None, Some(&repo));
+        let mut extra_ro = BTreeSet::new();
+        add_runtime_prefix(&mut extra_ro, &python, true, None, Some(&repo));
+        limit.extra_ro_paths.extend(extra_ro);
+        let script = format!(
+            concat!(
+                "import os, socket\n",
+                "try:\n",
+                "    open({repo_secret:?}).read()\n",
+                "    raise SystemExit('LEAKED_REPO')\n",
+                "except (PermissionError, FileNotFoundError):\n",
+                "    pass\n",
+                "try:\n",
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+                "    s.settimeout(0.5)\n",
+                "    s.connect(('127.0.0.1', {port}))\n",
+                "    raise SystemExit('CONNECTED_LOCAL_PORT')\n",
+                "except OSError:\n",
+                "    pass\n",
+                "try:\n",
+                "    socket.socket(socket.AF_INET, socket.SOCK_RAW)\n",
+                "    raise SystemExit('OPENED_RAW_SOCKET')\n",
+                "except PermissionError:\n",
+                "    pass\n",
+                "print('HOSTED_SANDBOX_OK')\n",
+            ),
+            repo_secret = repo.join("secret.txt").to_string_lossy(),
+            port = port,
+        );
+        let mut cmd = prepare_builder_command(
+            &python.to_string_lossy(),
+            &["-c".to_string(), script],
+            &limit,
+        )
+        .unwrap();
+        let out = cmd.current_dir(&empty).output().unwrap();
+        assert!(
+            out.status.success(),
+            "hosted sandbox probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("HOSTED_SANDBOX_OK"));
+        drop(listener);
     }
 
     #[test]

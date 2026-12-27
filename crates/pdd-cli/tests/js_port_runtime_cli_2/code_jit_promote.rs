@@ -271,7 +271,21 @@ print(json.dumps(out))
         assert_eq!(rows[0]["result"]["saved"], json!(["pdd.json"]));
         assert!(root.join("lib/add.mjs").exists());
 
-        let apply = run_pdd(&root, None, &["jit", "apply", OWNER]);
+        let rev_id = rows[0]["result"]["review_id"]
+            .as_str()
+            .expect("js review_id");
+        // P0-4: Omitting --review-id or passing a mismatched ID is rejected!
+        assert!(!run_pdd(&root, None, &["jit", "apply", OWNER])
+            .status
+            .success());
+        assert!(!run_pdd(
+            &root,
+            None,
+            &["jit", "apply", OWNER, "--review-id", "stale-id"]
+        )
+        .status
+        .success());
+        let apply = run_pdd(&root, None, &["jit", "apply", OWNER, "--review-id", rev_id]);
         assert!(apply.status.success(), "js apply failed: {apply:?}");
         let status = run_pdd(&root, None, &["jit", "status", OWNER, "--json"]);
         assert!(status.status.success(), "js status failed: {status:?}");
@@ -324,7 +338,10 @@ print(json.dumps(out))
         assert_eq!(rows[0]["result"]["written"], json!(["math_ops/add.py"]));
         assert_eq!(rows[0]["result"]["saved"], json!(["pdd.json"]));
 
-        let apply = run_pdd(&root, None, &["jit", "apply", OWNER]);
+        let rev_id = rows[0]["result"]["review_id"]
+            .as_str()
+            .expect("py review_id");
+        let apply = run_pdd(&root, None, &["jit", "apply", OWNER, "--review-id", rev_id]);
         assert!(apply.status.success(), "py apply failed: {apply:?}");
         let status = run_pdd(&root, None, &["jit", "status", OWNER, "--json"]);
         assert!(status.status.success(), "py status failed: {status:?}");
@@ -395,7 +412,10 @@ print(json.dumps(out))
         assert!(diff_text.contains("+pub mod add;"), "{diff_text}");
         assert!(!diff_text.contains("// Prompt:"), "{diff_text}");
 
-        let apply = run_pdd(&root, None, &["jit", "apply", OWNER]);
+        let rev_id = rows[0]["result"]["review_id"]
+            .as_str()
+            .expect("rs review_id");
+        let apply = run_pdd(&root, None, &["jit", "apply", OWNER, "--review-id", rev_id]);
         assert!(apply.status.success(), "rs apply failed: {apply:?}");
         assert!(fs::read_to_string(root.join("src/lib.rs"))
             .unwrap()
@@ -682,11 +702,14 @@ fn locked_crates_io_rust_dependency_builds_offline_and_default_hosted_codex_runs
         .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")));
     let has_cached_itoa = host_cargo
         .as_deref()
-        .and_then(|c| fs::read_dir(c.join("registry/src")).ok())
+        .and_then(|c| fs::read_dir(c.join("registry/cache")).ok())
         .is_some_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.path().join("itoa-1.0.19").is_dir())
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("index.crates.io-"))
+                    && e.path().join("itoa-1.0.19.crate").is_file()
+            })
         });
 
     let tmp = tempfile::tempdir().unwrap();

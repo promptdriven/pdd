@@ -12,8 +12,10 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static TX_SEQ: AtomicU64 = AtomicU64::new(0);
 use tempfile::NamedTempFile;
 
 pub type Files = BTreeMap<String, String>;
@@ -128,103 +130,90 @@ pub(super) fn is_story_or_scenario_path(path: &str) -> bool {
     false
 }
 
-/// Returns true for candidate-relevant source, build-config, manifest, lockfile,
-/// prompt, contract, Story, or scenario files whose drift must invalidate publication.
-/// Leaves unrelated documentation/notes files (e.g. `README.md`, `notes.txt`) untouched.
-pub(super) fn is_workspace_input(path: &str) -> bool {
-    if extension_language(path).is_some() || is_story_or_scenario_path(path) {
-        return true;
-    }
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with("prompts/")
-        || lower.starts_with("contracts/")
-        || lower.ends_with(".prompt.md")
-        || lower == ".cargo/config.toml"
-        || lower == ".cargo/config"
-        || lower.ends_with("/.cargo/config.toml")
-        || lower.ends_with("/.cargo/config")
+fn is_ephemeral_intermediate_file(path: &str) -> bool {
+    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = filename.to_ascii_lowercase();
+    if matches!(lower.as_str(), ".ds_store" | "thumbs.db" | ".coverage")
+        || lower.starts_with(".pdd-tmp-")
+        || lower.starts_with(".pdd-bak-")
+        || lower.starts_with(".pdd-rb-")
+        || lower.starts_with(".pdd-rbak-")
     {
         return true;
     }
-    if let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) {
-        if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "c" | "hh"
-                | "hxx"
-                | "m"
-                | "mm"
-                | "rb"
-                | "php"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "sql"
-                | "proto"
-                | "graphql"
-                | "wasm"
-                | "cmake"
-                | "mk"
-                | "props"
-                | "targets"
-        ) {
-            return true;
-        }
+    Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pyc" | "pyo" | "tsbuildinfo" | "swp" | "swo" | "tmp"
+            )
+        })
+}
+
+fn is_unrelated_doc_or_notes_file(path: &str) -> bool {
+    if is_story_or_scenario_path(path) {
+        return false;
+    }
+    let lower_full = path.to_ascii_lowercase();
+    if lower_full.starts_with("prompts/")
+        || lower_full.starts_with("contracts/")
+        || lower_full.ends_with(".prompt.md")
+    {
+        return false;
     }
     let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if manifest_language(filename).is_some() {
+    let lower = filename.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cmakelists.txt" | "requirements.txt" | "constraints.txt" | "meson_options.txt"
+    ) || (lower.starts_with("requirements") && lower.ends_with(".txt"))
+    {
+        return false;
+    }
+    if lower == "readme"
+        || lower.starts_with("readme.")
+        || lower == "changelog"
+        || lower.starts_with("changelog.")
+        || lower == "license"
+        || lower.starts_with("license.")
+        || lower == "notice"
+        || lower.starts_with("notice.")
+        || lower.starts_with("contributing.")
+        || lower.starts_with("code_of_conduct.")
+        || lower == "notes.txt"
+    {
         return true;
     }
-    let name_lower = filename.to_ascii_lowercase();
-    matches!(
-        name_lower.as_str(),
-        "cargo.lock"
-            | "package-lock.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "uv.lock"
-            | "pipfile.lock"
-            | "go.sum"
-            | "go.work"
-            | "go.work.sum"
-            | "build.gradle.kts"
-            | "settings.gradle.kts"
-            | "gradle.properties"
-            | "gradle-wrapper.properties"
-            | "maven-wrapper.properties"
-            | "libs.versions.toml"
-            | "makefile"
-            | "gnumakefile"
-            | "rust-toolchain"
-            | "rust-toolchain.toml"
-            | "pdd.json"
-            | "pdd.yaml"
-            | "pdd.yml"
-            | "jsconfig.json"
-            | "bunfig.toml"
-            | "cmakepresets.json"
-            | "meson_options.txt"
-            | "package.resolved"
-            | "directory.packages.props"
-            | "global.json"
-            | "nuget.config"
-            | ".python-version"
-            | ".node-version"
-            | ".nvmrc"
-            | ".tool-versions"
-            | "tox.ini"
-            | "mypy.ini"
-            | "pytest.ini"
-            | "conftest.py"
-    ) || name_lower.starts_with("babel.config.")
-        || name_lower.starts_with("vite.config.")
-        || name_lower.starts_with("webpack.config.")
-        || name_lower.starts_with("rollup.config.")
-        || name_lower.starts_with("tsconfig.")
-        || name_lower.starts_with("eslint.config.")
-        || name_lower.starts_with("jest.config.")
-        || name_lower.starts_with("vitest.config.")
+    false
+}
+
+/// Unified workspace-file predicate shared identically by `copy_workspace`,
+/// `snapshot_workspace_inputs`, and `snapshot_workspace_state`.
+/// Every ordinary non-secret file that enters the throwaway copy (source, manifests,
+/// lockfiles, app config/data such as `src/rates.json` or `appsettings.json`, extensionless
+/// fixtures, prompts, contracts, Stories) is BOTH copied and hashed; unrelated docs/notes
+/// (`README.md`, `notes.txt`), ephemeral caches, and secrets are neither copied nor hashed
+/// unless explicitly declared in `unit`.
+pub(super) fn is_workspace_input(path: &str) -> bool {
+    if !safe(path) || is_secret_path(path) || is_ephemeral_intermediate_file(path) {
+        return false;
+    }
+    if extension_language(path).is_some()
+        || is_story_or_scenario_path(path)
+        || Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|f| manifest_language(f).is_some())
+    {
+        return true;
+    }
+    !is_unrelated_doc_or_notes_file(path)
 }
 
 fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
@@ -241,7 +230,10 @@ fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
         .chain(["pdd.json"])
 }
 
-/// Copy project context without secret files or VCS/artifact directories.
+/// Copy project context using the exact same tracked-file predicate as workspace
+/// snapshotting so every file that enters `copy` is hashed in `snapshot_workspace_inputs`
+/// or `snapshot_stories`, while unrelated docs/notes (e.g. `README.md`, `notes.txt`) and
+/// secrets are never copied into `copy`.
 pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Result<()> {
     let mut dirs = vec![PathBuf::new()];
     while let Some(dir) = dirs.pop() {
@@ -267,7 +259,9 @@ pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Resul
                 }
                 fs::create_dir(copy.join(&rel))?;
                 dirs.push(rel);
-            } else if ty.is_file() {
+            } else if ty.is_file()
+                && (is_workspace_input(&rel_slash) || is_story_or_scenario_path(&rel_slash))
+            {
                 if let Err(e) = fs::copy(entry.path(), copy.join(rel)) {
                     if e.kind() != io::ErrorKind::NotFound {
                         return Err(e);
@@ -276,8 +270,21 @@ pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Resul
             }
         }
     }
-    // A declared helper such as tools/build/version.py is still an input.
-    // Copy it directly without walking the rest of the excluded directory.
+    // Copy discovered Stories/scenarios in non-standard locations (matching `snapshot_stories`).
+    if let Ok(found) = pdd_core::discovery::discover_project(root, true) {
+        for rel in found
+            .stories()
+            .iter()
+            .map(|s| s.path())
+            .chain(found.tests().iter().map(|t| t.path()))
+        {
+            if safe(rel) && !is_secret_path(rel) {
+                copy_declared(root, copy, rel)?;
+            }
+        }
+    }
+    // Copy every declared unit path (owner, contracts, inputs, owned, pdd.json) even when it
+    // lacks an extension or lives inside an excluded artifact directory (e.g. tools/build/version.py).
     for path in paths(unit) {
         copy_declared(root, copy, path)?;
     }
@@ -285,17 +292,14 @@ pub(super) fn copy_workspace(root: &Path, copy: &Path, unit: &Unit) -> io::Resul
 }
 
 pub(super) fn copy_declared(root: &Path, copy: &Path, path: &str) -> io::Result<()> {
-    if is_secret_path(path) {
+    if !safe(path) || is_secret_path(path) {
         return Err(io::Error::other("unsafe target"));
     }
-    if Path::new(path)
-        .parent()
-        .is_some_and(|p| p.iter().any(|s| s.to_str().is_some_and(artifact_dir)))
-        && file_hash(copy, path)?.is_none()
-        && file_hash(root, path)?.is_some()
-    {
+    if file_hash(copy, path)?.is_none() && file_hash(root, path)?.is_some() {
         let dst = copy.join(path);
-        fs::create_dir_all(dst.parent().unwrap())?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::copy(root.join(path), dst)?;
     }
     Ok(())
@@ -589,20 +593,188 @@ pub(super) fn context_digest(root: &Path, unit: &Unit, owner: &str) -> io::Resul
     context_digest_from(&ws, &stories)
 }
 
-pub(super) fn diff(path: &str, before: &str, after: &str) -> io::Result<String> {
-    let mut a = NamedTempFile::new()?;
-    let mut b = NamedTempFile::new()?;
-    a.write_all(before.as_bytes())?;
-    b.write_all(after.as_bytes())?;
-    let output = Command::new("diff")
-        .args(["-u", "-L", &format!("a/{path}"), "-L", &format!("b/{path}")])
-        .arg(a.path())
-        .arg(b.path())
-        .output()?;
-    if !matches!(output.status.code(), Some(0 | 1)) {
-        return Err(io::Error::other("diff failed"));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+fn split_lines_preserving_newline(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
     }
-    String::from_utf8(output.stdout).map_err(io::Error::other)
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            out.push(&text[start..=idx]);
+            start = idx + 1;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+fn format_hunk_range(start_zero: usize, count: usize) -> String {
+    if count == 0 {
+        format!("{start_zero},0")
+    } else if count == 1 {
+        format!("{}", start_zero + 1)
+    } else {
+        format!("{},{count}", start_zero + 1)
+    }
+}
+
+/// Pure-Rust unified diff (`--- a/<path>` / `+++ b/<path>`) matching GNU `diff -u`
+/// without requiring an external Unix `diff` executable (portable to Windows/macOS/Linux).
+pub(super) fn diff(path: &str, before: &str, after: &str) -> io::Result<String> {
+    if before == after {
+        return Ok(String::new());
+    }
+    let a = split_lines_preserving_newline(before);
+    let b = split_lines_preserving_newline(after);
+
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < a.len() - prefix
+        && suffix < b.len() - prefix
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let a_mid = &a[prefix..a.len() - suffix];
+    let b_mid = &b[prefix..b.len() - suffix];
+
+    let mut ops: Vec<DiffOp<'_>> = Vec::with_capacity(a.len() + b.len());
+    for &line in &a[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    const MAX_DP_CELLS: usize = 4_000_000;
+    if a_mid.len().saturating_mul(b_mid.len()) <= MAX_DP_CELLS {
+        let rows = a_mid.len();
+        let cols = b_mid.len();
+        let stride = cols + 1;
+        let mut dp = vec![0u32; (rows + 1) * stride];
+        for i in (0..rows).rev() {
+            for j in (0..cols).rev() {
+                dp[i * stride + j] = if a_mid[i] == b_mid[j] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < rows && j < cols {
+            if a_mid[i] == b_mid[j] {
+                ops.push(DiffOp::Equal(a_mid[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                ops.push(DiffOp::Delete(a_mid[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(b_mid[j]));
+                j += 1;
+            }
+        }
+        while i < rows {
+            ops.push(DiffOp::Delete(a_mid[i]));
+            i += 1;
+        }
+        while j < cols {
+            ops.push(DiffOp::Insert(b_mid[j]));
+            j += 1;
+        }
+    } else {
+        for &line in a_mid {
+            ops.push(DiffOp::Delete(line));
+        }
+        for &line in b_mid {
+            ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    for &line in &a[a.len() - suffix..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    const CONTEXT: usize = 3;
+    let mut changed_indices = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if !matches!(op, DiffOp::Equal(_)) {
+            changed_indices.push(idx);
+        }
+    }
+    if changed_indices.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed_indices {
+        let start = idx.saturating_sub(CONTEXT);
+        let end = (idx + CONTEXT + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+
+    let mut a_pos = Vec::with_capacity(ops.len() + 1);
+    let mut b_pos = Vec::with_capacity(ops.len() + 1);
+    let (mut ai, mut bi) = (0usize, 0usize);
+    for op in &ops {
+        a_pos.push(ai);
+        b_pos.push(bi);
+        match op {
+            DiffOp::Equal(_) => {
+                ai += 1;
+                bi += 1;
+            }
+            DiffOp::Delete(_) => ai += 1,
+            DiffOp::Insert(_) => bi += 1,
+        }
+    }
+    a_pos.push(ai);
+    b_pos.push(bi);
+
+    let mut out = String::new();
+    out.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+    for (start, end) in ranges {
+        let a_start = a_pos[start];
+        let a_count = a_pos[end] - a_start;
+        let b_start = b_pos[start];
+        let b_count = b_pos[end] - b_start;
+        out.push_str(&format!(
+            "@@ -{} +{} @@\n",
+            format_hunk_range(a_start, a_count),
+            format_hunk_range(b_start, b_count),
+        ));
+        for op in &ops[start..end] {
+            let (prefix_ch, line) = match op {
+                DiffOp::Equal(l) => (' ', *l),
+                DiffOp::Delete(l) => ('-', *l),
+                DiffOp::Insert(l) => ('+', *l),
+            };
+            out.push(prefix_ch);
+            out.push_str(line);
+            if !line.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -619,6 +791,8 @@ pub struct Candidate {
     pub(super) story_hashes: Files,
     #[serde(default)]
     pub(super) source_workspace: String,
+    #[serde(default)]
+    pub(super) needs_package: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -627,6 +801,8 @@ pub(super) struct Pending {
     pub candidate: Candidate,
     #[serde(default)]
     pub diff_hash: Option<String>,
+    #[serde(default)]
+    pub review_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -635,6 +811,8 @@ pub struct ResultInfo {
     pub written: Vec<String>,
     pub saved: Vec<String>,
     pub patch: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
 }
 
 impl ResultInfo {
@@ -644,7 +822,12 @@ impl ResultInfo {
             written: vec![],
             saved: vec![],
             patch: None,
+            review_id: None,
         }
+    }
+
+    pub fn skipped() -> Self {
+        Self::new("skip")
     }
 }
 
@@ -971,13 +1154,13 @@ mod windows_fs {
     }
 
     /// Replace `target` with `replacement` using `ReplaceFileW`, preserving the displaced
-    /// file at `backup` so concurrent edits can be detected and recovered without data loss.
+    /// original at `backup` until the enclosing transaction commits.
     pub(super) fn replace_existing(
         target: &Path,
         replacement: &Path,
         expected_old_hash: &str,
         ours_hash: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<PathBuf> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("conflict"))?;
@@ -1001,8 +1184,7 @@ mod windows_fs {
         let displaced_matches =
             fs::read(&backup).map(hash).ok().as_deref() == Some(expected_old_hash);
         if displaced_matches {
-            let _ = fs::remove_file(&backup);
-            return Ok(());
+            return Ok(backup);
         }
         // Unexpected concurrent edit displaced into `backup`. Only swap back if `target`
         // still contains `ours_hash`, and verify the post-recovery backup before unlinking.
@@ -1027,6 +1209,40 @@ mod windows_fs {
         Err(io::Error::other("conflict"))
     }
 
+    pub(super) fn rollback_existing_from_backup(
+        target: &Path,
+        backup: &Path,
+        ours_hash: &str,
+    ) -> io::Result<()> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent for rollback"))?;
+        if fs::read(target).map(hash).ok().as_deref() != Some(ours_hash) {
+            return Ok(());
+        }
+        let recovery_bak = unique_sibling(parent, ".pdd-rbak");
+        let t_w = wide(target);
+        let b_w = wide(backup);
+        let rb_w = wide(&recovery_bak);
+        if unsafe {
+            ReplaceFileW(
+                t_w.as_ptr(),
+                b_w.as_ptr(),
+                rb_w.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if fs::read(&recovery_bak).map(hash).ok().as_deref() == Some(ours_hash) {
+            let _ = fs::remove_file(&recovery_bak);
+        }
+        Ok(())
+    }
+
     pub(super) fn rollback_new_file(target: &Path, ours_hash: &str) -> io::Result<()> {
         let Some(parent) = target.parent() else {
             return Ok(());
@@ -1035,16 +1251,23 @@ mod windows_fs {
             return Ok(());
         }
         let staging = unique_sibling(parent, ".pdd-rb");
-        if move_noclobber(target, &staging).is_err() {
-            return Ok(());
-        }
+        move_noclobber(target, &staging)?;
         if fs::read(&staging).map(hash).ok().as_deref() == Some(ours_hash) {
-            let _ = fs::remove_file(&staging);
+            fs::remove_file(&staging)?;
         } else {
-            let _ = move_noclobber(&staging, target);
+            move_noclobber(&staging, target)?;
         }
         Ok(())
     }
+}
+
+struct InstalledFile {
+    rel: String,
+    ours_hash: String,
+    ours_inode: Option<(u64, u64)>,
+    /// Displaced original kept alive on the same filesystem until transaction commit so
+    /// multi-file rollback restores the original atomically without rewriting from memory.
+    displaced_backup: Option<PathBuf>,
 }
 
 fn install(
@@ -1052,7 +1275,7 @@ fn install(
     path: &str,
     content: &str,
     old: Option<&String>,
-) -> io::Result<Option<(u64, u64)>> {
+) -> io::Result<InstalledFile> {
     if file_hash(root, path)?.as_ref() != old {
         return Err(io::Error::other("conflict"));
     }
@@ -1062,6 +1285,7 @@ fn install(
     if parent.canonicalize()? != parent {
         return Err(io::Error::other("conflict"));
     }
+    let ours_hash = hash(content);
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -1073,7 +1297,9 @@ fn install(
             },
         };
         let (parent_fd, target_c) = atomic_fs::open_verified_parent(root, path)?;
-        let mut tmp = NamedTempFile::new_in(parent)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pdd-tmp-")
+            .tempfile_in(parent)?;
         tmp.write_all(content.as_bytes())?;
         let tmp_name_os = tmp
             .path()
@@ -1094,11 +1320,10 @@ fn install(
                 .set_permissions(fs::Permissions::from_mode(mode))?;
             tmp.as_file().sync_all()?;
             let ours_inode = atomic_fs::stat_fd(tmp.as_file().as_raw_fd())?;
-            let ours_hash = hash(content);
 
             // Atomically exchange `tmp` and `target` on both Linux (`renameat2(RENAME_EXCHANGE)`)
-            // and macOS (`renameatx_np(RENAME_SWAP)`). The displaced inode remains intact at
-            // `tmp_c` so we can verify no developer save landed in the race window.
+            // and macOS (`renameatx_np(RENAME_SWAP)`). Keep the displaced original alive on disk
+            // until the enclosing transaction commits cleanly.
             atomic_fs::atomic_exchange_at(parent_fd.as_raw_fd(), &tmp_c, &target_c)?;
             let displaced_matches =
                 match atomic_fs::read_fd_hash_and_stat(parent_fd.as_raw_fd(), &tmp_c) {
@@ -1115,26 +1340,37 @@ fn install(
                     None,
                 );
                 if !safe_to_drop {
-                    // Never automatically delete an unexpected displaced developer revision.
                     let _ = tmp.keep();
                 }
                 return Err(io::Error::other("conflict"));
             }
-            Ok(None)
+            let (_, backup_path) = tmp.keep().map_err(|e| e.error)?;
+            Ok(InstalledFile {
+                rel: path.to_owned(),
+                ours_hash,
+                ours_inode: Some(ours_inode),
+                displaced_backup: Some(backup_path),
+            })
         } else {
             tmp.as_file().sync_all()?;
             let inode = atomic_fs::stat_fd(tmp.as_file().as_raw_fd())?;
             atomic_fs::atomic_rename_noreplace_at(parent_fd.as_raw_fd(), &tmp_c, &target_c)
                 .map_err(|_| io::Error::other("conflict"))?;
-            // File has been atomically moved to `target_c`; prevent Drop from unlinking `tmp_c`.
             let _ = tmp.into_temp_path().keep();
-            Ok(Some(inode))
+            Ok(InstalledFile {
+                rel: path.to_owned(),
+                ours_hash,
+                ours_inode: Some(inode),
+                displaced_backup: None,
+            })
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let mut tmp = NamedTempFile::new_in(parent)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pdd-tmp-")
+            .tempfile_in(parent)?;
         tmp.write_all(content.as_bytes())?;
         tmp.as_file().sync_all()?;
         if let Some(expected) = old {
@@ -1144,29 +1380,128 @@ fn install(
                 return Err(io::Error::other("conflict"));
             }
             let tmp_path = tmp.into_temp_path().keep().map_err(|e| e.error)?;
-            let res = windows_fs::replace_existing(&target, &tmp_path, expected, &hash(content));
-            if res.is_err() {
-                let _ = fs::remove_file(&tmp_path);
+            match windows_fs::replace_existing(&target, &tmp_path, expected, &ours_hash) {
+                Ok(backup_path) => Ok(InstalledFile {
+                    rel: path.to_owned(),
+                    ours_hash,
+                    ours_inode: None,
+                    displaced_backup: Some(backup_path),
+                }),
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    Err(err)
+                }
             }
-            res?;
-            Ok(None)
         } else {
             let tmp_path = tmp.into_temp_path().keep().map_err(|e| e.error)?;
-            if let Err(_) = windows_fs::move_noclobber(&tmp_path, &target) {
+            if windows_fs::move_noclobber(&tmp_path, &target).is_err() {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(io::Error::other("conflict"));
             }
-            Ok(None)
+            Ok(InstalledFile {
+                rel: path.to_owned(),
+                ours_hash,
+                ours_inode: None,
+                displaced_backup: None,
+            })
         }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (content, old, target, parent);
+        let _ = (content, old, target, parent, ours_hash);
         Err(io::Error::other(
             "atomic file installation unsupported on this platform",
         ))
     }
+}
+
+/// Atomically restore an existing file from its kept on-disk displaced backup during
+/// multi-file rollback, verifying we never clobber a concurrent developer edit.
+fn rollback_existing_file(root: &Path, entry: &InstalledFile) -> io::Result<()> {
+    let Some(backup_path) = entry.displaced_backup.as_deref() else {
+        return Err(io::Error::other(format!(
+            "missing displaced backup for {}",
+            entry.rel
+        )));
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::{
+            ffi::CString,
+            os::{fd::AsRawFd, unix::ffi::OsStrExt},
+        };
+        let (parent_fd, target_c) = atomic_fs::open_verified_parent(root, &entry.rel)?;
+        let backup_name = backup_path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid backup filename"))?;
+        let backup_c = CString::new(backup_name.as_bytes())?;
+        let Some(ours_inode) = entry.ours_inode else {
+            return Err(io::Error::other("missing installed inode"));
+        };
+        let target_still_ours =
+            match atomic_fs::read_fd_hash_and_stat(parent_fd.as_raw_fd(), &target_c)? {
+                Some((cur_hash, cur_ino, _)) => {
+                    cur_hash == entry.ours_hash && cur_ino == ours_inode
+                }
+                None => false,
+            };
+        if !target_still_ours {
+            // Developer saved concurrently on target; preserve their edit and keep backup.
+            return Ok(());
+        }
+        atomic_fs::atomic_exchange_at(parent_fd.as_raw_fd(), &backup_c, &target_c)?;
+        let safe_to_remove =
+            match atomic_fs::read_fd_hash_and_stat(parent_fd.as_raw_fd(), &backup_c)? {
+                Some((post_hash, post_ino, _)) => {
+                    post_hash == entry.ours_hash && post_ino == ours_inode
+                }
+                None => false,
+            };
+        if safe_to_remove {
+            let _ = fs::remove_file(backup_path);
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_fs::rollback_existing_from_backup(
+            &root.join(&entry.rel),
+            backup_path,
+            &entry.ours_hash,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (root, backup_path);
+        Err(io::Error::other("rollback unsupported on this platform"))
+    }
+}
+
+/// Write durable original copies + recovery journal under `tx_dir` before replacing any
+/// existing developer files so originals survive crashes or rollback I/O failures.
+fn write_durable_tx_backup(tx_dir: &Path, originals: &Files) -> io::Result<()> {
+    if originals.is_empty() {
+        return Ok(());
+    }
+    let orig_dir = tx_dir.join("originals");
+    fs::create_dir_all(&orig_dir)?;
+    let mut entries = Vec::with_capacity(originals.len());
+    for (idx, (rel, content)) in originals.iter().enumerate() {
+        let bak_name = format!("{idx}.bak");
+        let bak_path = orig_dir.join(&bak_name);
+        write_bytes_atomic(&bak_path, content.as_bytes())?;
+        entries.push(serde_json::json!({
+            "path": rel,
+            "backup": format!("originals/{bak_name}"),
+            "sha256": hash(content),
+        }));
+    }
+    save(
+        &tx_dir.join("journal.json"),
+        &serde_json::json!({ "files": entries }),
+    )?;
+    Ok(())
 }
 
 impl Candidate {
@@ -1213,7 +1548,12 @@ impl Candidate {
         Ok(current == self.expected_workspace_inputs(accepted))
     }
 
-    pub(super) fn publish(&self, ws: &Workspace, accept: bool) -> io::Result<ResultInfo> {
+    pub(super) fn publish(
+        &self,
+        ws: &Workspace,
+        accept_review_id: Option<&str>,
+    ) -> io::Result<ResultInfo> {
+        let accept = accept_review_id.is_some();
         let owner = self.pin.unit().owner();
         let root = ws.root();
         let dir = patch_dir(ws, owner)?;
@@ -1232,11 +1572,17 @@ impl Candidate {
             .partition(|p| self.before.contains_key(p));
         let mut info = ResultInfo::new("publish");
         let review = !accept && !existing.is_empty();
-        if accept {
+        if let Some(expected_rid) = accept_review_id {
+            if expected_rid.is_empty() {
+                return Err(io::Error::other("review id required"));
+            }
             let stored = read::<Pending>(&pending)?;
             let Some(stored) = stored else {
                 return Err(io::Error::other("conflict"));
             };
+            if stored.review_id.as_deref() != Some(expected_rid) {
+                return Err(io::Error::other("review superseded or mismatched"));
+            }
             if live != self.expected(false)
                 || live_ws != self.expected_workspace_inputs(false)
                 || stored.candidate.pin != self.pin
@@ -1244,11 +1590,13 @@ impl Candidate {
             {
                 return Err(io::Error::other("conflict"));
             }
-            if let Some(expected_diff_hash) = stored.diff_hash.as_deref() {
-                let actual_diff_hash = fs::read(&patch).ok().map(hash);
-                if actual_diff_hash.as_deref() != Some(expected_diff_hash) {
-                    return Err(io::Error::other("conflict"));
-                }
+            let expected_diff_hash = stored
+                .diff_hash
+                .as_deref()
+                .ok_or_else(|| io::Error::other("conflict"))?;
+            let actual_diff_hash = fs::read(&patch).ok().map(hash);
+            if actual_diff_hash.as_deref() != Some(expected_diff_hash) {
+                return Err(io::Error::other("conflict"));
             }
         } else if live != self.before || live_ws != self.workspace_inputs {
             if live == self.expected(true)
@@ -1262,7 +1610,13 @@ impl Candidate {
                 && live_ws == self.expected_workspace_inputs(false)
                 && pending.exists()
             {
-                return Ok(ResultInfo::new("review"));
+                let mut rev = ResultInfo::new("review");
+                rev.patch = Some(patch.clone());
+                rev.saved = existing.clone();
+                if let Ok(Some(stored)) = read::<Pending>(&pending) {
+                    rev.review_id = stored.review_id;
+                }
+                return Ok(rev);
             }
             return Err(io::Error::other("conflict"));
         }
@@ -1279,12 +1633,27 @@ impl Candidate {
             unified.push_str(&diff(path, &old, &self.outputs[path])?);
             originals.insert(path.clone(), old);
         }
+        let diff_digest = hash(&unified);
+        let review_id = hash(serde_json::to_vec(&(
+            &self.pin,
+            &self.outputs,
+            &diff_digest,
+        ))?);
         if review {
             info.action = "review";
             info.patch = Some(patch.clone());
             info.saved = existing.clone();
+            info.review_id = Some(review_id.clone());
         }
-        let mut installed: Vec<(String, Option<(u64, u64)>)> = vec![];
+        let tx_dir = dir.join(format!(
+            "tx-{}-{}",
+            std::process::id(),
+            TX_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if accept {
+            write_durable_tx_backup(&tx_dir, &originals)?;
+        }
+        let mut installed: Vec<InstalledFile> = vec![];
         let result = (|| {
             if self.live(root)? != live
                 || snapshot_workspace_inputs(root, self.pin.unit())? != live_ws
@@ -1293,12 +1662,12 @@ impl Candidate {
                 return Err(io::Error::other("conflict"));
             }
             for path in if accept { &existing } else { &new } {
-                let inode = install(root, path, &self.outputs[path], self.before.get(path))?;
-                installed.push((path.clone(), inode));
+                let entry = install(root, path, &self.outputs[path], self.before.get(path))?;
+                installed.push(entry);
             }
+            let expected_ws = self.expected_workspace_inputs(!review);
             if self.live(root)? != self.expected(!review)
-                || snapshot_workspace_inputs(root, self.pin.unit())?
-                    != self.expected_workspace_inputs(!review)
+                || snapshot_workspace_inputs(root, self.pin.unit())? != expected_ws
                 || snapshot_stories(root, owner)? != self.story_hashes
             {
                 return Err(io::Error::other("conflict"));
@@ -1310,9 +1679,8 @@ impl Candidate {
                     .capture(root)
                     .map_err(|_| io::Error::other("conflict"))?;
                 // Publish `verified.diff` and `candidate.json` ONLY after all checks and
-                // new-file installations succeed, binding acceptance to the exact diff digest.
+                // new-file installations succeed, binding acceptance to the immutable review_id.
                 let prev_diff = fs::read(&patch).ok();
-                let diff_digest = hash(&unified);
                 write_bytes_atomic(&patch, unified.as_bytes())?;
                 if let Err(err) = save(
                     &pending,
@@ -1320,6 +1688,7 @@ impl Candidate {
                         "live": live_snap,
                         "candidate": self,
                         "diff_hash": diff_digest,
+                        "review_id": review_id,
                     }),
                 ) {
                     if let Some(prev) = prev_diff {
@@ -1331,13 +1700,15 @@ impl Candidate {
                 }
                 ws.invalidate(&[owner.into()])?;
             } else {
-                let ctx = context_digest(root, self.pin.unit(), owner)?;
+                // Derive the receipt context digest strictly from the exact verified snapshot
+                // (never re-scanning disk after checks, so unverified edits can never be certified).
+                let verified_ctx = context_digest_from(&expected_ws, &self.story_hashes)?;
                 let bound = ws.rebound(owner, self.binding.clone())?;
                 bound.record_pass_with_context(
                     owner,
                     &self.pin,
                     Origin::LocalPddBuild,
-                    Some(ctx),
+                    Some(verified_ctx),
                 )?;
                 if pending.exists() {
                     let _ = fs::remove_file(&pending);
@@ -1347,31 +1718,56 @@ impl Candidate {
             Ok::<_, io::Error>(())
         })();
         if let Err(e) = result {
-            for (path, inode) in installed.iter().rev() {
-                let ours = hash(&self.outputs[path]);
-                if let Some(old) = originals.get(path) {
-                    if raw_hash(root, path) == Some(ours.clone()) {
-                        let _ = install(root, path, old, Some(&ours));
+            let mut rollback_errors = Vec::new();
+            for entry in installed.iter().rev() {
+                if originals.contains_key(&entry.rel) {
+                    if let Err(rb_err) = rollback_existing_file(root, entry) {
+                        rollback_errors.push(format!("{}: {rb_err}", entry.rel));
                     }
                 } else {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    let _ = atomic_fs::rollback_new_file(root, path, &ours, *inode);
+                    if let Err(rb_err) = atomic_fs::rollback_new_file(
+                        root,
+                        &entry.rel,
+                        &entry.ours_hash,
+                        entry.ours_inode,
+                    ) {
+                        rollback_errors.push(format!("{}: {rb_err}", entry.rel));
+                    }
                     #[cfg(target_os = "windows")]
+                    if let Err(rb_err) =
+                        windows_fs::rollback_new_file(&root.join(&entry.rel), &entry.ours_hash)
                     {
-                        let _ = inode;
-                        let _ = windows_fs::rollback_new_file(&root.join(path), &ours);
+                        rollback_errors.push(format!("{}: {rb_err}", entry.rel));
                     }
                     #[cfg(not(any(
                         target_os = "linux",
                         target_os = "macos",
                         target_os = "windows"
                     )))]
-                    {
-                        let _ = (inode, ours);
-                    }
+                    rollback_errors.push(format!("{}: rollback unsupported", entry.rel));
                 }
             }
+            if !rollback_errors.is_empty() {
+                return Err(io::Error::other(format!(
+                    "{e}; rollback failed ({}); durable originals preserved at {}",
+                    rollback_errors.join("; "),
+                    tx_dir.display()
+                )));
+            }
+            if tx_dir.exists() {
+                let _ = fs::remove_dir_all(&tx_dir);
+            }
             return Err(e);
+        }
+        // Transaction fully committed: clean up displaced on-disk backups and tx journal.
+        for entry in &installed {
+            if let Some(bak) = &entry.displaced_backup {
+                let _ = fs::remove_file(bak);
+            }
+        }
+        if tx_dir.exists() {
+            let _ = fs::remove_dir_all(&tx_dir);
         }
         info.written = new;
         if accept {
@@ -1381,17 +1777,33 @@ impl Candidate {
     }
 }
 
-pub fn accept_pending_patch(ws: &Workspace, owner: &str) -> io::Result<ResultInfo> {
-    let mut candidate = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?
-        .ok_or_else(|| io::Error::other("no pending patch"))?
-        .candidate;
+pub fn accept_pending_patch(
+    ws: &Workspace,
+    owner: &str,
+    expected_review_id: &str,
+) -> io::Result<ResultInfo> {
+    if expected_review_id.is_empty() {
+        return Err(io::Error::other("review id required"));
+    }
+    let pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?
+        .ok_or_else(|| io::Error::other("no pending patch"))?;
+    if pending.review_id.as_deref() != Some(expected_review_id) {
+        return Err(io::Error::other("review superseded or mismatched"));
+    }
+    let mut candidate = pending.candidate;
     if !candidate.pin.unit().has_owner() || candidate.pin.unit().owner() != owner {
         return Err(io::Error::other("wrong patch"));
     }
     candidate.narrow();
-    candidate.publish(ws, true)
+    candidate.publish(ws, Some(expected_review_id))
 }
 
+/// Read the currently pending immutable `review_id` for `owner`, if any.
+pub fn pending_review_id(ws: &Workspace, owner: &str) -> io::Result<Option<String>> {
+    Ok(read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?.and_then(|p| p.review_id))
+}
+
+#[cfg(target_os = "windows")]
 fn raw_hash(root: &Path, path: &str) -> Option<String> {
     file_hash(root, path).ok().flatten()
 }
@@ -1471,6 +1883,37 @@ mod tests {
         assert!(!is_story_or_scenario_path("tests/add.py"));
         assert!(is_story_or_scenario_path("tests/add.json"));
         assert!(is_story_or_scenario_path("user_stories/add.md"));
+
+        // P0-2: Ordinary app config/data files are BOTH copied and tracked; docs/notes are neither.
+        fs::write(src.join("appsettings.json"), "{\"mode\":\"prod\"}\n").unwrap();
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/rates.json"), "{\"tax\":0.08}\n").unwrap();
+        fs::write(src.join("README.md"), "# Docs\n").unwrap();
+        fs::write(src.join("notes.txt"), "scratch\n").unwrap();
+        let dst2 = tmp.path().join("dst2");
+        fs::create_dir_all(&dst2).unwrap();
+        copy_workspace(&src, &dst2, &unit).unwrap();
+        let ws2 = snapshot_workspace_inputs(&src, &unit).unwrap();
+        assert!(dst2.join("appsettings.json").is_file() && ws2.contains_key("appsettings.json"));
+        assert!(dst2.join("src/rates.json").is_file() && ws2.contains_key("src/rates.json"));
+        assert!(!dst2.join("README.md").exists() && !ws2.contains_key("README.md"));
+        assert!(!dst2.join("notes.txt").exists() && !ws2.contains_key("notes.txt"));
+    }
+
+    #[test]
+    fn pure_rust_unified_diff_matches_standard_format() {
+        let single = diff("prompts/add.prompt.md", "1\n", "2\n").unwrap();
+        assert_eq!(
+            single,
+            "--- a/prompts/add.prompt.md\n+++ b/prompts/add.prompt.md\n@@ -1 +1 @@\n-1\n+2\n"
+        );
+        let multi = diff("src/lib.rs", "a\nb\nc\nd\ne\n", "a\nb\nX\nd\ne\nf\n").unwrap();
+        assert!(multi.contains("--- a/src/lib.rs\n+++ b/src/lib.rs\n"));
+        assert!(multi.contains("-c\n+X\n"));
+        assert!(multi.contains("+f\n"));
+        let no_nl = diff("pdd.json", "{}", "{\"ok\":true}").unwrap();
+        assert!(no_nl.contains("\\ No newline at end of file\n"));
+        assert_eq!(diff("same.rs", "ok\n", "ok\n").unwrap(), "");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1486,9 +1929,8 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
 
         // New file install returns inode; unmodified file rolls back cleanly.
-        let inode = install(root, "src/new.rs", "generated", None)
-            .unwrap()
-            .expect("inode");
+        let entry1 = install(root, "src/new.rs", "generated", None).unwrap();
+        let inode = entry1.ours_inode.expect("inode");
         assert_eq!(
             fs::read_to_string(root.join("src/new.rs")).unwrap(),
             "generated"
@@ -1497,9 +1939,8 @@ mod tests {
         assert!(!root.join("src/new.rs").exists());
 
         // If developer overwrites the newly installed file before rollback, rollback preserves it!
-        let inode2 = install(root, "src/edited.rs", "generated", None)
-            .unwrap()
-            .expect("inode");
+        let entry2 = install(root, "src/edited.rs", "generated", None).unwrap();
+        let inode2 = entry2.ours_inode.expect("inode");
         fs::write(root.join("src/edited.rs"), "developer save").unwrap();
         atomic_fs::rollback_new_file(root, "src/edited.rs", &hash("generated"), Some(inode2))
             .unwrap();
@@ -1508,18 +1949,30 @@ mod tests {
             "developer save"
         );
 
-        // Existing file atomic exchange succeeds when unchanged and rejects stale hash.
+        // Existing file atomic exchange keeps displaced backup alive until commit, and
+        // rollback_existing_file restores the original atomically from that backup!
         let old_hash = hash("developer save");
         assert!(install(root, "src/edited.rs", "v2", Some(&hash("stale"))).is_err());
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "developer save"
         );
-        install(root, "src/edited.rs", "v2", Some(&old_hash)).unwrap();
+        let replaced = install(root, "src/edited.rs", "v2", Some(&old_hash)).unwrap();
         assert_eq!(
             fs::read_to_string(root.join("src/edited.rs")).unwrap(),
             "v2"
         );
+        let bak = replaced
+            .displaced_backup
+            .as_ref()
+            .expect("kept displaced backup");
+        assert_eq!(fs::read_to_string(bak).unwrap(), "developer save");
+        rollback_existing_file(root, &replaced).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("src/edited.rs")).unwrap(),
+            "developer save"
+        );
+        assert!(!bak.exists());
 
         // P0 #1 regression: inject a SECOND developer save between recovery check and recovery
         // exchange; recover_displaced_exchange MUST return false so the newer save in `tmp_c`

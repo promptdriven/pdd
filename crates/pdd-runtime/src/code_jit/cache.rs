@@ -7,7 +7,19 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+
+const DEFAULT_FLIGHT_WAIT_SECS: u64 = 360;
+
+fn flight_wait_timeout() -> Duration {
+    std::env::var("PDD_JIT_FLIGHT_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(1, 3600)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_FLIGHT_WAIT_SECS))
+}
 use tempfile::NamedTempFile;
 
 pub(super) fn hash(bytes: impl AsRef<[u8]>) -> String {
@@ -77,8 +89,19 @@ impl Flight {
         let waited = match file.try_lock() {
             Ok(()) => false,
             Err(fs::TryLockError::WouldBlock) => {
-                file.lock()?;
-                true
+                let deadline = Instant::now() + flight_wait_timeout();
+                loop {
+                    match file.try_lock() {
+                        Ok(()) => break true,
+                        Err(fs::TryLockError::WouldBlock) => {
+                            if Instant::now() >= deadline {
+                                return Err(io::Error::other("flight lock timed out"));
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(fs::TryLockError::Error(e)) => return Err(e),
+                    }
+                }
             }
             Err(fs::TryLockError::Error(e)) => return Err(e),
         };

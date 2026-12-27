@@ -78,6 +78,7 @@ struct Calculator {
     extra_input: Option<&'static str>,
     verify_edit: Option<&'static str>,
     edit: Option<std::path::PathBuf>,
+    reference_override: Mutex<Option<String>>,
 }
 impl Adapter for Calculator {
     fn generate(&self, copy: &Path, r: &Request, _: &dyn Fn() -> bool) -> io::Result<Generated> {
@@ -158,8 +159,13 @@ impl Adapter for Calculator {
         }
         let answer = answers.join("answer");
         if !local && !answer.exists() {
-            let reference =
-                fs::read_to_string(copy.join("reference")).unwrap_or_else(|_| offset.to_string());
+            let reference = self
+                .reference_override
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| fs::read_to_string(copy.join("reference")).ok())
+                .unwrap_or_else(|| offset.to_string());
             fs::write(&answer, reference)?;
         }
         if let Some(path) = self.verify_edit {
@@ -224,7 +230,8 @@ fn frequency_is_local_for_first_and_stale_with_quiet_window_and_pins() {
         fs::read_to_string(ws.root().join(TARGET)).unwrap()
     );
     drop(log);
-    accept_pending_patch(&ws, OWNER).unwrap();
+    let rid = review.review_id.as_deref().expect("review_id");
+    accept_pending_patch(&ws, OWNER, rid).unwrap();
     fs::write(ws.root().join(OWNER), "3\n").unwrap();
     let pin = unit.capture(ws.root()).unwrap();
     promote(
@@ -263,11 +270,12 @@ fn saved_config_and_existing_code_are_fenced_and_only_accepted_together() {
         .unwrap()
         .receipt
         .is_none());
+    let rid = review.review_id.as_deref().expect("review_id");
     fs::write(ws.root().join("helper"), "concurrent").unwrap();
-    assert!(accept_pending_patch(&ws, OWNER).is_err());
+    assert!(accept_pending_patch(&ws, OWNER, rid).is_err());
     fs::write(ws.root().join("helper"), "uncommitted").unwrap();
     assert_eq!(
-        accept_pending_patch(&ws, OWNER).unwrap().written,
+        accept_pending_patch(&ws, OWNER, rid).unwrap().written,
         [TARGET, "pdd.json"]
     );
     let ws = open(ws.root(), &tmp.path().join("home"));
@@ -461,20 +469,31 @@ fn new_revision_supersedes_obsolete_review_without_rewriting_live_code() {
     promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
     unit.add_owned(TARGET.into());
     let original = fs::read(ws.root().join(TARGET)).unwrap();
+    let mut review_ids = Vec::new();
     for offset in [2, 3] {
         fs::write(ws.root().join(OWNER), format!("{offset}\n")).unwrap();
         let pin = unit.capture(ws.root()).unwrap();
-        assert_eq!(
-            promote(&ws, &pin, &explicit(), &calc).unwrap().action,
-            "review"
-        );
+        let res = promote(&ws, &pin, &explicit(), &calc).unwrap();
+        assert_eq!(res.action, "review");
+        review_ids.push(res.review_id.expect("immutable review_id"));
         assert_eq!(fs::read(ws.root().join(TARGET)).unwrap(), original);
     }
+    assert_ne!(review_ids[0], review_ids[1]);
     assert!(calc.requests.lock().unwrap()[2]["prompt_diff"]
         .as_str()
         .unwrap()
         .ends_with("-1\n+3\n"));
-    accept_pending_patch(&ws, OWNER).unwrap();
+    // P0-4: Applying the superseded review_id (or empty id) MUST be rejected!
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, &review_ids[0])
+            .unwrap_err()
+            .to_string(),
+        "review superseded or mismatched"
+    );
+    assert!(accept_pending_patch(&ws, OWNER, "").is_err());
+    assert_eq!(fs::read(ws.root().join(TARGET)).unwrap(), original);
+    // Applying the current review_id succeeds.
+    accept_pending_patch(&ws, OWNER, &review_ids[1]).unwrap();
     assert!(fs::read_to_string(ws.root().join(TARGET))
         .unwrap()
         .contains("+3)"));
@@ -538,9 +557,9 @@ fn strict_parity_reuses_the_same_answers_on_explicit_retry() {
     let calc = Calculator::default();
     let options = explicit();
     let answers = ws.state_dir().join("cache");
-    // Use an independent saved reference to exercise a strict mismatch even
-    // when every executable Story passes.
-    fs::write(ws.root().join("reference"), "9").unwrap();
+    // Simulate a server-side reference answer mismatch on unchanged workspace inputs,
+    // then clear the mock override to prove explicit retry reuses the saved answer cache.
+    *calc.reference_override.lock().unwrap() = Some("9".into());
     assert_eq!(
         promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
         "parity"
@@ -554,7 +573,7 @@ fn strict_parity_reuses_the_same_answers_on_explicit_retry() {
         .path()
         .join("answers/answer");
     assert_eq!(fs::read_to_string(&entry).unwrap(), "9");
-    fs::remove_file(ws.root().join("reference")).unwrap();
+    *calc.reference_override.lock().unwrap() = None;
     assert_eq!(
         promote(&ws, &pin, &options, &calc).unwrap_err().to_string(),
         "parity"
@@ -577,10 +596,9 @@ fn unrelated_edits_survive_generation_review_and_apply() {
         ..Default::default()
     };
     let pin = unit.capture(ws.root()).unwrap();
-    assert_eq!(
-        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
-        "review"
-    );
+    let rev = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(rev.action, "review");
+    let rid = rev.review_id.as_deref().expect("review_id");
     fs::write(ws.root().join("notes.txt"), "notes").unwrap();
     assert_eq!(
         promote(&ws, &pin, &explicit(), &calc).unwrap().action,
@@ -599,14 +617,19 @@ fn unrelated_edits_survive_generation_review_and_apply() {
         let original = fs::read(&file).unwrap();
         fs::write(&file, "changed").unwrap();
         assert_eq!(
-            accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+            accept_pending_patch(&ws, OWNER, rid)
+                .unwrap_err()
+                .to_string(),
             "conflict"
         );
         assert_eq!(fs::read(&file).unwrap(), b"changed");
         fs::write(file, original).unwrap();
         assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
     }
-    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid).unwrap().action,
+        "publish"
+    );
     assert_eq!(fs::read(readme).unwrap(), b"developer edit");
     assert_eq!(fs::read(ws.root().join("notes.txt")).unwrap(), b"notes");
 }
@@ -631,7 +654,11 @@ fn python_import_cache_and_unrelated_links_do_not_poison_verification() {
     assert_eq!(result.saved, ["pdd.json"]);
     assert!(!ws.root().join("math/__pycache__").exists());
     assert!(status(&ws, &pin).unwrap()["failure"].is_null());
-    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    let rid = result.review_id.as_deref().expect("review_id");
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid).unwrap().action,
+        "publish"
+    );
     assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
 }
 
@@ -944,15 +971,18 @@ fn shared_unowned_file_edit_saved_as_review_patch_without_prompt_header() {
     assert!(diff_text.contains("+pub mod add;"), "{diff_text}");
     assert!(!diff_text.contains("// Prompt:"), "{diff_text}");
 
+    let rid = review.review_id.as_deref().expect("review_id");
     // Concurrent edit to src/lib.rs fences acceptance.
     fs::write(ws.root().join("src/lib.rs"), "pub mod concurrent;\n").unwrap();
     assert_eq!(
-        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        accept_pending_patch(&ws, OWNER, rid)
+            .unwrap_err()
+            .to_string(),
         "conflict"
     );
     fs::write(ws.root().join("src/lib.rs"), "pub mod existing;\n").unwrap();
 
-    let applied = accept_pending_patch(&ws, OWNER).unwrap();
+    let applied = accept_pending_patch(&ws, OWNER, rid).unwrap();
     assert_eq!(applied.action, "publish");
     assert_eq!(applied.written, ["src/add.rs", "pdd.json", "src/lib.rs"]);
     assert_eq!(
@@ -1227,24 +1257,26 @@ fn unlisted_source_helper_drift_blocks_publication_and_patch_acceptance() {
         config: true,
         ..Default::default()
     };
-    assert_eq!(
-        promote(&ws, &pin, &explicit(), &calc_review)
-            .unwrap()
-            .action,
-        "review"
-    );
+    let rev = promote(&ws, &pin, &explicit(), &calc_review).unwrap();
+    assert_eq!(rev.action, "review");
+    let rid = rev.review_id.as_deref().expect("review_id");
 
     // Case 2: developer edits unlisted helper src/util.py before accepting pending patch -> conflict!
     fs::write(ws.root().join("src/util.py"), "FACTOR = 99\n").unwrap();
     assert_eq!(
-        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        accept_pending_patch(&ws, OWNER, rid)
+            .unwrap_err()
+            .to_string(),
         "conflict"
     );
     assert_eq!(fs::read(ws.root().join("pdd.json")).unwrap(), b"{}");
 
     // Restoring src/util.py allows acceptance.
     fs::write(ws.root().join("src/util.py"), "FACTOR = 1\n").unwrap();
-    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid).unwrap().action,
+        "publish"
+    );
 }
 
 #[test]
@@ -1694,14 +1726,500 @@ fn failed_replacement_review_preserves_existing_verified_diff() {
     assert_eq!(fs::read_to_string(&patch_path).unwrap(), diff_a);
 
     // Tampering with verified.diff is rejected by accept_pending_patch!
+    let rid = review_a.review_id.as_deref().expect("review_id");
     fs::write(ws.root().join("helper"), "uncommitted").unwrap();
     fs::write(ws.root().join(OWNER), "1\n").unwrap();
     fs::write(&patch_path, "TAMPERED DIFF").unwrap();
     assert_eq!(
-        accept_pending_patch(&ws, OWNER).unwrap_err().to_string(),
+        accept_pending_patch(&ws, OWNER, rid)
+            .unwrap_err()
+            .to_string(),
         "conflict"
     );
     // Restoring exact verified.diff allows acceptance!
     fs::write(&patch_path, &diff_a).unwrap();
-    assert_eq!(accept_pending_patch(&ws, OWNER).unwrap().action, "publish");
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid).unwrap().action,
+        "publish"
+    );
+}
+
+#[test]
+fn ordinary_config_data_files_are_fenced_and_invalidate_receipts() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(ws.root().join("src/rates.json"), r#"{"rate":1}"#).unwrap();
+    fs::write(ws.root().join("appsettings.json"), r#"{"env":"dev"}"#).unwrap();
+
+    // Editing src/rates.json during generation triggers conflict (P0-2).
+    let calc_conflict = Calculator {
+        edit: Some(ws.root().join("src/rates.json")),
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc_conflict)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    assert!(!ws.root().join(TARGET).exists());
+
+    // Clean build succeeds and records a context-bearing receipt.
+    fs::write(ws.root().join("src/rates.json"), r#"{"rate":1}"#).unwrap();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    unit.add_owned(TARGET.into());
+    let pin2 = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin2, &explicit(), &calc).unwrap().action,
+        "reuse"
+    );
+
+    // Editing appsettings.json after publication invalidates the receipt!
+    fs::write(ws.root().join("appsettings.json"), r#"{"env":"prod"}"#).unwrap();
+    let trust = build_trust(&ws, OWNER, &pin2).unwrap();
+    let receipt = trust.receipt.as_ref().expect("receipt");
+    assert!(!receipt_matches_context(&ws, OWNER, &pin2, receipt).unwrap());
+}
+
+#[test]
+fn cached_candidate_enforces_package_approval_on_reuse() {
+    struct PkgCalc;
+    impl Adapter for PkgCalc {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            Ok(Generated {
+                files: [(
+                    TARGET.into(),
+                    format!("# Prompt: {OWNER}\nimport sys\nprint(int(sys.argv[1]) + 1)\n"),
+                )]
+                .into(),
+                binding: Binding {
+                    kind: "cli".into(),
+                    build: vec![],
+                    start: vec!["python3".into(), TARGET.into()],
+                    env: vec![],
+                },
+                needs_package: true,
+            })
+        }
+        fn verify(
+            &self,
+            _: &str,
+            _: &Path,
+            _: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (tmp, ws1, unit) = project();
+    let pin1 = unit.capture(ws1.root()).unwrap();
+
+    // Without packages_approved, fresh build fails with package approval required.
+    let err = promote(&ws1, &pin1, &explicit(), &PkgCalc)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "package approval required");
+
+    // With packages_approved: true, build populates machine-local cache and publishes.
+    let approved_opts = Options {
+        packages_approved: true,
+        ..explicit()
+    };
+    assert_eq!(
+        promote(&ws1, &pin1, &approved_opts, &PkgCalc)
+            .unwrap()
+            .action,
+        "publish"
+    );
+
+    // P0-3: Second checkout hitting the exact same cache key WITHOUT packages_approved
+    // MUST be rejected (explicit) or skipped (consumer), never bypassing package approval!
+    let other_root = tmp.path().join("second-checkout");
+    fs::create_dir_all(other_root.join("prompts")).unwrap();
+    fs::write(other_root.join(OWNER), "1\n").unwrap();
+    fs::write(other_root.join("contract"), "v1").unwrap();
+    fs::write(other_root.join("helper"), "uncommitted").unwrap();
+    fs::write(other_root.join("pdd.json"), "{}").unwrap();
+    let ws2 = open(&other_root, &tmp.path().join("home"));
+    ws2.approve().unwrap();
+    let pin2 = unit.capture(ws2.root()).unwrap();
+
+    assert_eq!(
+        promote(&ws2, &pin2, &explicit(), &PkgCalc)
+            .unwrap_err()
+            .to_string(),
+        "package approval required"
+    );
+    let consumer_opts = Options {
+        consumer: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws2, &pin2, &consumer_opts, &PkgCalc)
+            .unwrap()
+            .action,
+        "skip"
+    );
+    assert!(!other_root.join(TARGET).exists());
+}
+
+#[test]
+fn stale_pending_review_allows_explicit_regeneration_without_wedging() {
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("src")).unwrap();
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 1\n").unwrap();
+    let calc = Calculator {
+        config: true,
+        ..Default::default()
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    let rev1 = promote(&ws, &pin, &explicit(), &calc).unwrap();
+    assert_eq!(rev1.action, "review");
+    let rid1 = rev1.review_id.clone().expect("rid1");
+
+    // Developer edits unlisted helper src/util.py while pending review exists.
+    fs::write(ws.root().join("src/util.py"), "FACTOR = 2\n").unwrap();
+    // Old patch cannot be accepted because workspace drifted.
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, &rid1)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    // Automatic non-explicit run skips instead of wedging or overwriting.
+    let auto_opts = Options {
+        run_id: Some("auto-1".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        promote(&ws, &pin, &auto_opts, &calc).unwrap().action,
+        "skip"
+    );
+
+    // P1-1: Explicit compile with updated helper succeeds in regenerating a fresh review!
+    let mut unit2 = unit.clone();
+    unit2.add_owned(TARGET.into());
+    let pin2 = unit2.capture(ws.root()).unwrap();
+    let rev2 = promote(
+        &ws,
+        &pin2,
+        &Options {
+            fresh: true,
+            ..explicit()
+        },
+        &calc,
+    )
+    .unwrap();
+    assert_eq!(rev2.action, "review");
+    let rid2 = rev2.review_id.clone().expect("rid2");
+    assert_ne!(rid1, rid2);
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, &rid2).unwrap().action,
+        "publish"
+    );
+}
+
+#[test]
+fn contextless_receipt_is_rejected_for_reuse_and_migrates_via_verify_local() {
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    let pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    unit.add_owned(TARGET.into());
+    let pin2 = unit.capture(ws.root()).unwrap();
+
+    // Overwrite receipt with a legacy contextless receipt (context_digest: None).
+    ws.record_pass(OWNER, &pin2, Origin::LocalStoryRun).unwrap();
+    let trust = build_trust(&ws, OWNER, &pin2).unwrap();
+    let legacy = trust.receipt.as_ref().expect("legacy receipt");
+    assert!(legacy.context_digest().is_none());
+
+    // P1-2: Contextless receipt MUST NOT match context!
+    assert!(!receipt_matches_context(&ws, OWNER, &pin2, legacy).unwrap());
+
+    // Migrating via verify_local runs the Story suite and writes a context-bearing receipt.
+    let before_suites = calc.suites.load(Ordering::SeqCst);
+    assert_eq!(
+        verify_local(&ws, &pin2, &calc).unwrap().action,
+        "verify-local"
+    );
+    assert_eq!(calc.suites.load(Ordering::SeqCst), before_suites + 1);
+
+    let upgraded = build_trust(&ws, OWNER, &pin2)
+        .unwrap()
+        .receipt
+        .expect("upgraded receipt");
+    assert!(upgraded.context_digest().is_some());
+    assert!(receipt_matches_context(&ws, OWNER, &pin2, &upgraded).unwrap());
+    assert_eq!(verify_local(&ws, &pin2, &calc).unwrap().action, "reuse");
+    assert_eq!(
+        promote(&ws, &pin2, &explicit(), &calc).unwrap().action,
+        "reuse"
+    );
+}
+
+#[test]
+fn failed_verify_local_persists_failure_for_automatic_suppression() {
+    let (tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    promote(&ws, &unit.capture(ws.root()).unwrap(), &explicit(), &calc).unwrap();
+    unit.add_owned(TARGET.into());
+    let pin = unit.capture(ws.root()).unwrap();
+
+    // Second teammate workspace without a receipt runs verify_local against failing Stories.
+    let teammate = open(ws.root(), &tmp.path().join("teammate-home"));
+    teammate.approve().unwrap();
+    struct FailingVerify;
+    impl Adapter for FailingVerify {
+        fn generate(&self, _: &Path, _: &Request, _: &dyn Fn() -> bool) -> io::Result<Generated> {
+            unreachable!()
+        }
+        fn verify(
+            &self,
+            _: &str,
+            _: &Path,
+            _: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            Ok(Proof {
+                stories: 1,
+                passed: 0,
+                parity: false,
+            })
+        }
+    }
+    let failing = FailingVerify;
+    assert_eq!(
+        verify_local(&teammate, &pin, &failing)
+            .unwrap_err()
+            .to_string(),
+        "stories"
+    );
+    // P1-6: Failure is persisted against the effective revision so automatic runs skip!
+    let st = status(&teammate, &pin).unwrap();
+    assert_eq!(st["failure"], "stories");
+
+    // Once Stories pass on explicit retry, failure is cleared.
+    assert_eq!(
+        verify_local(&teammate, &pin, &calc).unwrap().action,
+        "verify-local"
+    );
+    assert!(status(&teammate, &pin).unwrap()["failure"].is_null());
+}
+
+#[test]
+fn commands_section_inputs_receive_identical_validation_and_fencing() {
+    struct CommandsSectionVerifyAdapter;
+    impl Adapter for CommandsSectionVerifyAdapter {
+        fn generate(
+            &self,
+            _copy: &Path,
+            _r: &Request,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Generated> {
+            Ok(Generated {
+                files: [
+                    (
+                        TARGET.into(),
+                        format!("# Prompt: {OWNER}\nimport sys\nprint(int(sys.argv[1]) + 1)\n"),
+                    ),
+                    (
+                        "pdd.json".into(),
+                        serde_json::json!({
+                            "code": {
+                                "commands": {
+                                    OWNER: {
+                                        "kind": "cli",
+                                        "command": ["python3", TARGET],
+                                        "inputs": ["tools/build/constants.py"]
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                ]
+                .into(),
+                binding: Binding {
+                    kind: "cli".into(),
+                    build: vec![],
+                    start: vec!["python3".into(), TARGET.into()],
+                    env: vec![],
+                },
+                needs_package: false,
+            })
+        }
+        fn verify(
+            &self,
+            _: &str,
+            copy: &Path,
+            _: bool,
+            _: &Path,
+            _: &dyn Fn() -> bool,
+        ) -> io::Result<Proof> {
+            assert!(
+                copy.join("tools/build/constants.py").is_file(),
+                "input declared under code.commands[owner].inputs MUST be copied into throwaway copy"
+            );
+            Ok(Proof {
+                stories: 1,
+                passed: 1,
+                parity: true,
+            })
+        }
+    }
+
+    let (_tmp, ws, unit) = project();
+    fs::create_dir_all(ws.root().join("tools/build")).unwrap();
+    fs::write(ws.root().join("tools/build/constants.py"), "C = 1\n").unwrap();
+    let pin = unit.capture(ws.root()).unwrap();
+    let rev = promote(&ws, &pin, &explicit(), &CommandsSectionVerifyAdapter).unwrap();
+    assert_eq!(rev.action, "review");
+    let rid = rev.review_id.as_deref().expect("review_id");
+
+    // P1-7: Editing input declared under `code.commands` fences acceptance identically to `code.targets`!
+    fs::write(ws.root().join("tools/build/constants.py"), "C = 2\n").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid)
+            .unwrap_err()
+            .to_string(),
+        "conflict"
+    );
+    fs::write(ws.root().join("tools/build/constants.py"), "C = 1\n").unwrap();
+    assert_eq!(
+        accept_pending_patch(&ws, OWNER, rid).unwrap().action,
+        "publish"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("rs-copy");
+    for d in ["prompts", "user_stories", "tests", "src", "target/debug"] {
+        fs::create_dir_all(copy.join(d)).unwrap();
+    }
+    fs::write(copy.join(OWNER), "# Add\n").unwrap();
+    fs::write(
+        copy.join("user_stories/add.md"),
+        "# Add\n\n## Acceptance criteria\n\n1. **ok** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("tests/add.json"),
+        serde_json::json!({"entry_path": OWNER, "steps": [{"id": "s1", "op": "main", "input": {}, "checks": {"ok": [["result", "/exit_code", "=", 0]]}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        copy.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(copy.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        copy.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    OWNER: {
+                        "kind": "cli",
+                        "build": ["cargo", "check"],
+                        "command": ["target/debug/demo"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Pre-existing binary sitting at target/debug/demo before build runs MUST be rejected (P1-5)!
+    let pre = copy.join("target/debug/demo");
+    fs::write(&pre, "#!/bin/sh\necho fake\n").unwrap();
+    fs::set_permissions(&pre, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: None,
+        pdd: std::path::PathBuf::from("pdd"),
+        repo_root: Some(copy.clone()),
+    };
+    let err = adapter
+        .verify(OWNER, &copy, true, &copy.join(".pdd/cache/test"), &|| false)
+        .err()
+        .expect("expected verification error")
+        .to_string();
+    assert!(
+        err.contains("not pre-existing"),
+        "expected pre-existing artifact rejection, got: {err}"
+    );
+
+    // Removing the pre-existing binary and running a build that does NOT produce target/debug/demo MUST also fail!
+    fs::remove_file(&pre).unwrap();
+    let err2 = adapter
+        .verify(OWNER, &copy, true, &copy.join(".pdd/cache/test"), &|| false)
+        .err()
+        .expect("expected verification error")
+        .to_string();
+    assert!(
+        err2.contains("build did not produce declared start artifact"),
+        "expected missing built artifact rejection, got: {err2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn hung_builder_subprocess_times_out_kills_process_tree_and_unblocks_waiters() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, ws, unit) = project();
+    let builder_path = tmp.path().join("hang-builder");
+    fs::write(&builder_path, "#!/usr/bin/env sh\nsleep 30 &\nsleep 30\n").unwrap();
+    fs::set_permissions(&builder_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::env::set_var("PDD_JIT_PROCESS_TIMEOUT_SECS", "2");
+    let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: Some(builder_path),
+        pdd: std::path::PathBuf::from("pdd"),
+        repo_root: Some(ws.root().to_path_buf()),
+    };
+    let pin = unit.capture(ws.root()).unwrap();
+    let started = Instant::now();
+    let (r1, r2) = std::thread::scope(|s| {
+        let a = s.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
+        thread::sleep(Duration::from_millis(200));
+        let b = s.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    std::env::remove_var("PDD_JIT_PROCESS_TIMEOUT_SECS");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "timed-out flight hung too long: {elapsed:?}"
+    );
+    assert_eq!(r1.unwrap_err().to_string(), "process timed out");
+    assert_eq!(r2.unwrap_err().to_string(), "process timed out");
 }

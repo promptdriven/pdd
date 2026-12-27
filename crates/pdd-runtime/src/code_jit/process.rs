@@ -2,7 +2,7 @@
 
 use super::{
     builder::{Adapter, Generated, Proof, Request},
-    language::detect_project_languages,
+    language::{detect_project_languages, native_start_artifact_path},
     patch_store::{is_secret_path, is_workspace_input, safe},
     sandbox::{
         prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct ProcessAdapter {
@@ -73,6 +73,27 @@ pub fn binding(root: &Path, owner: &str) -> io::Result<Option<Binding>> {
         .transpose()
 }
 
+const DEFAULT_PROCESS_TIMEOUT_SECS: u64 = 300;
+
+fn process_timeout() -> Duration {
+    std::env::var("PDD_JIT_PROCESS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|s| Duration::from_secs(s.clamp(1, 3600)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROCESS_TIMEOUT_SECS))
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        // The child owns its own process group (`process_group(0)` / `setpgid(0, 0)`).
+        // Kill the entire group so grandchild processes never outlive timeout or cancel.
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run(
     cmd: &mut Command,
     root: &Path,
@@ -102,16 +123,15 @@ fn run(
         .stdin(stdin)
         .stdout(stdout.try_clone()?)
         .spawn()?;
+    let deadline = Instant::now() + process_timeout();
     loop {
         if cancel() {
-            #[cfg(unix)]
-            // The child owns a new process group. Stop its verification children too.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            let _ = child.kill();
-            child.wait()?;
+            kill_child_tree(&mut child);
             return Err(io::Error::other("conflict"));
+        }
+        if Instant::now() >= deadline {
+            kill_child_tree(&mut child);
+            return Err(io::Error::other("process timed out"));
         }
         if let Some(status) = child.try_wait()? {
             if !status.success() {
@@ -398,8 +418,25 @@ impl Adapter for ProcessAdapter {
             ));
         }
 
-        // Build once inside the isolated, network-denied build sandbox.
+        // Build once inside the isolated, network-denied build sandbox, and when the start
+        // command invokes a native compiled artifact, prove the build produced it freshly.
         if let Some(bound) = binding(copy, owner)? {
+            let project_langs = detect_project_languages(copy, Some(owner), &[])?;
+            let native_artifact = native_start_artifact_path(&bound.start, &project_langs)?;
+            if let Some(rel) = native_artifact.as_deref() {
+                if bound.build.is_empty() {
+                    return Err(io::Error::other(
+                        "native start artifact requires a build command",
+                    ));
+                }
+                let primary = copy.join(rel);
+                let win_exe = copy.join(format!("{rel}.exe"));
+                if primary.symlink_metadata().is_ok() || win_exe.symlink_metadata().is_ok() {
+                    return Err(io::Error::other(
+                        "start artifact must be produced by build, not pre-existing",
+                    ));
+                }
+            }
             if let Some((program, args)) = bound.build.split_first() {
                 let mut build_args = args.to_vec();
                 let target_dir = copy.join("target");
@@ -426,6 +463,29 @@ impl Adapter for ProcessAdapter {
                 );
                 let mut build = prepare_builder_command(program, &build_args, &limit)?;
                 run(&mut build, copy, &[], cancel)?;
+            }
+            if let Some(rel) = native_artifact.as_deref() {
+                let produced = [copy.join(rel), copy.join(format!("{rel}.exe"))]
+                    .into_iter()
+                    .find_map(|p| {
+                        let meta = p.symlink_metadata().ok()?;
+                        if !meta.is_file() {
+                            return None;
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            if (meta.permissions().mode() & 0o111) == 0 {
+                                return None;
+                            }
+                        }
+                        Some(p)
+                    });
+                if produced.is_none() {
+                    return Err(io::Error::other(
+                        "build did not produce declared start artifact",
+                    ));
+                }
             }
         }
         let cache = copy.join(".pdd/cache/test");
@@ -479,9 +539,13 @@ impl Adapter for ProcessAdapter {
         if !local {
             copy_answers(&cache, answers)?;
         }
-        let report: Value = serde_json::from_slice(
-            &result.map_err(|_| io::Error::other(if local { "stories" } else { "parity" }))?,
-        )?;
+        let report: Value = serde_json::from_slice(&result.map_err(|e| {
+            if matches!(e.to_string().as_str(), "process timed out" | "conflict") {
+                e
+            } else {
+                io::Error::other(if local { "stories" } else { "parity" })
+            }
+        })?)?;
         // Require complete coverage of EVERY discovered scenario and Story, with zero
         // missing or duplicate rows.
         let code = crate::compiled_test::exact_json::parse_exact_json(&fs::read_to_string(

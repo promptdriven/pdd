@@ -884,7 +884,7 @@ pub fn focused_command_help(key: &str) -> Option<&'static str> {
             "\n",
             "Run `pdd jit <subcommand> --help` for subcommand options.",
         )),
-        "jit apply" => Some("Usage: pdd jit apply PROMPT [--json]\n\nAccept a saved verified patch after checking for edits."),
+        "jit apply" => Some("Usage: pdd jit apply PROMPT --review-id ID [--json]\n\nAccept the exact saved verified patch identified by ID after checking for edits."),
         "jit status" => Some(concat!(
             "Usage: pdd jit status [PROMPT] [--json]\n",
             "\n",

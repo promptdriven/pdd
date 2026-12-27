@@ -292,6 +292,22 @@ fn validate_pdd_json_diff(
     Ok(())
 }
 
+/// Extract the promoted prompt's target object uniformly across all supported `pdd.json`
+/// `code` sections (`targets`, `entries`, `commands`).
+pub fn extract_owner_target_entry<'a>(config: &'a Value, owner: &str) -> Option<&'a Value> {
+    let code = config.get("code")?.as_object()?;
+    for section in ["targets", "entries", "commands"] {
+        if let Some(entry) = code
+            .get(section)
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(owner))
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 /// Effective revision incorporating the unit snapshot, full Story content hashes,
 /// workspace source/config inputs, and `pdd.json` so frequency, failure suppression,
 /// and cache lookup stay strictly consistent.
@@ -306,8 +322,9 @@ pub(super) fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<S
     ))?))
 }
 
-/// Returns `true` if the receipt's persisted workspace/Story context digest matches the
-/// current workspace (or if the receipt predates context digests).
+/// Returns `true` only if the receipt carries a persisted workspace/Story context digest
+/// that matches the current workspace. Contextless receipts return `false` so they must
+/// migrate through local verification before reuse.
 pub fn receipt_matches_context(
     ws: &Workspace,
     owner: &str,
@@ -315,7 +332,7 @@ pub fn receipt_matches_context(
     receipt: &Receipt,
 ) -> io::Result<bool> {
     let Some(expected) = receipt.context_digest() else {
-        return Ok(true);
+        return Ok(false);
     };
     let current = context_digest(ws.root(), pin.unit(), owner)?;
     Ok(current == expected)
@@ -364,8 +381,16 @@ pub fn verify_local(
         .has_owner()
         .then(|| pin.unit().owner())
         .ok_or_else(|| err("missing owner"))?;
-    let (ws_inputs, _, story_hashes) = snapshot_workspace_state(ws.root(), pin.unit())?;
+    let (ws_inputs, cache_ws_inputs, story_hashes) =
+        snapshot_workspace_state(ws.root(), pin.unit())?;
     let current_ctx = context_digest_from(&ws_inputs, &story_hashes)?;
+    let config_hash = file_hash(ws.root(), "pdd.json")?;
+    let eff_rev = hash(serde_json::to_vec(&(
+        revision(pin),
+        &story_hashes,
+        &cache_ws_inputs,
+        &config_hash,
+    ))?);
     let flight_key = hash(serde_json::to_vec(&(
         ws.id(),
         revision(pin),
@@ -377,7 +402,7 @@ pub fn verify_local(
     let context_ok = trust
         .receipt
         .as_ref()
-        .is_some_and(|r| r.context_digest().is_none_or(|d| d == current_ctx));
+        .is_some_and(|r| r.context_digest() == Some(current_ctx.as_str()));
     if trust.route == Route::Local && context_ok {
         return Ok(ResultInfo::new("reuse"));
     }
@@ -397,16 +422,22 @@ pub fn verify_local(
     {
         return Err(err("conflict"));
     }
-    check(
-        adapter.verify(
+    let verify_res = adapter
+        .verify(
             owner,
             tmp.path(),
             true,
             &tmp.path().join(".pdd/cache/test"),
             &cancel,
-        )?,
-        true,
-    )?;
+        )
+        .and_then(|proof| check(proof, true));
+    if let Err(e) = verify_res {
+        let msg = e.to_string();
+        if msg != "conflict" && msg != "workspace approval required" && pin.current(ws.root()) {
+            let _ = frequency::failure_revision(ws, pin, &eff_rev, Some(msg));
+        }
+        return Err(e);
+    }
     let mut after_copy_ws = snapshot_workspace_inputs(tmp.path(), pin.unit())?;
     after_copy_ws.retain(|path, _| {
         before_ws.contains_key(path)
@@ -425,8 +456,10 @@ pub fn verify_local(
     {
         return Err(err("conflict"));
     }
-    let ctx = context_digest(ws.root(), pin.unit(), owner)?;
-    ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, Some(ctx))?;
+    // Derive receipt context strictly from the exact verified snapshot (never re-scan disk).
+    let verified_ctx = context_digest_from(&before_ws, &story_hashes)?;
+    ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, Some(verified_ctx))?;
+    frequency::failure_revision(ws, pin, &eff_rev, None)?;
     Ok(ResultInfo::new("verify-local"))
 }
 
@@ -550,8 +583,19 @@ pub fn promote(
     let receipt_ctx_ok = trust
         .receipt
         .as_ref()
-        .is_some_and(|r| r.context_digest().is_none_or(|d| d == current_ctx));
+        .is_some_and(|r| r.context_digest() == Some(current_ctx.as_str()));
     let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
+    if let Some(p) = &mut pending {
+        p.candidate.narrow();
+    }
+    // Check whether an unaccepted pending review for this exact prompt is still intact on disk
+    // (its installed new files and scoped baseline were not hand-edited by the developer).
+    let pending_scoped_intact = pending.as_ref().is_some_and(|p| {
+        p.live.prompt_hash == pin.prompt_hash
+            && p.candidate
+                .live(ws.root())
+                .is_ok_and(|live| live == p.candidate.expected(false))
+    });
     let previous = trust
         .receipt
         .as_ref()
@@ -566,31 +610,44 @@ pub fn promote(
             ..Default::default()
         },
     );
-    if decision.reverse {
+    if !pending_scoped_intact && decision.reverse {
         queue(ws, owner, previous.unwrap(), pin)?;
         return Ok(ResultInfo::new("reverse-sync"));
     }
-    if opts.excluded || decision.state == State::Conflict || trust.route == Route::Blocked {
+    if opts.excluded
+        || trust.route == Route::Blocked
+        || (!pending_scoped_intact && decision.state == State::Conflict)
+    {
         return Ok(ResultInfo::new("skip"));
     }
     if decision.state == State::Ready && receipt_ctx_ok {
         return Ok(ResultInfo::new("reuse"));
     }
-    let effective_state = if decision.state == State::Ready && !receipt_ctx_ok {
+    let mut effective_state = if decision.state == State::Ready && !receipt_ctx_ok {
         State::Stale
     } else {
         decision.state
     };
-    if let Some(p) = &mut pending {
-        p.candidate.narrow();
+    if let Some(p) = &pending {
         if p.live.prompt_hash == pin.prompt_hash {
-            if p.candidate.live(ws.root())? != p.candidate.expected(false)
-                || !p.candidate.workspace_inputs_match(ws.root(), false)?
-                || p.candidate.story_hashes != story_hashes
-            {
-                return Err(err("conflict"));
+            let pending_current = pending_scoped_intact
+                && p.candidate.workspace_inputs_match(ws.root(), false)?
+                && p.candidate.story_hashes == story_hashes;
+            if pending_current && !opts.fresh {
+                let mut info = ResultInfo::new("review");
+                info.patch = Some(patch_dir(ws, owner)?.join("verified.diff"));
+                info.review_id = p.review_id.clone();
+                return Ok(info);
             }
-            return Ok(ResultInfo::new("review"));
+            // Pending review is stale (helper/Story changed) or `--fresh` was requested:
+            // automatic background runs skip, while explicit compiles proceed to regenerate
+            // and keep the prior pending review intact on disk until replacement passes.
+            if !opts.explicit {
+                return Ok(ResultInfo::new("skip"));
+            }
+            if pending_scoped_intact {
+                effective_state = State::Stale;
+            }
         }
     }
     if effective_state == State::MissingOrUnknown && !pin.unit().owned().is_empty() {
@@ -602,6 +659,15 @@ pub fn promote(
             return Err(err("wrong artifact"));
         }
         validate_candidate_languages(&project_languages, &candidate.outputs, &candidate.binding)?;
+        let candidate_needs_pkg = candidate.needs_package
+            || is_package_install_command(&candidate.binding.build)
+            || is_package_install_command(&candidate.binding.start);
+        if candidate_needs_pkg && !opts.packages_approved {
+            if !opts.explicit {
+                return Ok(ResultInfo::new("skip"));
+            }
+            return Err(err("package approval required"));
+        }
         let stories_match = candidate.story_hashes == story_hashes;
         let live = candidate.live(ws.root())?;
         let live_ws = if candidate.pin.unit() == pin.unit() {
@@ -645,13 +711,16 @@ pub fn promote(
                 verify_cached_candidate_for_workspace(ws, owner, &candidate, adapter)?;
                 candidate.source_workspace = ws.id().to_owned();
             }
-            return candidate.publish(ws, false);
+            return candidate.publish(ws, None);
         }
     } else if flight.waited() {
         // Another caller just led and completed this exact flight with a failure.
-        // Share the failure outcome with waiting callers instead of repeating the build.
+        // Share universal build failures with waiting callers, but never let an unapproved
+        // caller's authorization denial block a caller that has explicit approval.
         if let Some(failed_reason) = flight.get_failure()? {
-            return Err(err(&failed_reason));
+            if !(failed_reason == "package approval required" && opts.packages_approved) {
+                return Err(err(&failed_reason));
+            }
         }
     }
     if !pin.current(ws.root()) {
@@ -705,14 +774,19 @@ pub fn promote(
                 return Err(err("conflict"));
             }
             let reason = e.to_string();
-            let _ = flight.put_failure(&reason);
+            if !matches!(
+                reason.as_str(),
+                "package approval required" | "workspace approval required"
+            ) {
+                let _ = flight.put_failure(&reason);
+            }
             frequency::failure_revision(ws, pin, &eff_rev, Some(reason))?;
             return Err(e);
         }
     };
     flight.put(&candidate)?;
     frequency::failure_revision(ws, pin, &eff_rev, None)?;
-    candidate.publish(ws, false)
+    candidate.publish(ws, None)
 }
 
 fn build(
@@ -768,11 +842,10 @@ fn build(
     if cancel() {
         return Err(err("conflict"));
     }
-    if (generated.needs_package
+    let candidate_needs_pkg = generated.needs_package
         || is_package_install_command(&generated.binding.build)
-        || is_package_install_command(&generated.binding.start))
-        && !opts.packages_approved
-    {
+        || is_package_install_command(&generated.binding.start);
+    if candidate_needs_pkg && !opts.packages_approved {
         return Err(err("package approval required"));
     }
     if scoped(copy, &unit)? != initial || snapshot_workspace_inputs(copy, &unit)? != initial_ws {
@@ -820,7 +893,10 @@ fn build(
                 None
             };
             validate_pdd_json_diff(existing_cfg.as_ref(), &config, &owner)?;
-            if let Some(inputs) = config["code"]["targets"][&owner]["inputs"].as_array() {
+            if let Some(inputs) = extract_owner_target_entry(&config, &owner)
+                .and_then(|entry| entry.get("inputs"))
+                .and_then(Value::as_array)
+            {
                 for input in inputs {
                     let path = input
                         .as_str()
@@ -929,6 +1005,7 @@ fn build(
         workspace_inputs: before_ws,
         story_hashes: initial_stories,
         source_workspace: ws.id().to_owned(),
+        needs_package: candidate_needs_pkg,
     })
 }
 
