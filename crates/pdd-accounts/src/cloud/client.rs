@@ -208,7 +208,9 @@ fn fetch_fresh_gh_auth_token(
     timeout_ms: u64,
 ) -> Option<String> {
     let args = vec!["auth".to_string(), "token".to_string()];
-    let res = run_direct_command("gh", &args, cwd, env, timeout_ms.min(10_000));
+    let mut gh_env = env.clone();
+    crate::core::types::remove_herdr_pane_env(&mut gh_env);
+    let res = run_direct_command("gh", &args, cwd, &gh_env, timeout_ms.min(10_000));
     if res.spawn_error().is_none() && res.exit_code() == Some(0) {
         let tok = res.stdout().trim();
         if !tok.is_empty() {

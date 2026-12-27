@@ -49,8 +49,13 @@ use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 
+mod herdr_resume;
 mod launch_policy;
 mod selection;
+use self::herdr_resume::{
+    agy_pid_record, changed_workspace_conversation, lookup_workspace_conversation,
+    workspace_resume_keys,
+};
 use self::launch_policy::*;
 
 const CLEANUP_FLAG: &str = "--pdd-internal-agy-cleanup";
@@ -230,6 +235,8 @@ struct Lease {
     owner_login: Option<String>,
     #[serde(default)]
     invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_rotate: Option<bool>,
     expires_at: String,
     last_heartbeat_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,7 +244,7 @@ struct Lease {
 }
 
 impl Lease {
-    fn from_reply(reply: &Value) -> Result<Self, CloudAccountsError> {
+    fn from_reply(reply: &Value, auto_rotate: bool) -> Result<Self, CloudAccountsError> {
         let invalid = || {
             CloudAccountsError::new(
                 "PDD Cloud returned an invalid agy gateway lease.",
@@ -314,6 +321,7 @@ impl Lease {
                 .or_else(|| account["shared"].as_bool().map(|shared| !shared)),
             owner_login: account["owner_login"].as_str().map(str::to_string),
             invalidated: false,
+            auto_rotate: Some(auto_rotate),
             expires_at: expires_at.into(),
             last_heartbeat_at: iso_from_epoch_ms(now_epoch_ms()),
             cached_pool_state: None,
@@ -1005,6 +1013,7 @@ fn lease_reacquirer(
     env: BTreeMap<String, String>,
     active_beat: ActiveHeartbeatSlot,
     dedupe: Arc<DedupeCache>,
+    record_herdr_pane: bool,
 ) -> LeaseReacquirer {
     Arc::new(move || {
         let (swapped, release_old_lease_id) = locked(&root, || {
@@ -1072,7 +1081,7 @@ fn lease_reacquirer(
                     Ok(reply) => reply,
                     Err(_) => return Ok((None, None)),
                 };
-                let lease = match Lease::from_reply(&reply) {
+                let lease = match Lease::from_reply(&reply, true) {
                     Ok(lease) => lease,
                     Err(_) => {
                         if let Some(id) = reply
@@ -1095,7 +1104,7 @@ fn lease_reacquirer(
             }
             write_json(
                 &new_dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
+                &agy_pid_record(pid, &env, record_herdr_pane),
             )?;
             let new_member = Membership {
                 group: new_group,
@@ -1148,6 +1157,7 @@ fn lease_reacquirer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join(
     root: &Path,
     session: &Path,
@@ -1156,6 +1166,7 @@ fn join(
     allow_paid_credits: Option<bool>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    record_herdr_pane: bool,
 ) -> Result<(Membership, Lease, Vec<String>), CloudAccountsError> {
     let saved_state = read_cloud_accounts_state(env);
     let pinned_default_id = saved_state
@@ -1248,7 +1259,7 @@ fn join(
                 }
                 (reply, used_fallback)
             };
-            let mut lease = match Lease::from_reply(&reply) {
+            let mut lease = match Lease::from_reply(&reply, preferred.is_none()) {
                 Ok(lease) => lease,
                 Err(error) => {
                     if let Some(id) = reply
@@ -1309,7 +1320,7 @@ fn join(
             }
             write_json(
                 &dir.join("pids").join(pid.to_string()),
-                &json!({ "pid": pid }),
+                &agy_pid_record(pid, env, record_herdr_pane),
             )?;
             if created && preferred.is_none() && !lookup.preserve_shared {
                 write_json(&shared_path, &SharedGroup { group })?;
@@ -1474,11 +1485,13 @@ impl<'a> CleanupProcess<'a> {
         if invocation == WrapperInvocation::Subcommand {
             command.arg("agy");
         }
+        let mut cleanup_env = env.clone();
+        super::session::remove_herdr_pane_env(&mut cleanup_env);
         command
             .args([CLEANUP_FLAG, session_id])
             .current_dir(cwd)
             .env_clear()
-            .envs(env)
+            .envs(&cleanup_env)
             .env("PDD_AGY_CLEANUP_PROCESS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1758,13 +1771,18 @@ fn run_session(
     let requested_group = parse_requested_model_group(rest_args)
         .or_else(|| read_settings_default_model_group(&canonical_personal));
     let pinned_label = super::session::resolve_launch_pin("agy", parsed.preferred_account(), env);
-    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
-        && pinned_label.is_none();
     let command = env
         .get("PDD_AGY_BIN")
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("agy");
+    let herdr_resume = classify_agy_herdr_resume(rest_args);
+    let report_herdr_resume = !matches!(herdr_resume.mode, AgyHerdrResumeMode::DisabledEphemeral);
+    // Ephemeral/non-interactive invocations must never fall back directly to the personal home,
+    // because stock `agy` would overwrite personal `last_conversations.json`.
+    let auto_fail_open = env.get("PDD_AGY_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
+        && pinned_label.is_none()
+        && report_herdr_resume;
     let (member, lease, notices) = match join(
         &root,
         &session,
@@ -1773,6 +1791,7 @@ fn run_session(
         parsed.allow_paid_credits(),
         cwd,
         env,
+        report_herdr_resume,
     ) {
         Ok(leased) => leased,
         Err(err) => {
@@ -1844,6 +1863,7 @@ fn run_session(
             env.clone(),
             active_beat.slot(),
             Arc::clone(&dedupe),
+            report_herdr_resume,
         )
     });
     let hooks = SessionProxyHooks {
@@ -1855,73 +1875,165 @@ fn run_session(
     };
     let proxy = lease.start_proxy(&session, hooks, direct_upstream, upstream_proxy, dedupe)?;
     let mut child_env = profile.child_env(env);
+    if !report_herdr_resume {
+        super::session::remove_herdr_reporting_env(&mut child_env);
+    }
     proxy.configure_child(&mut child_env);
     if let Some(signal) = signals.received_signal_name() {
         return Ok(signal_to_exit_code(signal));
     }
-    let previous = profile
-        .resume_index()
-        .map_err(io_error)?
-        .unwrap_or_default();
-    let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
-    if let Some(id) = conversation_id(rest_args) {
-        super::herdr_socket::report_resume(env, "agy", id);
-    }
-    let (result, resume_result) = std::thread::scope(|scope| {
-        let (stop, wake) = mpsc::channel();
-        let profile = &profile;
-        let root = &root;
-        let resume = scope.spawn(move || {
-            let mut previous = previous;
-            let mut last_fingerprint = initial_resume_fp;
-            loop {
-                let done = !matches!(
-                    wake.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                );
-                if let Some(latest) = profile
-                    .resume_index_if_changed(&mut last_fingerprint, done)
-                    .map_err(io_error)?
-                {
-                    if latest != previous {
-                        if let Some(workspace) = cwd.to_str() {
-                            if let Some(id) = latest
-                                .get(workspace)
-                                .filter(|id| previous.get(workspace) != Some(id))
-                            {
-                                super::herdr_socket::report_resume(env, "agy", id);
-                            }
-                        }
-                        locked(root, || {
-                            profile
-                                .merge_resume_index(&previous, &latest)
-                                .map_err(io_error)
-                        })?;
-                        previous = latest;
-                    }
-                }
-                if done {
-                    return Ok(());
+    let (result, resume_result) = if !report_herdr_resume {
+        (
+            spawn_session_binary(command, rest_args, cwd, &child_env),
+            Ok(()),
+        )
+    } else {
+        let previous = profile
+            .resume_index()
+            .map_err(io_error)?
+            .unwrap_or_default();
+        let initial_resume_fp = profile.resume_index_fingerprint().map_err(io_error)?;
+        let workspace_keys = workspace_resume_keys(cwd, env);
+        match herdr_resume.mode {
+            AgyHerdrResumeMode::DisabledEphemeral => {}
+            AgyHerdrResumeMode::ExplicitId => {
+                if let Some(id) = herdr_resume.conversation_id {
+                    super::herdr_socket::report_resume(env, "agy", id);
                 }
             }
-        });
-        let result = spawn_session_binary(command, rest_args, cwd, &child_env);
-        let _ = stop.send(());
-        (
-            result,
-            resume.join().unwrap_or_else(|_| {
-                Err(io_error(
-                    "Antigravity resume index worker stopped unexpectedly.",
-                ))
-            }),
-        )
-    });
+            AgyHerdrResumeMode::ContinueWorkspace => {
+                if let Some(id) = lookup_workspace_conversation(&previous, &workspace_keys) {
+                    super::herdr_socket::report_resume(env, "agy", id);
+                }
+            }
+            AgyHerdrResumeMode::WatchIndex => {}
+        }
+        std::thread::scope(|scope| {
+            let (stop, wake) = mpsc::channel();
+            let profile = &profile;
+            let root = &root;
+            let workspace_keys = &workspace_keys;
+            let resume = scope.spawn(move || {
+                use super::agy_profile::MergeResumeOutcome;
+                use std::time::Instant;
+                const MAX_LIVE_RETRIES: u32 = 6;
+                const EXIT_RETRY_BURST: u32 = 4;
+                let mut previous = previous;
+                let mut reported_latest = previous.clone();
+                let mut last_reported_id: Option<String> = None;
+                let mut pending_preferred_report = false;
+                let mut pending_latest: Option<BTreeMap<String, String>> = None;
+                let mut retry_attempts: u32 = 0;
+                let mut next_retry_at: Option<Instant> = None;
+                let mut expected_personal: BTreeMap<String, Option<String>> = workspace_keys
+                    .iter()
+                    .map(|k| (k.clone(), previous.get(k).cloned()))
+                    .collect();
+                let mut last_fingerprint = initial_resume_fp;
+                loop {
+                    let done = !matches!(
+                        wake.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    if let Some(latest) = profile
+                        .resume_index_if_changed(&mut last_fingerprint, done)
+                        .map_err(io_error)?
+                    {
+                        if latest != reported_latest {
+                            if let Some(new_id) = changed_workspace_conversation(
+                                &reported_latest,
+                                &latest,
+                                workspace_keys,
+                            ) {
+                                super::herdr_socket::report_resume(env, "agy", new_id);
+                                last_reported_id = Some(new_id.to_string());
+                                pending_preferred_report = true;
+                            }
+                            reported_latest = latest.clone();
+                        }
+                        if latest != previous || pending_preferred_report {
+                            if pending_latest.as_ref() != Some(&latest) {
+                                retry_attempts = 0;
+                                next_retry_at = None;
+                            }
+                            pending_latest = Some(latest);
+                        } else {
+                            pending_latest = None;
+                            retry_attempts = 0;
+                            next_retry_at = None;
+                        }
+                    }
+                    let should_attempt = pending_latest.is_some()
+                        && (done
+                            || (retry_attempts < MAX_LIVE_RETRIES
+                                && next_retry_at.is_none_or(|t| Instant::now() >= t)));
+                    if should_attempt {
+                        if let Some(latest) = pending_latest.as_ref() {
+                            let preferred = pending_preferred_report
+                                .then_some(last_reported_id.as_deref())
+                                .flatten();
+                            let burst = if done { EXIT_RETRY_BURST + 1 } else { 1 };
+                            let mut outcome = MergeResumeOutcome::Retryable;
+                            for step in 0..burst {
+                                outcome = locked(root, || {
+                                    profile
+                                        .merge_resume_index_with_aliases(
+                                            &previous,
+                                            latest,
+                                            workspace_keys,
+                                            preferred,
+                                            &mut expected_personal,
+                                        )
+                                        .map_err(io_error)
+                                })?;
+                                if outcome != MergeResumeOutcome::Retryable || step + 1 == burst {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            match outcome {
+                                MergeResumeOutcome::Applied | MergeResumeOutcome::PermanentSkip => {
+                                    previous = latest.clone();
+                                    pending_preferred_report = false;
+                                    pending_latest = None;
+                                    retry_attempts = 0;
+                                    next_retry_at = None;
+                                }
+                                MergeResumeOutcome::Retryable => {
+                                    retry_attempts = retry_attempts.saturating_add(1);
+                                    let backoff_ms =
+                                        200u64 << retry_attempts.saturating_sub(1).min(4);
+                                    next_retry_at =
+                                        Some(Instant::now() + Duration::from_millis(backoff_ms));
+                                }
+                            }
+                        }
+                    }
+                    if done {
+                        return Ok(());
+                    }
+                }
+            });
+            let result = spawn_session_binary(command, rest_args, cwd, &child_env);
+            let _ = stop.send(());
+            (
+                result,
+                resume.join().unwrap_or_else(|_| {
+                    Err(io_error(
+                        "Antigravity resume index worker stopped unexpectedly.",
+                    ))
+                }),
+            )
+        })
+    };
     drop(proxy);
     active_beat.stop();
     if let Some(error) = result.spawn_error() {
         return Err(io_error(error).with_exit_code(result.exit_code()));
     }
     // Always complete write-back under the runtime lock before releasing the cleanup process.
+    // `last_conversations.json` stays private to `write_back()` and is merged solely by the
+    // interactive watcher above, so ephemeral runs never modify personal `last_conversations.json`.
     locked(&root, || profile.write_back().map_err(io_error))?;
     resume_result?;
     drop(cleanup);
@@ -2065,7 +2177,8 @@ Enroll an Antigravity account with: pdd accounts add --provider agy
                 .filter(|s| !s.is_empty())
                 .unwrap_or("agy");
             let signals = WrapperSignalGuard::install();
-            let passthrough_env = strip_pdd_env(env);
+            let mut passthrough_env = strip_pdd_env(env);
+            super::session::remove_herdr_reporting_env(&mut passthrough_env);
             let result = spawn_session_binary(command, &rest_args, cwd, &passthrough_env);
             if let Some(error) = result.spawn_error() {
                 return Err(io_error(error).with_exit_code(result.exit_code()));
@@ -2110,6 +2223,7 @@ mod session_end_callback_tests {
             is_owner: Some(true),
             owner_login: None,
             invalidated: false,
+            auto_rotate: Some(true),
             expires_at: "2099-01-01T00:00:00Z".to_string(),
             last_heartbeat_at: "2026-12-26T00:00:00Z".to_string(),
             cached_pool_state: None,

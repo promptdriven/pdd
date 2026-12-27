@@ -359,7 +359,9 @@ pub fn resolve_github_user(
         "api".to_string(),
         format!("users/{}", encode_path_segment(login)),
     ];
-    let res = run_direct_command("gh", &args, cwd, env, 3000);
+    let mut gh_env = env.clone();
+    crate::core::types::remove_herdr_pane_env(&mut gh_env);
+    let res = run_direct_command("gh", &args, cwd, &gh_env, 3000);
     let parsed: Option<Value> = if res.spawn_error().is_none() && res.exit_code() == Some(0) {
         serde_json::from_str(res.stdout()).ok()
     } else {

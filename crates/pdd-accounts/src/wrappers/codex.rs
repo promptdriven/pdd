@@ -24,11 +24,14 @@ use super::codex_session::{
     acquire_pinned_codex_session_with_options, acquire_shared_codex_session_with_options,
     activate_stable_herdr_hooks, build_clean_codex_child_env_with_refresh,
     deactivate_stable_herdr_hooks, inspect_codex_invocation, normalize_writeback_under_lock,
-    parse_codex_args, release_pinned_codex_session, release_shared_codex_session_for_lease,
-    repair_and_sweep_codex_panes, run_pdd_codex_logout, start_codex_heartbeat,
-    LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
+    parse_codex_args, record_codex_herdr_pane, release_pinned_codex_session,
+    release_shared_codex_session_for_lease, repair_and_sweep_codex_panes, run_pdd_codex_logout,
+    start_codex_heartbeat, LOCAL_MCP_SUBCOMMANDS, LOCAL_OFFLINE_SUBCOMMANDS, NO_LEASE_SUBCOMMANDS,
 };
-use super::seat_visibility::{resolve_codex_seat_notice, CodexSeatMeta, CodexSeatNoticeInput};
+use super::seat_visibility::{
+    is_non_interactive_codex_subcommand, resolve_codex_seat_notice, CodexSeatMeta,
+    CodexSeatNoticeInput,
+};
 use super::session::resolve_launch_pin;
 use super::session::{
     assert_safe_runtime_dir, is_auto_fail_open_lease_error, spawn_wrapped_binary, strip_pdd_env,
@@ -194,8 +197,13 @@ fn run_codex(
     let misplaced_flag = parsed.misplaced_wrapper_flag();
     let auto_fail_open = env.get("PDD_CODEX_AUTO_FAIL_OPEN").map(String::as_str) == Some("1")
         && parsed.preferred_account().is_none();
-    let passthrough_env = strip_pdd_env(env);
+    let mut passthrough_env = strip_pdd_env(env);
     let invocation = inspect_codex_invocation(codex_args);
+    let allow_herdr_session = !invocation.has_help_or_version()
+        && !is_non_interactive_codex_subcommand(invocation.subcommand());
+    if !allow_herdr_session {
+        super::session::remove_herdr_reporting_env(&mut passthrough_env);
+    }
     let mcp_sub = if invocation.subcommand() == "mcp" {
         inspect_codex_invocation(invocation.sub_args())
             .subcommand()
@@ -371,7 +379,10 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                         ));
                         let mut all_args = local_flags;
                         all_args.extend_from_slice(codex_args);
-                        let child_env = build_clean_codex_child_env(env, &local_dir, None);
+                        let mut child_env = build_clean_codex_child_env(env, &local_dir, None);
+                        if !allow_herdr_session {
+                            super::session::remove_herdr_reporting_env(&mut child_env);
+                        }
                         let local_active = [local_dir.clone()];
                         let history = CodexHistory {
                             user_home: &u_home,
@@ -543,11 +554,33 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
                 env,
             ),
         };
+        let env_pane_id = allow_herdr_session
+            .then(|| {
+                super::session::get_env_key(env, "HERDR_PANE_ID")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
         #[cfg(unix)]
-        let herdr_active =
-            super::herdr::Pane::from_env(env).is_some() && activate_stable_herdr_hooks(&session);
+        let herdr_active = if allow_herdr_session {
+            if let Some(pane) = super::herdr::Pane::from_env(env) {
+                activate_stable_herdr_hooks(&session, Some(pane.id))
+            } else {
+                if let Some(pane_id) = env_pane_id {
+                    record_codex_herdr_pane(&session, pane_id);
+                }
+                false
+            }
+        } else {
+            false
+        };
         #[cfg(not(unix))]
-        let herdr_active = false;
+        let herdr_active = {
+            if let Some(pane_id) = env_pane_id {
+                record_codex_herdr_pane(&session, pane_id);
+            }
+            false
+        };
         let home = session.runtime_dir();
         let launch_policy = resolve_codex_launch_policy(&CodexLaunchPolicyInput {
             argv: codex_args.to_vec(),
@@ -608,6 +641,9 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
             Some(session.grant_token()),
             refresh_url.as_deref(),
         );
+        if !allow_herdr_session {
+            super::session::remove_herdr_reporting_env(&mut child_env);
+        }
         if let Some(proxy) = catalog_proxy.as_ref() {
             ensure_loopback_no_proxy(&mut child_env);
             if let Some(ca_path) = proxy.ca_cert_path() {
@@ -640,9 +676,15 @@ Run `pdd accounts add --provider codex` to enroll an account, or run `codex logi
         }
         if herdr_active {
             child_env.insert("HERDR_PDD_WRAPPER".into(), "codex".into());
+            child_env.insert(
+                "HERDR_PDD_WRAPPER_PID".into(),
+                std::process::id().to_string(),
+            );
         }
-        if let Some(id) = invocation.resume_id() {
-            super::herdr_socket::report_resume(env, "codex", id);
+        if allow_herdr_session {
+            if let Some(id) = invocation.resume_id() {
+                super::herdr_socket::report_resume(env, "codex", id);
+            }
         }
         let active_runtime_dirs = vec![session.runtime_dir().to_path_buf()];
         repair_and_sweep_codex_panes(&history, &active_runtime_dirs, None, env, codex_bin);

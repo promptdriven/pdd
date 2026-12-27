@@ -207,10 +207,12 @@ fn run_clipboard_command(
     if Instant::now() >= deadline {
         return Some(false);
     }
+    let mut clip_env = env.clone();
+    crate::core::types::remove_herdr_pane_env(&mut clip_env);
     let mut child = Command::new(program)
         .args(args)
         .env_clear()
-        .envs(env)
+        .envs(&clip_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

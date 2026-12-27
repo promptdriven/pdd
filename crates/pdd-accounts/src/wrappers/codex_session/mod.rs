@@ -59,7 +59,9 @@ mod hygiene;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::wrappers) use hygiene::{activate_stable_herdr_hooks, deactivate_stable_herdr_hooks};
+pub(in crate::wrappers) use hygiene::{
+    activate_stable_herdr_hooks, deactivate_stable_herdr_hooks, record_codex_herdr_pane,
+};
 pub use hygiene::{
     gc_abandoned_codex_runtime_dirs, plan_codex_runtime_home_hygiene, AbandonedDirSnapshot,
     PlanCodexRuntimeHomeHygieneInput, PlanCodexRuntimeHomeHygieneOutput, RuntimeEntrySnapshot,
@@ -456,7 +458,7 @@ fn write_codex_pid_record(
     now_ms: i64,
     lease_id: Option<&str>,
 ) -> Result<(), CloudAccountsError> {
-    write_codex_pid_record_with_herdr(pids_dir, pid, now_ms, lease_id, false)
+    write_codex_pid_record_with_herdr(pids_dir, pid, now_ms, lease_id, false, None)
 }
 
 fn write_codex_pid_record_with_herdr(
@@ -465,6 +467,7 @@ fn write_codex_pid_record_with_herdr(
     now_ms: i64,
     lease_id: Option<&str>,
     herdr: bool,
+    herdr_pane_id: Option<&str>,
 ) -> Result<(), CloudAccountsError> {
     let mut payload = json!({
         "pid": pid,
@@ -475,6 +478,9 @@ fn write_codex_pid_record_with_herdr(
     }
     if herdr {
         payload["herdr"] = Value::Bool(true);
+    }
+    if let Some(pane) = herdr_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["herdr_pane_id"] = Value::String(pane.to_string());
     }
     write_atomic_private(
         &pids_dir.join(pid.to_string()),
@@ -1307,6 +1313,7 @@ pub(super) fn release_shared_codex_session_pid(
     let locked = with_codex_runtime_lock(runtime_dir, || {
         let pids_dir = runtime_dir.join("pids");
         unlink_quiet(&pids_dir.join(pid.to_string()));
+        unlink_quiet(&pids_dir.join(format!("{pid}.herdr-owner")));
         let remaining = sweep_live_pids(&pids_dir, true, &default_is_pid_alive);
         if remaining.is_empty() {
             if let Some(user_home) = user_codex_home {

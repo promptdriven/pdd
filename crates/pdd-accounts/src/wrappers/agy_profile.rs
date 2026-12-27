@@ -363,13 +363,46 @@ fn same_file(before: &Metadata, current: &Metadata) -> bool {
     }
 }
 
-fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MergeResumeOutcome {
+    /// Changes were persisted (or personal index already matched / needed no write).
+    Applied,
+    /// Personal index path is permanently unsafe/non-regular (e.g., symlinked dir); stop retrying.
+    PermanentSkip,
+    /// Transient CAS contention, transient file-swap race, or temporarily unreadable/malformed JSON.
+    Retryable,
+}
+
+enum ReadResumeOutcome {
+    Ready(ResumeIndex, Option<Metadata>),
+    PermanentSkip,
+    Retryable,
+}
+
+fn read_resume_index_with_meta(home: &Path) -> io::Result<ReadResumeOutcome> {
     let relative = Path::new(RESUME_PATH);
     match regular_file(home, relative) {
-        Ok(Some(_)) => Ok(serde_json::from_slice(&read_file(&home.join(relative))?).ok()),
-        Ok(None) => Ok(Some(ResumeIndex::new())),
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(None),
-        Err(error) => Err(error),
+        Ok(Some(meta)) => match read_file(&home.join(relative)) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(idx) => Ok(ReadResumeOutcome::Ready(idx, Some(meta))),
+                Err(_) => Ok(ReadResumeOutcome::Retryable),
+            },
+            // Any transient read error (file-swap NotFound, Windows sharing PermissionDenied,
+            // Interrupted, etc.) must retry with backoff rather than terminating the watcher.
+            Err(_) => Ok(ReadResumeOutcome::Retryable),
+        },
+        Ok(None) => Ok(ReadResumeOutcome::Ready(ResumeIndex::new(), None)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            Ok(ReadResumeOutcome::PermanentSkip)
+        }
+        Err(_) => Ok(ReadResumeOutcome::Retryable),
+    }
+}
+
+fn read_resume_index(home: &Path) -> io::Result<Option<ResumeIndex>> {
+    match read_resume_index_with_meta(home)? {
+        ReadResumeOutcome::Ready(idx, _) => Ok(Some(idx)),
+        ReadResumeOutcome::PermanentSkip | ReadResumeOutcome::Retryable => Ok(None),
     }
 }
 
@@ -696,29 +729,198 @@ impl Profile {
         read_resume_index(&self.isolated)
     }
 
-    pub(super) fn merge_resume_index(
+    /// Merges changed entries from `latest` (relative to `previous`) into personal
+    /// `last_conversations.json` with CAS retry on concurrent file replacement.
+    /// When `preferred_conversation` is provided and appears under any changed workspace alias
+    /// in `latest`, all reconciled workspace aliases converge to that latest reported ID.
+    pub(super) fn merge_resume_index_with_aliases(
         &self,
         previous: &ResumeIndex,
         latest: &ResumeIndex,
-    ) -> io::Result<()> {
-        let Some(mut personal) = read_resume_index(&self.personal)? else {
-            return Ok(());
-        };
-        let mut changed = false;
-        for (workspace, conversation) in latest {
-            if previous.get(workspace) != Some(conversation)
-                && personal.get(workspace) == previous.get(workspace)
-            {
-                personal.insert(workspace.clone(), conversation.clone());
-                changed = true;
+        workspace_aliases: &[String],
+        preferred_conversation: Option<&str>,
+        expected_personal: &mut BTreeMap<String, Option<String>>,
+    ) -> io::Result<MergeResumeOutcome> {
+        self.merge_resume_index_with_aliases_hook(
+            previous,
+            latest,
+            workspace_aliases,
+            preferred_conversation,
+            expected_personal,
+            |_| {},
+        )
+    }
+
+    fn merge_resume_index_with_aliases_hook(
+        &self,
+        previous: &ResumeIndex,
+        latest: &ResumeIndex,
+        workspace_aliases: &[String],
+        preferred_conversation: Option<&str>,
+        expected_personal: &mut BTreeMap<String, Option<String>>,
+        mut on_before_install: impl FnMut(usize),
+    ) -> io::Result<MergeResumeOutcome> {
+        const MAX_CAS_ATTEMPTS: usize = 4;
+        // Prefer the latest Herdr-reported ID whenever it is still present under any workspace
+        // alias in `latest` (including a reversal back to the original snapshot ID after blocked
+        // merges), so reconciliation never persists an obsolete intermediate ID.
+        let changed_alias_conversation = preferred_conversation
+            .filter(|pref| {
+                workspace_aliases
+                    .iter()
+                    .any(|alias| latest.get(alias).map(String::as_str) == Some(*pref))
+            })
+            .map(str::to_string)
+            .or_else(|| {
+                workspace_aliases.iter().find_map(|alias| {
+                    let new_id = latest.get(alias)?;
+                    (previous.get(alias) != Some(new_id)).then(|| new_id.clone())
+                })
+            });
+        let target = self.personal.join(RESUME_PATH);
+
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let (mut personal, before_meta) = match read_resume_index_with_meta(&self.personal)? {
+                ReadResumeOutcome::Ready(idx, meta) => (idx, meta),
+                ReadResumeOutcome::PermanentSkip => return Ok(MergeResumeOutcome::PermanentSkip),
+                ReadResumeOutcome::Retryable => continue,
+            };
+            let mut changed = false;
+            let mut written_keys: Vec<(String, String)> = Vec::new();
+            let mut deferred_expected: Vec<(String, String)> = Vec::new();
+            let mut updated_aliases: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut externally_matched_aliases: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for (workspace, conversation) in latest {
+                if previous.get(workspace) != Some(conversation) {
+                    let expected = expected_personal
+                        .get(workspace)
+                        .map(|v| v.as_deref())
+                        .unwrap_or_else(|| previous.get(workspace).map(String::as_str));
+                    if personal.get(workspace).map(String::as_str) == expected {
+                        personal.insert(workspace.clone(), conversation.clone());
+                        written_keys.push((workspace.clone(), conversation.clone()));
+                        if workspace_aliases.iter().any(|alias| alias == workspace) {
+                            updated_aliases.insert(workspace.clone());
+                        }
+                        changed = true;
+                    } else if personal.get(workspace).map(String::as_str)
+                        == Some(conversation.as_str())
+                    {
+                        // Another window already persisted this exact conversation and this window
+                        // resumed it; defer expectation updates until after this poll finishes so
+                        // neither a later-sorted alias nor sibling reconciliation overwrites it.
+                        deferred_expected.push((workspace.clone(), conversation.clone()));
+                        if workspace_aliases.iter().any(|alias| alias == workspace) {
+                            externally_matched_aliases.insert(workspace.clone());
+                            for alias in workspace_aliases {
+                                if personal.get(alias).map(String::as_str)
+                                    == Some(conversation.as_str())
+                                {
+                                    deferred_expected.push((alias.clone(), conversation.clone()));
+                                    externally_matched_aliases.insert(alias.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Only treat `preferred_conversation` as a post-merge reversal when NO workspace
+            // alias differed from `previous` (i.e., `latest` returned to `previous` after an
+            // earlier merge updated `expected_personal`). When an alias DID attempt an update
+            // relative to `previous` and lost its CAS check, we must NOT reconcile sibling
+            // aliases and split the personal index.
+            let any_alias_attempted_update = workspace_aliases
+                .iter()
+                .any(|alias| latest.get(alias) != previous.get(alias));
+            let preferred_reconciles_reversal = !any_alias_attempted_update
+                && changed_alias_conversation.as_deref().is_some_and(|pref| {
+                    workspace_aliases.iter().any(|alias| {
+                        let exp = expected_personal.get(alias).and_then(|v| v.as_deref());
+                        exp.is_some()
+                            && exp != Some(pref)
+                            && personal.get(alias).map(String::as_str) == exp
+                    })
+                });
+            // Reconcile equivalent workspace keys ONLY when this session actually updated at
+            // least one originating alias or is reconciling a tracked post-merge reversal
+            // (never manufacturing a split `{canonical: B, logical: X}` when another window
+            // concurrently modified our originating alias to `X`).
+            if !updated_aliases.is_empty() || preferred_reconciles_reversal {
+                if let Some(ref new_conv) = changed_alias_conversation {
+                    for alias in workspace_aliases {
+                        if externally_matched_aliases.contains(alias) {
+                            continue;
+                        }
+                        let expected = expected_personal
+                            .get(alias)
+                            .map(|v| v.as_deref())
+                            .unwrap_or_else(|| previous.get(alias).map(String::as_str));
+                        if personal.contains_key(alias)
+                            && (personal.get(alias).map(String::as_str) == expected
+                                || updated_aliases.contains(alias))
+                            && personal.get(alias).map(String::as_str) != Some(new_conv.as_str())
+                        {
+                            personal.insert(alias.clone(), new_conv.clone());
+                            written_keys.push((alias.clone(), new_conv.clone()));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                for (k, v) in deferred_expected {
+                    expected_personal.insert(k, Some(v));
+                }
+                return Ok(MergeResumeOutcome::Applied);
+            }
+
+            if let Some(parent) = target.parent() {
+                match create_private_dir_atomic(parent, true) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                        return Ok(MergeResumeOutcome::PermanentSkip);
+                    }
+                    Err(_) => continue,
+                }
+            }
+            let content = serde_json::to_vec(&personal).map_err(io::Error::other)?;
+            let tmp = target.with_file_name(format!(".pdd-agy-resume-{}.tmp", Uuid::new_v4()));
+            on_before_install(attempt);
+            let install_res = (|| -> io::Result<bool> {
+                let mut opts = OpenOptions::new();
+                open_options_nofollow(opts.write(true).create_new(true));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts.open(&tmp)?;
+                io::Write::write_all(&mut file, &content)?;
+                file.sync_all()?;
+                drop(file);
+                install_replacement(&tmp, &target, before_meta.as_ref())
+            })();
+            let _ = fs::remove_file(&tmp);
+            match install_res {
+                Ok(true) => {
+                    for (k, v) in deferred_expected {
+                        expected_personal.insert(k, Some(v));
+                    }
+                    for (k, v) in written_keys {
+                        expected_personal.insert(k, Some(v));
+                    }
+                    return Ok(MergeResumeOutcome::Applied);
+                }
+                Ok(false) => continue,
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    return Ok(MergeResumeOutcome::PermanentSkip);
+                }
+                Err(_) => continue,
             }
         }
-        if changed {
-            let content = serde_json::to_vec(&personal).map_err(io::Error::other)?;
-            write_atomic_private(&self.personal.join(RESUME_PATH), &content, 0o700, 0o600)
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
+        Ok(MergeResumeOutcome::Retryable)
     }
 
     pub(super) fn child_env(&self, env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -731,6 +933,12 @@ impl Profile {
         is_windows: bool,
     ) -> BTreeMap<String, String> {
         let mut child = isolated_agy_env(env, &self.isolated, false);
+        super::session::remove_env_key_for_platform(&mut child, "HERDR_PDD_WRAPPER", is_windows);
+        super::session::remove_env_key_for_platform(
+            &mut child,
+            "HERDR_PDD_WRAPPER_PID",
+            is_windows,
+        );
         for (key, folder) in XDG_HOME_DIRS {
             let value = if is_windows {
                 lookup_env_ci(&child, key)
@@ -1175,6 +1383,566 @@ mod tests {
                     .file_type()
                     .is_symlink(),
                 "{rel} must be symlinked directly"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_does_not_split_aliases_when_originating_alias_was_externally_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal");
+        let isolated = dir.path().join("isolated");
+        let cache_dir = personal.join(".gemini/antigravity-cli/cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let canonical = "/real/work/repo".to_string();
+        let logical = "/link/work/repo".to_string();
+        // Initial snapshot: both aliases point to conv-A.
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-A".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let previous = BTreeMap::from([
+            (canonical.clone(), "conv-A".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+
+        // External process concurrently updates personal's logical key to conv-X while leaving canonical untouched at conv-A.
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-X".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Isolated agy updates the logical alias to conv-B.
+        let latest = BTreeMap::from([
+            (canonical.clone(), "conv-A".to_string()),
+            (logical.clone(), "conv-B".to_string()),
+        ]);
+        // Initialize `expected_personal` identically to the production watcher (`agy.rs`)
+        // from the launch snapshot so concurrent CAS loss is exercised under real watcher state.
+        let mut expected_personal: BTreeMap<String, Option<String>> =
+            [canonical.clone(), logical.clone()]
+                .into_iter()
+                .map(|k| (k.clone(), previous.get(&k).cloned()))
+                .collect();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &latest,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-B"),
+                    &mut expected_personal,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+
+        let merged: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged.get(&logical).map(String::as_str),
+            Some("conv-X"),
+            "concurrent external edit to logical alias must be preserved"
+        );
+        assert_eq!(
+            merged.get(&canonical).map(String::as_str),
+            Some("conv-A"),
+            "untouched canonical alias must NOT be split to conv-B when originating logical alias was externally edited to conv-X"
+        );
+
+        // Subsequent unrelated workspace write after CAS loss (watcher passes preferred=None
+        // once last_reported_id == last_merged_id) must NOT resurrect stale conv-B onto canonical.
+        let latest_unrelated = BTreeMap::from([
+            (canonical.clone(), "conv-A".to_string()),
+            (logical.clone(), "conv-B".to_string()),
+            ("/other/repo".to_string(), "conv-other".to_string()),
+        ]);
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &latest,
+                    &latest_unrelated,
+                    &[canonical.clone(), logical.clone()],
+                    None,
+                    &mut expected_personal,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let after_unrelated: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            after_unrelated.get(&logical).map(String::as_str),
+            Some("conv-X")
+        );
+        assert_eq!(
+            after_unrelated.get(&canonical).map(String::as_str),
+            Some("conv-A"),
+            "unrelated workspace write after CAS loss must not resurrect stale conv-B onto canonical"
+        );
+        assert_eq!(
+            after_unrelated.get("/other/repo").map(String::as_str),
+            Some("conv-other")
+        );
+
+        // Lexicographically earlier alias queuing deferred_expected for a later alias must NOT
+        // overwrite the later alias's successful write in expected_personal.
+        let a_key = "/a/ws".to_string();
+        let z_key = "/z/ws".to_string();
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (a_key.clone(), "conv-B".to_string()),
+                (z_key.clone(), "conv-B".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let prev_az = BTreeMap::from([
+            (a_key.clone(), "conv-A".to_string()),
+            (z_key.clone(), "conv-B".to_string()),
+        ]);
+        let latest_az_c = BTreeMap::from([
+            (a_key.clone(), "conv-B".to_string()),
+            (z_key.clone(), "conv-C".to_string()),
+        ]);
+        let mut exp_az: BTreeMap<String, Option<String>> = BTreeMap::new();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &prev_az,
+                    &latest_az_c,
+                    &[a_key.clone(), z_key.clone()],
+                    Some("conv-C"),
+                    &mut exp_az,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        assert_eq!(
+            exp_az.get(&z_key).and_then(|v| v.as_deref()),
+            Some("conv-C"),
+            "successful write to /z must win over deferred_expected from /a"
+        );
+        let latest_az_d = BTreeMap::from([
+            (a_key.clone(), "conv-B".to_string()),
+            (z_key.clone(), "conv-D".to_string()),
+        ]);
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &latest_az_c,
+                    &latest_az_d,
+                    &[a_key.clone(), z_key.clone()],
+                    Some("conv-D"),
+                    &mut exp_az,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let after_d: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            after_d.get(&z_key).map(String::as_str),
+            Some("conv-D"),
+            "subsequent update to /z=conv-D must succeed against expected_personal=conv-C"
+        );
+
+        // Verify malformed personal JSON returns Retryable so callers retain `previous` and
+        // succeed once the personal file becomes valid JSON again.
+        fs::write(personal.join(RESUME_PATH), b"{not valid json").unwrap();
+        let mut expected_malformed = BTreeMap::new();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &latest,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-B"),
+                    &mut expected_malformed,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Retryable,
+            "malformed personal index must signal Retryable so caller retries with backoff"
+        );
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-A".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &latest,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-B"),
+                    &mut expected_malformed,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied,
+            "subsequent retry with retained previous must succeed once personal JSON recovers"
+        );
+        let recovered: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(recovered.get(&logical).map(String::as_str), Some("conv-B"));
+        assert_eq!(
+            recovered.get(&canonical).map(String::as_str),
+            Some("conv-B")
+        );
+
+        // Retry with newer conversation C on logical alias after failed B on canonical alias
+        // must converge BOTH aliases to preferred_conversation (C), never obsolete B!
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-A".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let latest_b_then_c = BTreeMap::from([
+            (canonical.clone(), "conv-B".to_string()),
+            (logical.clone(), "conv-C".to_string()),
+        ]);
+        let mut expected_pref = BTreeMap::new();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &latest_b_then_c,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-C"),
+                    &mut expected_pref,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let merged_pref: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged_pref.get(&canonical).map(String::as_str),
+            Some("conv-C"),
+            "canonical alias must converge to preferred latest reported ID conv-C, not obsolete conv-B"
+        );
+        assert_eq!(
+            merged_pref.get(&logical).map(String::as_str),
+            Some("conv-C")
+        );
+
+        // Reversal after blocked merges: A/A -> B/A -> B/C -> B/A with preferred_conversation = A
+        // must converge BOTH aliases back to A (never persisting obsolete intermediate B!).
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-A".to_string()),
+                (logical.clone(), "conv-A".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let latest_reversed_to_a = BTreeMap::from([
+            (canonical.clone(), "conv-B".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        let mut expected_rev = BTreeMap::new();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &latest_reversed_to_a,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-A"),
+                    &mut expected_rev,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let merged_rev: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged_rev.get(&canonical).map(String::as_str),
+            Some("conv-A"),
+            "reversal back to conv-A must NOT persist obsolete intermediate conv-B"
+        );
+        assert_eq!(merged_rev.get(&logical).map(String::as_str), Some("conv-A"));
+
+        // Post-merge reversal where `latest == previous` (both `(A, B)`) after step 2 merged
+        // `(B, B)` into personal and step 3 `(C, B)` was blocked, then step 4 reversed back to
+        // `(A, B)` with preferred_conversation = A -> must reconcile personal back to `(A, A)`!
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-B".to_string()),
+                (logical.clone(), "conv-B".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let prev_after_step2 = BTreeMap::from([
+            (canonical.clone(), "conv-B".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        let mut expected_after_step2 = BTreeMap::from([
+            (canonical.clone(), Some("conv-B".to_string())),
+            (logical.clone(), Some("conv-B".to_string())),
+        ]);
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &prev_after_step2,
+                    &prev_after_step2,
+                    &[logical.clone(), canonical.clone()],
+                    Some("conv-A"),
+                    &mut expected_after_step2,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let merged_post_rev: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged_post_rev.get(&logical).map(String::as_str),
+            Some("conv-A")
+        );
+        assert_eq!(
+            merged_post_rev.get(&canonical).map(String::as_str),
+            Some("conv-A")
+        );
+
+        // Production-initialized watcher regression: Launch snapshot `(A, X)`, external window
+        // updates personal to `(X, X)`, isolated updates logical `A -> B` (losing CAS against X).
+        // Must preserve personal `(X, X)` without splitting canonical to `B`!
+        let prev_ax = BTreeMap::from([
+            (logical.clone(), "conv-A".to_string()),
+            (canonical.clone(), "conv-X".to_string()),
+        ]);
+        let latest_bx = BTreeMap::from([
+            (logical.clone(), "conv-B".to_string()),
+            (canonical.clone(), "conv-X".to_string()),
+        ]);
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (logical.clone(), "conv-X".to_string()),
+                (canonical.clone(), "conv-X".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut expected_ax: BTreeMap<String, Option<String>> =
+            [logical.clone(), canonical.clone()]
+                .into_iter()
+                .map(|k| (k.clone(), prev_ax.get(&k).cloned()))
+                .collect();
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &prev_ax,
+                    &latest_bx,
+                    &[logical.clone(), canonical.clone()],
+                    Some("conv-B"),
+                    &mut expected_ax,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let merged_ax: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged_ax.get(&logical).map(String::as_str),
+            Some("conv-X"),
+            "CAS-losing logical update must preserve external conv-X"
+        );
+        assert_eq!(
+            merged_ax.get(&canonical).map(String::as_str),
+            Some("conv-X"),
+            "CAS-losing logical update must NOT overwrite sibling canonical alias to conv-B"
+        );
+
+        // Window 2 starts at A, Window 1 persists X, Window 2 resumes X and then starts Y ->
+        // expected_personal advances to X on resume so Y is persisted cleanly.
+        let mut expected2 = BTreeMap::new();
+        fs::write(
+            personal.join(RESUME_PATH),
+            serde_json::to_vec(&BTreeMap::from([
+                (canonical.clone(), "conv-X".to_string()),
+                (logical.clone(), "conv-X".to_string()),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let resume_x = BTreeMap::from([
+            (canonical.clone(), "conv-X".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &previous,
+                    &resume_x,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-X"),
+                    &mut expected2,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let start_y = BTreeMap::from([
+            (canonical.clone(), "conv-Y".to_string()),
+            (logical.clone(), "conv-A".to_string()),
+        ]);
+        assert_eq!(
+            profile
+                .merge_resume_index_with_aliases(
+                    &resume_x,
+                    &start_y,
+                    &[canonical.clone(), logical.clone()],
+                    Some("conv-Y"),
+                    &mut expected2,
+                )
+                .unwrap(),
+            MergeResumeOutcome::Applied
+        );
+        let merged2: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(personal.join(RESUME_PATH)).unwrap()).unwrap();
+        assert_eq!(
+            merged2.get(&canonical).map(String::as_str),
+            Some("conv-Y"),
+            "Window 2 starting conv-Y after resuming Window 1's conv-X must persist conv-Y"
+        );
+        assert_eq!(
+            merged2.get(&logical).map(String::as_str),
+            Some("conv-Y"),
+            "equivalent alias at conv-X must also reconcile to conv-Y"
+        );
+
+        // On a fresh personal home without `last_conversations.json`, `write_back()` keeps
+        // `RESUME_PATH` private and never publishes an isolated `last_conversations.json`
+        // (updates happen solely via interactive `merge_resume_index_with_aliases`).
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_personal = fresh_dir.path().join("personal");
+        let fresh_isolated = fresh_dir.path().join("isolated");
+        fs::create_dir_all(fresh_personal.join(".gemini/antigravity-cli/cache")).unwrap();
+        let fresh_profile = Profile::stage(&fresh_personal, &fresh_isolated).unwrap();
+        fs::write(
+            fresh_isolated.join(RESUME_PATH),
+            r#"{"/work/repo":"conv-ephemeral-new"}"#,
+        )
+        .unwrap();
+        fresh_profile.write_back().unwrap();
+        assert!(
+            !fresh_personal.join(RESUME_PATH).exists(),
+            "write_back must keep RESUME_PATH private and never publish personal last_conversations.json"
+        );
+    }
+
+    #[test]
+    fn merge_resume_index_cas_retry_preserves_external_other_workspace_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal");
+        let isolated = dir.path().join("isolated");
+        let resume_dir = personal.join(".gemini/antigravity-cli/cache");
+        fs::create_dir_all(&resume_dir).unwrap();
+        fs::write(
+            personal.join(RESUME_PATH),
+            r#"{"/work/repo-a":"conv-a1","/work/repo-b":"conv-b1"}"#,
+        )
+        .unwrap();
+        let profile = Profile::stage(&personal, &isolated).unwrap();
+        let previous = BTreeMap::from([
+            ("/work/repo-a".to_string(), "conv-a1".to_string()),
+            ("/work/repo-b".to_string(), "conv-b1".to_string()),
+        ]);
+        // Inject a REAL concurrent replacement during attempt 0 (between read and install) so
+        // `install_replacement` genuinely returns `Ok(false)` and attempt 1 retries and succeeds!
+        let target = personal.join(RESUME_PATH);
+        let latest = BTreeMap::from([
+            ("/work/repo-a".to_string(), "conv-a2".to_string()),
+            ("/work/repo-b".to_string(), "conv-b1".to_string()),
+        ]);
+        let mut expected = BTreeMap::new();
+        let mut attempts_seen = 0usize;
+        let outcome = profile
+            .merge_resume_index_with_aliases_hook(
+                &previous,
+                &latest,
+                &["/work/repo-a".to_string()],
+                Some("conv-a2"),
+                &mut expected,
+                |attempt| {
+                    attempts_seen += 1;
+                    if attempt == 0 {
+                        let tmp_ext = target.with_file_name(".ext.tmp");
+                        fs::write(
+                            &tmp_ext,
+                            r#"{"/work/repo-a":"conv-a1","/work/repo-b":"conv-b2-stock","/work/repo-c":"conv-c1"}"#,
+                        )
+                        .unwrap();
+                        fs::rename(&tmp_ext, &target).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, MergeResumeOutcome::Applied);
+        assert_eq!(
+            attempts_seen, 2,
+            "CAS retry loop must genuinely reject stale attempt 0 and succeed on retry attempt 1"
+        );
+        let merged = read_resume_index(&personal).unwrap().unwrap();
+        assert_eq!(
+            merged.get("/work/repo-a").map(String::as_str),
+            Some("conv-a2")
+        );
+        assert_eq!(
+            merged.get("/work/repo-b").map(String::as_str),
+            Some("conv-b2-stock")
+        );
+        assert_eq!(
+            merged.get("/work/repo-c").map(String::as_str),
+            Some("conv-c1")
+        );
+
+        // Symlinked personal `.gemini` must return PermanentSkip immediately (keeping watcher idle).
+        #[cfg(unix)]
+        {
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_personal = sym_dir.path().join("personal");
+            let sym_isolated = sym_dir.path().join("isolated");
+            let sym_target = sym_dir.path().join("real-gemini");
+            fs::create_dir_all(&sym_personal).unwrap();
+            fs::create_dir_all(sym_target.join("antigravity-cli/cache")).unwrap();
+            std::os::unix::fs::symlink(&sym_target, sym_personal.join(".gemini")).unwrap();
+            let sym_profile = Profile::stage(&sym_personal, &sym_isolated).unwrap();
+            let mut sym_expected = BTreeMap::new();
+            assert_eq!(
+                sym_profile
+                    .merge_resume_index_with_aliases(
+                        &previous,
+                        &latest,
+                        &["/work/repo-a".to_string()],
+                        Some("conv-a2"),
+                        &mut sym_expected,
+                    )
+                    .unwrap(),
+                MergeResumeOutcome::PermanentSkip,
+                "symlinked ~/.gemini must return PermanentSkip so watcher never spins"
             );
         }
     }

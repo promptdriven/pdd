@@ -280,6 +280,7 @@ pub fn login_environment(
     ] {
         out.remove(key);
     }
+    remove_herdr_pane_env(&mut out);
     if out
         .get("ANTHROPIC_BASE_URL")
         .is_some_and(|v| is_managed_claude_gateway_url(v))
@@ -588,4 +589,88 @@ pub fn sanitize_inline_text(value: Option<&str>) -> String {
 
 pub fn sanitize_status_text(value: Option<&str>) -> String {
     sanitize_inline_text(value)
+}
+
+pub fn remove_env_key_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) {
+    if is_windows {
+        env.retain(|name, _| !name.eq_ignore_ascii_case(key));
+    } else {
+        env.remove(key);
+    }
+}
+
+pub fn get_env_key_for_platform<'a>(
+    env: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+    is_windows: bool,
+) -> Option<&'a str> {
+    if let Some(v) = env.get(key) {
+        return Some(v.as_str());
+    }
+    if is_windows {
+        env.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    } else {
+        None
+    }
+}
+
+pub fn get_env_key<'a>(
+    env: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    get_env_key_for_platform(env, key, cfg!(windows))
+}
+
+pub const HERDR_PANE_ENV_KEYS: [&str; 5] = [
+    "HERDR_PDD_WRAPPER",
+    "HERDR_PDD_WRAPPER_PID",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SOCKET_PATH",
+];
+
+/// Herdr reporting keys stripped from ephemeral/non-interactive wrapper children while
+/// preserving `HERDR_PANE_ID` passively so `pdd accounts whoami` still sees the parent pane.
+pub const HERDR_REPORTING_ENV_KEYS: [&str; 4] = [
+    "HERDR_PDD_WRAPPER",
+    "HERDR_PDD_WRAPPER_PID",
+    "HERDR_ENV",
+    "HERDR_SOCKET_PATH",
+];
+
+pub fn remove_herdr_pdd_wrapper(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER", cfg!(windows));
+    remove_env_key_for_platform(env, "HERDR_PDD_WRAPPER_PID", cfg!(windows));
+}
+
+pub fn remove_herdr_reporting_env_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    is_windows: bool,
+) {
+    for key in HERDR_REPORTING_ENV_KEYS {
+        remove_env_key_for_platform(env, key, is_windows);
+    }
+}
+
+pub fn remove_herdr_reporting_env(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_herdr_reporting_env_for_platform(env, cfg!(windows));
+}
+
+pub fn remove_herdr_pane_env_for_platform(
+    env: &mut std::collections::BTreeMap<String, String>,
+    is_windows: bool,
+) {
+    for key in HERDR_PANE_ENV_KEYS {
+        remove_env_key_for_platform(env, key, is_windows);
+    }
+}
+
+pub fn remove_herdr_pane_env(env: &mut std::collections::BTreeMap<String, String>) {
+    remove_herdr_pane_env_for_platform(env, cfg!(windows));
 }
