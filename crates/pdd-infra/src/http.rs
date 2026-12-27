@@ -2059,5 +2059,47 @@ mod tests {
             let pass2 = redact_secrets(&pass1, &[]);
             assert_eq!(pass2, expected, "pass2 must be idempotent for {input}");
         }
+
+        // Double-quoted query values, multi-param OAuth fragments, nested URL credentials,
+        // authorization query params, and short known secrets mangling `https://` must all
+        // redact completely and stay strictly idempotent across repeated passes.
+        for (input, expected) in [
+            (
+                r#"https://ex.invalid/v1?token="opaque-demo"&ok=1"#,
+                "https://ex.invalid/v1?token=[redacted]&ok=1",
+            ),
+            (
+                "https://ex.invalid/v1#token=s1&access_token=opaque-demo&ok=1",
+                "https://ex.invalid/v1#token=[redacted]&access_token=[redacted]&ok=1",
+            ),
+            (
+                "https://proxy.invalid/https://alice:opaque-demo@origin.invalid/v1",
+                "https://proxy.invalid/https://origin.invalid/v1",
+            ),
+            (
+                "err('https://ex.invalid/v1?authorization=s1&ok=1') failed",
+                "err('https://ex.invalid/v1?authorization=[redacted]&ok=1') failed",
+            ),
+        ] {
+            let pass1 = redact_secrets(input, &[]);
+            assert_eq!(pass1, expected, "pass1 mismatch for {input}");
+            let pass2 = redact_secrets(&pass1, &[]);
+            assert_eq!(pass2, expected, "pass2 must be idempotent for {input}");
+        }
+
+        let short_ht = vec!["ht".to_string()];
+        let ht_pass1 = redact_secrets("https://ex.invalid/v1?token=demo&ok=1", &short_ht);
+        assert_eq!(
+            ht_pass1,
+            "[redacted]tps://ex.invalid/v1?token=[redacted]&ok=1"
+        );
+        assert_eq!(redact_secrets(&ht_pass1, &short_ht), ht_pass1);
+
+        let ht_auth1 = redact_secrets("https://ex.invalid/v1?authorization=demo&ok=1", &short_ht);
+        assert_eq!(
+            ht_auth1,
+            "[redacted]tps://ex.invalid/v1?authorization=[redacted]&ok=1"
+        );
+        assert_eq!(redact_secrets(&ht_auth1, &short_ht), ht_auth1);
     }
 }

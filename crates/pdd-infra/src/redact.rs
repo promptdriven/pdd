@@ -377,7 +377,9 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
         if url_end > scheme_end {
             out.push((url_start, url_end));
         }
-        search_from = url_end.max(scheme_end);
+        // Advance past only `scheme://` so nested URLs embedded in paths or queries
+        // (e.g. `https://proxy.invalid/https://user:pw@origin.invalid/v1`) are also scanned.
+        search_from = scheme_end;
     }
     out
 }
@@ -461,48 +463,61 @@ fn collect_url_secret_spans(
         }
 
         let mut covered_query_values: Vec<(usize, usize)> = Vec::new();
-        if let Some(q_rel) = raw.find('?') {
+        let q_bounds = raw.find('?').map(|q_rel| {
             let q_start = url_start + q_rel + 1;
             let q_end = raw[q_rel + 1..].find('#').map_or(url_end, |h| q_start + h);
-            let mut seg_start = q_start;
-            while seg_start <= q_end {
-                let seg_end = value[seg_start..q_end]
+            (q_start, q_end)
+        });
+        let h_bounds = raw.find('#').map(|h_rel| (url_start + h_rel + 1, url_end));
+        for (sec_start, sec_end, record_covered) in [
+            q_bounds.map(|(s, e)| (s, e, true)),
+            h_bounds.map(|(s, e)| (s, e, false)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut seg_start = sec_start;
+            while seg_start <= sec_end {
+                let seg_end = value[seg_start..sec_end]
                     .find('&')
-                    .map_or(q_end, |rel| seg_start + rel);
+                    .map_or(sec_end, |rel| seg_start + rel);
                 let seg = &value[seg_start..seg_end];
                 if let Some(eq_rel) = seg.find('=') {
                     let raw_k = &seg[..eq_rel];
                     let v_start = seg_start + eq_rel + 1;
                     let v_end = seg_end;
                     let decoded_k = percent_decode_str(raw_k).decode_utf8_lossy();
-                    if (url_key_re.is_match(raw_k) || url_key_re.is_match(&decoded_k))
+                    if v_end > v_start
+                        && (url_key_re.is_match(raw_k) || url_key_re.is_match(&decoded_k))
                         && !is_placeholder_with_trailing_punct(&value[v_start..v_end])
                     {
                         spans.push((v_start, v_end, RedactReplacement::Placeholder));
-                        covered_query_values.push((v_start, v_end));
+                        if record_covered {
+                            covered_query_values.push((v_start, v_end));
+                        }
                     }
                 }
-                if seg_end == q_end {
+                if seg_end == sec_end {
                     break;
                 }
                 seg_start = seg_end + 1;
             }
-            if let Some(ref p) = parsed {
-                let any_uncovered_secret_q = p.query_pairs().any(|(k, v)| {
-                    !v.is_empty()
-                        && !is_placeholder_with_trailing_punct(&v)
-                        && url_key_re.is_match(&k)
-                        && !covered_query_values.iter().any(|&(vs, ve)| {
-                            let seg_v = &value[vs..ve];
-                            seg_v == v.as_ref()
-                                || percent_decode_str(seg_v).decode_utf8_lossy() == v.as_ref()
-                                || percent_decode_str(&seg_v.replace('+', " ")).decode_utf8_lossy()
-                                    == v.as_ref()
-                        })
-                });
-                if any_uncovered_secret_q {
-                    spans.push((q_start, q_end, RedactReplacement::Placeholder));
-                }
+        }
+        if let (Some((q_start, q_end)), Some(ref p)) = (q_bounds, parsed) {
+            let any_uncovered_secret_q = p.query_pairs().any(|(k, v)| {
+                !v.is_empty()
+                    && !is_placeholder_with_trailing_punct(&v)
+                    && url_key_re.is_match(&k)
+                    && !covered_query_values.iter().any(|&(vs, ve)| {
+                        let seg_v = &value[vs..ve];
+                        seg_v == v.as_ref()
+                            || percent_decode_str(seg_v).decode_utf8_lossy() == v.as_ref()
+                            || percent_decode_str(&seg_v.replace('+', " ")).decode_utf8_lossy()
+                                == v.as_ref()
+                    })
+            });
+            if any_uncovered_secret_q {
+                spans.push((q_start, q_end, RedactReplacement::Placeholder));
             }
         }
     }
@@ -543,6 +558,31 @@ fn collect_token_pattern_spans(
     });
     for caps in auth_re.captures_iter(value) {
         if let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) {
+            let tail = &value[key.end()..full.end()];
+            let trimmed_key_quote = tail.trim_start_matches(['"', '\'']).trim_start();
+            let in_url = url_spans
+                .iter()
+                .any(|&(us, ue)| key.start() >= us && key.start() < ue);
+            // URL query/fragment `authorization=...` params are handled cleanly with `&`/`#`
+            // boundaries by the URL and KV matchers without consuming the rest of the line.
+            if in_url && trimmed_key_quote.starts_with('=') {
+                continue;
+            }
+            let after_sep = trimmed_key_quote
+                .trim_start_matches([':', '='])
+                .trim_start();
+            // Keep already-redacted URL-like `authorization=[redacted]&ok=1` intact on Pass 2
+            // even if a short known secret mangled the leading `https://` scheme.
+            if trimmed_key_quote.starts_with('=')
+                && after_sep.strip_prefix(PLACEHOLDER).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with([
+                            '&', '#', '\'', '"', ')', ']', '}', ',', ';', '.', '!', '?',
+                        ])
+                })
+            {
+                continue;
+            }
             spans.push((key.end(), full.end(), RedactReplacement::EqualsPlaceholder));
         }
     }
@@ -566,7 +606,7 @@ fn collect_token_pattern_spans(
     }
 
     let kv_re = KV_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(key|token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
+        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
     let mut search_pos = 0usize;
@@ -577,38 +617,50 @@ fn collect_token_pattern_spans(
         let (Some(full), Some(key)) = (caps.get(0), caps.get(1)) else {
             break;
         };
+        let full_tail = &value[key.end()..full.end()];
+        let after_sep_full = full_tail
+            .trim_start_matches(['"', '\''])
+            .trim_start()
+            .trim_start_matches([':', '='])
+            .trim_start();
+        let val_start = full.end() - after_sep_full.len();
+        let is_quoted_val = after_sep_full.starts_with('"') || after_sep_full.starts_with('\'');
+
         let mut end = full.end();
         let in_url_end = url_spans
             .iter()
-            .find(|&&(us, ue)| key.start() >= us && key.start() < ue)
-            .map(|&(_, ue)| ue);
-        if let Some(ue) = in_url_end {
-            end = end.min(ue);
-        }
-        let raw_tail = &value[key.end()..end];
-        let trimmed_key_quote = raw_tail.trim_start_matches(['"', '\'']);
-        let after_ws1 = trimmed_key_quote.trim_start();
-        let after_sep_char = after_ws1.trim_start_matches([':', '=']);
-        let after_sep = after_sep_char.trim_start();
-        let val_start = end - after_sep.len();
+            .filter(|&&(us, ue)| key.start() >= us && key.start() < ue)
+            .map(|&(_, ue)| ue)
+            .min();
 
-        // Inside a URL span, keep URL query/fragment boundaries (`&`, `#`) intact so unrelated
-        // parameters survive and repeated passes remain strictly idempotent.
-        if in_url_end.is_some() {
-            if let Some(rel) = value[val_start..end].find(['&', '#']) {
-                end = val_start + rel;
+        // Only clamp unquoted values to the enclosing URL boundary and `&`/`#` delimiters;
+        // quoted values (e.g. `https://ex.invalid/v1?token="opaque-demo"&ok=1`) must retain
+        // their full quoted span even when `find_url_spans` stopped at the opening `"`.
+        if !is_quoted_val {
+            if let Some(ue) = in_url_end {
+                if val_start < ue {
+                    end = end.min(ue);
+                }
             }
-        }
-
-        let bounded_after_sep = &value[val_start..end];
-        // When an unquoted value sits inside a surrounding single-quoted string
-        // (e.g. `'https://host/v1?token=s1','...'`), preserve the closing quote.
-        if !bounded_after_sep.starts_with('\'')
-            && !bounded_after_sep.starts_with('"')
-            && value[..end].ends_with('\'')
-            && value[..key.start()].contains('\'')
-        {
-            end -= 1;
+            if in_url_end.is_some() {
+                if let Some(rel) = value[val_start..end].find(['&', '#']) {
+                    end = val_start + rel;
+                }
+            } else if let Some(rest) = value[val_start..end].strip_prefix(PLACEHOLDER) {
+                // Keep `[redacted]&ok=1` / `[redacted]#...` idempotent across passes even if a
+                // short known secret obscured the leading `https://` scheme on Pass 1.
+                if rest.starts_with(['&', '#']) {
+                    end = val_start + PLACEHOLDER.len();
+                }
+            }
+            // When an unquoted value sits inside a surrounding single-quoted string
+            // (e.g. `'https://host/v1?token=s1','...'`), preserve the closing quote.
+            if end > val_start
+                && value[..end].ends_with('\'')
+                && value[..key.start()].contains('\'')
+            {
+                end -= 1;
+            }
         }
 
         let final_after_sep = &value[val_start..end];

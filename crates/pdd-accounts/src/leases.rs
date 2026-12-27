@@ -246,7 +246,7 @@ pub fn lease_cloud_account(
             let secrets = pdd_infra::redact::known_secret_values(env, &[]);
             let diag =
                 crate::cloud::client::diagnose_cloud_transport_error(&url, &[], true, &secrets);
-            return Err(CloudAccountsError::new(diag.message, diag.code));
+            return Err(CloudAccountsError::from_transport_diagnosis(diag));
         }
         let req_current_id = active_sticky_id
             .as_deref()
