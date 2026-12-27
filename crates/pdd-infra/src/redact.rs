@@ -766,7 +766,10 @@ fn collect_token_pattern_spans(
     }
 
     let auth_re = AUTH_LINE_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(authorization)["']?\s*[:=]\s*[^\r\n]+"#).expect("valid regex")
+        Regex::new(
+            r#"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie)(?:\\"|["'])?\s*[:=]\s*[^\r\n]+"#,
+        )
+        .expect("valid regex")
     });
     let mut auth_pos = 0usize;
     while auth_pos < value.len() {
@@ -777,7 +780,10 @@ fn collect_token_pattern_spans(
             break;
         };
         let tail = &value[key.end()..full.end()];
-        let trimmed_key_quote = tail.trim_start_matches(['"', '\'']).trim_start();
+        let trimmed_key_quote = tail
+            .strip_prefix("\\\"")
+            .unwrap_or_else(|| tail.trim_start_matches(['"', '\'']))
+            .trim_start();
         let in_url = url_spans
             .iter()
             .any(|&(us, ue)| key.start() >= us && key.start() < ue);

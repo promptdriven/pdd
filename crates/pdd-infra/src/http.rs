@@ -2543,9 +2543,22 @@ mod tests {
                 r#"cookie="session_token=abc123; extra=raw_demo_4388""#,
                 "cookie=[redacted]",
             ),
+            ("cookie=session_token=abc123; path=/", "cookie=[redacted]"),
             (
-                "cookie=session_token=abc123; path=/",
-                "cookie=[redacted]; path=/",
+                "Cookie: theme=light; sessionid=opaque_demo_4388",
+                "Cookie=[redacted]",
+            ),
+            (
+                "Set-Cookie: sid=opaque_demo_4388; HttpOnly; Secure",
+                "Set-Cookie=[redacted]",
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                "Proxy-Authorization=[redacted]",
+            ),
+            (
+                "https://accounts.example.invalid/v1?cookie=opaque_demo_4388&ok=1",
+                "https://accounts.example.invalid/v1?cookie=[redacted]&ok=1",
             ),
         ] {
             let p1 = redact_secrets(input, &[]);
@@ -2589,5 +2602,18 @@ mod tests {
         assert!(multiline_bearer_diag
             .message
             .contains("credential=[redacted]"));
+
+        let multi_cookie_diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["Cookie: theme=light; sessionid=opaque_demo_4388".to_string()],
+            false,
+            &[],
+        );
+        assert!(
+            !multi_cookie_diag.message.contains("opaque_demo_4388"),
+            "multi-cookie header leaked session credential in transport diagnosis: {}",
+            multi_cookie_diag.message
+        );
+        assert!(multi_cookie_diag.message.contains("Cookie=[redacted]"));
     }
 }
