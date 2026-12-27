@@ -766,7 +766,7 @@ fn collect_token_pattern_spans(
     }
 
     let auth_re = AUTH_LINE_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(authorization)["']?\s*[:=]\s*[^\r\n]+"#).expect("valid regex")
+        Regex::new(r#"(?i)\b(authorization)["']?[ \t]*[:=][ \t]*[^\r\n]+"#).expect("valid regex")
     });
     let mut auth_pos = 0usize;
     while auth_pos < value.len() {
@@ -782,10 +782,6 @@ fn collect_token_pattern_spans(
             .iter()
             .any(|&(us, ue)| key.start() >= us && key.start() < ue);
         let prev_is_url_delim = prev_is_url_param_delim(value, key.start());
-        // URL query/fragment `authorization=...` params (even when a prior quote or short
-        // known secret broke the outer URL span) are handled cleanly with `&`/`#` boundaries
-        // by the URL and KV matchers; advance only past `key.end()` so a subsequent
-        // `Authorization: ...` header on the same line is still redacted in full.
         // Skip URL query/fragment `authorization=...` params AND URL userinfo
         // (`https://authorization:demo@host/v1`), advancing only past `key.end()` so any
         // subsequent `Authorization: ...` header on the same line is still redacted in full.
@@ -825,7 +821,7 @@ fn collect_token_pattern_spans(
     }
 
     let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:\\"((?:\\[^"\r\n]|[^"\\\r\n])+)(?:\\")?|"([^"\r\n]+)"?|'([^'\r\n]+)'?|([^\s"',;})<>]+))"#)
+        Regex::new(r#"(?i)\b(?:Bearer|Basic)[ \t]+(?:\\"((?:\\[^"\r\n]|[^"\\\r\n])+)(?:\\")?|"([^"\r\n]+)"?|'([^'\r\n]+)'?|([^\s"',;})<>]+))"#)
             .expect("valid regex")
     });
     for caps in bearer_re.captures_iter(value) {
@@ -854,7 +850,7 @@ fn collect_token_pattern_spans(
     }
 
     let kv_re = KV_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
+        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)(?:\\"|["'])?[ \t]*[:=][ \t]*(?:\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
     let mut search_pos = 0usize;
@@ -961,6 +957,42 @@ fn collect_token_pattern_spans(
                 && value[..key.start()].contains('\'')
             {
                 end -= 1;
+            }
+        }
+
+        // If an empty assignment is followed on the same line by another credential key=value
+        // (e.g. `access_token: password: opaque_demo` or `access_token: "password": "opaque"`),
+        // do not let the outer key consume the inner key and skip past its secret value.
+        if end > val_start {
+            let next_key_start = if after_sep_full.starts_with("\\\"") {
+                val_start + 2
+            } else if after_sep_full.starts_with(['"', '\'']) {
+                val_start + 1
+            } else {
+                val_start
+            };
+            if next_key_start <= end && next_key_start < value.len() {
+                let open_quote = &value[val_start..next_key_start];
+                let is_closed_quoted_val = is_quoted_val
+                    && !open_quote.is_empty()
+                    && end - val_start >= 2 * open_quote.len()
+                    && value[val_start..end].ends_with(open_quote);
+                if kv_re
+                    .captures_at(value, next_key_start)
+                    .and_then(|c| c.get(0))
+                    .is_some_and(|m| {
+                        m.start() == next_key_start
+                            && (m.end() > end
+                                || (m.end() == end
+                                    && !is_closed_quoted_val
+                                    && value[key.end()..val_start]
+                                        .chars()
+                                        .any(char::is_whitespace)))
+                    })
+                {
+                    search_pos = next_key_start;
+                    continue;
+                }
             }
         }
 

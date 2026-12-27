@@ -2465,5 +2465,88 @@ mod tests {
             "[redacted]?ok=1#authorization=[redacted] connection refused"
         );
         assert_eq!(redact_secrets(&q_frag1, &origin_secret), q_frag1);
+
+        // Blank credential fields (multiline YAML/config/headers and same-line adjacent fields)
+        // must not consume the following credential key and leave its secret exposed across passes.
+        for (input, expected) in [
+            (
+                "access_token:\npassword: opaque_demo_4388",
+                "access_token:\npassword=[redacted]",
+            ),
+            (
+                "access_token:\r\npassword: opaque_demo_4388",
+                "access_token:\r\npassword=[redacted]",
+            ),
+            (
+                "access_token:   \t\n  password: opaque_demo_4388",
+                "access_token:   \t\n  password=[redacted]",
+            ),
+            (
+                "credential:\n  token: opaque_demo_4388",
+                "credential:\n  token=[redacted]",
+            ),
+            (
+                "authorization:\npassword: opaque_demo_4388",
+                "authorization:\npassword=[redacted]",
+            ),
+            (
+                "Bearer\npassword: opaque_demo_4388",
+                "Bearer\npassword=[redacted]",
+            ),
+            (
+                "access_token: password: opaque_demo_4388",
+                "access_token: password=[redacted]",
+            ),
+            (
+                "access_token: password = opaque_demo_4388",
+                "access_token: password=[redacted]",
+            ),
+            (
+                r#"access_token: password="two words""#,
+                "access_token: password=[redacted]",
+            ),
+            (
+                r#"access_token: "password": "opaque_demo_4388""#,
+                r#"access_token: "password=[redacted]"#,
+            ),
+            (
+                r#"access_token: \"password\":\"opaque_demo_4388\""#,
+                r#"access_token: \"password=[redacted]"#,
+            ),
+            (
+                r#"cookie="session_token=abc123; extra=raw_demo_4388""#,
+                "cookie=[redacted]",
+            ),
+            (
+                "cookie=session_token=abc123; path=/",
+                "cookie=[redacted]; path=/",
+            ),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert_eq!(p1, expected, "blank-field pass1 mismatch for {input:?}");
+            assert!(
+                !p1.contains("opaque_demo_4388")
+                    && !p1.contains("two words")
+                    && !p1.contains("raw_demo_4388"),
+                "secret leaked on pass1 for {input:?}: {p1}"
+            );
+            let p2 = redact_secrets(&p1, &[]);
+            assert_eq!(p2, expected, "blank-field pass2 mismatch for {input:?}");
+        }
+
+        // Transport diagnosis (which collapses newlines and re-redacts) must also keep blank
+        // multiline credential fields from exposing the following password.
+        let blank_diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["access_token:\npassword: opaque_demo_4388".to_string()],
+            false,
+            &[],
+        );
+        assert!(
+            !blank_diag.message.contains("opaque_demo_4388"),
+            "multiline blank field leaked in transport diagnosis: {}",
+            blank_diag.message
+        );
+        assert!(blank_diag.message.contains("password=[redacted]"));
     }
 }
