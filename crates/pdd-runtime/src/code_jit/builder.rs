@@ -809,7 +809,12 @@ pub fn promote(
         drop(flight);
         return verify_local_with_options(ws, pin, adapter, opts.explicit, opts.packages_approved);
     }
-    let mut effective_state = if decision.state == State::Ready && (!receipt_ctx_ok || opts.fresh) {
+    let mut effective_state = if (decision.state == State::Ready && (!receipt_ctx_ok || opts.fresh))
+        || (decision.state == State::MissingOrUnknown
+            && decision.reason == "unknown-baseline"
+            && opts.explicit
+            && opts.fresh)
+    {
         State::Stale
     } else {
         decision.state

@@ -1927,3 +1927,155 @@ fn batched_background_observes_all_six_prompts_and_interpreter_override_flags_pa
         "P1-3: direct run `--interpreter-only` must parse cleanly, got stderr: {stderr_direct}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fresh_flag_on_committed_bound_code_without_receipt_invokes_builder_instead_of_verify_local() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (origin, _seen) = super::fake_runtime(|_doc| {
+        (
+            "passed".to_string(),
+            json!({
+                "samples": [{
+                    "steps": [{
+                        "step_id": "one",
+                        "checks": [
+                            {"criterion_id": "ok", "target": "result", "path": "/stdout", "op": "equals", "expected": "42\n", "actual": "42\n", "passed": true},
+                            {"criterion_id": "ok", "target": "result", "path": "/exit_code", "op": "equals", "expected": 0, "actual": 0, "passed": true}
+                        ]
+                    }]
+                }]
+            }),
+        )
+    });
+    let sb = super::sandbox();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    for d in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::write(root.join("prompts/a.prompt.md"), "# A\nPrint input + 1.\n").unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **ok** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "ok": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("a.py"),
+        "# Prompt: prompts/a.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    "prompts/a.prompt.md": {
+                        "kind": "cli",
+                        "build": [],
+                        "command": ["python3", "a.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    super::init_git(&root);
+    for args in [&["add", "-A"][..], &["commit", "-q", "-m", "init"][..]] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // Builder emits a distinct fresh implementation and signals via stderr that it ran.
+    let builder = tmp.path().join("fresh-builder.py");
+    fs::write(
+        &builder,
+        r##"#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+assert req.get("prompt_diff") is None, f"expected fresh build with prompt_diff=None, got {req}"
+sys.stderr.write("FRESH_BUILDER_INVOKED\n")
+out = {
+    "files": {
+        "a.py": "# Prompt: prompts/a.prompt.md\nimport sys\n# fresh regeneration\nprint(int(sys.argv[1]) + 1)\n",
+        "pdd.json": json.dumps({"code": {"targets": {"prompts/a.prompt.md": {"kind": "cli", "build": [], "command": ["python3", "a.py"]}}}}) + "\n",
+    },
+    "binding": {"kind": "cli", "build": [], "start": ["python3", "a.py"], "env": []},
+    "needs_package": False,
+}
+print(json.dumps(out))
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        sb.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(BIN)
+        .args([
+            "jit",
+            "compile",
+            "prompts/a.prompt.md",
+            "--fresh",
+            "--trust-workspace",
+        ])
+        .current_dir(&root)
+        .env("HOME", &sb.home)
+        .env("XDG_STATE_HOME", &sb.state)
+        .env("XDG_CONFIG_HOME", sb.home.join("config"))
+        .env("PDD_STATE_DIR", &sb.state)
+        .env("PDD_RUNTIME_URL", &origin)
+        .envs(super::mock_lint::HOSTED_TEST_ENV)
+        .env("PATH", path)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_BUILDER", &builder)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "--fresh compile on committed bound code failed: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("FRESH_BUILDER_INVOKED"),
+        "--fresh MUST invoke builder/promote rather than short-circuiting to verify-local; stderr={stderr}"
+    );
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(
+        rows[0]["result"]["action"], "verify-local",
+        "--fresh must NOT return verify-local: {rows}"
+    );
+    assert_eq!(rows[0]["result"]["action"], "review");
+}

@@ -485,6 +485,7 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
                 }
             }
             let info = if !is_consumer_bookkeeping
+                && !iter_options.fresh
                 && !iter_options.excluded
                 && !unbound
                 && !pin.unit().owned().is_empty()
