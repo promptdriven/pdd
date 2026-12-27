@@ -215,14 +215,7 @@ fn push_simulation_findings<F>(
     } else {
         doc
     };
-    collect_scenario_parity_findings(
-        doc_for_parity,
-        rel_path,
-        visible_set,
-        declared_deps.as_ref(),
-        read_file,
-        findings,
-    );
+    collect_scenario_parity_findings(doc_for_parity, rel_path, read_file, findings);
 }
 
 fn read_seed_repo_file<F>(
