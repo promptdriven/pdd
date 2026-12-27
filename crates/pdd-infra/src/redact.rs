@@ -377,26 +377,26 @@ fn find_url_spans(value: &str) -> Vec<(usize, usize)> {
                 break;
             }
             if ch == '"' && !in_interior_squote {
-                if double_quoted {
-                    // Ignore JSON-escaped `\"` (odd number of preceding backslashes) and track
-                    // spaced interior escaped quotes (`?note=\"two words\"&sig=demo2`) so
-                    // subsequent sensitive query params stay inside the URL span.
-                    let backslashes = value[scheme_end..pos]
-                        .bytes()
-                        .rev()
-                        .take_while(|&b| b == b'\\')
-                        .count();
-                    if backslashes % 2 == 1 {
-                        if in_interior_dquote {
-                            in_interior_dquote = false;
-                        } else if pos >= scheme_end + 2
-                            && value[scheme_end..pos - 1].ends_with('=')
-                            && value[pos + 1..line_end].contains("\\\"")
-                        {
-                            in_interior_dquote = true;
-                        }
-                        continue;
+                // Handle JSON-escaped `\"` (odd number of preceding backslashes) for BOTH
+                // directly quoted URLs (`"https://..."`) AND URLs embedded inside larger JSON
+                // messages (`"GET https://ex.invalid/?note=\"two words\"&sig=demo2"`).
+                let backslashes = value[scheme_end..pos]
+                    .bytes()
+                    .rev()
+                    .take_while(|&b| b == b'\\')
+                    .count();
+                if backslashes % 2 == 1 {
+                    if in_interior_dquote {
+                        in_interior_dquote = false;
+                    } else if pos >= scheme_end + 2
+                        && value[scheme_end..pos - 1].ends_with('=')
+                        && value[pos + 1..line_end].contains("\\\"")
+                    {
+                        in_interior_dquote = true;
                     }
+                    continue;
+                }
+                if double_quoted {
                     // Shell-glued continuation right after `=` (`curl "https://.../?sig="abc123`):
                     // keep the glued value inside the URL span so `sig` / `%74oken` also redact.
                     let prev_ch = value[scheme_end..pos].chars().next_back();
@@ -658,6 +658,7 @@ fn prev_is_url_param_delim(value: &str, key_start: usize) -> bool {
     token.contains("://")
         || (token.contains(PLACEHOLDER)
             && (matches!(prefix.chars().next_back(), Some('?' | '&'))
+                || token.contains('?')
                 || token.contains(&format!("{PLACEHOLDER}/"))
                 || token.ends_with(&format!("{PLACEHOLDER}#"))))
 }
@@ -824,7 +825,7 @@ fn collect_token_pattern_spans(
     }
 
     let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:\\"([^"\\\r\n]+)\\"|"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',;})<>]+))"#)
+        Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+(?:\\"((?:\\[^"\r\n]|[^"\\\r\n])+)(?:\\")?|"([^"\r\n]+)"?|'([^'\r\n]+)'?|([^\s"',;})<>]+))"#)
             .expect("valid regex")
     });
     for caps in bearer_re.captures_iter(value) {
@@ -853,7 +854,7 @@ fn collect_token_pattern_spans(
     }
 
     let kv_re = KV_RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
+        Regex::new(r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|password|secret|authorization|cookie|credential)|(?:[A-Za-z0-9_-]*[_-])?(?:api|access|secret|private|auth|signing)[_-]?key|key|api[_-]?key)(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:\\[^"\r\n]|[^"\\\r\n])*(?:\\")?|"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;]+)"#)
             .expect("valid regex")
     });
     let mut search_pos = 0usize;
@@ -865,13 +866,17 @@ fn collect_token_pattern_spans(
             break;
         };
         let full_tail = &value[key.end()..full.end()];
-        let after_sep_full = full_tail
-            .trim_start_matches(['"', '\''])
+        let after_key_quote = full_tail
+            .strip_prefix("\\\"")
+            .unwrap_or_else(|| full_tail.trim_start_matches(['"', '\'']));
+        let after_sep_full = after_key_quote
             .trim_start()
             .trim_start_matches([':', '='])
             .trim_start();
         let val_start = full.end() - after_sep_full.len();
-        let is_quoted_val = after_sep_full.starts_with('"') || after_sep_full.starts_with('\'');
+        let is_quoted_val = after_sep_full.starts_with("\\\"")
+            || after_sep_full.starts_with('"')
+            || after_sep_full.starts_with('\'');
 
         let mut end = full.end();
         let in_url_span = url_spans
@@ -960,7 +965,9 @@ fn collect_token_pattern_spans(
         }
 
         let final_after_sep = &value[val_start..end];
-        let val_part = final_after_sep.trim_start_matches(['"', '\'']);
+        let val_part = final_after_sep
+            .strip_prefix("\\\"")
+            .unwrap_or_else(|| final_after_sep.trim_start_matches(['"', '\'']));
         if !val_part.is_empty() && !is_placeholder_with_trailing_punct(val_part) {
             spans.push((key.end(), end, RedactReplacement::EqualsPlaceholder));
         }
@@ -1059,13 +1066,23 @@ fn redact_once_with_known_secrets(value: &str, known: &[String]) -> (String, boo
 }
 
 fn redact_with_known_secrets(value: &str, known: &[String]) -> String {
-    let (out, had_deletion) = redact_once_with_known_secrets(value, known);
-    if had_deletion && out != value {
-        // Stripping URL userinfo or disallowed control chars can join previously separated
-        // substrings; re-check once so neither deletion can emit an assembled secret verbatim.
-        return redact_once_with_known_secrets(&out, known).0;
+    let (mut current, mut had_deletion) = redact_once_with_known_secrets(value, known);
+    // Stripping disallowed control chars and/or URL userinfo can join previously separated
+    // substrings (including across multiple stages such as control removal exposing a URL whose
+    // userinfo removal then reveals a known secret). Re-run up to 3 bounded iterations until
+    // no further deletion occurs.
+    for _ in 0..3 {
+        if !had_deletion {
+            break;
+        }
+        let (next, next_deletion) = redact_once_with_known_secrets(&current, known);
+        if next == current {
+            break;
+        }
+        current = next;
+        had_deletion = next_deletion;
     }
-    out
+    current
 }
 
 /// Redact string values before serialization while preserving the JSON structure.

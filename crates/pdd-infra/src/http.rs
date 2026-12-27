@@ -714,14 +714,18 @@ pub fn diagnose_cloud_transport_error_with_signals(
             }
         })
         .collect();
-    let redacted_detail =
+    let collapsed_detail =
         sanitize_single_line(&redact_secrets(&pre_redacted_detail, &effective_secrets));
+    // Re-redact after whitespace normalization so newline/tab-split multi-word secrets
+    // (e.g. `correct horse\nbattery staple`) are caught before truncation.
+    let redacted_detail = redact_secrets(&collapsed_detail, &effective_secrets);
     let trimmed_detail = redacted_detail.trim_end_matches('.').trim();
     let detail = truncate_chars(trimmed_detail, MAX_TRANSPORT_DETAIL_CHARS);
 
     // Redact dynamic fields (`host` and `detail`) independently so fixed English prose and
     // `next_step` are never corrupted by short URL credentials and the 300-char detail cap holds.
-    let safe_host = sanitize_single_line(&redact_secrets(&raw_host, &effective_secrets));
+    let collapsed_host = sanitize_single_line(&redact_secrets(&raw_host, &effective_secrets));
+    let safe_host = redact_secrets(&collapsed_host, &effective_secrets);
     let host = if safe_host.is_empty() {
         DEFAULT_CLOUD_ACCOUNTS_HOST.to_string()
     } else {
@@ -2397,5 +2401,69 @@ mod tests {
             "[redacted]/v1?authorization=[redacted] connection refused"
         );
         assert_eq!(redact_secrets(&origin_p1, &origin_secret), origin_p1);
+
+        // Escaped Base64 slashes in Basic/Bearer, unterminated quoted Bearer/Basic, escaped JSON
+        // password assignments & nested JSON objects, URLs embedded inside larger JSON messages,
+        // combined control-char + userinfo deletion, whitespace-normalized multi-word secrets,
+        // and `[redacted]?ok=1#authorization=...` must all redact cleanly and stay idempotent.
+        for (input, expected) in [
+            (
+                r#"{"message":"Basic \"dTphPz8\/\""}"#,
+                r#"{"message":"[redacted]"}"#,
+            ),
+            (r#"Bearer "opaque_demo"#, "[redacted]"),
+            (r#"Bearer \"abc123"#, "[redacted]"),
+            (
+                r#"{"message":"password=\"correct horse battery staple\""}"#,
+                r#"{"message":"password=[redacted]"}"#,
+            ),
+            (
+                r#"{"message":"{\"password\":\"opaque_demo\"}"}"#,
+                r#"{"message":"{\"password=[redacted]}"}"#,
+            ),
+            (
+                r#"{"message":"GET https://ex.invalid/?note=\"two words\"&%74oken=demo1&sig=demo2"}"#,
+                r#"{"message":"GET https://ex.invalid/?note=\"two words\"&%74oken=[redacted]&sig=[redacted]"}"#,
+            ),
+        ] {
+            let p1 = redact_secrets(input, &[]);
+            assert_eq!(p1, expected, "pass1 mismatch for {input}");
+            let p2 = redact_secrets(&p1, &[]);
+            assert_eq!(p2, expected, "pass2 must be idempotent for {input}");
+        }
+
+        // Combined control-character removal + userinfo stripping must not expose a known secret.
+        let combined_del = redact_secrets(
+            "ht\u{0008}tps://alice:pw@hooks.example.invalid/incoming/opaque_demo",
+            &hook_secret,
+        );
+        assert_eq!(combined_del, "[redacted]");
+        assert_eq!(redact_secrets(&combined_del, &hook_secret), "[redacted]");
+
+        // Whitespace normalization in transport diagnosis must not assemble a multi-word secret.
+        let multi_word = vec!["correct horse battery staple".to_string()];
+        let ws_diag = diagnose_cloud_transport_error(
+            "https://accounts.promptdriven.ai",
+            &["proxy rejected correct horse\nbattery staple".to_string()],
+            false,
+            &multi_word,
+        );
+        assert!(
+            !ws_diag.message.contains("correct horse battery staple"),
+            "newline-split multi-word secret leaked after whitespace normalization: {}",
+            ws_diag.message
+        );
+        assert!(ws_diag.message.contains("proxy rejected [redacted]"));
+
+        // Redacted origin followed by `?ok=1#authorization=...` must stay idempotent.
+        let q_frag1 = redact_secrets(
+            "https://ex.invalid?ok=1#authorization=demo connection refused",
+            &origin_secret,
+        );
+        assert_eq!(
+            q_frag1,
+            "[redacted]?ok=1#authorization=[redacted] connection refused"
+        );
+        assert_eq!(redact_secrets(&q_frag1, &origin_secret), q_frag1);
     }
 }
