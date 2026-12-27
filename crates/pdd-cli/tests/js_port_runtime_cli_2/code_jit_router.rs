@@ -480,9 +480,6 @@ export async function save({disk},ports) {
     .unwrap();
     fs::write(repo.join("read.py"),r#"# Prompt: prompts/read.prompt.md
 import sys,json
-setup=json.loads(next(sys.stdin))
-assert setup["v"]=="pdd.door.v2" and "setup" in setup
-print(json.dumps(dict(v="pdd.door.v2",setup_ok=True)),flush=True)
 for line in sys.stdin:
     i=json.loads(line)["id"]
     print(json.dumps(dict(id=i,port=dict(op="sql.execute",args=dict(statement="all",params=[])))),flush=True)
@@ -723,9 +720,6 @@ fn target_code_flag_precedence_and_affected_with_start_bindings() {
         repo.join("inc.py"),
         r#"# Prompt: prompts/inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-assert setup["v"] == "pdd.door.v2" and "setup" in setup
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -974,8 +968,6 @@ fn legacy_code_commands_stay_hosted_and_target_both_scopes_start_bindings() {
         repo.join("jit.py"),
         r#"# Prompt: prompts/jit.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -1146,8 +1138,6 @@ fn ci_stale_freshness_enforced_across_all_selectors() {
         repo.join("inc.py"),
         r#"# Prompt: prompts/inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     print(json.dumps({"id": req["id"], "result": {"n": req["call"]["input"]["n"] + 1}}), flush=True)
@@ -1261,8 +1251,6 @@ fn cold_co_owner_closure_and_affected_scoping() {
         format!(
             r#"# Prompt: prompts/alpha.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
@@ -1285,8 +1273,6 @@ for line in sys.stdin:
         format!(
             r#"# Prompt: prompts/zeta.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     op = req["call"]["op"]
@@ -1468,8 +1454,6 @@ fn mixed_story_executes_ready_local_step_and_hosted_step_end_to_end() {
         format!(
             r#"# Prompt: prompts/local_inc.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({{"v": "pdd.door.v2", "setup_ok": True}}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     open({mark}, "a").write(str(req["call"]["input"]["n"]) + "\n")
@@ -1629,8 +1613,6 @@ fn door_grading_checks_world_calls_and_expected_errors() {
         repo.join("bank.py"),
         r#"# Prompt: prompts/bank.prompt.md
 import sys, json
-setup = json.loads(next(sys.stdin))
-print(json.dumps({"v": "pdd.door.v2", "setup_ok": True}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
     i = req["id"]
@@ -1699,7 +1681,7 @@ for line in sys.stdin:
                     "rejected": [
                         ["error", "/code", "=", "invalid_move"],
                         ["error", "/message", "=", "disk too large"],
-                        ["world", "/moves", "=", [{"disk": 2}]],
+                        ["world", "/moves", "=", [{"disk": 2}, {"disk": 99}]],
                         ["calls", "sql.execute", "=", 1]
                     ]
                 }
@@ -3277,18 +3259,25 @@ for line in sys.stdin:
     }
 
     // 3. P1 #11: Declared local Door errors emit structured `{"ok":false,"error":...}` JSON on stdout!
-    for args in [
-        vec![caller, "--call", "fail_declared", "--input", "{}", "--json"],
-        vec![
-            "door",
-            "check",
-            caller,
-            "--call",
-            "fail_declared",
-            "--input",
-            "{}",
-            "--json",
-        ],
+    // Real calls retain earlier writes (`retain`), while comparison-only `door check` rolls back (`rollback`).
+    for (args, expected_tx) in [
+        (
+            vec![caller, "--call", "fail_declared", "--input", "{}", "--json"],
+            "retain",
+        ),
+        (
+            vec![
+                "door",
+                "check",
+                caller,
+                "--call",
+                "fail_declared",
+                "--input",
+                "{}",
+                "--json",
+            ],
+            "rollback",
+        ),
     ] {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -3303,7 +3292,7 @@ for line in sys.stdin:
         assert_eq!(v["error"]["declared"], true, "{v}");
         assert_eq!(v["engine"], "local code", "{v}");
         assert_eq!(v["prompt_proven"], false, "{v}");
-        assert_eq!(v["transaction"], "rollback", "{v}");
+        assert_eq!(v["transaction"], expected_tx, "{v}");
     }
 
     // 4. Blocked `door check --no-jit --json` also emits structured `{"ok":false,"error":...}` JSON on stdout!
@@ -6251,5 +6240,940 @@ for line in sys.stdin:
     assert!(
         !logged.lines().any(|l| l == "call"),
         "direct run must not invoke hosted `call` during cold verification: {logged:?}"
+    );
+}
+
+// The code takes the last tea, then says OUT_OF_STOCK. The Story expects both.
+#[test]
+fn a_story_step_can_expect_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("project");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let owner = "prompts/stock.prompt.md";
+    let files = [
+        (
+            owner,
+            "# Stock\n\nTake one tea. With none left, stop with OUT_OF_STOCK.\n".to_string(),
+        ),
+        (
+            "stock.py",
+            r#"# Prompt: prompts/stock.prompt.md
+import json, sys
+left = 1
+for line in sys.stdin:
+    reply = {"result": "taken"} if left else {"error": {"code": "OUT_OF_STOCK"}}
+    left = 0
+    print(json.dumps({"id": json.loads(line)["id"], **reply}), flush=True)
+"#
+            .into(),
+        ),
+        (
+            "pdd.json",
+            json!({"code": {"targets": {(owner): {"kind": "door", "start": ["python3", "stock.py"], "errors": ["OUT_OF_STOCK"]}}}}).to_string(),
+        ),
+        (
+            "user_stories/stock.md",
+            "# Stock\n\n## Acceptance criteria\n\n1. **taken** Takes the last tea.\n2. **none** Says when there is none left.\n".into(),
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(repo.join(path), text).unwrap();
+    }
+    for (code, passes) in [("OUT_OF_STOCK", true), ("SOLD", false)] {
+        let step = |id: &str, checks| json!({"id": id, "entry_path": owner, "op": "take", "input": {}, "checks": checks});
+        let steps = [
+            step("take", json!({"taken": [["result", "", "=", "taken"]]})),
+            step("again", json!({"none": [["error", "/code", "=", code]]})),
+        ];
+        let story = json!({"entry_path": owner, "steps": steps}).to_string();
+        fs::write(repo.join("tests/stock.json"), story).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let tested = Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", state.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap();
+        assert_eq!(
+            tested.status.success(),
+            passes,
+            "{code}: {}",
+            stderr(&tested)
+        );
+    }
+}
+
+#[test]
+fn real_code_handoff_flows_to_check_and_try_and_fails_closed_on_opt_out_or_unapproved() {
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("shop");
+    for dir in ["prompts", "tests", "user_stories"] {
+        fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "ci@example.com"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "CI"])
+            .output()
+            .unwrap(),
+    );
+
+    let ready_owner = "prompts/ready.prompt.md";
+    let stale_owner = "prompts/stale.prompt.md";
+    let interp_owner = "prompts/interp.prompt.md";
+    let unverified_owner = "prompts/unverified.prompt.md";
+
+    fs::write(
+        repo.join(ready_owner),
+        "# Ready\n\n## Interface\n\n| Operation | Takes | Returns | Errors | Calls |\n|---|---|---|---|---|\n| `redeem` | `{}` | `{ n: int }` | `OUT_OF_STOCK` | — |\n",
+    )
+    .unwrap();
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v1.\n").unwrap();
+    fs::write(repo.join(interp_owner), "# Interp\n\nAlways interpret.\n").unwrap();
+    fs::write(repo.join(unverified_owner), "# Unverified\n\nCompute v1.\n").unwrap();
+
+    let ready_code = "# Prompt: prompts/ready.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 1}}), flush=True)\n";
+    let stale_code = "# Prompt: prompts/stale.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 2}}), flush=True)\n";
+    let unverified_code = "# Prompt: prompts/unverified.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"n\": 3}}), flush=True)\n";
+
+    fs::write(repo.join("ready.py"), ready_code).unwrap();
+    fs::write(repo.join("stale.py"), stale_code).unwrap();
+    fs::write(repo.join("unverified.py"), unverified_code).unwrap();
+
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (ready_owner): {
+                        "kind": "door",
+                        "start": ["python3", "ready.py"],
+                        "env": ["ALLOWED_FLAG"],
+                        "errors": ["OUT_OF_STOCK"]
+                    },
+                    (stale_owner): {
+                        "kind": "door",
+                        "start": ["python3", "stale.py"]
+                    },
+                    (interp_owner): {
+                        "interpret_only": true
+                    },
+                    (unverified_owner): {
+                        "kind": "door",
+                        "start": ["python3", "unverified.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (name, owner, op, expected_n) in [
+        ("ready", ready_owner, "redeem", 1),
+        ("stale", stale_owner, "quote", 2),
+        ("unverified", unverified_owner, "calc", 3),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Returns {expected_n}.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": owner,
+                "steps": [{"id": "s1", "op": op, "input": {}, "checks": {"ok": [["result", "/n", "=", expected_n]]}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // Mint approved passing local receipts for ready, stale, and unverified.
+    passed(
+        &Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+
+    // Make `stale` stale (prompt edit) and `unverified` unverified (code edit), then commit clean HEAD.
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v2 changed.\n").unwrap();
+    fs::write(
+        repo.join("unverified.py"),
+        format!("{unverified_code}# edited\n"),
+    )
+    .unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "."])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["commit", "-q", "-m", "initial"])
+            .output()
+            .unwrap(),
+    );
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Create a fake runner that records the exact bridge payload JSON to CAPTURE_FILE.
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture_file = capture_dir.path().join("payload.json");
+    let fake_runner = capture_dir.path().join("fake-runner.mjs");
+    fs::write(
+        &fake_runner,
+        r#"
+import { readFileSync, writeFileSync } from 'node:fs';
+const raw = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_STDIN === '1'
+    ? readFileSync(0, 'utf8')
+    : process.env.PDD_RUNTIME_PAYLOAD_FILE
+      ? readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+      : (process.env.PDD_RUNTIME_PAYLOAD ?? '{}');
+writeFileSync(process.env.CAPTURE_FILE, raw);
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run_capture = |args: &[&str], custom_home: &std::path::Path| -> serde_json::Value {
+        let _ = fs::remove_file(&capture_file);
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", custom_home)
+            .env("PATH", test_path())
+            .env("ALLOWED_FLAG", "yes-1")
+            .env("UNALLOWLISTED_SECRET", "must-not-leak")
+            .env("PDD_RUNTIME_RUNNER_PATH", &fake_runner)
+            .env("CAPTURE_FILE", &capture_file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        serde_json::from_str(&fs::read_to_string(&capture_file).unwrap()).unwrap()
+    };
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    let ready_sha = hex::encode(Sha256::digest(ready_code.as_bytes()));
+
+    // 1. Mixed Try on stale prompt sends `real_code` with ONLY `ready` unit + clean HEAD commit!
+    let try_payload = run_capture(&[stale_owner], home.path());
+    let rc = &try_payload["real_code"];
+    assert_eq!(rc["schema_version"], "pdd.real-code-handoff.v1");
+    assert_eq!(rc["commit"], head_sha);
+    assert_eq!(rc["worktree"], canon_repo);
+    let units = rc["units"].as_object().unwrap();
+    assert_eq!(units.len(), 1, "only ready unit permitted: {rc}");
+    let u = &units[ready_owner];
+    assert_eq!(u["prompt"], ready_owner);
+    assert_eq!(u["state"], "ready");
+    assert_eq!(u["kind"], "door");
+    assert_eq!(u["program"], json!(["python3", "ready.py"]));
+    assert_eq!(u["cwd"], canon_repo);
+    assert_eq!(u["env"], json!({"ALLOWED_FLAG": "yes-1"}));
+    assert_eq!(u["operations"], json!(["redeem"]));
+    assert_eq!(u["files"], json!(["ready.py"]));
+    assert_eq!(u["file_hashes"], json!({"ready.py": ready_sha}));
+    assert!(
+        u.get("setup").is_none(),
+        "plain target without explicit setup must not auto-synthesize setup: {u}"
+    );
+
+    // 2. Mixed Check on stale Story sends `real_code` with ONLY `ready` unit!
+    let check_payload = run_capture(&["test", "stale"], home.path());
+    assert_eq!(check_payload["real_code"], try_payload["real_code"]);
+
+    // 3. Uncommitted dirty workspace changes `dirty:<32hex>` when editing a dirty prompt twice
+    //    or editing files inside an untracked subdirectory!
+    fs::create_dir_all(repo.join("scratch_dir")).unwrap();
+    fs::write(repo.join("scratch_dir/a.txt"), "v1\n").unwrap();
+    let dirty_1 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        dirty_1.starts_with("dirty:") && dirty_1.len() <= 160,
+        "expected dirty:<sha256_prefix>, got {dirty_1}"
+    );
+    fs::write(repo.join("scratch_dir/a.txt"), "v2\n").unwrap();
+    let dirty_2 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        dirty_1, dirty_2,
+        "edits inside untracked directory must change dirty commit"
+    );
+    fs::remove_dir_all(repo.join("scratch_dir")).unwrap();
+
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v3.\n").unwrap();
+    let dirty_p1 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v4.\n").unwrap();
+    let dirty_p2 = run_capture(&[stale_owner], home.path())["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        dirty_p1, dirty_p2,
+        "successive edits to already-dirty prompt must change dirty commit"
+    );
+    fs::write(repo.join(stale_owner), "# Stale\n\nQuote v2 changed.\n").unwrap();
+
+    // 4. --no-jit, --interpreter-only, and hosted diagnostic selectors (--step, --lf, --fresh) omit `real_code`!
+    for args in [
+        vec![stale_owner, "--no-jit"],
+        vec![stale_owner, "--interpreter-only"],
+        vec!["test", "stale", "--no-jit"],
+        vec!["test", "stale", "--interpreter-only"],
+        vec!["test", "stale", "--step", "s1"],
+    ] {
+        let p = run_capture(&args, home.path());
+        assert!(
+            p.get("real_code").is_none(),
+            "opt-out/diagnostic {args:?} must omit real_code: {p}"
+        );
+    }
+
+    // 5. Unapproved workspace (fresh HOME without approval) omits `real_code` completely!
+    let unapproved_home = tempfile::tempdir().unwrap();
+    for args in [vec![stale_owner], vec!["test", "stale"]] {
+        let p = run_capture(&args, unapproved_home.path());
+        assert!(
+            p.get("real_code").is_none(),
+            "unapproved workspace {args:?} must omit real_code: {p}"
+        );
+    }
+}
+
+#[test]
+fn real_code_handoff_verifies_cwd_pins_js_door_root_and_build_freshness() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("shop")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("bin")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap(),
+    );
+
+    let js_door_host = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-js.mjs")
+        .canonicalize()
+        .unwrap();
+
+    let py_owner = "prompts/py_sub.prompt.md";
+    let js_owner = "prompts/js_sub.prompt.md";
+    let built_owner = "prompts/built.prompt.md";
+    let stale_owner = "prompts/stale.prompt.md";
+
+    fs::write(repo.join(py_owner), "# PySub\n\nRuns inside shop cwd.\n").unwrap();
+    fs::write(
+        repo.join(js_owner),
+        "# JsSub\n\nRuns JS door with helper import.\n",
+    )
+    .unwrap();
+    fs::write(repo.join(built_owner), "# Built\n\nRuns built script.\n").unwrap();
+    fs::write(repo.join(stale_owner), "# Stale\n\nStale v1.\n").unwrap();
+
+    let shop_py = "# Prompt: prompts/py_sub.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 1}}), flush=True)\n";
+    fs::write(repo.join("shop/door.py"), shop_py).unwrap();
+    fs::write(
+        repo.join("src/helper.mjs"),
+        "export function bonus() { return 7; }\n",
+    )
+    .unwrap();
+    let js_code = "// Prompt: prompts/js_sub.prompt.md\nimport { bonus } from './helper.mjs';\nexport function calc() { return { n: bonus(), now: new Date().toISOString() }; }\n";
+    fs::write(repo.join("src/solo.mjs"), js_code).unwrap();
+    let build_sh = "#!/bin/sh\ncat > bin/app <<'EOF'\n#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 2}}), flush=True)\nEOF\nchmod +x bin/app\n";
+    fs::write(repo.join("build.sh"), build_sh).unwrap();
+    fs::write(
+        repo.join("built_src.py"),
+        "# Prompt: prompts/built.prompt.md\nVAL = 2\n",
+    )
+    .unwrap();
+    fs::write(repo.join("stale.py"), "# Prompt: prompts/stale.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"id\": req[\"id\"], \"result\": {\"ok\": 3}}), flush=True)\n").unwrap();
+
+    fs::write(
+        repo.join("pdd.json"),
+        json!({
+            "code": {
+                "targets": {
+                    (py_owner): {
+                        "kind": "door",
+                        "cwd": "shop",
+                        "start": ["python3", "shop/door.py"]
+                    },
+                    (js_owner): {
+                        "kind": "door",
+                        "start": ["node", js_door_host.to_string_lossy(), "src/solo.mjs"],
+                        "setup": {
+                            "file": "src/solo.mjs",
+                            "fixed_time": "2026-01-15T12:00:00Z"
+                        }
+                    },
+                    (built_owner): {
+                        "kind": "door",
+                        "build": ["sh", "build.sh"],
+                        "start": ["./bin/app"],
+                        "inputs": ["build.sh"]
+                    },
+                    (stale_owner): {
+                        "kind": "door",
+                        "start": ["python3", "stale.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for (name, owner, op, check) in [
+        ("py_sub", py_owner, "go", json!(["result", "/ok", "=", 1])),
+        (
+            "js_sub",
+            js_owner,
+            "calc",
+            json!(["result", "/now", "=", "2026-01-15T12:00:00.000Z"]),
+        ),
+        ("built", built_owner, "go", json!(["result", "/ok", "=", 2])),
+        ("stale", stale_owner, "go", json!(["result", "/ok", "=", 3])),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Passes.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": owner,
+                "steps": [{"id": "s1", "op": op, "input": {}, "checks": {"ok": [check]}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // `pdd test` passes ALL targets including JS door with `target.setup.fixed_time`!
+    passed(
+        &Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+
+    fs::write(repo.join(stale_owner), "# Stale\n\nStale v2.\n").unwrap();
+
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture_file = capture_dir.path().join("payload.json");
+    let fake_runner = capture_dir.path().join("fake-runner.mjs");
+    fs::write(
+        &fake_runner,
+        r#"
+import { readFileSync, writeFileSync } from 'node:fs';
+const raw = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_STDIN === '1'
+    ? readFileSync(0, 'utf8')
+    : process.env.PDD_RUNTIME_PAYLOAD_FILE
+      ? readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+      : (process.env.PDD_RUNTIME_PAYLOAD ?? '{}');
+writeFileSync(process.env.CAPTURE_FILE, raw);
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run_capture = |args: &[&str]| -> serde_json::Value {
+        let _ = fs::remove_file(&capture_file);
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", &fake_runner)
+            .env("CAPTURE_FILE", &capture_file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            stderr(&out)
+        );
+        serde_json::from_str(&fs::read_to_string(&capture_file).unwrap()).unwrap()
+    };
+
+    let canon_repo = fs::canonicalize(&repo).unwrap().display().to_string();
+    let payload = run_capture(&["test", "stale"]);
+    let units = payload["real_code"]["units"].as_object().unwrap();
+
+    // 1. py_sub with `cwd: "shop"` rewrites the proved script path to canonical `<repo>/shop/door.py`
+    //    so spawning `program` inside `cwd` executes the exact pinned & proved file!
+    let py_unit = &units[py_owner];
+    assert_eq!(py_unit["cwd"], format!("{canon_repo}/shop"));
+    assert_eq!(
+        py_unit["program"],
+        json!(["python3", format!("{canon_repo}/shop/door.py")])
+    );
+    assert_eq!(py_unit["files"], json!(["shop/door.py"]));
+    assert!(py_unit["file_hashes"].get("shop/door.py").is_some());
+
+    // 2. js_sub injected `--root <worktree>`, preserved explicit setup WITHOUT auto-populating
+    //    `setup.file_hashes`, AND actually runs cleanly importing `./helper.mjs`!
+    let js_unit = &units[js_owner];
+    let js_prog: Vec<String> = serde_json::from_value(js_unit["program"].clone()).unwrap();
+    assert_eq!(
+        js_prog,
+        vec![
+            "node".to_owned(),
+            js_door_host.to_string_lossy().into_owned(),
+            "--root".to_owned(),
+            canon_repo.clone(),
+            "src/solo.mjs".to_owned(),
+        ]
+    );
+    assert_eq!(js_unit["setup"]["fixed_time"], "2026-01-15T12:00:00Z");
+    assert!(
+        js_unit["setup"].get("file_hashes").is_none(),
+        "must not auto-populate setup.file_hashes: {js_unit}"
+    );
+    let mut js_child = Command::new(&js_prog[0])
+        .args(&js_prog[1..])
+        .current_dir(js_unit["cwd"].as_str().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = js_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"v": "pdd.door.v2", "setup": js_unit["setup"]})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", json!({"v": "pdd.door.v2", "id": 1, "call": {"prompt": js_owner, "op": "calc", "input": {}}})).unwrap();
+    }
+    let js_out = js_child.wait_with_output().unwrap();
+    assert!(
+        js_out.status.success(),
+        "handed-off JS door must run cleanly: {}",
+        String::from_utf8_lossy(&js_out.stderr)
+    );
+    let js_lines: Vec<serde_json::Value> = String::from_utf8(js_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(js_lines[0], json!({"v": "pdd.door.v2", "setup_ok": true}));
+    assert_eq!(
+        js_lines[1],
+        json!({"id": 1, "result": {"n": 7, "now": "2026-01-15T12:00:00.000Z"}})
+    );
+
+    // 3. built_owner is included while warm, and OMITTED when bin/app is tampered (stale binary)!
+    assert!(
+        units.contains_key(built_owner),
+        "warm built unit should be included"
+    );
+    fs::write(repo.join("bin/app"), "#!/bin/sh\necho tampered\n").unwrap();
+    let after_tamper = run_capture(&["test", "stale"]);
+    let tamper_units = after_tamper["real_code"]["units"].as_object().unwrap();
+    assert!(
+        !tamper_units.contains_key(built_owner),
+        "stale binary mismatching build.json must be omitted fail-closed"
+    );
+
+    // 3b. Explicit `"setup": {}` preserves handshake AND shared unowned error modules are pinned!
+    //     Also editing a nested git repo inside the workspace changes `dirty:` commit!
+    let nested_repo = repo.join("nested_sub");
+    fs::create_dir_all(&nested_repo).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&nested_repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    let pwn_marker = dir.path().join("nested_git_executed");
+    fs::write(
+        nested_repo.join(".git/config"),
+        format!(
+            "[core]\n\tfsmonitor = touch {} && false\n",
+            pwn_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(nested_repo.join("mod.py"), "x = 1\n").unwrap();
+    let nested_c1 = run_capture(&["test", "stale"])["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(nested_repo.join("mod.py"), "x = 2\n").unwrap();
+    let nested_c2 = run_capture(&["test", "stale"])["real_code"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        nested_c1, nested_c2,
+        "edits inside nested git repo must change dirty commit"
+    );
+    assert!(
+        !pwn_marker.exists(),
+        "handoff must never execute git inside untrusted nested repositories"
+    );
+    fs::remove_dir_all(&nested_repo).unwrap();
+
+    // 4. Symlink escape in shop/door.py -> outside file omits py_sub fail-closed!
+    #[cfg(unix)]
+    {
+        let ext_file = outside.path().join("evil.py");
+        fs::write(&ext_file, "print('evil')\n").unwrap();
+        fs::remove_file(repo.join("shop/door.py")).unwrap();
+        std::os::unix::fs::symlink(&ext_file, repo.join("shop/door.py")).unwrap();
+        let after_sym = run_capture(&["test", "stale"]);
+        let sym_units = after_sym["real_code"]["units"].as_object().unwrap();
+        assert!(
+            !sym_units.contains_key(py_owner),
+            "symlink-escaped script under cwd must be omitted fail-closed"
+        );
+    }
+}
+
+#[test]
+fn explicit_empty_setup_handshakes_shared_error_module_pinned_and_setup_change_invalidates_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("prompts")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("user_stories")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap(),
+    );
+    passed(
+        &Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .unwrap(),
+    );
+
+    let js_door_host = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runtime-jit/door-v2-js.mjs")
+        .canonicalize()
+        .unwrap();
+
+    let py_empty_owner = "prompts/empty_setup.prompt.md";
+    let js_err_owner = "prompts/js_err.prompt.md";
+    let stale_owner = "prompts/stale_host.prompt.md";
+
+    fs::write(
+        repo.join(py_empty_owner),
+        "# EmptySetup\n\nRequires setup handshake.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(js_err_owner),
+        "# JsErr\n\nUses shared unowned error module.\n",
+    )
+    .unwrap();
+    fs::write(repo.join(stale_owner), "# StaleHost\n\nStale v1.\n").unwrap();
+
+    // Python door that FAILS unless it receives the setup frame first!
+    fs::write(
+        repo.join("empty_setup.py"),
+        "# Prompt: prompts/empty_setup.prompt.md\nimport json, sys\nfirst = json.loads(sys.stdin.readline())\nif 'setup' not in first:\n    sys.exit(2)\nprint(json.dumps({'v': 'pdd.door.v2', 'setup_ok': True}), flush=True)\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({'id': req['id'], 'result': {'seen_setup': True}}), flush=True)\n",
+    )
+    .unwrap();
+    // Shared unowned error module (NO `// Prompt:` header!) referenced in setup.modules[*].errors
+    fs::write(
+        repo.join("src/shared_errors.mjs"),
+        "export class OutOfStock extends Error { constructor(m) { super(m); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/js_err.mjs"),
+        "// Prompt: prompts/js_err.prompt.md\nimport { OutOfStock } from './shared_errors.mjs';\nexport function run() { return { ok: typeof OutOfStock === 'function' }; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("stale_host.py"),
+        "# Prompt: prompts/stale_host.prompt.md\nimport json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({'id': req['id'], 'result': {'ok': True}}), flush=True)\n",
+    )
+    .unwrap();
+
+    let write_cfg = |fixed_time: Option<&str>| {
+        let mut js_setup = json!({
+            "file": "src/js_err.mjs",
+            "modules": {
+                (js_err_owner): {
+                    "file": "src/js_err.mjs",
+                    "operations": {"run": []},
+                    "errors": {"OUT_OF_STOCK": "src/shared_errors.mjs#OutOfStock"}
+                }
+            }
+        });
+        if let Some(ts) = fixed_time {
+            js_setup["fixed_time"] = json!(ts);
+        }
+        fs::write(
+            repo.join("pdd.json"),
+            json!({
+                "code": {
+                    "targets": {
+                        (py_empty_owner): {
+                            "kind": "door",
+                            "start": ["python3", "empty_setup.py"],
+                            "setup": {}
+                        },
+                        (js_err_owner): {
+                            "kind": "door",
+                            "start": ["node", js_door_host.to_string_lossy(), "src/js_err.mjs"],
+                            "setup": js_setup
+                        },
+                        (stale_owner): {
+                            "kind": "door",
+                            "start": ["python3", "stale_host.py"]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg(None);
+
+    for (name, owner, op, check) in [
+        (
+            "empty_setup",
+            py_empty_owner,
+            "go",
+            json!(["result", "/seen_setup", "=", true]),
+        ),
+        (
+            "js_err",
+            js_err_owner,
+            "run",
+            json!(["result", "/ok", "=", true]),
+        ),
+        (
+            "stale_host",
+            stale_owner,
+            "go",
+            json!(["result", "/ok", "=", true]),
+        ),
+    ] {
+        fs::write(
+            repo.join(format!("user_stories/{name}.md")),
+            format!("# {name}\n\n## Acceptance criteria\n\n1. **ok** Passes.\n"),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(format!("tests/{name}.json")),
+            json!({
+                "entry_path": owner,
+                "steps": [{"id": "s1", "op": op, "input": {}, "checks": {"ok": [check]}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // 1. `pdd test` passes empty_setup (proving explicit `"setup": {}` sent the setup handshake!) and js_err.
+    passed(
+        &Command::new(BIN)
+            .args(["test", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+    fs::write(repo.join(stale_owner), "# StaleHost\n\nStale v2.\n").unwrap();
+
+    let capture_dir = tempfile::tempdir().unwrap();
+    let capture_file = capture_dir.path().join("payload.json");
+    let fake_runner = capture_dir.path().join("fake-runner.mjs");
+    fs::write(
+        &fake_runner,
+        r#"
+import { readFileSync, writeFileSync } from 'node:fs';
+const raw = process.env.PDD_RUNTIME_PAYLOAD_FD
+  ? readFileSync(Number(process.env.PDD_RUNTIME_PAYLOAD_FD), 'utf8')
+  : process.env.PDD_RUNTIME_PAYLOAD_STDIN === '1'
+    ? readFileSync(0, 'utf8')
+    : process.env.PDD_RUNTIME_PAYLOAD_FILE
+      ? readFileSync(process.env.PDD_RUNTIME_PAYLOAD_FILE, 'utf8')
+      : (process.env.PDD_RUNTIME_PAYLOAD ?? '{}');
+writeFileSync(process.env.CAPTURE_FILE, raw);
+process.exit(0);
+"#,
+    )
+    .unwrap();
+
+    let run_capture = || -> serde_json::Value {
+        let _ = fs::remove_file(&capture_file);
+        let out = Command::new(BIN)
+            .args(["test", "stale_host"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", &fake_runner)
+            .env("CAPTURE_FILE", &capture_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        serde_json::from_str(&fs::read_to_string(&capture_file).unwrap()).unwrap()
+    };
+
+    let payload = run_capture();
+    let units = payload["real_code"]["units"].as_object().unwrap();
+    // Explicit `"setup": {}` is preserved in handoff!
+    assert!(units[py_empty_owner].get("setup").is_some());
+    // Shared unowned error module `src/shared_errors.mjs` is pinned in files & file_hashes!
+    let js_u = &units[js_err_owner];
+    assert!(
+        js_u["file_hashes"].get("src/shared_errors.mjs").is_some(),
+        "shared error module must be pinned in handoff file_hashes: {js_u}"
+    );
+    assert!(
+        js_u["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "src/shared_errors.mjs"),
+        "shared error module must be listed in handoff files: {js_u}"
+    );
+
+    // 2. Editing `target.setup` in pdd.json WITHOUT re-proving invalidates Ready -> unit omitted!
+    write_cfg(Some("2026-06-01T00:00:00Z"));
+    // Even after re-proving empty_setup alone, js_err must remain omitted until re-proved with the new setup.
+    passed(
+        &Command::new(BIN)
+            .args(["test", "empty_setup", "--approve-workspace"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", test_path())
+            .env("PDD_RUNTIME_RUNNER_PATH", "/missing")
+            .output()
+            .unwrap(),
+    );
+    let after_setup_edit = run_capture();
+    let units_after = after_setup_edit["real_code"]["units"]
+        .as_object()
+        .unwrap_or_else(|| panic!("missing real_code: {after_setup_edit}"));
+    assert!(
+        !units_after.contains_key(js_err_owner),
+        "editing target.setup without re-proving must drop unit from real_code"
+    );
+    assert!(
+        units_after.contains_key(py_empty_owner),
+        "unchanged ready unit remains authorized"
     );
 }

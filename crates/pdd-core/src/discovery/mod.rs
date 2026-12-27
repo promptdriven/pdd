@@ -5,6 +5,7 @@ mod contract_cap;
 pub mod contract_sections;
 pub mod markdown_refs;
 mod operations;
+pub use operations::extract_prose_operations;
 pub mod preflight;
 pub mod scenario_cmds;
 pub mod slice_plan;

@@ -206,6 +206,37 @@ fn configure_door(
     operations: impl IntoIterator<Item = String>,
     target: &Value,
 ) -> io::Result<()> {
+    let mut setup_errors: BTreeSet<String> = BTreeSet::new();
+    if let Some(raw_setup) = target.get("setup") {
+        let setup: DoorSetup =
+            serde_json::from_value(raw_setup.clone()).map_err(|_| error("door-invalid-setup"))?;
+        validate_door_setup(&setup, config.fixed_time.as_deref())?;
+        if config.fixed_time.is_none() {
+            config.fixed_time = setup.fixed_time.clone();
+        }
+        for code in &setup.declared_errors {
+            if !code.starts_with("door-") {
+                setup_errors.insert(code.clone());
+            }
+        }
+        if let Some(module) = setup.modules.get(prompt) {
+            for code in module.errors.keys() {
+                if !code.starts_with("door-") {
+                    setup_errors.insert(code.clone());
+                }
+            }
+        }
+    }
+    if let Some(ts) = target.get("fixed_time").and_then(Value::as_str) {
+        let probe = DoorSetup {
+            fixed_time: Some(ts.to_owned()),
+            ..Default::default()
+        };
+        validate_door_setup(&probe, config.fixed_time.as_deref())?;
+        if config.fixed_time.is_none() {
+            config.fixed_time = Some(ts.to_owned());
+        }
+    }
     if let Some(statements) = target.get("statements") {
         let statements: BTreeMap<String, String> = serde_json::from_value(statements.clone())?;
         for (name, sql) in statements {
@@ -225,6 +256,9 @@ fn configure_door(
         }
         if let Some(errors) = target.get("errors") {
             route.errors = serde_json::from_value(errors.clone())?;
+        }
+        for code in &setup_errors {
+            route.errors.insert(code.clone());
         }
         for (p, o) in target_invokes(target) {
             route.invokes.insert((p, o));
@@ -272,6 +306,7 @@ struct StepOutput {
     result: Option<ExactValue>,
     error: Option<ExactValue>,
     has_error: bool,
+    retained_writes: bool,
     world: Option<ExactValue>,
     calls: Option<ExactValue>,
     world_available: bool,
@@ -407,6 +442,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(&val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -436,6 +472,7 @@ impl Session {
                     result: result_exact,
                     error: error_exact,
                     has_error: step.error.is_some(),
+                    retained_writes: step.transaction == "retain",
                     world: Some(ExactValue::from_serde(&step.world)),
                     calls: Some(ExactValue::from_serde(&step.calls)),
                     world_available: true,
@@ -451,6 +488,7 @@ impl Session {
                             result: None,
                             error: Some(mcp_error_value(&reply)),
                             has_error: true,
+                            retained_writes: false,
                             world: None,
                             calls: None,
                             world_available: false,
@@ -466,6 +504,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -481,6 +520,7 @@ impl Session {
                             result: None,
                             error: Some(http_error_value(status, &body)),
                             has_error: true,
+                            retained_writes: false,
                             world: None,
                             calls: None,
                             world_available: false,
@@ -491,6 +531,7 @@ impl Session {
                         result: Some(ExactValue::from_serde(&body)),
                         error: None,
                         has_error: false,
+                        retained_writes: true,
                         world: None,
                         calls: None,
                         world_available: false,
@@ -503,6 +544,7 @@ impl Session {
                     result: Some(ExactValue::from_serde(&val)),
                     error: None,
                     has_error: false,
+                    retained_writes: true,
                     world: None,
                     calls: None,
                     world_available: false,
@@ -838,7 +880,7 @@ pub fn run_stories_with_hosted(
                         return Err(err);
                     }
                 };
-                let local_outcome = if out.has_error {
+                let local_outcome = if out.has_error && !out.retained_writes {
                     Outcome::DomainError
                 } else {
                     Outcome::Returned
@@ -894,6 +936,7 @@ pub fn run_stories_with_hosted(
                         result: out.result,
                         error: out.error,
                         has_error: out.has_error,
+                        retained_writes: !out.has_error,
                         world: out.world,
                         calls: out.calls,
                         world_available: out.world_available,
