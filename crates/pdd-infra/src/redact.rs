@@ -676,9 +676,9 @@ fn collect_token_pattern_spans(
                 value[..key.start()].chars().next_back(),
                 Some('?' | '&' | '#')
             );
-        if in_url_end.is_some_and(|ue| {
-            val_start >= ue && value[key.end()..val_start].chars().any(char::is_whitespace)
-        }) {
+        if (in_url_end.is_some_and(|ue| val_start >= ue) || prev_is_url_delim)
+            && value[key.end()..val_start].chars().any(char::is_whitespace)
+        {
             search_pos = key.end();
             continue;
         }

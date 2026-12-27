@@ -2156,5 +2156,14 @@ mod tests {
             let pass2 = redact_secrets(&pass1, &[]);
             assert_eq!(pass2, expected, "pass2 must be idempotent for {input}");
         }
+
+        // Combined empty URL param + short known secret obscuring `https://` must stay idempotent.
+        let empty_ht1 =
+            redact_secrets("https://ex.invalid/v1?token= connection refused", &short_ht);
+        assert_eq!(
+            empty_ht1,
+            "[redacted]tps://ex.invalid/v1?token= connection refused"
+        );
+        assert_eq!(redact_secrets(&empty_ht1, &short_ht), empty_ht1);
     }
 }
