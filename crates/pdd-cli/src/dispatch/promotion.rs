@@ -4,17 +4,23 @@ use super::{find_local_project_root, RunCliOptions};
 use crate::parser::{OptionValue, ParsedPlan};
 use pdd_core::{code_jit::*, discovery::discover_project};
 use pdd_runtime::code_jit::{
-    builder::{build_trust, promote, receipt_matches_context, verify_local_with_mode},
+    builder::{build_trust, promote, verify_local_with_mode},
     frequency::{advisory, consumer, status, Options},
+    language::{detect_project_languages, verification_toolchain_fingerprint},
     patch_store::{accept_pending_patch, patch_dir, pending_review_id},
-    process::{interpret_only, parse_binding, targets, ProcessAdapter},
+    process::{interpret_only, parse_binding, run_bounded_status, targets, ProcessAdapter},
+    sandbox::{safe_git_command, trusted_git_bin},
 };
 use serde_json::{json, Value};
 use std::{
     fs, io,
     path::Path,
     process::{Command, Stdio},
+    time::Duration,
 };
+
+const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const CONSUMER_BOOKKEEPING_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
     match plan.command_id.as_str() {
@@ -30,62 +36,18 @@ pub(super) fn handles(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> bool {
         _ => false,
     }
 }
-fn trusted_git_bin(root: &Path) -> Option<std::path::PathBuf> {
-    #[cfg(unix)]
-    {
-        for candidate in [
-            "/usr/bin/git",
-            "/bin/git",
-            "/usr/local/bin/git",
-            "/opt/homebrew/bin/git",
-        ] {
-            let p = Path::new(candidate);
-            if pdd_runtime::code_jit::sandbox::is_trusted_system_executable(p, Some(root))
-                || (candidate.starts_with("/opt/homebrew/") && p.is_file())
-            {
-                return Some(p.to_path_buf());
-            }
-        }
-        None
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        Some(std::path::PathBuf::from("git"))
-    }
-}
 
-fn safe_git(git: &Path, root: &Path) -> Command {
-    let mut cmd = Command::new(git);
-    cmd.current_dir(root)
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "protocol.ext.allow=never",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
-        cmd.env("SYSTEMROOT", sysroot);
-    }
-    cmd
-}
-
-/// Check whether every scoped unit file is tracked and clean against `HEAD`.
-/// Caller MUST verify `ws.is_approved()?` before invoking any repository subprocess (P0-2).
+/// Check whether every scoped unit file is tracked and clean against `HEAD` using trusted
+/// system `git`, cleared environment, disabled hooks/fsmonitor, and bounded wall-clock
+/// deadlines (P0-3, P1-10).
+/// Caller MUST verify `ws.is_approved()?` before invoking any repository subprocess.
 fn committed(root: &Path, pin: &Snapshot) -> bool {
-    let Some(git) = trusted_git_bin(root) else {
+    let Ok(git) = trusted_git_bin(Some(root)) else {
         return false;
     };
     let unit = pin.unit();
-    unit.has_owner()
+    let paths: Vec<&str> = unit
+        .has_owner()
         .then_some(unit.owner())
         .into_iter()
         .chain(
@@ -95,17 +57,38 @@ fn committed(root: &Path, pin: &Snapshot) -> bool {
                 .chain(unit.inputs())
                 .map(String::as_str),
         )
-        .all(|path| {
-            safe_git(&git, root)
-                .args(["ls-files", "--error-unmatch", "--", path])
-                .status()
-                .is_ok_and(|s| s.success())
-                && safe_git(&git, root)
-                    .args(["diff", "--quiet", "HEAD", "--", path])
-                    .status()
-                    .is_ok_and(|s| s.success())
-        })
+        .collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let Ok(scratch) = tempfile::Builder::new().prefix("pdd-git-").tempdir() else {
+        return false;
+    };
+    let mut ls_cmd = safe_git_command(&git, root, Some(scratch.path()));
+    ls_cmd
+        .args(["ls-files", "--error-unmatch", "--"])
+        .args(&paths);
+    if !run_bounded_status(&mut ls_cmd, GIT_CHECK_TIMEOUT).is_ok_and(|s| s.success()) {
+        return false;
+    }
+    let mut diff_cmd = safe_git_command(&git, root, Some(scratch.path()));
+    diff_cmd
+        .args(["diff", "--quiet", "HEAD", "--"])
+        .args(&paths);
+    run_bounded_status(&mut diff_cmd, GIT_CHECK_TIMEOUT).is_ok_and(|s| s.success())
 }
+
+fn open_workspace_for_root(root: &Path) -> io::Result<(serde_json::Map<String, Value>, Workspace)> {
+    let target_map = targets(root)?;
+    let bindings = target_map
+        .iter()
+        .filter(|(_, v)| !interpret_only(v))
+        .map(|(name, v)| Ok((name.clone(), parse_binding(v)?)))
+        .collect::<io::Result<_>>()?;
+    let ws = Workspace::open(root, bindings)?;
+    Ok((target_map, ws))
+}
+
 fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>> {
     let root = find_local_project_root(opts.cwd).ok_or_else(|| io::Error::other("no project"))?;
     let found =
@@ -146,20 +129,30 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
         builder: opts.env.get("PDD_JIT_BUILDER").map(Into::into),
         pdd: std::env::current_exe()?,
         repo_root: Some(root.clone()),
+        timeout: None,
     };
+
+    // P0-5: Capture and approve the initial workspace command/configuration fingerprint ONCE
+    // before iterating selected owners. If `pdd.json` or bindings drift mid-invocation during
+    // a multi-prompt compile, abort cleanly instead of silently approving new commands.
+    let (_, initial_ws) = open_workspace_for_root(&root)?;
+    let initial_commands = initial_ws.commands_fingerprint().to_owned();
+    if plan.command_id != "jit.apply" && plan.options.contains_key("--trust-workspace") {
+        initial_ws.approve()?;
+    }
+
     let mut results = vec![];
     for owner in found.visible().iter().filter(|p| {
         p.ends_with(".prompt.md") && (plan.operands.is_empty() || plan.operands.contains(p))
     }) {
-        let targets = targets(&root)?;
-        let target = targets.get(owner).unwrap_or(&Value::Null);
+        let (target_map, ws) = open_workspace_for_root(&root)?;
+        if ws.commands_fingerprint() != initial_commands {
+            return Err(io::Error::other(
+                "workspace configuration changed during invocation; re-approve required",
+            ));
+        }
+        let target = target_map.get(owner).unwrap_or(&Value::Null);
         let unbound = target.is_null();
-        let bindings = targets
-            .iter()
-            .filter(|(_, v)| !interpret_only(v))
-            .map(|(name, v)| Ok((name.clone(), parse_binding(v)?)))
-            .collect::<io::Result<_>>()?;
-        let ws = Workspace::open(&root, bindings)?;
         if plan.command_id == "jit.apply" {
             let review_id = text("--review-id")
                 .filter(|s| !s.is_empty())
@@ -176,23 +169,18 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             .filter_map(|p| p.as_str().map(String::from))
             .collect();
         inputs.extend(ws.recorded_inputs(owner)?);
-        let unit = Unit::discover(
-            &found,
-            owner,
-            inputs,
-            format!("pdd-{}", env!("CARGO_PKG_VERSION")),
-        );
+        // P1-9: Bind real compiler/interpreter & verification engine identity into Unit.toolchain.
+        let langs = detect_project_languages(&root, Some(owner), &[])?;
+        let toolchain_fp =
+            verification_toolchain_fingerprint(&root, &langs, None, Some(&adapter.pdd));
+        let unit = Unit::discover(&found, owner, inputs, toolchain_fp);
         let pin = unit
             .capture(&root)
             .map_err(|d| io::Error::other(d.reason))?;
-        if plan.options.contains_key("--trust-workspace") {
-            ws.approve()?;
-        }
         let trust = build_trust(&ws, owner, &pin)?;
-        let valid_receipt = trust
-            .receipt
-            .as_ref()
-            .filter(|r| receipt_matches_context(&ws, owner, &pin, r).unwrap_or(false));
+        let valid_receipt = (trust.route == Route::Local)
+            .then_some(trust.receipt.as_ref())
+            .flatten();
         let decision = classify_code_unit_freshness(
             trust.receipt.as_ref().map(Receipt::baseline),
             Ok(&pin),
@@ -217,8 +205,6 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
             continue;
         }
         options.compile_hints = advisory(&root, opts.env, &pin);
-        // Enforce workspace approval BEFORE running any repository Git subprocess (P0-2),
-        // and check shared failure suppression under the flight lock inside `verify_local_with_mode` (P1-9).
         let info = if !options.excluded
             && !unbound
             && !pin.unit().owned().is_empty()
@@ -241,9 +227,11 @@ fn execute(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> io::Result<Vec<Value>
     }
     Ok(results)
 }
+
 fn watchable(ws: &Workspace, owner: &str) -> io::Result<bool> {
     Ok(ws.history(owner)?.is_none() && !patch_dir(ws, owner)?.join("candidate.json").exists())
 }
+
 pub(super) fn dispatch(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
     match execute(plan, opts) {
         Ok(rows) => {
@@ -256,6 +244,7 @@ pub(super) fn dispatch(plan: &ParsedPlan, opts: &RunCliOptions<'_>) -> i32 {
         }
     }
 }
+
 pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
     if opts.env.contains_key("PDD_JIT_VERIFY")
         || plan.options.keys().any(|k| {
@@ -312,10 +301,10 @@ pub(super) fn background(plan: &ParsedPlan, opts: &RunCliOptions<'_>) {
         if opts.stdin_is_tty {
             cmd.env("PDD_JIT_INTERACTIVE", "1");
         }
-        // Consumers never generate. Finish their local bookkeeping before
-        // returning so a short-lived checkout or HOME can be removed safely.
+        // Consumers never generate. Finish their local bookkeeping within a strict bounded
+        // deadline so a stalled subprocess can never block the foreground command (P1-10).
         if consumer(opts.env, opts.stdin_is_tty) {
-            let _ = cmd.status();
+            let _ = run_bounded_status(&mut cmd, CONSUMER_BOOKKEEPING_TIMEOUT);
         } else {
             let _ = cmd.spawn();
         }

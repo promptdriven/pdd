@@ -4,10 +4,13 @@ use super::patch_store::{safe, Files};
 use pdd_core::code_jit::Binding;
 use pdd_infra::path::is_canonical_repo_path;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -187,6 +190,279 @@ pub(super) fn normalize_command_argv(argv: &[String]) -> io::Result<Option<Norma
 /// normalizer (P0-7). For package managers, ONLY explicit safe non-install subcommands
 /// without intervening value-taking flags pass without package approval; any install, add,
 /// fetch, upgrade, exec/dlx, or ambiguous option-before-subcommand form requires approval.
+fn is_python_installer_module(module: &str) -> bool {
+    let m = module.to_ascii_lowercase();
+    matches!(
+        m.as_str(),
+        "pip"
+            | "ensurepip"
+            | "easy_install"
+            | "uv"
+            | "poetry"
+            | "pdm"
+            | "hatch"
+            | "flit"
+            | "setuptools"
+            | "pipenv"
+            | "virtualenv"
+            | "venv"
+    ) || m.starts_with("pip.")
+        || m.starts_with("uv.")
+        || m.starts_with("poetry.")
+        || m.starts_with("pdm.")
+        || m.starts_with("hatch.")
+        || m.starts_with("flit.")
+        || m.starts_with("setuptools.")
+        || m.starts_with("pipenv.")
+}
+
+fn python_command_requires_package_approval(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            return args.get(idx + 1).is_none();
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            // Reached script path argument.
+            return false;
+        }
+        if arg == "-m" {
+            let Some(module) = args.get(idx + 1) else {
+                return true;
+            };
+            return is_python_installer_module(module);
+        }
+        if arg == "-W" || arg == "-X" || arg == "--check-hash-based-pycs" {
+            if args.get(idx + 1).is_none() {
+                return true;
+            }
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--check-hash-based-pycs=") {
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            // Unrecognized long option -> fail closed.
+            return true;
+        }
+        // Walk bundled short flags (e.g. `-uB`, `-mpip`, `-umpip`, `-Wignore`, `-c...`).
+        let mut consumed_next = false;
+        let mut saw_flag = false;
+        for (byte_pos, ch) in arg[1..].char_indices() {
+            saw_flag = true;
+            match ch {
+                'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v'
+                | 'x' => {}
+                'm' => {
+                    let rest = &arg[1 + byte_pos + ch.len_utf8()..];
+                    let module = if !rest.is_empty() {
+                        rest
+                    } else if let Some(next_mod) = args.get(idx + 1) {
+                        next_mod.as_str()
+                    } else {
+                        return true;
+                    };
+                    return is_python_installer_module(module);
+                }
+                'W' | 'X' => {
+                    let rest = &arg[1 + byte_pos + ch.len_utf8()..];
+                    if rest.is_empty() {
+                        if args.get(idx + 1).is_none() {
+                            return true;
+                        }
+                        consumed_next = true;
+                    }
+                    break;
+                }
+                // Inline `-c` or any unknown short flag fails closed.
+                _ => return true,
+            }
+        }
+        if !saw_flag {
+            return true;
+        }
+        idx += if consumed_next { 2 } else { 1 };
+    }
+    // No script or safe module target supplied -> fail closed.
+    true
+}
+
+fn is_remote_or_pkg_specifier(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    lower.starts_with("npm:")
+        || lower.starts_with("jsr:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+}
+
+fn deno_command_requires_package_approval(args: &[String]) -> bool {
+    let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
+        return true;
+    };
+    if !matches!(sub.as_str(), "run" | "test" | "check" | "compile") {
+        return true;
+    }
+    let mut offline = false;
+    let mut idx = 1usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "--cached-only" | "--no-remote") {
+            offline = true;
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "-q" | "--quiet"
+                | "--no-check"
+                | "--frozen"
+                | "--no-npm"
+                | "--node-modules-dir=none"
+                | "--allow-read"
+                | "--allow-write"
+                | "--allow-env"
+                | "--allow-hrtime"
+                | "--allow-sys"
+                | "--no-lock"
+        ) || lower.starts_with("--allow-read=")
+            || lower.starts_with("--allow-write=")
+            || lower.starts_with("--allow-env=")
+            || lower.starts_with("--check=")
+            || lower.starts_with("--lock=")
+        {
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "--config" | "-c" | "--import-map" | "--ext" | "--output" | "-o" | "--lock"
+        ) {
+            let Some(val) = args.get(idx + 1) else {
+                return true;
+            };
+            if is_remote_or_pkg_specifier(val) {
+                return true;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some((flag, val)) = lower.split_once('=') {
+            if matches!(flag, "--config" | "--import-map" | "--ext" | "--output")
+                && !is_remote_or_pkg_specifier(val)
+            {
+                idx += 1;
+                continue;
+            }
+        }
+        // Any network, reload, preload, or unknown Deno flag fails closed.
+        return true;
+    }
+    let Some(target) = args.get(idx) else {
+        return true;
+    };
+    if is_remote_or_pkg_specifier(target) {
+        return true;
+    }
+    !offline
+}
+
+fn uv_command_requires_package_approval(args: &[String]) -> bool {
+    if !args.first().is_some_and(|a| a.eq_ignore_ascii_case("run")) {
+        return true;
+    }
+    let mut offline_or_no_sync = false;
+    let mut idx = 1usize;
+    while let Some(arg) = args.get(idx) {
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            // First positional command/script reached; trailing flags belong to the launched
+            // program, NOT to `uv run` (P0-6).
+            break;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "--offline" | "--no-sync") {
+            offline_or_no_sync = true;
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "-q" | "--quiet"
+                | "-v"
+                | "--verbose"
+                | "--frozen"
+                | "--locked"
+                | "--no-dev"
+                | "--no-project"
+                | "--isolated"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "--directory" | "--project" | "-p" | "--python"
+        ) {
+            if args.get(idx + 1).is_none() {
+                return true;
+            }
+            idx += 2;
+            continue;
+        }
+        if lower.starts_with("--directory=")
+            || lower.starts_with("--project=")
+            || lower.starts_with("--python=")
+        {
+            idx += 1;
+            continue;
+        }
+        // Any `--with`, `--with-requirements`, `--from`, index flag, or unknown flag fails closed.
+        return true;
+    }
+    if args.get(idx).is_none() {
+        return true;
+    }
+    !offline_or_no_sync
+}
+
+fn maven_or_gradle_requires_package_approval(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let mut offline = false;
+    for arg in args {
+        let l = arg.to_ascii_lowercase();
+        if l == "-o" || l == "--offline" {
+            offline = true;
+            continue;
+        }
+        if l.contains("install-file")
+            || l.contains("dependency:get")
+            || l.contains("dependency:resolve")
+            || l == "-u"
+            || l == "--update-snapshots"
+            || l == "--refresh-dependencies"
+            || l == "wrapper"
+        {
+            return true;
+        }
+    }
+    !offline
+}
+
 pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
     let Ok(Some(cmd)) = normalize_command_argv(argv) else {
         return !argv.is_empty();
@@ -224,26 +500,26 @@ pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
         return true;
     }
 
-    // `python -m pip` / `ensurepip` / `easy_install` (even after flags like `-u`, `-B`, `-W arg`).
     if prog == "python"
         || prog == "python3"
         || prog == "pypy"
         || prog == "pypy3"
         || matches_versioned(prog, "python")
+        || matches_versioned(prog, "pypy")
     {
-        for w in args.windows(2) {
-            if w[0] == "-m" {
-                let m = w[1].to_ascii_lowercase();
-                if m == "pip" || m.starts_with("pip.") || m == "ensurepip" || m == "easy_install" {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return python_command_requires_package_approval(args);
+    }
+
+    if prog == "deno" {
+        return deno_command_requires_package_approval(args);
+    }
+
+    if prog == "uv" {
+        return uv_command_requires_package_approval(args);
     }
 
     // JS/TS package managers: ONLY explicit safe non-install first-arg subcommands are allowed
-    // without package approval (blocks `--prefix /tmp install`, `-C dir add`, `dlx`, `exec`, etc.).
+    // without package approval (blocks `--prefix /tmp install`, `-C dir add`, `dlx`, `exec`, `x`, etc.).
     if matches!(prog, "npm" | "pnpm" | "yarn" | "bun") {
         let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
             return true;
@@ -277,17 +553,11 @@ pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
     }
 
     // Go: ONLY safe build/test/vet/run/fmt subcommands as the immediate first arg.
-    if prog == "go" {
+    if prog == "go" || matches_versioned(prog, "go") {
         let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
             return true;
         };
         return !matches!(sub.as_str(), "build" | "test" | "vet" | "run" | "fmt");
-    }
-
-    // uv: ONLY offline/no-sync run; `uv pip`, `uv add`, `uv sync`, `uv tool` require approval.
-    if prog == "uv" {
-        return !(args.first().is_some_and(|a| a.eq_ignore_ascii_case("run"))
-            && args.iter().any(|a| a == "--offline" || a == "--no-sync"));
     }
 
     // poetry: any install/add/update/sync requires approval; only `poetry check` is safe.
@@ -298,7 +568,7 @@ pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
     }
 
     // dotnet: ONLY safe build/test/run subcommands as immediate first arg (`add`/`restore`/`tool`/`nuget` require approval).
-    if prog == "dotnet" {
+    if prog == "dotnet" || matches_versioned(prog, "dotnet") {
         let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
             return true;
         };
@@ -306,19 +576,16 @@ pub(crate) fn is_package_install_command(argv: &[String]) -> bool {
     }
 
     // Swift: ONLY `swift build` / `swift test` / `swift run`.
-    if prog == "swift" {
+    if prog == "swift" || matches_versioned(prog, "swift") {
         let Some(sub) = args.first().map(|s| s.to_ascii_lowercase()) else {
             return true;
         };
         return !matches!(sub.as_str(), "build" | "test" | "run");
     }
 
-    // Maven / Gradle: reject explicit dependency-install goals/tasks.
+    // Maven / Gradle: require offline mode and reject dependency-fetch goals.
     if matches!(prog, "mvn" | "mvnw" | "gradle" | "gradlew") {
-        return args.iter().any(|a| {
-            let l = a.to_ascii_lowercase();
-            l.contains("install-file") || l.contains("dependency:get")
-        });
+        return maven_or_gradle_requires_package_approval(args);
     }
 
     false
@@ -746,6 +1013,23 @@ pub(super) fn native_start_artifact_path(
     Ok(Some(stripped.to_owned()))
 }
 
+/// Validate both `binding.build` and `binding.start` against the exact same language and
+/// command allowlist policy across generation, cache reuse, and committed-code local
+/// verification (P1-7).
+pub fn validate_binding_languages(
+    project: &BTreeSet<Language>,
+    binding: &Binding,
+) -> io::Result<()> {
+    validate_command_argv(&binding.build, true, project)?;
+    let start_is_native = validate_command_argv(&binding.start, false, project)?;
+    if start_is_native && binding.build.is_empty() {
+        return Err(io::Error::other(
+            "native start artifact requires a build command",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_candidate_languages(
     project: &BTreeSet<Language>,
     files: &Files,
@@ -767,14 +1051,185 @@ pub fn validate_candidate_languages(
             }
         }
     }
-    validate_command_argv(&binding.build, true, project)?;
-    let start_is_native = validate_command_argv(&binding.start, false, project)?;
-    if start_is_native && binding.build.is_empty() {
-        return Err(io::Error::other(
-            "native start artifact requires a build command",
-        ));
+    validate_binding_languages(project, binding)
+}
+
+fn stat_token(path: &Path) -> Option<(PathBuf, u64, u128)> {
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
     }
-    Ok(())
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((canon, meta.len(), mtime_nanos))
+}
+
+fn probe_tool_version_line(exe: &Path, tool_name: &str) -> String {
+    type VersionCacheMap = BTreeMap<(PathBuf, u64, u128), String>;
+    static CACHE: OnceLock<Mutex<VersionCacheMap>> = OnceLock::new();
+    let Some(key) = stat_token(exe) else {
+        return format!("{tool_name}:missing");
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+    let version_arg = if tool_name == "go" || matches_versioned(tool_name, "go") {
+        "version"
+    } else if tool_name == "java" || matches_versioned(tool_name, "java") {
+        "-version"
+    } else {
+        "--version"
+    };
+    let mut cmd = Command::new(&key.0);
+    cmd.arg(version_arg)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(sysroot) = std::env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", sysroot);
+    }
+    if let Some(parent) = key.0.parent() {
+        cmd.env("PATH", parent);
+    }
+    let mut line = String::new();
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let mut out = String::new();
+                    if let Some(s) = child.stdout.take() {
+                        let _ = s.take(4096).read_to_string(&mut out);
+                    }
+                    if out.trim().is_empty() {
+                        if let Some(s) = child.stderr.take() {
+                            let _ = s.take(4096).read_to_string(&mut out);
+                        }
+                    }
+                    line = out.lines().next().unwrap_or("").trim().to_owned();
+                    break;
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    }
+    let identity = format!("{}:{}:{}:{}", key.0.to_string_lossy(), key.1, key.2, line);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, identity.clone());
+    }
+    identity
+}
+
+fn find_safe_tool_in_path(tool: &str, repo_root: &Path) -> Option<PathBuf> {
+    if tool.is_empty() || tool.contains('/') || tool.contains('\\') {
+        return None;
+    }
+    let root_c = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let dir_c = fs::canonicalize(&dir).unwrap_or(dir);
+        if dir_c == root_c || dir_c.starts_with(&root_c) {
+            continue;
+        }
+        let cand = dir_c.join(tool);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir_c.join(format!("{tool}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Stable fingerprint of the active verification engine (`pdd` binary + runtime client /
+/// interpreter endpoint) AND resolved compiler/interpreter executables & versions for the
+/// project's languages and binding commands (P1-9).
+pub fn verification_toolchain_fingerprint(
+    root: &Path,
+    langs: &BTreeSet<Language>,
+    binding: Option<&Binding>,
+    pdd_bin: Option<&Path>,
+) -> String {
+    let mut tool_names: BTreeSet<String> = BTreeSet::new();
+    for lang in langs {
+        match lang {
+            Language::Rust => {
+                tool_names.insert("cargo".into());
+                tool_names.insert("rustc".into());
+            }
+            Language::JsTs => {
+                tool_names.insert("node".into());
+            }
+            Language::Python => {
+                tool_names.insert("python3".into());
+            }
+            Language::Go => {
+                tool_names.insert("go".into());
+            }
+            Language::Java => {
+                tool_names.insert("java".into());
+                tool_names.insert("javac".into());
+            }
+            Language::CSharp => {
+                tool_names.insert("dotnet".into());
+            }
+            Language::Cpp => {
+                tool_names.insert("c++".into());
+            }
+            Language::Swift => {
+                tool_names.insert("swift".into());
+            }
+            Language::Kotlin => {
+                tool_names.insert("kotlinc".into());
+            }
+        }
+    }
+    if let Some(b) = binding {
+        for argv in [&b.build, &b.start] {
+            if let Ok(Some(cmd)) = normalize_command_argv(argv) {
+                if !cmd.has_path_sep {
+                    tool_names.insert(cmd.normalized);
+                }
+            }
+        }
+    }
+    let mut resolved_tools = BTreeMap::new();
+    for tool in tool_names {
+        let entry = find_safe_tool_in_path(&tool, root)
+            .map(|p| probe_tool_version_line(&p, &tool))
+            .unwrap_or_else(|| "missing".into());
+        resolved_tools.insert(tool, entry);
+    }
+    let pdd_id = pdd_bin
+        .and_then(stat_token)
+        .map(|(p, len, mt)| format!("{}:{}:{}", p.to_string_lossy(), len, mt));
+    let core_id = pdd_core::code_jit::jit_binding_toolchain_identity(root, binding);
+    super::cache::hash(serde_json::to_vec(&(core_id, pdd_id, resolved_tools)).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -979,6 +1434,139 @@ mod tests {
             "npm".into(),
             "run".into(),
             "build".into()
+        ]));
+    }
+
+    #[test]
+    fn package_approval_enforces_fail_closed_grammars_for_python_deno_uv_and_mvn() {
+        // Attached/bundled Python `-m` forms and inline `-c` must require package approval.
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-mpip".into(),
+            "install".into(),
+            "x".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-umpip".into(),
+            "install".into(),
+            "x".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-Bum".into(),
+            "pip".into(),
+            "install".into(),
+            "x".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-m".into(),
+            "pip.main".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "python3".into(),
+            "-c".into(),
+            "import pip".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "python3".into(),
+            "-u".into(),
+            "app.py".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "python3".into(),
+            "-u".into(),
+            "-m".into(),
+            "unittest".into()
+        ]));
+
+        // Deno requires explicit offline flags before target and rejects remote/pkg specifiers.
+        assert!(is_package_install_command(&[
+            "deno".into(),
+            "install".into(),
+            "jsr:@std/path".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "deno".into(),
+            "add".into(),
+            "npm:lodash".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "deno".into(),
+            "run".into(),
+            "app.ts".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "deno".into(),
+            "run".into(),
+            "--cached-only".into(),
+            "npm:evil".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "deno".into(),
+            "run".into(),
+            "app.ts".into(),
+            "--cached-only".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "deno".into(),
+            "run".into(),
+            "--cached-only".into(),
+            "app.ts".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "deno".into(),
+            "run".into(),
+            "--no-remote".into(),
+            "app.ts".into()
+        ]));
+
+        // `uv run` only honors `--offline`/`--no-sync` among its own flags BEFORE target, never after!
+        assert!(is_package_install_command(&[
+            "uv".into(),
+            "run".into(),
+            "app.py".into(),
+            "--offline".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "uv".into(),
+            "run".into(),
+            "--".into(),
+            "app.py".into(),
+            "--no-sync".into()
+        ]));
+        assert!(is_package_install_command(&[
+            "uv".into(),
+            "run".into(),
+            "--offline".into(),
+            "--with".into(),
+            "requests".into(),
+            "app.py".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "uv".into(),
+            "run".into(),
+            "--offline".into(),
+            "app.py".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "uv".into(),
+            "run".into(),
+            "--no-sync".into(),
+            "python3".into(),
+            "app.py".into()
+        ]));
+
+        // Maven/Gradle require offline flag.
+        assert!(is_package_install_command(&[
+            "mvn".into(),
+            "package".into()
+        ]));
+        assert!(!is_package_install_command(&[
+            "mvn".into(),
+            "-o".into(),
+            "package".into()
         ]));
     }
 }

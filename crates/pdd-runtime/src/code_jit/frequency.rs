@@ -100,10 +100,14 @@ pub(super) fn observe_revision(
     transaction(ws, |ledger| {
         let c = ledger.units.entry(key(ws, pin)).or_default();
         if c.revision != effective_rev {
-            let transition_edited = if c.revision.is_empty() {
+            // Preserve the real edit timestamp whenever filesystem mtimes actually advanced
+            // past the prior revision's edit time; fall back to observation time `now` ONLY
+            // when an edit time cannot be established (e.g., input file deletion where
+            // remaining mtimes did not advance) (P1-12).
+            let transition_edited = if c.revision.is_empty() || edited > c.edited {
                 edited
             } else {
-                edited.max(now)
+                now
             };
             *c = Counter {
                 revision: effective_rev.to_owned(),
@@ -264,4 +268,88 @@ pub(super) fn status_revision(
         "failure": c.and_then(|c| c.failure.as_ref()),
         "last_edit": c.map(|c| c.edited)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdd_core::code_jit::{Binding, Unit};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn quiet_clock_uses_actual_edit_time_when_known_and_falls_back_on_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(root.join("prompts")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(root.join("prompts/add.prompt.md"), "# Add v1\n").unwrap();
+        let ws = Workspace::at(
+            &root,
+            &state,
+            BTreeMap::from([(
+                "prompts/add.prompt.md".into(),
+                Binding {
+                    kind: "cli".into(),
+                    build: vec![],
+                    start: vec!["python3".into(), "add.py".into()],
+                    env: vec![],
+                },
+            )]),
+        )
+        .unwrap();
+        let unit = Unit::new(
+            Some("prompts/add.prompt.md".into()),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        let pin = unit.capture(&root).unwrap();
+
+        // Initial observation at t=100, edited=50.
+        let mut opts = Options {
+            run_id: Some("r1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            observe_revision(&ws, &pin, "rev1", State::PromptOnly, &opts, 100, 50, false)
+                .unwrap()
+                .action,
+            "wait"
+        );
+
+        // Developer edits at t=120, waits 5 minutes until t=420, then runs 3 times in 2s.
+        // Because edited (120) > prior c.edited (50), quiet clock uses real edit time (120):
+        // 420 - 120 = 300s >= 30s -> builds immediately on the 3rd run!
+        for (idx, now) in [(1, 420), (2, 421), (3, 422)] {
+            opts.run_id = Some(format!("v2-{idx}"));
+            let g = observe_revision(&ws, &pin, "rev2", State::PromptOnly, &opts, now, 120, false)
+                .unwrap();
+            if idx < 3 {
+                assert_eq!(g.action, "wait");
+            } else {
+                assert_eq!(
+                    g.action, "build",
+                    "must respect real edit time 120 vs now 422"
+                );
+            }
+        }
+
+        // Now simulate input deletion: revision changes to rev3, but remaining file mtime
+        // did NOT advance (edited=120 <= prior c.edited=120) -> falls back to observation time now=500.
+        for (idx, now) in [(1, 500), (2, 501), (3, 502)] {
+            opts.run_id = Some(format!("v3-{idx}"));
+            let g = observe_revision(&ws, &pin, "rev3", State::PromptOnly, &opts, now, 120, false)
+                .unwrap();
+            assert_eq!(
+                g.action, "wait",
+                "deletion with stale mtime must wait 30s from observation"
+            );
+        }
+        // After 30 quiet seconds from observation (530 - 500 == 30), build proceeds.
+        opts.run_id = Some("v3-4".into());
+        let g =
+            observe_revision(&ws, &pin, "rev3", State::PromptOnly, &opts, 530, 120, false).unwrap();
+        assert_eq!(g.action, "build");
+    }
 }

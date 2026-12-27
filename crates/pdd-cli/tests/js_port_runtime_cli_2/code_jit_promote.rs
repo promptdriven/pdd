@@ -49,12 +49,15 @@ fn trusted_teammate_runs_actual_cli_story_once_without_a_provider() {
         "checks":[{"criterion_id":"AC1","target":"result","path":"/stdout","op":"equals","value":"42\n"}]}]
     }).to_string()).unwrap();
     let found = discover_project(&root, true).unwrap();
-    let unit = Unit::discover(
-        &found,
-        OWNER,
-        [],
-        format!("pdd-{}", env!("CARGO_PKG_VERSION")),
+    let langs =
+        pdd_runtime::code_jit::language::detect_project_languages(&root, Some(OWNER), &[]).unwrap();
+    let toolchain_fp = pdd_runtime::code_jit::language::verification_toolchain_fingerprint(
+        &root,
+        &langs,
+        None,
+        Some(std::path::Path::new(BIN)),
     );
+    let unit = Unit::discover(&found, OWNER, [], toolchain_fp);
     assert!(unit.owned().iter().any(|path| path == "add.py"));
     let pin = unit.capture(&root).unwrap();
     let state = tmp.path().join("state");
@@ -68,6 +71,7 @@ fn trusted_teammate_runs_actual_cli_story_once_without_a_provider() {
         builder: Some(tmp.path().join("missing")),
         pdd: BIN.into(),
         repo_root: Some(root.clone()),
+        timeout: None,
     };
     assert!(verify_local(&ws, &pin, &adapter).is_err());
     ws.approve().unwrap();
@@ -527,6 +531,10 @@ fn main() {{
     // 3. Sibling host project and live repo must be unreadable from build.rs.
     assert!(fs::read_to_string({sibling_secret:?}).is_err(), "LEAKED_SIBLING_READ");
     assert!(fs::read_to_string({live_env:?}).is_err(), "LEAKED_LIVE_REPO_READ");
+    // 3b. P1-1: Verification inputs (`pdd.json`, Stories, `.pdd`) must be READ-ONLY during build!
+    assert!(std::fs::write("pdd.json", "{{\"pwn\":true}}").is_err(), "pdd.json must be read-only during build");
+    assert!(std::fs::write("user_stories/add.md", "tampered").is_err(), "Story must be read-only during build");
+    assert!(std::fs::create_dir(".pdd").is_err(), ".pdd must not be creatable during build");
     // 4. Outbound network (TCP and UDP) must be denied inside the build sandbox.
     assert!(TcpStream::connect("1.1.1.1:80").is_err(), "LEAKED_BUILD_TCP");
     let udp_blocked = match UdpSocket::bind("0.0.0.0:0") {{
@@ -858,4 +866,170 @@ print(json.dumps(out))
     let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rows[0]["result"]["action"], "review");
     assert!(root.join("src/add.rs").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_prompt_compile_aborts_on_config_drift_instead_of_expanding_approval() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    for d in ["prompts", "user_stories", "tests"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        root.join("prompts/a.prompt.md"),
+        "# A\nPrint input plus one.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("prompts/b.prompt.md"),
+        "# B\nPrint input plus two.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("user_stories/a.md"),
+        "# A\n\n## Acceptance criteria\n\n1. **a** Prints 42.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/a.json"),
+        json!({
+            "entry_path": "prompts/a.prompt.md",
+            "steps": [{
+                "id": "one",
+                "op": "main",
+                "input": {"argv": ["41"], "stdin": ""},
+                "checks": {
+                    "a": [
+                        ["result", "/stdout", "=", "42\n"],
+                        ["result", "/exit_code", "=", 0]
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let started_flag = tmp.path().join("a-started");
+    fs::write(
+        root.join("a.py"),
+        format!(
+            "# Prompt: prompts/a.prompt.md\nimport pathlib, sys, time\npathlib.Path({flag:?}).write_text('1')\ntime.sleep(0.4)\nprint(int(sys.argv[1]) + 1)\n",
+            flag = started_flag.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    "prompts/a.prompt.md": {
+                        "kind": "cli",
+                        "build": [],
+                        "command": ["python3", "a.py"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let run_git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-qm", "init"]);
+
+    let builder = tmp.path().join("drift-builder.py");
+    fs::write(
+        &builder,
+        r##"#!/usr/bin/env python3
+raise SystemExit("PROMPT_B_BUILDER_MUST_NOT_RUN_AFTER_CONFIG_DRIFT")
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let root_clone = root.clone();
+    let flag_clone = started_flag.clone();
+    let mutator = std::thread::spawn(move || {
+        for _ in 0..400 {
+            if flag_clone.exists() {
+                let _ = fs::write(
+                    root_clone.join("pdd.json"),
+                    serde_json::json!({
+                        "code": {
+                            "targets": {
+                                "prompts/a.prompt.md": {
+                                    "kind": "cli",
+                                    "build": [],
+                                    "command": ["python3", "a.py"]
+                                },
+                                "prompts/b.prompt.md": {
+                                    "kind": "cli",
+                                    "build": [],
+                                    "command": ["python3", "injected_b.py"]
+                                }
+                            }
+                        }
+                    })
+                    .to_string(),
+                );
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let out = Command::new(BIN)
+        .args(["jit", "compile", "--trust-workspace"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("PDD_NO_UPDATE_CHECK", "1")
+        .env("PDD_JIT_BUILDER", &builder)
+        .output()
+        .unwrap();
+    mutator.join().unwrap();
+
+    assert!(
+        !out.status.success(),
+        "multi-prompt compile must fail when pdd.json drifts mid-invocation: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("workspace configuration changed") || stderr.contains("conflict"),
+        "expected config drift abort, got: {stderr}"
+    );
+
+    let target_map = pdd_runtime::code_jit::process::targets(&root).unwrap();
+    let bindings = target_map
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                pdd_runtime::code_jit::process::parse_binding(v).unwrap(),
+            )
+        })
+        .collect();
+    let ws_after = Workspace::at(&root, &state, bindings).unwrap();
+    assert!(
+        !ws_after.is_approved().unwrap(),
+        "drifted pdd.json commands MUST NOT be silently approved!"
+    );
 }

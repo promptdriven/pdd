@@ -1,11 +1,11 @@
 // Prompt: prompts/cli/code-space-jit-promote.prompt.md
 
-use super::{
-    cache::{directory, hash, lock, read, save},
-    language::{extension_language, manifest_language},
+use super::cache::{directory, hash, lock, read, save};
+use pdd_core::code_jit::{
+    jit_artifact_dir, jit_context_digest_from, jit_is_secret_path, jit_is_story_or_scenario_path,
+    jit_is_workspace_input, jit_safe_path, jit_workspace_context_digest, Binding, Origin, Snapshot,
+    Unit, Workspace,
 };
-use pdd_core::code_jit::{Binding, Origin, Snapshot, Unit, Workspace};
-use pdd_infra::path::is_canonical_repo_path;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -21,222 +21,23 @@ use tempfile::NamedTempFile;
 pub type Files = BTreeMap<String, String>;
 
 pub(super) fn artifact_dir(part: &str) -> bool {
-    matches!(
-        part,
-        ".venv"
-            | "venv"
-            | "__pycache__"
-            | ".pytest_cache"
-            | "dist"
-            | "build"
-            | ".build"
-            | "out"
-            | "bin"
-    )
+    jit_artifact_dir(part)
 }
 
 pub(super) fn safe(path: &str) -> bool {
-    is_canonical_repo_path(path)
-        && !path.contains(':')
-        && !path
-            .split('/')
-            .any(|part| matches!(part, ".git" | ".pdd" | "target" | "node_modules"))
+    jit_safe_path(path)
 }
 
-/// Returns true for secret, credential, and private-key files/directories that must
-/// never be copied into the throwaway workspace or written by a candidate.
 pub(super) fn is_secret_path(path: &str) -> bool {
-    let lower_full = path.to_ascii_lowercase();
-    if lower_full.contains(".git/credentials")
-        || lower_full.ends_with(".cargo/credentials")
-        || lower_full.ends_with(".cargo/credentials.toml")
-        || lower_full.ends_with(".docker/config.json")
-    {
-        return true;
-    }
-    for part in path.split('/') {
-        let lower = part.to_ascii_lowercase();
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || matches!(
-                lower.as_str(),
-                ".npmrc"
-                    | ".yarnrc"
-                    | ".yarnrc.yml"
-                    | ".netrc"
-                    | ".pypirc"
-                    | ".gemrc"
-                    | ".git-credentials"
-                    | ".htpasswd"
-                    | ".pgpass"
-                    | ".my.cnf"
-                    | ".dockercfg"
-                    | ".secrets"
-                    | ".ssh"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".kube"
-                    | ".docker"
-                    | ".azure"
-                    | ".gcloud"
-                    | ".gcp"
-                    | "credentials"
-                    | "credentials.json"
-                    | "credentials.toml"
-                    | "credentials.yaml"
-                    | "credentials.yml"
-                    | "service-account.json"
-                    | "service_account.json"
-                    | "kubeconfig"
-                    | "secrets.json"
-                    | "secrets.yaml"
-                    | "secrets.yml"
-                    | "secrets.toml"
-                    | "master.key"
-                    | "secret.key"
-                    | "private.key"
-                    | "application_default_credentials.json"
-                    | ".dev.vars"
-                    | "auth.json"
-                    | "nuget.config"
-                    | "token.json"
-                    | "tokens.json"
-                    | "secret.json"
-                    | "secret.yaml"
-                    | "secret.yml"
-                    | "secret.toml"
-                    | "terraform.tfvars"
-                    | ".terraform.tfvars"
-            )
-            || lower.ends_with(".tfvars")
-            || ((lower.starts_with("service-account") || lower.starts_with("service_account"))
-                && lower.ends_with(".json"))
-            || lower.starts_with("id_rsa")
-            || lower.starts_with("id_ed25519")
-            || lower.starts_with("id_ecdsa")
-            || lower.starts_with("id_dsa")
-            || lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.ends_with(".p12")
-            || lower.ends_with(".pfx")
-            || lower.ends_with(".jks")
-            || lower.ends_with(".keystore")
-            || lower.ends_with(".pkcs12")
-            || lower.ends_with(".p8")
-            || lower.ends_with(".ppk")
-            || lower.ends_with(".kdbx")
-            || lower.ends_with(".ovpn")
-            || lower.ends_with(".age")
-            || lower.ends_with(".gpg")
-        {
-            return true;
-        }
-    }
-    false
+    jit_is_secret_path(path)
 }
 
-/// Returns true strictly for Story markdown definitions and scenario JSON files,
-/// never for ordinary executable source files placed under `tests/` (such as `tests/add.py`).
 pub(super) fn is_story_or_scenario_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".story.md") || lower.ends_with(".scenario.json") {
-        return true;
-    }
-    if (lower.starts_with("user_stories/") || lower.starts_with("stories/"))
-        && lower.ends_with(".md")
-    {
-        return true;
-    }
-    if (lower.starts_with("tests/") || lower.starts_with("test/")) && lower.ends_with(".json") {
-        return true;
-    }
-    false
+    jit_is_story_or_scenario_path(path)
 }
 
-fn is_ephemeral_intermediate_file(path: &str) -> bool {
-    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let lower = filename.to_ascii_lowercase();
-    if matches!(lower.as_str(), ".ds_store" | "thumbs.db" | ".coverage")
-        || lower.starts_with(".pdd-tmp-")
-        || lower.starts_with(".pdd-bak-")
-        || lower.starts_with(".pdd-rb-")
-        || lower.starts_with(".pdd-rbak-")
-    {
-        return true;
-    }
-    Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "pyc" | "pyo" | "tsbuildinfo" | "swp" | "swo" | "tmp"
-            )
-        })
-}
-
-fn is_unrelated_doc_or_notes_file(path: &str) -> bool {
-    if is_story_or_scenario_path(path) {
-        return false;
-    }
-    let lower_full = path.to_ascii_lowercase();
-    if lower_full.starts_with("prompts/")
-        || lower_full.starts_with("contracts/")
-        || lower_full.ends_with(".prompt.md")
-    {
-        return false;
-    }
-    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let lower = filename.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "cmakelists.txt" | "requirements.txt" | "constraints.txt" | "meson_options.txt"
-    ) || (lower.starts_with("requirements") && lower.ends_with(".txt"))
-    {
-        return false;
-    }
-    if lower == "readme"
-        || lower.starts_with("readme.")
-        || lower == "changelog"
-        || lower.starts_with("changelog.")
-        || lower == "license"
-        || lower.starts_with("license.")
-        || lower == "notice"
-        || lower.starts_with("notice.")
-        || lower.starts_with("contributing.")
-        || lower.starts_with("code_of_conduct.")
-        || lower == "notes.txt"
-    {
-        return true;
-    }
-    false
-}
-
-/// Unified workspace-file predicate shared identically by `copy_workspace`,
-/// `snapshot_workspace_inputs`, and `snapshot_workspace_state`.
-/// Every ordinary non-secret file that enters the throwaway copy (source, manifests,
-/// lockfiles, app config/data such as `src/rates.json` or `appsettings.json`, extensionless
-/// fixtures, prompts, contracts, Stories) is BOTH copied and hashed; unrelated docs/notes
-/// (`README.md`, `notes.txt`), ephemeral caches, and secrets are neither copied nor hashed
-/// unless explicitly declared in `unit`.
 pub(super) fn is_workspace_input(path: &str) -> bool {
-    if !safe(path) || is_secret_path(path) || is_ephemeral_intermediate_file(path) {
-        return false;
-    }
-    if extension_language(path).is_some()
-        || is_story_or_scenario_path(path)
-        || Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|f| manifest_language(f).is_some())
-    {
-        return true;
-    }
-    !is_unrelated_doc_or_notes_file(path)
+    jit_is_workspace_input(path)
 }
 
 fn paths(unit: &Unit) -> impl Iterator<Item = &str> {
@@ -605,16 +406,24 @@ pub(super) fn snapshot_workspace_state(
     Ok((ws_inputs, cache_ws_inputs, stories))
 }
 
-/// Deterministic digest from pre-computed workspace inputs and Stories.
-pub(super) fn context_digest_from(ws_inputs: &Files, stories: &Files) -> io::Result<String> {
-    Ok(hash(serde_json::to_vec(&(ws_inputs, stories))?))
+/// Deterministic digest from pre-computed workspace inputs, Stories, and binding/verifier
+/// toolchain identity (matches `pdd_core::code_jit::trust` byte-for-byte) (P1-8, P1-9).
+pub(super) fn context_digest_from(
+    ws_inputs: &Files,
+    stories: &Files,
+    root: &Path,
+    binding: Option<&Binding>,
+) -> io::Result<String> {
+    jit_context_digest_from(ws_inputs, stories, root, binding)
 }
 
-/// Deterministic digest combining verified workspace inputs and Stories for receipt binding.
-pub(super) fn context_digest(root: &Path, unit: &Unit, owner: &str) -> io::Result<String> {
-    let (ws, _, stories) = snapshot_workspace_state(root, unit)?;
-    let _ = owner;
-    context_digest_from(&ws, &stories)
+/// Deterministic digest combining verified workspace inputs, Stories, and toolchain identity.
+pub(super) fn context_digest(
+    root: &Path,
+    unit: &Unit,
+    binding: Option<&Binding>,
+) -> io::Result<String> {
+    jit_workspace_context_digest(root, unit, binding)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1526,14 +1335,144 @@ fn displaced_backup_intact(backup_path: &Path, expected_old_hash: &str) -> io::R
     Ok(hash(bytes) == expected_old_hash)
 }
 
-/// Remove a displaced backup ONLY after re-verifying its contents still equal `expected_old_hash`.
-/// Preserves the file on disk and returns `Ok(false)` if an open-descriptor write occurred (P0-6).
-fn finalize_displaced_backup(backup_path: &Path, expected_old_hash: &str) -> io::Result<bool> {
-    if !displaced_backup_intact(backup_path, expected_old_hash)? {
-        return Ok(false);
+const DISPLACED_RETENTION_SECS: u64 = 24 * 60 * 60;
+
+fn ensure_dir_no_symlinks(base: &Path, rel_parts: &[&str]) -> io::Result<PathBuf> {
+    let mut cur = base.to_path_buf();
+    for part in rel_parts {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::other(
+                        "unsafe symlink in displaced recovery path",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    fs::remove_file(backup_path)?;
-    Ok(true)
+    Ok(cur)
+}
+
+#[derive(Serialize, Deserialize)]
+struct RetainedDisplacedMeta {
+    rel: String,
+    expected_old_hash: String,
+    retained_at: u64,
+}
+
+/// Move a displaced original backup out of the Git working tree via atomic same-inode `rename`
+/// into durable recovery storage instead of unlinking it during publication (P0-2).
+/// Because `rename` preserves the exact inode (link count >= 1), any concurrent developer editor
+/// holding an already-open writable file descriptor continues writing directly into the retained
+/// inode and zero edits can ever be discarded when the descriptor closes.
+fn retain_displaced_backup(
+    ws: &Workspace,
+    tx_id: &str,
+    rel: &str,
+    backup_path: &Path,
+    expected_old_hash: &str,
+) -> io::Result<PathBuf> {
+    let file_key = hash(rel);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let state_dir = ensure_dir_no_symlinks(ws.state_dir(), &["displaced", ws.id(), tx_id])?;
+    let state_dst = state_dir.join(format!("{file_key}.orig"));
+
+    let retained_path = match fs::rename(backup_path, &state_dst) {
+        Ok(()) => {
+            let meta_path = state_dir.join(format!("{file_key}.meta.json"));
+            let _ = save(
+                &meta_path,
+                &RetainedDisplacedMeta {
+                    rel: rel.to_owned(),
+                    expected_old_hash: expected_old_hash.to_owned(),
+                    retained_at: now_secs,
+                },
+            );
+            state_dst
+        }
+        Err(_) => {
+            // Cross-device mount (`EXDEV`): keep the exact displaced inode on the SAME filesystem
+            // under `.pdd/jit-displaced/<tx_id>/` (excluded from workspace snapshots & builds)
+            // rather than ever unlinking an inode that could still have an open writer.
+            let local_dir = ensure_dir_no_symlinks(ws.root(), &[".pdd", "jit-displaced", tx_id])?;
+            let local_dst = local_dir.join(format!("{file_key}.orig"));
+            fs::rename(backup_path, &local_dst)?;
+            let meta_path = local_dir.join(format!("{file_key}.meta.json"));
+            let _ = save(
+                &meta_path,
+                &RetainedDisplacedMeta {
+                    rel: rel.to_owned(),
+                    expected_old_hash: expected_old_hash.to_owned(),
+                    retained_at: now_secs,
+                },
+            );
+            local_dst
+        }
+    };
+    prune_aged_displaced_backups(&ws.state_dir().join("displaced").join(ws.id()), now_secs);
+    Ok(retained_path)
+}
+
+/// Best-effort pruning ONLY of retained displaced backups older than 24 hours whose content
+/// still equals the original baseline hash (never pruning active or developer-modified inodes).
+fn prune_aged_displaced_backups(displaced_ws_dir: &Path, now_secs: u64) {
+    let Ok(tx_entries) = fs::read_dir(displaced_ws_dir) else {
+        return;
+    };
+    for tx in tx_entries.flatten() {
+        let tx_path = tx.path();
+        let Ok(files) = fs::read_dir(&tx_path) else {
+            continue;
+        };
+        let mut remaining = 0usize;
+        for f in files.flatten() {
+            let path = f.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                remaining += 1;
+                continue;
+            };
+            if !name.ends_with(".meta.json") {
+                continue;
+            }
+            let stem = name.trim_end_matches(".meta.json");
+            let orig = tx_path.join(format!("{stem}.orig"));
+            let can_prune = (|| -> Option<bool> {
+                let meta: RetainedDisplacedMeta = read(&path).ok()??;
+                if now_secs.saturating_sub(meta.retained_at) < DISPLACED_RETENTION_SECS {
+                    return Some(false);
+                }
+                let m = fs::symlink_metadata(&orig).ok()?;
+                let mtime = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                if now_secs.saturating_sub(mtime) < DISPLACED_RETENTION_SECS {
+                    return Some(false);
+                }
+                Some(displaced_backup_intact(&orig, &meta.expected_old_hash).unwrap_or(false))
+            })()
+            .unwrap_or(false);
+            if can_prune {
+                let _ = fs::remove_file(&orig);
+                let _ = fs::remove_file(&path);
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 && fs::read_dir(&tx_path).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = fs::remove_dir(&tx_path);
+        }
+    }
 }
 
 /// Write durable original copies + recovery journal under `tx_dir` before replacing any
@@ -1630,6 +1569,7 @@ impl Candidate {
             .partition(|p| self.before.contains_key(p));
         let mut info = ResultInfo::new("publish");
         let review = !accept && !existing.is_empty();
+        let mut accepted_saved_diff: Option<(Vec<u8>, String)> = None;
         if let Some(expected_rid) = accept_review_id {
             if expected_rid.is_empty() {
                 return Err(io::Error::other("review id required"));
@@ -1641,21 +1581,27 @@ impl Candidate {
             if stored.review_id.as_deref() != Some(expected_rid) {
                 return Err(io::Error::other("review superseded or mismatched"));
             }
+            let mut stored_candidate = stored.candidate;
+            stored_candidate.narrow();
             if live != self.expected(false)
                 || live_ws != self.expected_workspace_inputs(false)
-                || stored.candidate.pin != self.pin
-                || stored.candidate.outputs != self.outputs
+                || stored_candidate.pin != self.pin
+                || stored_candidate.outputs != self.outputs
+                || stored_candidate.binding != self.binding
+                || stored_candidate.before != self.before
+                || stored_candidate.workspace_inputs != self.workspace_inputs
+                || stored_candidate.story_hashes != self.story_hashes
             {
                 return Err(io::Error::other("conflict"));
             }
             let expected_diff_hash = stored
                 .diff_hash
-                .as_deref()
                 .ok_or_else(|| io::Error::other("conflict"))?;
-            let actual_diff_hash = fs::read(&patch).ok().map(hash);
-            if actual_diff_hash.as_deref() != Some(expected_diff_hash) {
+            let saved_diff_bytes = fs::read(&patch).map_err(|_| io::Error::other("conflict"))?;
+            if hash(&saved_diff_bytes) != expected_diff_hash {
                 return Err(io::Error::other("conflict"));
             }
+            accepted_saved_diff = Some((saved_diff_bytes, expected_diff_hash));
         } else if live != self.before || live_ws != self.workspace_inputs {
             if live == self.expected(true)
                 && live_ws == self.expected_workspace_inputs(true)
@@ -1703,7 +1649,17 @@ impl Candidate {
             &diff_digest,
         ))?);
         if let Some(expected_rid) = accept_review_id {
-            if review_id != expected_rid {
+            // P0-1: Require the on-disk reviewed diff bytes, the stored `diff_hash`, and the
+            // freshly reconstructed canonical unified diff to match bit-for-bit AND equal the
+            // digest bound into `expected_rid`.
+            let Some((saved_bytes, stored_diff_hash)) = accepted_saved_diff else {
+                return Err(io::Error::other("conflict"));
+            };
+            if saved_bytes != unified.as_bytes()
+                || stored_diff_hash != diff_digest
+                || hash(&saved_bytes) != diff_digest
+                || review_id != expected_rid
+            {
                 return Err(io::Error::other("review superseded or mismatched"));
             }
         }
@@ -1713,11 +1669,12 @@ impl Candidate {
             info.saved = existing.clone();
             info.review_id = Some(review_id.clone());
         }
-        let tx_dir = dir.join(format!(
+        let tx_id = format!(
             "tx-{}-{}",
             std::process::id(),
             TX_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
+        let tx_dir = dir.join(&tx_id);
         if accept {
             write_durable_tx_backup(&tx_dir, &originals)?;
         }
@@ -1819,13 +1776,18 @@ impl Candidate {
             } else {
                 // Derive the receipt context digest strictly from the exact verified snapshot
                 // (never re-scanning disk after checks, so unverified edits can never be certified).
-                let verified_ctx = context_digest_from(&expected_ws, &self.story_hashes)?;
+                let verified_ctx = context_digest_from(
+                    &expected_ws,
+                    &self.story_hashes,
+                    root,
+                    Some(&self.binding),
+                )?;
                 let bound = ws.rebound(owner, self.binding.clone())?;
                 bound.record_pass_with_context(
                     owner,
                     &self.pin,
                     Origin::LocalPddBuild,
-                    Some(verified_ctx),
+                    verified_ctx,
                 )?;
                 if pending.exists() {
                     let _ = fs::remove_file(&pending);
@@ -1877,19 +1839,21 @@ impl Candidate {
             }
             return Err(e);
         }
-        // Transaction fully committed: delete each displaced backup ONLY if its content still
-        // equals the exact original baseline hash (never deleting an open-descriptor write) (P0-6).
-        let mut preserved_open_fd_writes = false;
+        // Transaction fully committed: NEVER unlink displaced original inodes during publication
+        // (an already-open writable developer file descriptor could write after any hash check).
+        // Atomically rename each displaced inode into durable recovery storage outside Git so
+        // late writes to open descriptors are preserved on disk (P0-2).
+        let mut retention_failed = false;
         for entry in &installed {
             if let Some(bak) = entry.displaced_backup.as_deref() {
                 if let Some(expected_old) = self.before.get(&entry.rel) {
-                    if !finalize_displaced_backup(bak, expected_old).unwrap_or(false) {
-                        preserved_open_fd_writes = true;
+                    if retain_displaced_backup(ws, &tx_id, &entry.rel, bak, expected_old).is_err() {
+                        retention_failed = true;
                     }
                 }
             }
         }
-        if !preserved_open_fd_writes && tx_dir.exists() {
+        if !retention_failed && tx_dir.exists() {
             let _ = fs::remove_dir_all(&tx_dir);
         }
         info.written = new;
@@ -2158,11 +2122,21 @@ mod tests {
         open_writer.sync_all().unwrap();
         drop(open_writer);
         assert!(
-            !finalize_displaced_backup(displaced, &hash("baseline-v1")).unwrap(),
-            "cleanup MUST preserve displaced backup modified via open descriptor"
+            !displaced_backup_intact(displaced, &hash("baseline-v1")).unwrap(),
+            "open-descriptor modification MUST be detected before commit"
         );
+        let state_tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::at(root, state_tmp.path(), BTreeMap::new()).unwrap();
+        let retained = retain_displaced_backup(
+            &ws,
+            "tx-test",
+            "src/open_fd.rs",
+            displaced,
+            &hash("baseline-v1"),
+        )
+        .unwrap();
         assert_eq!(
-            fs::read_to_string(displaced).unwrap(),
+            fs::read_to_string(&retained).unwrap(),
             "concurrent-open-fd-save"
         );
 

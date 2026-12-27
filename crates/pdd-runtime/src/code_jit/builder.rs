@@ -5,7 +5,8 @@ use super::{
     frequency::{self, Options},
     language::{
         detect_project_languages, extension_language, is_package_install_command,
-        validate_candidate_languages,
+        validate_binding_languages, validate_candidate_languages,
+        verification_toolchain_fingerprint,
     },
     patch_store::{
         artifact_dir, context_digest, context_digest_from, copy_declared, copy_workspace, diff,
@@ -235,46 +236,7 @@ fn validate_pdd_json_diff(
 /// Validate the promoted owner's entry against the supported schema and reject ambiguous
 /// `start` vs `command` aliases (P1-7).
 fn validate_owner_target_schema(entry: &Value) -> io::Result<()> {
-    if entry.is_string() || entry.is_array() {
-        return Ok(());
-    }
-    let Some(obj) = entry.as_object() else {
-        return Err(err(
-            "pdd.json target entry must be an object, array, or string",
-        ));
-    };
-    const ALLOWED_KEYS: &[&str] = &[
-        "kind",
-        "build",
-        "start",
-        "command",
-        "inputs",
-        "env",
-        "url",
-        "ready",
-        "ready_timeout_ms",
-        "headers",
-        "tool",
-        "ports",
-        "timeout_ms",
-        "unowned",
-        "interpret_only",
-    ];
-    for key in obj.keys() {
-        if !ALLOWED_KEYS.contains(&key.as_str()) {
-            return Err(err(&format!(
-                "pdd.json target entry contains unsupported key: {key}"
-            )));
-        }
-    }
-    if let (Some(start), Some(command)) = (obj.get("start"), obj.get("command")) {
-        if start != command {
-            return Err(err(
-                "pdd.json target entry cannot define conflicting start and command values",
-            ));
-        }
-    }
-    Ok(())
+    super::process::validate_target_entry_types(entry)
 }
 
 /// Extract the promoted prompt's target object uniformly across all supported `pdd.json`
@@ -297,6 +259,10 @@ pub fn extract_owner_target_entry<'a>(config: &'a Value, owner: &str) -> Option<
 /// workspace source/config inputs, and `pdd.json` so frequency, failure suppression,
 /// and cache lookup stay strictly consistent.
 pub(super) fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<String> {
+    let owner = pin.unit().has_owner().then(|| pin.unit().owner());
+    let langs = detect_project_languages(ws.root(), owner, pin.unit().owned())?;
+    let binding = owner.and_then(|o| ws.binding(o).ok());
+    let toolchain_fp = verification_toolchain_fingerprint(ws.root(), &langs, binding, None);
     let (_, workspace_inputs, story_hashes) = snapshot_workspace_state(ws.root(), pin.unit())?;
     let config_hash = file_hash(ws.root(), "pdd.json")?;
     Ok(hash(serde_json::to_vec(&(
@@ -304,12 +270,12 @@ pub(super) fn effective_revision(ws: &Workspace, pin: &Snapshot) -> io::Result<S
         &story_hashes,
         &workspace_inputs,
         &config_hash,
+        &toolchain_fp,
     ))?))
 }
 
-/// Returns `true` only if the receipt carries a persisted workspace/Story context digest
-/// that matches the current workspace. Contextless receipts return `false` so they must
-/// migrate through local verification before reuse.
+/// Returns `true` only if the receipt carries a persisted workspace/Story/toolchain context
+/// digest that matches the current workspace. Contextless receipts return `false`.
 pub fn receipt_matches_context(
     ws: &Workspace,
     owner: &str,
@@ -319,7 +285,7 @@ pub fn receipt_matches_context(
     let Some(expected) = receipt.context_digest() else {
         return Ok(false);
     };
-    let current = context_digest(ws.root(), pin.unit(), owner)?;
+    let current = context_digest(ws.root(), pin.unit(), ws.binding(owner).ok())?;
     Ok(current == expected)
 }
 
@@ -378,10 +344,13 @@ pub fn verify_local_with_mode(
 
     // Acquire flight lock and re-snapshot AFTER acquiring so lengthy waits never use stale
     // workspace/Story context (P1-8).
-    let (flight, ws_inputs, story_hashes, current_ctx, eff_rev) = {
+    let (flight, project_langs, ws_inputs, story_hashes, current_ctx, eff_rev) = {
         let mut attempts = 0usize;
         loop {
             attempts += 1;
+            let langs = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+            let bound = ws.binding(owner).ok();
+            let tc_fp = verification_toolchain_fingerprint(ws.root(), &langs, bound, None);
             let (ws_i, cache_ws_i, stories) = snapshot_workspace_state(ws.root(), pin.unit())?;
             let config_hash = file_hash(ws.root(), "pdd.json")?;
             let eff = hash(serde_json::to_vec(&(
@@ -389,18 +358,24 @@ pub fn verify_local_with_mode(
                 &stories,
                 &cache_ws_i,
                 &config_hash,
+                &tc_fp,
             ))?);
             let fkey = hash(serde_json::to_vec(&(
                 ws.id(),
                 revision(pin),
                 &stories,
                 &ws_i,
+                &tc_fp,
             ))?);
             let flight = Flight::acquire(ws, &fkey)?;
             if !flight.waited() {
-                let ctx = context_digest_from(&ws_i, &stories)?;
-                break (flight, ws_i, stories, ctx, eff);
+                let ctx = context_digest_from(&ws_i, &stories, ws.root(), bound)?;
+                break (flight, langs, ws_i, stories, ctx, eff);
             }
+            let langs_after = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
+            let bound_after = ws.binding(owner).ok();
+            let tc_after =
+                verification_toolchain_fingerprint(ws.root(), &langs_after, bound_after, None);
             let (ws_after, cache_after, stories_after) =
                 snapshot_workspace_state(ws.root(), pin.unit())?;
             let cfg_after = file_hash(ws.root(), "pdd.json")?;
@@ -409,16 +384,18 @@ pub fn verify_local_with_mode(
                 revision(pin),
                 &stories_after,
                 &ws_after,
+                &tc_after,
             ))?);
             if fkey_after == fkey && cfg_after == config_hash {
-                let ctx = context_digest_from(&ws_after, &stories_after)?;
+                let ctx = context_digest_from(&ws_after, &stories_after, ws.root(), bound_after)?;
                 let eff_after = hash(serde_json::to_vec(&(
                     revision(pin),
                     &stories_after,
                     &cache_after,
                     &cfg_after,
+                    &tc_after,
                 ))?);
-                break (flight, ws_after, stories_after, ctx, eff_after);
+                break (flight, langs_after, ws_after, stories_after, ctx, eff_after);
             }
             if attempts >= 3 {
                 return Err(err("conflict"));
@@ -426,12 +403,10 @@ pub fn verify_local_with_mode(
         }
     };
 
-    let trust = build_trust(ws, owner, pin)?;
-    let context_ok = trust
-        .receipt
-        .as_ref()
-        .is_some_and(|r| r.context_digest() == Some(current_ctx.as_str()));
-    if trust.route == Route::Local && context_ok {
+    // P1-8: Core `workspace_trust_with_context` enforces context_digest directly; Route::Local
+    // is returned ONLY when the receipt carries a matching workspace/Story/toolchain digest.
+    let trust = build_trust_with_context(ws, owner, pin, Some(&current_ctx))?;
+    if trust.route == Route::Local {
         return Ok(ResultInfo::new("reuse"));
     }
     // Check shared flight outcome & persistent failure suppression while holding lock (P1-9).
@@ -446,16 +421,22 @@ pub fn verify_local_with_mode(
             return Err(err(&failed_reason));
         }
     }
-    let eligible_for_local_verify = (trust.route == Route::LocalStories && trust.receipt.is_none())
-        || (trust.route == Route::Local && !context_ok);
+    // Eligible when no receipt exists OR when an existing receipt matches the snapshot but lacks
+    // a matching context digest (migrating legacy/stale-context receipts via local verification).
+    let eligible_for_local_verify = trust.route == Route::LocalStories
+        && (trust.receipt.is_none()
+            || trust.receipt.as_ref().is_some_and(|r| {
+                r.matches(pin) && r.context_digest() != Some(current_ctx.as_str())
+            }));
     if !eligible_for_local_verify || pin.unit().owned().is_empty() {
         return Err(err("local verification requires approved committed code"));
     }
-    // Enforce package-approval boundary on local verification too (P0-7).
-    if let Ok(bound) = ws.binding(owner) {
-        if is_package_install_command(&bound.build) || is_package_install_command(&bound.start) {
-            return Err(err("package approval required"));
-        }
+    // P1-7 & P0-6: Enforce full language allowlist AND package-approval boundary on BOTH
+    // build and start commands for committed-code local verification!
+    let bound = ws.binding(owner)?;
+    validate_binding_languages(&project_langs, bound)?;
+    if is_package_install_command(&bound.build) || is_package_install_command(&bound.start) {
+        return Err(err("package approval required"));
     }
     flight.clear_failure()?;
     let tmp = scratch(ws)?;
@@ -505,8 +486,8 @@ pub fn verify_local_with_mode(
     {
         return Err(err("conflict"));
     }
-    let verified_ctx = context_digest_from(&before_ws, &story_hashes)?;
-    ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, Some(verified_ctx))?;
+    let verified_ctx = context_digest_from(&before_ws, &story_hashes, ws.root(), Some(bound))?;
+    ws.record_pass_with_context(owner, pin, Origin::LocalStoryRun, verified_ctx)?;
     flight.clear_failure()?;
     frequency::failure_revision(ws, pin, &eff_rev, None)?;
     Ok(ResultInfo::new("verify-local"))
@@ -515,6 +496,15 @@ pub fn verify_local_with_mode(
 /// Check workspace approval even when the prompt has no execution binding yet.
 /// An unbound prompt cannot bypass explicit workspace approval.
 pub fn build_trust(ws: &Workspace, owner: &str, pin: &Snapshot) -> io::Result<Trust> {
+    build_trust_with_context(ws, owner, pin, None)
+}
+
+pub fn build_trust_with_context(
+    ws: &Workspace,
+    owner: &str,
+    pin: &Snapshot,
+    expected_context: Option<&str>,
+) -> io::Result<Trust> {
     if ws.binding(owner).is_err() {
         let (approved, ask) = ws.workspace_approval()?;
         return Ok(Trust {
@@ -523,7 +513,7 @@ pub fn build_trust(ws: &Workspace, owner: &str, pin: &Snapshot) -> io::Result<Tr
             receipt: None,
         });
     }
-    ws.workspace_trust(owner, pin)
+    ws.workspace_trust_with_context(owner, pin, expected_context)
 }
 
 /// Verify a candidate retrieved from the machine-local content-addressed cache inside
@@ -623,6 +613,8 @@ pub fn promote(
             attempts += 1;
             let langs = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
             let lkey: Vec<&'static str> = langs.iter().map(|l| l.label()).collect();
+            let bound = ws.binding(owner).ok();
+            let tc_fp = verification_toolchain_fingerprint(ws.root(), &langs, bound, None);
             let (ws_i, cache_ws_i, stories) = snapshot_workspace_state(ws.root(), pin.unit())?;
             let cfg_h = file_hash(ws.root(), "pdd.json")?;
             let eff = hash(serde_json::to_vec(&(
@@ -630,22 +622,25 @@ pub fn promote(
                 &stories,
                 &cache_ws_i,
                 &cfg_h,
+                &tc_fp,
             ))?);
             let key = hash(serde_json::to_vec(&(
                 &eff,
                 opts.fresh,
                 &opts.model,
                 &opts.effort,
-                ws.binding(owner).ok(),
+                bound,
                 &lkey,
             ))?);
             let flight = Flight::acquire(ws, &key)?;
             if !flight.waited() {
-                let ctx = context_digest_from(&ws_i, &stories)?;
+                let ctx = context_digest_from(&ws_i, &stories, ws.root(), bound)?;
                 break (flight, langs, ws_i, cache_ws_i, stories, ctx, eff);
             }
             let langs2 = detect_project_languages(ws.root(), Some(owner), pin.unit().owned())?;
             let lkey2: Vec<&'static str> = langs2.iter().map(|l| l.label()).collect();
+            let bound2 = ws.binding(owner).ok();
+            let tc_fp2 = verification_toolchain_fingerprint(ws.root(), &langs2, bound2, None);
             let (ws_i2, cache_ws_i2, stories2) = snapshot_workspace_state(ws.root(), pin.unit())?;
             let cfg_h2 = file_hash(ws.root(), "pdd.json")?;
             let eff2 = hash(serde_json::to_vec(&(
@@ -653,17 +648,18 @@ pub fn promote(
                 &stories2,
                 &cache_ws_i2,
                 &cfg_h2,
+                &tc_fp2,
             ))?);
             let key2 = hash(serde_json::to_vec(&(
                 &eff2,
                 opts.fresh,
                 &opts.model,
                 &opts.effort,
-                ws.binding(owner).ok(),
+                bound2,
                 &lkey2,
             ))?);
             if key2 == key {
-                let ctx = context_digest_from(&ws_i2, &stories2)?;
+                let ctx = context_digest_from(&ws_i2, &stories2, ws.root(), bound2)?;
                 break (flight, langs2, ws_i2, cache_ws_i2, stories2, ctx, eff2);
             }
             if attempts >= 3 {
@@ -671,11 +667,8 @@ pub fn promote(
             }
         }
     };
-    let trust = build_trust(ws, owner, pin)?;
-    let receipt_ctx_ok = trust
-        .receipt
-        .as_ref()
-        .is_some_and(|r| r.context_digest() == Some(current_ctx.as_str()));
+    let trust = build_trust_with_context(ws, owner, pin, Some(&current_ctx))?;
+    let receipt_ctx_ok = trust.route == Route::Local;
     let mut pending = read::<Pending>(&patch_dir(ws, owner)?.join("candidate.json"))?;
     if let Some(p) = &mut pending {
         p.candidate.narrow();

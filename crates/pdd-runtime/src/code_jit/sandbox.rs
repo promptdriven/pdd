@@ -385,67 +385,79 @@ pub fn resolve_hosted_inference_sandbox(
     scratch_tmp: &Path,
     real_home: Option<&Path>,
     real_repo_root: Option<&Path>,
-) -> BuilderReadLimit {
+) -> io::Result<BuilderReadLimit> {
     let mut ro = BTreeSet::new();
-    let mut rw = BTreeSet::new();
-    let mut resolved_codex_home = None;
 
     for tool in ["codex", "node"] {
         if let Some(found) = find_in_path_safe(tool, real_repo_root) {
             add_runtime_prefix(&mut ro, &found, true, real_home, real_repo_root);
         }
     }
-    // Never grant the hosted inference subprocess read/write access to host `~/.codex`
-    // (which holds unrelated session logs/history). Stage ONLY the minimal auth token file
-    // into an isolated scratch directory under `scratch_tmp/codex-home` (P1-2).
+    // Never grant access to host `~/.codex` as a directory and NEVER copy credential files
+    // into scratch state (P1-11). Create an isolated `0700` scratch `CODEX_HOME` and expose
+    // ONLY the host `auth.json` via a read-only symlink + single-file read-only sandbox grant.
     let host_codex_home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| real_home.map(|h| h.join(".codex")));
     let scratch_codex_home = canonical_or_self(scratch_tmp).join("codex-home");
-    if fs::create_dir_all(&scratch_codex_home).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&scratch_codex_home, fs::Permissions::from_mode(0o700));
-        }
-        if let Some(dir) = host_codex_home {
-            if dir.is_dir() && !is_forbidden_prefix(&dir, real_home, real_repo_root) {
-                let auth_src = dir.join("auth.json");
-                if let Ok(meta) = fs::symlink_metadata(&auth_src) {
-                    if meta.is_file() && meta.len() <= 64 * 1024 {
-                        let auth_dst = scratch_codex_home.join("auth.json");
-                        if fs::copy(&auth_src, &auth_dst).is_ok() {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = fs::set_permissions(
-                                    &auth_dst,
-                                    fs::Permissions::from_mode(0o600),
-                                );
-                            }
-                        }
+    fs::create_dir_all(&scratch_codex_home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&scratch_codex_home, fs::Permissions::from_mode(0o700))?;
+    }
+    if let Some(dir) = host_codex_home {
+        if dir.is_dir() {
+            if is_forbidden_prefix(&dir, real_home, real_repo_root) {
+                return Err(io::Error::other(
+                    "hosted inference CODEX_HOME overlaps forbidden directory",
+                ));
+            }
+            let auth_src = dir.join("auth.json");
+            match fs::symlink_metadata(&auth_src) {
+                Ok(meta) => {
+                    if !meta.is_file() || meta.len() > 64 * 1024 {
+                        return Err(io::Error::other(
+                            "hosted inference auth.json must be a bounded regular file",
+                        ));
                     }
+                    let auth_canon = fs::canonicalize(&auth_src)?;
+                    if is_path_inside_repo(&auth_canon, real_repo_root) {
+                        return Err(io::Error::other(
+                            "hosted inference auth.json cannot reside inside repository",
+                        ));
+                    }
+                    #[cfg(unix)]
+                    {
+                        let auth_link = scratch_codex_home.join("auth.json");
+                        if auth_link.symlink_metadata().is_ok() {
+                            fs::remove_file(&auth_link)?;
+                        }
+                        std::os::unix::fs::symlink(&auth_canon, &auth_link)?;
+                    }
+                    // Grant ONLY this single regular file read-only (never its parent dir).
+                    ro.insert(auth_canon);
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
-        resolved_codex_home = Some(scratch_codex_home);
     }
-    let _ = &mut rw;
 
-    BuilderReadLimit {
+    Ok(BuilderReadLimit {
         copy_dir: canonical_or_self(empty_work_dir),
         scratch_tmp: canonical_or_self(scratch_tmp),
         extra_ro_paths: ro.into_iter().collect(),
-        extra_rw_paths: rw.into_iter().collect(),
+        extra_rw_paths: Vec::new(),
         real_home: real_home.map(Path::to_path_buf),
         real_repo_root: real_repo_root.map(Path::to_path_buf),
         writable_copy: false,
         network_policy: NetworkPolicy::HostedInferenceHttpsOnly,
-        codex_home: resolved_codex_home,
+        codex_home: Some(scratch_codex_home),
         rustup_home: None,
         extra_env: Vec::new(),
-    }
+    })
 }
 
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -941,14 +953,42 @@ pub fn resolve_build_sandbox(
         }
     }
 
+    // Make the copied workspace READ-ONLY during build execution so prompts, contracts,
+    // Stories, scenarios, `pdd.json`, source files, and `.pdd/` are kernel-enforced immutable
+    // (P1-1). Grant write access ONLY to designated build-output directories that contain no
+    // pre-existing tracked source/config inputs, plus `scratch_tmp`.
+    let mut rw_build_dirs = BTreeSet::new();
+    for out_dir in ["target", "build", "dist", ".build", "out", "bin"] {
+        let candidate = copy_canon.join(out_dir);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if fs::create_dir(&candidate).is_ok() {
+                    rw_build_dirs.insert(candidate);
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                // `target` is excluded from `jit_safe_path` so it never holds tracked source inputs;
+                // other output dirs are granted writable only when empty (no tracked inputs).
+                if out_dir == "target"
+                    || fs::read_dir(&candidate)
+                        .ok()
+                        .is_some_and(|mut it| it.next().is_none())
+                {
+                    rw_build_dirs.insert(candidate);
+                }
+            }
+            _ => {}
+        }
+    }
+
     BuilderReadLimit {
         copy_dir: copy_canon,
         scratch_tmp: scratch_canon,
         extra_ro_paths: ro.into_iter().collect(),
-        extra_rw_paths: Vec::new(),
+        extra_rw_paths: rw_build_dirs.into_iter().collect(),
         real_home: real_home.map(Path::to_path_buf),
         real_repo_root: real_repo_root.map(Path::to_path_buf),
-        writable_copy: true,
+        writable_copy: false,
         network_policy: NetworkPolicy::DenyAll,
         codex_home: None,
         rustup_home,
@@ -1113,6 +1153,97 @@ pub fn find_trusted_bwrap(real_repo_root: Option<&Path>) -> Option<PathBuf> {
         .map(canonical_or_self)
 }
 
+/// Resolve `git` strictly from trusted absolute system locations (never from ambient `PATH`
+/// or inside the repository) (P0-3).
+pub fn trusted_git_bin(real_repo_root: Option<&Path>) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        for candidate in ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"] {
+            let p = Path::new(candidate);
+            if is_trusted_system_executable(p, real_repo_root) {
+                return Ok(canonical_or_self(p));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let hb = Path::new("/opt/homebrew/bin/git");
+            if let Ok(canon) = fs::canonicalize(hb) {
+                if !is_path_inside_repo(&canon, real_repo_root)
+                    && canon.starts_with("/opt/homebrew/")
+                {
+                    if let (Ok(meta), Some(parent)) = (fs::metadata(&canon), canon.parent()) {
+                        if let Ok(pmeta) = fs::metadata(parent) {
+                            if meta.is_file()
+                                && (meta.mode() & 0o022) == 0
+                                && (meta.mode() & 0o111) != 0
+                                && pmeta.is_dir()
+                                && (pmeta.mode() & 0o022) == 0
+                            {
+                                return Ok(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(io::Error::other(
+            "trusted system git executable not found in standard system directories",
+        ))
+    }
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = env::var_os(env_key) {
+                for rel in [r"Git\cmd\git.exe", r"Git\bin\git.exe"] {
+                    let cand = PathBuf::from(&base).join(rel);
+                    if cand.is_file() && !is_path_inside_repo(&cand, real_repo_root) {
+                        return Ok(canonical_or_self(&cand));
+                    }
+                }
+            }
+        }
+        Err(io::Error::other(
+            "trusted system git.exe not found in Program Files",
+        ))
+    }
+}
+
+/// Build a hardened `git` command with cleared ambient environment, minimal safe PATH,
+/// isolated scratch HOME/TMPDIR, and disabled hooks/fsmonitor/ext-protocol (P0-3).
+pub fn safe_git_command(git: &Path, dir: &Path, scratch_home: Option<&Path>) -> Command {
+    let mut cmd = Command::new(git);
+    cmd.current_dir(dir).env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin:/usr/local/bin");
+    #[cfg(windows)]
+    if let Some(sysroot) = env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", &sysroot);
+        cmd.env("PATH", PathBuf::from(sysroot).join("System32"));
+    }
+    if let Some(home) = scratch_home {
+        cmd.env("HOME", home)
+            .env("TMPDIR", home)
+            .env("TEMP", home)
+            .env("TMP", home);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.sshCommand=/usr/bin/false",
+        ]);
+    cmd
+}
+
 fn sbpl_escape(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")
@@ -1245,6 +1376,7 @@ pub fn build_bwrap_read_limit_args(
     let mut args = vec![
         "--unshare-user".to_string(),
         "--unshare-pid".to_string(),
+        "--unshare-ipc".to_string(),
         "--unshare-net".to_string(),
     ];
     args.extend([
@@ -1396,11 +1528,20 @@ mod linux_landlock {
 
     const NET_BIND_TCP: u64 = 1 << 0;
     const NET_CONNECT_TCP: u64 = 1 << 1;
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const SCOPE_SIGNAL: u64 = 1 << 1;
 
     #[repr(C)]
     pub(super) struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+    }
+
+    #[repr(C)]
+    pub(super) struct LandlockRulesetAttrV6 {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -1452,76 +1593,84 @@ mod linux_landlock {
         const AUDIT_ARCH: u32 = 0xc000_00b7;
 
         const SYS_SOCKET: u32 = libc::SYS_socket as u32;
-        const AF_UNIX: u32 = libc::AF_UNIX as u32;
+        const SYS_SETSID: u32 = libc::SYS_setsid as u32;
+        const SYS_SETPGID: u32 = libc::SYS_setpgid as u32;
         const AF_INET: u32 = libc::AF_INET as u32;
         const AF_INET6: u32 = libc::AF_INET6 as u32;
-        const AF_PACKET: u32 = libc::AF_PACKET as u32;
         const SOCK_STREAM: u32 = libc::SOCK_STREAM as u32;
 
-        pub(super) unsafe fn install_deny_ip_sockets() -> io::Result<()> {
+        /// For `DenyAll`, block ALL `SYS_SOCKET` domains (IP, Unix-domain, Netlink, Packet,
+        /// Vsock, etc.) so host-local IPC services are unreachable (internal `socketpair`
+        /// remains available for language runtimes), AND block `SYS_SETSID`/`SYS_SETPGID`
+        /// so descendants cannot escape their process group (P1-3, P1-4).
+        pub(super) unsafe fn install_deny_all_sockets() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
             let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
-            let filter: [SockFilter; 11] = [
+            let filter: [SockFilter; 10] = [
+                // 0: load arch
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 4,
                 },
+                // 1: arch == AUDIT_ARCH ? goto 3 : goto 2
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
                     k: AUDIT_ARCH,
                 },
+                // 2: wrong arch -> EPERM
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eperm,
                 },
+                // 3: load syscall nr
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 0,
                 },
+                // 4: nr == SYS_SOCKET ? goto 8 (EACCES) : goto 5
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 0,
-                    jf: 5,
+                    jt: 3,
+                    jf: 0,
                     k: SYS_SOCKET,
                 },
-                SockFilter {
-                    code: BPF_LD | BPF_W | BPF_ABS,
-                    jt: 0,
-                    jf: 0,
-                    k: 16,
-                },
-                SockFilter {
-                    code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 2,
-                    jf: 0,
-                    k: AF_INET,
-                },
+                // 5: nr == SYS_SETSID ? goto 7 (EPERM) : goto 6
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
-                    k: AF_INET6,
+                    k: SYS_SETSID,
                 },
+                // 6: nr == SYS_SETPGID ? goto 7 (EPERM) : goto 9 (ALLOW)
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
-                    jf: 1,
-                    k: AF_PACKET,
+                    jf: 2,
+                    k: SYS_SETPGID,
                 },
+                // 7: EPERM
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eperm,
+                },
+                // 8: EACCES
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eacces,
                 },
+                // 9: ALLOW
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
@@ -1544,92 +1693,120 @@ mod linux_landlock {
             Ok(())
         }
 
-        /// For `HostedInferenceHttpsOnly`, allow ONLY `AF_UNIX` or `AF_INET`/`AF_INET6`
-        /// with `SOCK_STREAM` (restricted in-kernel to TCP ports 443 and 53 by Landlock ABI v4+;
-        /// DNS uses TCP port 53 via `RES_OPTIONS=use-vc`). Denies ALL `SOCK_DGRAM` (UDP),
-        /// `SOCK_RAW`, and all other socket domains (P1-1).
+        /// For `HostedInferenceHttpsOnly`, allow ONLY `AF_INET`/`AF_INET6` with `SOCK_STREAM`
+        /// (restricted in-kernel to TCP ports 443 and 53 by Landlock ABI v4+; DNS uses TCP
+        /// port 53 via `RES_OPTIONS=use-vc`). Denies `AF_UNIX`, `AF_NETLINK`, `SOCK_DGRAM`,
+        /// `SOCK_RAW`, all other socket domains, and `SYS_SETSID`/`SYS_SETPGID` (P1-3, P1-4).
         pub(super) unsafe fn install_hosted_inference_socket_filter() -> io::Result<()> {
             let deny_eacces = SECCOMP_RET_ERRNO | (libc::EACCES as u32 & 0x0000_ffff);
             let deny_eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff);
-            let filter: [SockFilter; 14] = [
+            let filter: [SockFilter; 16] = [
+                // 0: load arch
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 4,
                 },
+                // 1: arch == AUDIT_ARCH ? goto 3 : goto 2
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
                     k: AUDIT_ARCH,
                 },
+                // 2: wrong arch -> EPERM
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eperm,
                 },
+                // 3: load nr
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 0,
                 },
+                // 4: nr == SYS_SETSID ? goto 13 (EPERM) : goto 5
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 8,
+                    jf: 0,
+                    k: SYS_SETSID,
+                },
+                // 5: nr == SYS_SETPGID ? goto 13 (EPERM) : goto 6
+                SockFilter {
+                    code: BPF_JMP | BPF_JEQ | BPF_K,
+                    jt: 7,
+                    jf: 0,
+                    k: SYS_SETPGID,
+                },
+                // 6: nr == SYS_SOCKET ? goto 7 : goto 15 (ALLOW)
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
                     jf: 8,
                     k: SYS_SOCKET,
                 },
+                // 7: load socket domain (args[0])
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 16,
                 },
-                SockFilter {
-                    code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 6,
-                    jf: 0,
-                    k: AF_UNIX,
-                },
+                // 8: domain == AF_INET ? goto 10 : goto 9
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 1,
                     jf: 0,
                     k: AF_INET,
                 },
+                // 9: domain == AF_INET6 ? goto 10 : goto 14 (EACCES)
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
                     jt: 0,
-                    jf: 3,
+                    jf: 4,
                     k: AF_INET6,
                 },
+                // 10: load socket type (args[1])
                 SockFilter {
                     code: BPF_LD | BPF_W | BPF_ABS,
                     jt: 0,
                     jf: 0,
                     k: 24,
                 },
+                // 11: mask off SOCK_NONBLOCK/SOCK_CLOEXEC
                 SockFilter {
                     code: BPF_ALU | BPF_AND | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: 0xF,
                 },
+                // 12: type == SOCK_STREAM ? goto 15 (ALLOW) : goto 14 (EACCES)
                 SockFilter {
                     code: BPF_JMP | BPF_JEQ | BPF_K,
-                    jt: 1,
-                    jf: 0,
+                    jt: 2,
+                    jf: 1,
                     k: SOCK_STREAM,
                 },
+                // 13: EPERM
+                SockFilter {
+                    code: BPF_RET | BPF_K,
+                    jt: 0,
+                    jf: 0,
+                    k: deny_eperm,
+                },
+                // 14: EACCES
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
                     jf: 0,
                     k: deny_eacces,
                 },
+                // 15: ALLOW
                 SockFilter {
                     code: BPF_RET | BPF_K,
                     jt: 0,
@@ -1739,16 +1916,30 @@ mod linux_landlock {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let attr = LandlockRulesetAttr {
-                    handled_access_fs: handled_fs,
-                    handled_access_net: handled_net,
+                let rfd = if abi >= 6 {
+                    let attr = LandlockRulesetAttrV6 {
+                        handled_access_fs: handled_fs,
+                        handled_access_net: handled_net,
+                        scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+                    };
+                    libc::syscall(
+                        SYS_LANDLOCK_CREATE_RULESET,
+                        &attr as *const LandlockRulesetAttrV6,
+                        std::mem::size_of::<LandlockRulesetAttrV6>(),
+                        0 as libc::c_ulong,
+                    )
+                } else {
+                    let attr = LandlockRulesetAttr {
+                        handled_access_fs: handled_fs,
+                        handled_access_net: handled_net,
+                    };
+                    libc::syscall(
+                        SYS_LANDLOCK_CREATE_RULESET,
+                        &attr as *const LandlockRulesetAttr,
+                        std::mem::size_of::<LandlockRulesetAttr>(),
+                        0 as libc::c_ulong,
+                    )
                 };
-                let rfd = libc::syscall(
-                    SYS_LANDLOCK_CREATE_RULESET,
-                    &attr as *const LandlockRulesetAttr,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
-                    0 as libc::c_ulong,
-                );
                 if rfd < 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -1834,7 +2025,7 @@ mod linux_landlock {
                 }
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 match net_policy {
-                    NetworkPolicy::DenyAll => seccomp_net::install_deny_ip_sockets()?,
+                    NetworkPolicy::DenyAll => seccomp_net::install_deny_all_sockets()?,
                     NetworkPolicy::HostedInferenceHttpsOnly => {
                         seccomp_net::install_hosted_inference_socket_filter()?
                     }
@@ -1981,7 +2172,9 @@ pub fn prepare_builder_command(
                     c.args(program_args);
                     unsafe {
                         c.pre_exec(|| {
-                            let _ = libc::setpgid(0, 0);
+                            if libc::setpgid(0, 0) != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
                             Ok(())
                         });
                     }
@@ -1993,7 +2186,9 @@ pub fn prepare_builder_command(
                     c.args(build_bwrap_read_limit_args(limit, program, program_args));
                     unsafe {
                         c.pre_exec(|| {
-                            let _ = libc::setpgid(0, 0);
+                            if libc::setpgid(0, 0) != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
                             Ok(())
                         });
                     }
@@ -2013,7 +2208,9 @@ pub fn prepare_builder_command(
                 .args(program_args);
             unsafe {
                 c.pre_exec(|| {
-                    let _ = libc::setpgid(0, 0);
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     Ok(())
                 });
             }
@@ -2054,6 +2251,10 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<linux_landlock::LandlockNetPortAttr>(),
             16
+        );
+        assert_eq!(
+            std::mem::size_of::<linux_landlock::LandlockRulesetAttrV6>(),
+            24
         );
     }
 
@@ -2258,7 +2459,8 @@ name = "privpkg"
         fs::create_dir_all(&repo).unwrap();
         fs::write(repo.join("secret.txt"), "top-secret").unwrap();
 
-        let mut limit = resolve_hosted_inference_sandbox(&empty, &scratch, None, Some(&repo));
+        let mut limit =
+            resolve_hosted_inference_sandbox(&empty, &scratch, None, Some(&repo)).unwrap();
         let mut extra_ro = BTreeSet::new();
         add_runtime_prefix(&mut extra_ro, &python, true, None, Some(&repo));
         limit.extra_ro_paths.extend(extra_ro);
@@ -2285,6 +2487,21 @@ name = "privpkg"
                 "try:\n",
                 "    socket.socket(socket.AF_INET, socket.SOCK_RAW)\n",
                 "    raise SystemExit('OPENED_RAW_SOCKET')\n",
+                "except PermissionError:\n",
+                "    pass\n",
+                "try:\n",
+                "    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+                "    raise SystemExit('OPENED_UNIX_SOCKET')\n",
+                "except PermissionError:\n",
+                "    pass\n",
+                "try:\n",
+                "    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW)\n",
+                "    raise SystemExit('OPENED_NETLINK_SOCKET')\n",
+                "except PermissionError:\n",
+                "    pass\n",
+                "try:\n",
+                "    os.setsid()\n",
+                "    raise SystemExit('ESCAPED_SETSID')\n",
                 "except PermissionError:\n",
                 "    pass\n",
                 "print('HOSTED_SANDBOX_OK')\n",
@@ -2514,7 +2731,9 @@ try:\n    os.listdir({sibling:?})\n    print('LEAKED_SIBLING')\nexcept (Permissi
 try:\n    os.truncate({sibling_file:?}, 0)\n    print('LEAKED_TRUNCATE')\nexcept (PermissionError, FileNotFoundError):\n    print('truncate:BLOCKED')\n\
 try:\n    pathlib.Path('/proc/{pid}/environ').read_bytes()\n    print('LEAKED_PROC')\nexcept (PermissionError, FileNotFoundError):\n    print('proc:BLOCKED')\n\
 try:\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    s.settimeout(0.5)\n    s.connect(('1.1.1.1', 80))\n    print('LEAKED_TCP')\nexcept OSError:\n    print('tcp:BLOCKED')\n\
-try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'hi', ('1.1.1.1', 53))\n    print('LEAKED_UDP')\nexcept OSError:\n    print('udp:BLOCKED')\n",
+try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'hi', ('1.1.1.1', 53))\n    print('LEAKED_UDP')\nexcept OSError:\n    print('udp:BLOCKED')\n\
+try:\n    ux = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    print('LEAKED_UNIX')\nexcept OSError:\n    print('unix:BLOCKED')\n\
+try:\n    os.setsid()\n    print('LEAKED_SETSID')\nexcept OSError:\n    print('setsid:BLOCKED')\n",
             copy_ok = copy.join("ok.txt").to_string_lossy(),
             scratch = scratch.to_string_lossy(),
             sibling = sibling.to_string_lossy(),
@@ -2534,6 +2753,8 @@ try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'h
         assert!(stdout.contains("proc:BLOCKED"), "{stdout}");
         assert!(stdout.contains("tcp:BLOCKED"), "{stdout}");
         assert!(stdout.contains("udp:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("unix:BLOCKED"), "{stdout}");
+        assert!(stdout.contains("setsid:BLOCKED"), "{stdout}");
         assert!(!stdout.contains("LEAKED"), "{stdout}");
         assert_eq!(fs::read_to_string(&sibling_file).unwrap(), "from-sibling");
     }
@@ -2553,7 +2774,8 @@ try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'h
         fs::write(home.join(".codex/history.jsonl"), "private-history").unwrap();
         fs::write(home.join(".codex/sessions/s1.json"), "private-session").unwrap();
 
-        let limit = resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&repo));
+        let limit =
+            resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&repo)).unwrap();
         assert!(
             limit.extra_rw_paths.is_empty(),
             "{:?}",
@@ -2561,16 +2783,93 @@ try:\n    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n    u.sendto(b'h
         );
         let staged_codex = limit.codex_home.as_ref().expect("staged codex_home");
         assert!(staged_codex.starts_with(canonical_or_self(&scratch)));
-        assert!(staged_codex.join("auth.json").is_file());
+        let auth_entry = staged_codex.join("auth.json");
+        #[cfg(unix)]
+        {
+            // P1-11: auth.json must be a symlink (ZERO credential bytes copied into scratch!).
+            assert!(
+                fs::symlink_metadata(&auth_entry)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "auth.json must be a read-only symlink, never a copied file"
+            );
+            assert_eq!(
+                fs::read_link(&auth_entry).unwrap(),
+                fs::canonicalize(home.join(".codex/auth.json")).unwrap()
+            );
+        }
+        assert!(limit
+            .extra_ro_paths
+            .contains(&fs::canonicalize(home.join(".codex/auth.json")).unwrap()));
+        assert!(!limit
+            .extra_ro_paths
+            .contains(&fs::canonicalize(home.join(".codex")).unwrap()));
         assert!(!staged_codex.join("history.jsonl").exists());
         assert!(!staged_codex.join("sessions").exists());
+
+        #[cfg(target_os = "linux")]
+        if linux_landlock::probe_abi().is_some_and(|a| a >= MIN_LANDLOCK_ABI) {
+            if let Some(python) = find_in_path_safe("python3", Some(&repo)) {
+                let mut probe_limit = limit.clone();
+                let mut extra_ro = BTreeSet::new();
+                add_runtime_prefix(&mut extra_ro, &python, true, Some(&home), Some(&repo));
+                probe_limit.extra_ro_paths.extend(extra_ro);
+                let script = format!(
+                    concat!(
+                        "import os
+",
+                        "assert 'ok' in open(os.path.join(os.environ['CODEX_HOME'], 'auth.json')).read()
+",
+                        "try:
+",
+                        "    open(os.path.join(os.environ['CODEX_HOME'], 'auth.json'), 'w').write('x')
+",
+                        "    raise SystemExit('WRITABLE_AUTH')
+",
+                        "except PermissionError:
+",
+                        "    pass
+",
+                        "try:
+",
+                        "    open({hist:?}).read()
+",
+                        "    raise SystemExit('LEAKED_HISTORY')
+",
+                        "except PermissionError:
+",
+                        "    pass
+",
+                        "print('CODEX_RO_SYMLINK_OK')
+",
+                    ),
+                    hist = home.join(".codex/history.jsonl").to_string_lossy(),
+                );
+                let mut cmd = prepare_builder_command(
+                    &python.to_string_lossy(),
+                    &["-c".to_string(), script],
+                    &probe_limit,
+                )
+                .unwrap();
+                let out = cmd.current_dir(&empty).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "codex RO symlink probe failed: stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(String::from_utf8_lossy(&out.stdout).contains("CODEX_RO_SYMLINK_OK"));
+            }
+        }
 
         #[cfg(target_os = "macos")]
         let overlap_repo = PathBuf::from("/opt/homebrew/opt/my-repo");
         #[cfg(not(target_os = "macos"))]
         let overlap_repo = PathBuf::from("/usr/local/lib/my-repo");
         let bad_limit =
-            resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&overlap_repo));
+            resolve_hosted_inference_sandbox(&empty, &scratch, Some(&home), Some(&overlap_repo))
+                .unwrap();
         assert!(verify_no_static_grant_repo_overlap(&bad_limit).is_err());
     }
 }

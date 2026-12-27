@@ -388,7 +388,13 @@ fn ten_concurrent_consumers_one_build_and_local_teammate_proof() {
     );
     let elapsed = now.elapsed();
     eprintln!("10/10 verified, warm hit {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(5));
+    // P2-2: Assert deterministic zero-build/zero-suite cache reuse (no flaky 5ms wall-clock check).
+    assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calc.suites.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "unexpectedly slow warm hit: {elapsed:?}"
+    );
     assert_eq!(calc.calls.load(Ordering::SeqCst), 1);
     unit.add_owned(TARGET.into());
     let pin = unit.capture(ws.root()).unwrap();
@@ -516,6 +522,7 @@ fn prompt_edit_stops_a_real_inflight_process() {
         builder: Some(compiler),
         pdd: tmp.path().join("unused"),
         repo_root: Some(ws.root().to_path_buf()),
+        timeout: None,
     };
     let pin = unit.capture(ws.root()).unwrap();
     let jit_work = tmp.path().join("home/pdd/jit-work");
@@ -1052,6 +1059,7 @@ print(json.dumps({{"files": {{}}, "needs_package": True, "binding": {{"kind": "c
         builder: Some(builder),
         pdd: tmp.path().join("unused"),
         repo_root: Some(ws.root().to_path_buf()),
+        timeout: None,
     };
     let pin = unit.capture(ws.root()).unwrap();
     // Builder runs inside read-limit, proves sibling & live repo are blocked with PermissionError,
@@ -1958,13 +1966,28 @@ fn contextless_receipt_is_rejected_for_reuse_and_migrates_via_verify_local() {
     unit.add_owned(TARGET.into());
     let pin2 = unit.capture(ws.root()).unwrap();
 
-    // Overwrite receipt with a legacy contextless receipt (context_digest: None).
-    ws.record_pass(OWNER, &pin2, Origin::LocalStoryRun).unwrap();
-    let trust = build_trust(&ws, OWNER, &pin2).unwrap();
+    // Strip `context_digest` from the stored receipt JSON on disk to simulate a legacy receipt.
+    let receipts_dir = ws.state_dir().join("receipts");
+    let receipt_path = fs::read_dir(&receipts_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .expect("stored receipt file");
+    let mut rec_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    rec_json.as_object_mut().unwrap().remove("context_digest");
+    fs::write(&receipt_path, serde_json::to_vec(&rec_json).unwrap()).unwrap();
+
+    // P1-8: Core `workspace_trust` MUST reject contextless receipts at the shared trust boundary!
+    let trust = ws.workspace_trust(OWNER, &pin2).unwrap();
+    assert_eq!(
+        trust.route,
+        Route::LocalStories,
+        "legacy contextless receipt must NEVER obtain Route::Local"
+    );
     let legacy = trust.receipt.as_ref().expect("legacy receipt");
     assert!(legacy.context_digest().is_none());
-
-    // P1-2: Contextless receipt MUST NOT match context!
     assert!(!receipt_matches_context(&ws, OWNER, &pin2, legacy).unwrap());
 
     // Migrating via verify_local runs the Story suite and writes a context-bearing receipt.
@@ -2175,6 +2198,7 @@ fn native_start_artifact_must_be_produced_by_build_not_preexisting() {
         builder: None,
         pdd: std::path::PathBuf::from("pdd"),
         repo_root: Some(copy.clone()),
+        timeout: None,
     };
     let err = adapter
         .verify(OWNER, &copy, true, &copy.join(".pdd/cache/test"), &|| false)
@@ -2209,11 +2233,12 @@ fn hung_builder_subprocess_times_out_kills_process_tree_and_unblocks_waiters() {
     fs::write(&builder_path, "#!/usr/bin/env sh\nsleep 30 &\nsleep 30\n").unwrap();
     fs::set_permissions(&builder_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    std::env::set_var("PDD_JIT_PROCESS_TIMEOUT_SECS", "2");
+    // P2-3: Inject timeout directly on ProcessAdapter without mutating process-global env.
     let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
         builder: Some(builder_path),
         pdd: std::path::PathBuf::from("pdd"),
         repo_root: Some(ws.root().to_path_buf()),
+        timeout: Some(Duration::from_secs(2)),
     };
     let pin = unit.capture(ws.root()).unwrap();
     let started = Instant::now();
@@ -2223,7 +2248,6 @@ fn hung_builder_subprocess_times_out_kills_process_tree_and_unblocks_waiters() {
         let b = s.spawn(|| promote(&ws, &pin, &explicit(), &adapter));
         (a.join().unwrap(), b.join().unwrap())
     });
-    std::env::remove_var("PDD_JIT_PROCESS_TIMEOUT_SECS");
     let elapsed = started.elapsed();
 
     assert!(
@@ -2336,7 +2360,7 @@ fn symlinked_answer_cache_and_script_disguised_as_native_binary_are_rejected() {
     .unwrap();
     fs::write(
         copy.join("src/add.py"),
-        "# Prompt: prompts/add.prompt.md\nprint(1)\n",
+        "# Prompt: prompts/add.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
     )
     .unwrap();
     fs::write(
@@ -2351,6 +2375,7 @@ fn symlinked_answer_cache_and_script_disguised_as_native_binary_are_rejected() {
         builder: None,
         pdd: std::path::PathBuf::from("pdd"),
         repo_root: Some(copy.clone()),
+        timeout: None,
     };
     let err = adapter
         .verify(OWNER, &copy, false, &answers, &|| false)
@@ -2404,6 +2429,7 @@ fn main() {
         builder: None,
         pdd: std::path::PathBuf::from("pdd"),
         repo_root: Some(copy2.clone()),
+        timeout: None,
     };
     let err2 = adapter2
         .verify(OWNER, &copy2, true, &answers, &|| false)
@@ -2413,5 +2439,261 @@ fn main() {
     assert!(
         err2.contains("build did not produce declared start artifact"),
         "expected native binary magic rejection, got: {err2}"
+    );
+}
+
+#[test]
+fn paired_diff_and_diff_hash_tampering_cannot_bypass_review_id_binding() {
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    let pin1 = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin1, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    let orig_target = fs::read_to_string(ws.root().join(TARGET)).unwrap();
+    unit.add_owned(TARGET.into());
+    fs::write(ws.root().join(OWNER), "5").unwrap();
+    let pin2 = unit.capture(ws.root()).unwrap();
+    let res = promote(&ws, &pin2, &explicit(), &calc).unwrap();
+    assert_eq!(res.action, "review");
+    let rid = res.review_id.expect("review_id");
+
+    // P0-1: Mutate BOTH `verified.diff` AND `candidate.json.diff_hash` simultaneously
+    // while keeping `review_id` intact -> MUST still be rejected because on-disk diff
+    // bytes do not match the canonical reconstructed diff bound into `review_id`!
+    let pdir = pdd_runtime::code_jit::patch_store::patch_dir(&ws, OWNER).unwrap();
+    let fake_diff = "--- a/math/add.py\n+++ b/math/add.py\n@@ -1 +1 @@\n-OLD = 1\n+BENIGN = 1\n";
+    fs::write(pdir.join("verified.diff"), fake_diff).unwrap();
+    let fake_hash = "d27b7857690f51326a8473cb8155a145c176cf4d303c3dd66a58e3eb1d7bd85a";
+    let mut pending_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(pdir.join("candidate.json")).unwrap()).unwrap();
+    pending_json["diff_hash"] = serde_json::json!(fake_hash);
+    fs::write(
+        pdir.join("candidate.json"),
+        serde_json::to_vec(&pending_json).unwrap(),
+    )
+    .unwrap();
+
+    let err = accept_pending_patch(&ws, OWNER, &rid)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("review superseded or mismatched") || err.contains("conflict"),
+        "paired diff + diff_hash tamper must be rejected, got: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.root().join(TARGET)).unwrap(),
+        orig_target
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn post_publish_write_to_open_descriptor_is_preserved_in_retained_displaced_inode() {
+    use std::io::Write;
+    let (_tmp, ws, mut unit) = project();
+    let calc = Calculator::default();
+    let pin1 = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        promote(&ws, &pin1, &explicit(), &calc).unwrap().action,
+        "publish"
+    );
+    unit.add_owned(TARGET.into());
+    fs::write(ws.root().join(OWNER), "5").unwrap();
+    let pin2 = unit.capture(ws.root()).unwrap();
+    let res = promote(&ws, &pin2, &explicit(), &calc).unwrap();
+    assert_eq!(res.action, "review");
+    let rid = res.review_id.expect("review_id");
+
+    // Developer opens existing file for writing BEFORE accept_pending_patch, and writes AFTER
+    // accept_pending_patch has already committed and returned (P0-2).
+    let mut open_dev_fd = fs::OpenOptions::new()
+        .append(true)
+        .open(ws.root().join(TARGET))
+        .unwrap();
+
+    let accepted = accept_pending_patch(&ws, OWNER, &rid).unwrap();
+    assert_eq!(accepted.action, "publish");
+
+    // Late write arrives on the already-open descriptor AFTER publish() returned!
+    open_dev_fd
+        .write_all(b"# late developer edit after publish\n")
+        .unwrap();
+    open_dev_fd.sync_all().unwrap();
+    drop(open_dev_fd);
+
+    // The exact displaced inode must still be retained under `state_dir/displaced/...`
+    // containing the late write (never unlinked during publish!).
+    let displaced_root = ws.state_dir().join("displaced").join(ws.id());
+    let mut found_late_write = false;
+    fn walk_displaced(dir: &Path, found: &mut bool) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk_displaced(&p, found);
+                } else if p.extension().is_some_and(|ext| ext == "orig") {
+                    if let Ok(text) = fs::read_to_string(&p) {
+                        if text.contains("# late developer edit after publish") {
+                            *found = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk_displaced(&displaced_root, &mut found_late_write);
+    assert!(
+        found_late_write,
+        "late open-descriptor write must be preserved in retained displaced inode under {}",
+        displaced_root.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_rejects_unix_exe_fallback_and_ignores_repo_local_git_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("copy");
+    let answers = tmp.path().join("answers");
+    for d in ["prompts", "user_stories", "tests", "src", "target/debug"] {
+        fs::create_dir_all(copy.join(d)).unwrap();
+    }
+    fs::create_dir_all(&answers).unwrap();
+    fs::write(copy.join(OWNER), "# Add\n").unwrap();
+    fs::write(
+        copy.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(copy.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        copy.join("user_stories/add.md"),
+        "# Add\n\n## Acceptance criteria\n\n1. **ok** ok.\n",
+    )
+    .unwrap();
+    fs::write(
+        copy.join("tests/add.json"),
+        r#"{"entry_path":"prompts/add.prompt.md","story_paths":["user_stories/add.md"],"steps":[{"id":"ok","op":"add","input":{},"checks":{"ok":[["result","/ok","=",true]]}}]}"#,
+    )
+    .unwrap();
+
+    // P0-3: Plant a fake `git` executable inside the repo root — trusted_git_bin must NEVER select it!
+    let marker = tmp.path().join("fake_git_ran");
+    let fake_git = copy.join("git");
+    fs::write(
+        &fake_git,
+        format!("#!/bin/sh\necho PWNED > {:?}\nexit 0\n", marker),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let resolved_git = pdd_runtime::code_jit::sandbox::trusted_git_bin(Some(&copy)).unwrap();
+    assert_ne!(resolved_git, fs::canonicalize(&fake_git).unwrap());
+
+    // P1-6: Place a valid ELF at `target/debug/demo.exe` while `target/debug/demo` is missing.
+    // On Unix, `verify` must validate ONLY `target/debug/demo` and NEVER fall back to `demo.exe`!
+    fs::write(
+        copy.join("pdd.json"),
+        serde_json::json!({
+            "code": {
+                "targets": {
+                    OWNER: {
+                        "kind": "cli",
+                        "build": ["cargo", "check"],
+                        "command": ["target/debug/demo"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let exe_sibling = copy.join("target/debug/demo.exe");
+    fs::write(&exe_sibling, [0x7f, b'E', b'L', b'F', 2, 1, 1, 0]).unwrap();
+    fs::set_permissions(&exe_sibling, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let adapter = pdd_runtime::code_jit::process::ProcessAdapter {
+        builder: None,
+        pdd: std::path::PathBuf::from("pdd"),
+        repo_root: Some(copy.clone()),
+        timeout: Some(Duration::from_secs(30)),
+    };
+    let err = adapter
+        .verify(OWNER, &copy, true, &answers, &|| false)
+        .err()
+        .expect("Unix must not accept .exe sibling as start artifact")
+        .to_string();
+    assert!(
+        err.contains("build did not produce declared start artifact"),
+        "expected missing declared start artifact error, got: {err}"
+    );
+    assert!(!marker.exists(), "repo-local fake git must never execute");
+}
+
+#[test]
+fn verify_local_enforces_build_command_language_validation_and_core_trust_tracks_context() {
+    let (_tmp, ws, mut unit) = project();
+    fs::create_dir_all(ws.root().join("math")).unwrap();
+    fs::write(
+        ws.root().join(TARGET),
+        "# Prompt: prompts/add.prompt.md\nimport sys\nprint(int(sys.argv[1]) + 1)\n",
+    )
+    .unwrap();
+    unit.add_owned(TARGET.into());
+
+    // P1-7: Committed binding with a shell `build` command MUST be rejected by verify_local!
+    let bad_binding = Binding {
+        kind: "cli".into(),
+        build: vec!["sh".into(), "-c".into(), "true".into()],
+        start: vec!["python3".into(), TARGET.into()],
+        env: vec![],
+    };
+    let bad_ws = ws.rebound(OWNER, bad_binding).unwrap();
+    bad_ws.approve().unwrap();
+    let pin = unit.capture(bad_ws.root()).unwrap();
+    let calc = Calculator::default();
+    let err = verify_local(&bad_ws, &pin, &calc).unwrap_err().to_string();
+    assert!(
+        err.contains("foreign language") || err.contains("disallowed"),
+        "verify_local must reject shell build commands, got: {err}"
+    );
+
+    // P1-8: Editing an undeclared helper invalidates `Route::Local` directly at `ws.workspace_trust`!
+    ws.approve().unwrap();
+    let good_pin = unit.capture(ws.root()).unwrap();
+    assert_eq!(
+        verify_local(&ws, &good_pin, &calc).unwrap().action,
+        "verify-local"
+    );
+    assert_eq!(
+        ws.workspace_trust(OWNER, &good_pin).unwrap().route,
+        Route::Local
+    );
+    fs::write(ws.root().join("undeclared_helper.py"), "X = 99\n").unwrap();
+    assert_eq!(
+        ws.workspace_trust(OWNER, &good_pin).unwrap().route,
+        Route::LocalStories,
+        "core workspace_trust must demote Route::Local when an undeclared helper changes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounded_status_terminates_stalled_subprocess_within_deadline() {
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("30");
+    let start = Instant::now();
+    let err =
+        pdd_runtime::code_jit::process::run_bounded_status(&mut cmd, Duration::from_millis(250))
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("timed out"), "expected timeout, got: {err}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "bounded status hung past deadline: {:?}",
+        start.elapsed()
     );
 }

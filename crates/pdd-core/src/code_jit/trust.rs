@@ -40,6 +40,14 @@ struct Grant {
 }
 type Grants = BTreeMap<String, Grant>;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum ContextScope {
+    #[default]
+    Workspace,
+    Unit,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     workspace: String,
@@ -56,6 +64,8 @@ struct Record {
     prompt_text: Option<String>,
     #[serde(default)]
     context_digest: Option<String>,
+    #[serde(default)]
+    context_scope: ContextScope,
 }
 #[derive(Clone, Debug)]
 pub struct Receipt(Record);
@@ -187,6 +197,9 @@ impl Workspace {
     pub fn id(&self) -> &str {
         &self.id
     }
+    pub fn commands_fingerprint(&self) -> &str {
+        &self.commands
+    }
     /// Recompute command trust after installing a reviewed configuration.
     pub fn rebound(&self, stem: &str, binding: Binding) -> io::Result<Self> {
         let mut next = self.clone();
@@ -297,7 +310,20 @@ impl Workspace {
         Ok(self.workspace_approval()?.0)
     }
     pub fn workspace_trust(&self, stem: &str, now: &Snapshot) -> io::Result<Trust> {
-        self.binding(stem)?;
+        self.workspace_trust_with_context(stem, now, None)
+    }
+    /// Evaluate workspace trust and enforce workspace/Story/toolchain context validity
+    /// directly at the core execution-authorization boundary (P1-8).
+    /// When `expected_context` is `None`, the live workspace/Story/toolchain context digest
+    /// is computed automatically. Legacy contextless receipts (`context_digest: None`) and
+    /// mismatched digests never receive `Route::Local`.
+    pub fn workspace_trust_with_context(
+        &self,
+        stem: &str,
+        now: &Snapshot,
+        expected_context: Option<&str>,
+    ) -> io::Result<Trust> {
+        let bound = self.binding(stem)?;
         let _lock = self.lock()?;
         let (grant, ask) = self.grant(false)?;
         if !grant.approved {
@@ -330,7 +356,31 @@ impl Workspace {
                     && r.generation == grant.generation
             })
             .map(Receipt);
-        let ready = receipt.as_ref().is_some_and(|r| r.matches(now)) && now.current(&self.root);
+        let context_ok = if let Some(r) = receipt.as_ref() {
+            if let Some(stored_ctx) = r.context_digest() {
+                if let Some(expected) = expected_context {
+                    r.0.context_scope == ContextScope::Workspace && stored_ctx == expected
+                } else {
+                    match r.0.context_scope {
+                        ContextScope::Workspace => {
+                            jit_workspace_context_digest(&self.root, now.unit(), Some(bound))?
+                                == stored_ctx
+                        }
+                        ContextScope::Unit => {
+                            jit_unit_context_digest(&self.root, now.unit(), Some(bound))?
+                                == stored_ctx
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let ready = receipt.as_ref().is_some_and(|r| r.matches(now))
+            && context_ok
+            && now.current(&self.root);
         Ok(Trust {
             ask: false,
             route: if ready {
@@ -343,17 +393,38 @@ impl Workspace {
     }
     /// Host callback after a passing build or local Stories, never a development turn.
     pub fn record_pass(&self, stem: &str, pinned: &Snapshot, origin: Origin) -> io::Result<()> {
-        self.record_pass_with_context(stem, pinned, origin, None)
+        let bound = self.binding(stem)?;
+        let ctx = jit_unit_context_digest(&self.root, pinned.unit(), Some(bound))?;
+        self.record_pass_scoped(stem, pinned, origin, ctx, ContextScope::Unit)
     }
-    /// Host callback persisting an additional verified workspace/Story context digest.
+    /// Host callback persisting a verified workspace/Story/toolchain context digest.
     pub fn record_pass_with_context(
         &self,
         stem: &str,
         pinned: &Snapshot,
         origin: Origin,
-        context_digest: Option<String>,
+        context_digest: String,
+    ) -> io::Result<()> {
+        self.record_pass_scoped(
+            stem,
+            pinned,
+            origin,
+            context_digest,
+            ContextScope::Workspace,
+        )
+    }
+    fn record_pass_scoped(
+        &self,
+        stem: &str,
+        pinned: &Snapshot,
+        origin: Origin,
+        context_digest: String,
+        context_scope: ContextScope,
     ) -> io::Result<()> {
         self.binding(stem)?;
+        if context_digest.is_empty() {
+            return Err(io::Error::other("missing context digest"));
+        }
         let _lock = self.lock()?;
         let prompt_text = pinned
             .unit()
@@ -388,7 +459,8 @@ impl Workspace {
                 origin,
                 baseline: pinned.clone(),
                 prompt_text,
-                context_digest,
+                context_digest: Some(context_digest),
+                context_scope,
             },
         )
     }
@@ -437,4 +509,540 @@ pub fn try_environment(
         scratch.join("test.sqlite").to_string_lossy().into_owned(),
     );
     env
+}
+
+/// Build/cache artifact directories skipped during workspace input snapshots.
+pub fn jit_artifact_dir(part: &str) -> bool {
+    matches!(
+        part,
+        ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | "dist"
+            | "build"
+            | ".build"
+            | "out"
+            | "bin"
+    )
+}
+
+/// Canonical repository-relative path safe for Code Space JIT tracking (never `.git`,
+/// `.pdd`, `target`, `node_modules`, drive letters, or traversals).
+pub fn jit_safe_path(path: &str) -> bool {
+    pdd_infra::path::is_canonical_repo_path(path)
+        && !path.contains(':')
+        && !path
+            .split('/')
+            .any(|part| matches!(part, ".git" | ".pdd" | "target" | "node_modules"))
+}
+
+/// Returns true for secret, credential, and private-key files/directories that must
+/// never be copied into the throwaway workspace or written by a candidate.
+pub fn jit_is_secret_path(path: &str) -> bool {
+    let lower_full = path.to_ascii_lowercase();
+    if lower_full.contains(".git/credentials")
+        || lower_full.ends_with(".cargo/credentials")
+        || lower_full.ends_with(".cargo/credentials.toml")
+        || lower_full.ends_with(".docker/config.json")
+    {
+        return true;
+    }
+    for part in path.split('/') {
+        let lower = part.to_ascii_lowercase();
+        if lower == ".env"
+            || lower.starts_with(".env.")
+            || matches!(
+                lower.as_str(),
+                ".npmrc"
+                    | ".yarnrc"
+                    | ".yarnrc.yml"
+                    | ".netrc"
+                    | ".pypirc"
+                    | ".gemrc"
+                    | ".git-credentials"
+                    | ".htpasswd"
+                    | ".pgpass"
+                    | ".my.cnf"
+                    | ".dockercfg"
+                    | ".secrets"
+                    | ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".kube"
+                    | ".docker"
+                    | ".azure"
+                    | ".gcloud"
+                    | ".gcp"
+                    | "credentials"
+                    | "credentials.json"
+                    | "credentials.toml"
+                    | "credentials.yaml"
+                    | "credentials.yml"
+                    | "service-account.json"
+                    | "service_account.json"
+                    | "kubeconfig"
+                    | "secrets.json"
+                    | "secrets.yaml"
+                    | "secrets.yml"
+                    | "secrets.toml"
+                    | "master.key"
+                    | "secret.key"
+                    | "private.key"
+                    | "application_default_credentials.json"
+                    | ".dev.vars"
+                    | "auth.json"
+                    | "nuget.config"
+                    | "token.json"
+                    | "tokens.json"
+                    | "secret.json"
+                    | "secret.yaml"
+                    | "secret.yml"
+                    | "secret.toml"
+                    | "terraform.tfvars"
+                    | ".terraform.tfvars"
+            )
+            || lower.ends_with(".tfvars")
+            || ((lower.starts_with("service-account") || lower.starts_with("service_account"))
+                && lower.ends_with(".json"))
+            || lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+            || lower.starts_with("id_ecdsa")
+            || lower.starts_with("id_dsa")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || lower.ends_with(".jks")
+            || lower.ends_with(".keystore")
+            || lower.ends_with(".pkcs12")
+            || lower.ends_with(".p8")
+            || lower.ends_with(".ppk")
+            || lower.ends_with(".kdbx")
+            || lower.ends_with(".ovpn")
+            || lower.ends_with(".age")
+            || lower.ends_with(".gpg")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true strictly for Story markdown definitions and scenario JSON files,
+/// never for ordinary executable source files placed under `tests/`.
+pub fn jit_is_story_or_scenario_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".story.md") || lower.ends_with(".scenario.json") {
+        return true;
+    }
+    if (lower.starts_with("user_stories/") || lower.starts_with("stories/"))
+        && lower.ends_with(".md")
+    {
+        return true;
+    }
+    if (lower.starts_with("tests/") || lower.starts_with("test/")) && lower.ends_with(".json") {
+        return true;
+    }
+    false
+}
+
+fn jit_is_ephemeral_file(path: &str) -> bool {
+    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = filename.to_ascii_lowercase();
+    if matches!(lower.as_str(), ".ds_store" | "thumbs.db" | ".coverage")
+        || lower.starts_with(".pdd-tmp-")
+        || lower.starts_with(".pdd-bak-")
+        || lower.starts_with(".pdd-rb-")
+        || lower.starts_with(".pdd-rbak-")
+    {
+        return true;
+    }
+    Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "pyc" | "pyo" | "tsbuildinfo" | "swp" | "swo" | "tmp"
+            )
+        })
+}
+
+fn jit_is_unrelated_doc_or_notes_file(path: &str) -> bool {
+    if jit_is_story_or_scenario_path(path) {
+        return false;
+    }
+    let lower_full = path.to_ascii_lowercase();
+    if lower_full.starts_with("prompts/")
+        || lower_full.starts_with("contracts/")
+        || lower_full.ends_with(".prompt.md")
+    {
+        return false;
+    }
+    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = filename.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cmakelists.txt" | "requirements.txt" | "constraints.txt" | "meson_options.txt"
+    ) || (lower.starts_with("requirements") && lower.ends_with(".txt"))
+    {
+        return false;
+    }
+    lower == "readme"
+        || lower.starts_with("readme.")
+        || lower == "changelog"
+        || lower.starts_with("changelog.")
+        || lower == "license"
+        || lower.starts_with("license.")
+        || lower == "notice"
+        || lower.starts_with("notice.")
+        || lower.starts_with("contributing.")
+        || lower.starts_with("code_of_conduct.")
+        || lower == "notes.txt"
+}
+
+fn jit_has_source_or_manifest_name(path: &str) -> bool {
+    if Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext,
+                "rs" | "js"
+                    | "cjs"
+                    | "mjs"
+                    | "jsx"
+                    | "ts"
+                    | "tsx"
+                    | "mts"
+                    | "cts"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "cs"
+                    | "cpp"
+                    | "cc"
+                    | "cxx"
+                    | "hpp"
+                    | "h"
+                    | "swift"
+                    | "kt"
+                    | "kts"
+            )
+        })
+    {
+        return true;
+    }
+    let Some(filename) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    filename.ends_with(".csproj")
+        || filename.ends_with(".sln")
+        || matches!(
+            filename,
+            "Cargo.toml"
+                | "package.json"
+                | "tsconfig.json"
+                | "deno.json"
+                | "deno.jsonc"
+                | "bun.lock"
+                | "bun.lockb"
+                | "pyproject.toml"
+                | "setup.py"
+                | "setup.cfg"
+                | "requirements.txt"
+                | "Pipfile"
+                | "poetry.lock"
+                | "go.mod"
+                | "pom.xml"
+                | "build.gradle"
+                | "settings.gradle"
+                | "Directory.Build.props"
+                | "CMakeLists.txt"
+                | "meson.build"
+                | "Package.swift"
+        )
+}
+
+/// Unified workspace-file predicate shared identically across `pdd-core` trust validation
+/// and `pdd-runtime` workspace copy/snapshotting.
+pub fn jit_is_workspace_input(path: &str) -> bool {
+    if !jit_safe_path(path) || jit_is_secret_path(path) || jit_is_ephemeral_file(path) {
+        return false;
+    }
+    if jit_has_source_or_manifest_name(path) || jit_is_story_or_scenario_path(path) {
+        return true;
+    }
+    !jit_is_unrelated_doc_or_notes_file(path)
+}
+
+fn jit_file_stat_token(path: &Path) -> Option<String> {
+    let canon = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "{}:{}:{}",
+        canon.to_string_lossy(),
+        meta.len(),
+        mtime_nanos
+    ))
+}
+
+fn jit_external_tool_identity(root: &Path, argv: &[String]) -> Option<String> {
+    let first = argv.first()?;
+    let mut prog = first.as_str();
+    let base = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog);
+    if base == "env" {
+        let mut idx = 1usize;
+        while let Some(tok) = argv.get(idx) {
+            if tok == "--" {
+                idx += 1;
+                break;
+            }
+            if tok.contains('=') && !tok.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        prog = argv.get(idx)?.as_str();
+    }
+    if prog.is_empty() || prog.contains('/') || prog.contains('\\') {
+        return None;
+    }
+    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let dir_c = fs::canonicalize(&dir).unwrap_or(dir);
+        if dir_c == root_c || dir_c.starts_with(&root_c) {
+            continue;
+        }
+        let cand = dir_c.join(prog);
+        if let Some(tok) = jit_file_stat_token(&cand) {
+            return Some(format!("{prog}={tok}"));
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir_c.join(format!("{prog}.{ext}"));
+                if let Some(tok) = jit_file_stat_token(&with_ext) {
+                    return Some(format!("{prog}={tok}"));
+                }
+            }
+        }
+    }
+    Some(format!("{prog}=missing"))
+}
+
+/// Deterministic identity of the active verification engine and resolved external binding
+/// toolchain executables (P1-9), computed without spawning subprocesses.
+pub fn jit_binding_toolchain_identity(root: &Path, binding: Option<&Binding>) -> String {
+    let runtime_client = std::env::var_os("PDD_RUNTIME_CLIENT_PATH")
+        .map(PathBuf::from)
+        .and_then(|p| jit_file_stat_token(&p))
+        .unwrap_or_default();
+    let build_tool = binding.and_then(|b| jit_external_tool_identity(root, &b.build));
+    let start_tool = binding.and_then(|b| jit_external_tool_identity(root, &b.start));
+    digest(
+        serde_json::to_vec(&(
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            runtime_client,
+            build_tool,
+            start_tool,
+        ))
+        .unwrap_or_default(),
+    )
+}
+
+/// Deterministic context digest derived strictly from pre-captured workspace inputs,
+/// Story/scenario digests, and resolved binding/verifier toolchain identity.
+pub fn jit_context_digest_from(
+    ws_inputs: &BTreeMap<String, String>,
+    stories: &BTreeMap<String, String>,
+    root: &Path,
+    binding: Option<&Binding>,
+) -> io::Result<String> {
+    let tool_id = jit_binding_toolchain_identity(root, binding);
+    Ok(digest(serde_json::to_vec(&(ws_inputs, stories, tool_id))?))
+}
+
+fn jit_file_hash(root: &Path, path: &str) -> io::Result<Option<String>> {
+    if !jit_safe_path(path) {
+        return Err(io::Error::other("unsafe target"));
+    }
+    let mut file = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        file.push(part);
+        let meta = match file.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if parts.peek().is_some() {
+            if !meta.is_dir() {
+                return Err(io::Error::other("conflict"));
+            }
+        } else if !meta.is_file() {
+            return Err(io::Error::other("conflict"));
+        }
+    }
+    Ok(Some(digest(fs::read(file)?)))
+}
+
+/// Compute the live workspace/Story/toolchain context digest directly at the core trust boundary.
+pub fn jit_workspace_context_digest(
+    root: &Path,
+    unit: &super::Unit,
+    binding: Option<&Binding>,
+) -> io::Result<String> {
+    let mut ws_inputs = BTreeMap::new();
+    let unit_paths = unit
+        .has_owner()
+        .then_some(unit.owner())
+        .into_iter()
+        .chain(
+            unit.contracts()
+                .iter()
+                .chain(unit.owned())
+                .chain(unit.inputs())
+                .map(String::as_str),
+        )
+        .chain(["pdd.json"]);
+    for path in unit_paths {
+        if ws_inputs.contains_key(path) {
+            continue;
+        }
+        if let Some(d) = jit_file_hash(root, path)? {
+            ws_inputs.insert(path.to_owned(), d);
+        }
+    }
+    let mut stories = BTreeMap::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(root.join(&dir)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.as_os_str().is_empty() => {
+                continue
+            }
+            result => result?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = dir.join(entry.file_name());
+            let Some(name) = rel.to_str() else { continue };
+            let rel_slash = name.replace(std::path::MAIN_SEPARATOR, "/");
+            if !jit_safe_path(&rel_slash) || jit_is_secret_path(&rel_slash) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                if entry.file_name().to_str().is_some_and(jit_artifact_dir) {
+                    continue;
+                }
+                dirs.push(rel);
+            } else if ty.is_file() {
+                let want_ws =
+                    !ws_inputs.contains_key(&rel_slash) && jit_is_workspace_input(&rel_slash);
+                let want_story = jit_is_story_or_scenario_path(&rel_slash);
+                if !want_ws && !want_story {
+                    continue;
+                }
+                match fs::read(entry.path()) {
+                    Ok(bytes) => {
+                        let d = digest(&bytes);
+                        if want_ws {
+                            ws_inputs.insert(rel_slash.clone(), d.clone());
+                        }
+                        if want_story {
+                            stories.insert(rel_slash, d);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    if let Ok(found) = crate::discovery::discover_project(root, true) {
+        for story in found.stories() {
+            let rel = story.path();
+            if jit_safe_path(rel) && !jit_is_secret_path(rel) && !stories.contains_key(rel) {
+                if let Some(existing) = ws_inputs.get(rel) {
+                    stories.insert(rel.to_owned(), existing.clone());
+                } else if let Some(d) = jit_file_hash(root, rel)? {
+                    stories.insert(rel.to_owned(), d);
+                }
+            }
+        }
+        for case in found.tests() {
+            let rel = case.path();
+            if jit_safe_path(rel) && !jit_is_secret_path(rel) && !stories.contains_key(rel) {
+                if let Some(existing) = ws_inputs.get(rel) {
+                    stories.insert(rel.to_owned(), existing.clone());
+                } else if let Some(d) = jit_file_hash(root, rel)? {
+                    stories.insert(rel.to_owned(), d);
+                }
+            }
+        }
+    }
+    jit_context_digest_from(&ws_inputs, &stories, root, binding)
+}
+
+/// Compute a unit-scoped context digest covering declared unit files, all discovered Stories
+/// and scenarios, and resolved binding/verifier toolchain identity (used by direct `record_pass`
+/// callers whose build commands may emit untracked artifacts inside `root`).
+pub fn jit_unit_context_digest(
+    root: &Path,
+    unit: &super::Unit,
+    binding: Option<&Binding>,
+) -> io::Result<String> {
+    let mut stories = BTreeMap::new();
+    if let Ok(found) = crate::discovery::discover_project(root, true) {
+        for story in found.stories() {
+            let rel = story.path();
+            if jit_safe_path(rel) && !jit_is_secret_path(rel) {
+                if let Some(d) = jit_file_hash(root, rel)? {
+                    stories.insert(rel.to_owned(), d);
+                }
+            }
+        }
+        for case in found.tests() {
+            let rel = case.path();
+            if jit_safe_path(rel) && !jit_is_secret_path(rel) {
+                if let Some(d) = jit_file_hash(root, rel)? {
+                    stories.insert(rel.to_owned(), d);
+                }
+            }
+        }
+    }
+    let tool_id = jit_binding_toolchain_identity(root, binding);
+    Ok(digest(serde_json::to_vec(&(
+        unit.owner(),
+        unit.owned(),
+        unit.contracts(),
+        unit.inputs(),
+        stories,
+        tool_id,
+    ))?))
 }

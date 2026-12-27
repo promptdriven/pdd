@@ -2,26 +2,33 @@
 
 use super::{
     builder::{Adapter, Generated, Proof, Request},
+    cache::{hash, read, save},
     language::{
-        detect_project_languages, extension_language, manifest_language, native_start_artifact_path,
+        detect_project_languages, extension_language, is_package_install_command,
+        manifest_language, native_start_artifact_path, validate_binding_languages,
     },
-    patch_store::{is_secret_path, safe},
+    patch_store::{artifact_dir, is_secret_path, is_workspace_input, safe, snapshot_stories},
     sandbox::{
         prepare_builder_command, resolve_build_sandbox, resolve_builder_read_limit,
-        resolve_hosted_inference_sandbox,
+        resolve_hosted_inference_sandbox, safe_git_command, trusted_git_bin,
     },
 };
 use crate::compiled_test::binding::{
     load_code_config, resolve_code_binding, validate_command_spec,
 };
 use pdd_core::code_jit::Binding;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -30,7 +37,17 @@ pub struct ProcessAdapter {
     pub builder: Option<PathBuf>,
     pub pdd: PathBuf,
     pub repo_root: Option<PathBuf>,
+    /// Optional explicit per-adapter subprocess timeout (avoids mutating process-global env
+    /// in concurrent tests) (P2-3).
+    pub timeout: Option<Duration>,
 }
+
+impl ProcessAdapter {
+    fn effective_timeout(&self) -> Duration {
+        self.timeout.unwrap_or_else(process_timeout)
+    }
+}
+
 pub fn targets(root: &Path) -> io::Result<serde_json::Map<String, Value>> {
     let cfg = load_code_config(root, None);
     if let Some(e) = cfg.error {
@@ -41,10 +58,161 @@ pub fn targets(root: &Path) -> io::Result<serde_json::Map<String, Value>> {
     all.extend(cfg.targets);
     Ok(all)
 }
+
 pub fn interpret_only(target: &Value) -> bool {
     target["kind"] == "interpret-only" || target["interpret_only"] == true
 }
+
+/// Validate complete target field types consistently before parsing or comparing bindings (P2-1).
+pub fn validate_target_entry_types(entry: &Value) -> io::Result<()> {
+    if entry.is_string() {
+        validate_command_spec(entry, false).map_err(io::Error::other)?;
+        return Ok(());
+    }
+    if entry.is_array() {
+        validate_command_spec(entry, false).map_err(io::Error::other)?;
+        return Ok(());
+    }
+    let Some(obj) = entry.as_object() else {
+        return Err(io::Error::other(
+            "pdd.json target entry must be an object, array, or string",
+        ));
+    };
+    const ALLOWED_KEYS: &[&str] = &[
+        "kind",
+        "build",
+        "start",
+        "command",
+        "inputs",
+        "env",
+        "url",
+        "ready",
+        "ready_timeout_ms",
+        "headers",
+        "tool",
+        "ports",
+        "timeout_ms",
+        "unowned",
+        "interpret_only",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(io::Error::other(format!(
+                "pdd.json target entry contains unsupported key: {key}"
+            )));
+        }
+    }
+    if let Some(kind) = obj.get("kind") {
+        let Some(k) = kind.as_str() else {
+            return Err(io::Error::other("target kind must be a string"));
+        };
+        if !matches!(k, "cli" | "http" | "mcp" | "door" | "interpret-only") {
+            return Err(io::Error::other(format!("unsupported target kind: {k}")));
+        }
+    }
+    if let Some(build) = obj.get("build") {
+        if !build.is_null() && !build.as_array().is_some_and(Vec::is_empty) {
+            validate_command_spec(build, false).map_err(io::Error::other)?;
+        }
+    }
+    let start_spec = obj
+        .get("start")
+        .map(|v| validate_command_spec(v, false).map_err(io::Error::other))
+        .transpose()?;
+    let cmd_spec = obj
+        .get("command")
+        .map(|v| validate_command_spec(v, false).map_err(io::Error::other))
+        .transpose()?;
+    if let (Some(s), Some(c)) = (start_spec.as_ref(), cmd_spec.as_ref()) {
+        if s != c {
+            return Err(io::Error::other(
+                "pdd.json target entry cannot define conflicting start and command values",
+            ));
+        }
+    }
+    if let Some(inputs) = obj.get("inputs") {
+        let Some(arr) = inputs.as_array() else {
+            return Err(io::Error::other("target inputs must be an array of paths"));
+        };
+        for item in arr {
+            let Some(path) = item.as_str() else {
+                return Err(io::Error::other("target inputs must contain only strings"));
+            };
+            if !safe(path) || is_secret_path(path) {
+                return Err(io::Error::other("unsafe target input"));
+            }
+        }
+    }
+    if let Some(env_val) = obj.get("env") {
+        let Some(arr) = env_val.as_array() else {
+            return Err(io::Error::other("target env must be an array of strings"));
+        };
+        for item in arr {
+            if !item.as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(io::Error::other(
+                    "target env must contain only non-empty strings",
+                ));
+            }
+        }
+    }
+    for bool_key in ["unowned", "interpret_only"] {
+        if let Some(v) = obj.get(bool_key) {
+            if !v.is_boolean() {
+                return Err(io::Error::other(format!(
+                    "target {bool_key} must be a boolean"
+                )));
+            }
+        }
+    }
+    for str_key in ["url", "tool"] {
+        if let Some(v) = obj.get(str_key) {
+            if !v.as_str().is_some_and(|s| !s.is_empty()) {
+                return Err(io::Error::other(format!(
+                    "target {str_key} must be a non-empty string"
+                )));
+            }
+        }
+    }
+    if let Some(ready) = obj.get("ready") {
+        if !ready.is_string() && !ready.is_object() {
+            return Err(io::Error::other("target ready must be a string or object"));
+        }
+    }
+    for ms_key in ["ready_timeout_ms", "timeout_ms"] {
+        if let Some(v) = obj.get(ms_key) {
+            if !v.as_u64().is_some_and(|n| n > 0) {
+                return Err(io::Error::other(format!(
+                    "target {ms_key} must be a positive integer"
+                )));
+            }
+        }
+    }
+    if let Some(headers) = obj.get("headers") {
+        let Some(map) = headers.as_object() else {
+            return Err(io::Error::other("target headers must be an object"));
+        };
+        if !map.values().all(Value::is_string) {
+            return Err(io::Error::other("target headers values must be strings"));
+        }
+    }
+    if let Some(ports) = obj.get("ports") {
+        let Some(arr) = ports.as_array() else {
+            return Err(io::Error::other("target ports must be an array"));
+        };
+        if !arr
+            .iter()
+            .all(|v| v.as_u64().is_some_and(|p| (1..=65535).contains(&p)))
+        {
+            return Err(io::Error::other(
+                "target ports must contain valid TCP port numbers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_binding(target: &Value) -> io::Result<Binding> {
+    validate_target_entry_types(target)?;
     let command = |v: &Value| validate_command_spec(v, false).map_err(io::Error::other);
     let start_argv = match (target.get("start"), target.get("command")) {
         (Some(s), Some(c)) => {
@@ -61,8 +229,16 @@ pub fn parse_binding(target: &Value) -> io::Result<Binding> {
         (None, Some(c)) => command(c)?,
         (None, None) => command(target)?,
     };
+    let env = match target.get("env") {
+        None => vec![],
+        Some(v) => serde_json::from_value(v.clone())?,
+    };
     Ok(Binding {
-        kind: target["kind"].as_str().unwrap_or("cli").into(),
+        kind: target
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("cli")
+            .into(),
         start: start_argv,
         build: target
             .get("build")
@@ -70,13 +246,10 @@ pub fn parse_binding(target: &Value) -> io::Result<Binding> {
             .map(command)
             .transpose()?
             .unwrap_or_default(),
-        env: if target["env"].is_array() {
-            serde_json::from_value(target["env"].clone())?
-        } else {
-            vec![]
-        },
+        env,
     })
 }
+
 pub fn binding(root: &Path, owner: &str) -> io::Result<Option<Binding>> {
     targets(root)?
         .get(owner)
@@ -86,6 +259,9 @@ pub fn binding(root: &Path, owner: &str) -> io::Result<Option<Binding>> {
 }
 
 const DEFAULT_PROCESS_TIMEOUT_SECS: u64 = 300;
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 256 * 1024;
+const MAX_HOSTED_REQUEST_BYTES: usize = 256 * 1024;
 
 fn process_timeout() -> Duration {
     std::env::var("PDD_JIT_PROCESS_TIMEOUT_SECS")
@@ -95,30 +271,129 @@ fn process_timeout() -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_PROCESS_TIMEOUT_SECS))
 }
 
-const MAX_SUBPROCESS_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+fn collect_linux_tree_pids(root_pid: libc::pid_t, root_pgid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut parent_of: BTreeMap<libc::pid_t, (libc::pid_t, libc::pid_t)> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<libc::pid_t>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+        // fields[0]=state, fields[1]=ppid, fields[2]=pgrp
+        if fields.len() >= 3 {
+            if let (Ok(ppid), Ok(pgrp)) = (
+                fields[1].parse::<libc::pid_t>(),
+                fields[2].parse::<libc::pid_t>(),
+            ) {
+                parent_of.insert(pid, (ppid, pgrp));
+            }
+        }
+    }
+    let mut matched = BTreeSet::new();
+    if root_pid > 0 {
+        matched.insert(root_pid);
+    }
+    for (&pid, &(_, pgrp)) in &parent_of {
+        if root_pgid > 0 && pgrp == root_pgid {
+            matched.insert(pid);
+        }
+    }
+    loop {
+        let mut added = false;
+        for (&pid, &(ppid, _)) in &parent_of {
+            if matched.contains(&ppid) && matched.insert(pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    matched.into_iter().collect()
+}
+
+#[cfg(unix)]
+fn terminate_unix_process_tree(root_pid: libc::pid_t, root_pgid: libc::pid_t) {
+    // Freeze and sweep both the process group AND any descendants that moved out of the
+    // original process group (P1-4).
+    #[cfg(target_os = "linux")]
+    {
+        if root_pgid > 0 {
+            unsafe {
+                libc::kill(-root_pgid, libc::SIGSTOP);
+            }
+        }
+        let first = collect_linux_tree_pids(root_pid, root_pgid);
+        for &pid in &first {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, libc::SIGSTOP);
+                }
+            }
+        }
+        let second = collect_linux_tree_pids(root_pid, root_pgid);
+        let mut all = BTreeSet::new();
+        all.extend(first);
+        all.extend(second);
+        if root_pgid > 0 {
+            unsafe {
+                libc::kill(-root_pgid, libc::SIGKILL);
+            }
+        }
+        for pid in all {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if root_pgid > 0 {
+            unsafe {
+                libc::kill(-root_pgid, libc::SIGKILL);
+            }
+        }
+        if root_pid > 1 {
+            unsafe {
+                libc::kill(root_pid, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 #[cfg(unix)]
 struct ProcessTreeGuard {
+    pid: libc::pid_t,
     pgid: libc::pid_t,
 }
 
 #[cfg(unix)]
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
-        // Terminate any lingering descendants on EVERY exit path, including normal success (P1-4).
-        if self.pgid > 0 {
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-        }
+        terminate_unix_process_tree(self.pid, self.pgid);
     }
 }
 
 #[cfg(windows)]
 mod win_job {
-    use std::os::windows::io::AsRawHandle;
+    use std::{io, os::windows::io::AsRawHandle};
 
     type Handle = *mut core::ffi::c_void;
+    pub(super) const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
@@ -165,7 +440,13 @@ mod win_job {
             len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process: Handle) -> i32;
     }
 
     pub(super) struct ProcessTreeGuard {
@@ -173,22 +454,60 @@ mod win_job {
     }
 
     impl ProcessTreeGuard {
-        pub(super) fn attach(child: &std::process::Child) -> Self {
+        /// Attach a `CREATE_SUSPENDED` child to a `KILL_ON_JOB_CLOSE` Job Object BEFORE
+        /// resuming it, checking every Win32 error and terminating the child on failure (P1-4).
+        pub(super) fn attach_and_resume(child: &mut std::process::Child) -> io::Result<Self> {
+            let proc_handle = child.as_raw_handle();
             let job = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
-            if !job.is_null() {
-                let mut info: JobObjectExtendedLimitInformation = unsafe { core::mem::zeroed() };
-                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if job.is_null() {
+                let err = io::Error::last_os_error();
                 unsafe {
-                    let _ = SetInformationJobObject(
-                        job,
-                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-                        &info as *const _ as *const core::ffi::c_void,
-                        core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                    );
-                    let _ = AssignProcessToJobObject(job, child.as_raw_handle());
+                    let _ = TerminateProcess(proc_handle, 1);
                 }
+                let _ = child.wait();
+                return Err(err);
             }
-            Self { job }
+            let mut info: JobObjectExtendedLimitInformation = unsafe { core::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const core::ffi::c_void,
+                    core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if set_ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    let _ = TerminateProcess(proc_handle, 1);
+                    let _ = CloseHandle(job);
+                }
+                let _ = child.wait();
+                return Err(err);
+            }
+            let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            if assign_ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    let _ = TerminateProcess(proc_handle, 1);
+                    let _ = CloseHandle(job);
+                }
+                let _ = child.wait();
+                return Err(err);
+            }
+            let resume_rc = unsafe { NtResumeProcess(proc_handle) };
+            if resume_rc < 0 {
+                unsafe {
+                    let _ = TerminateProcess(proc_handle, 1);
+                    let _ = CloseHandle(job);
+                }
+                let _ = child.wait();
+                return Err(io::Error::other(format!(
+                    "failed to resume suspended child process (NTSTATUS {resume_rc:#x})"
+                )));
+            }
+            Ok(Self { job })
         }
     }
 
@@ -205,23 +524,28 @@ mod win_job {
 
 fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    {
+        let pid = child.id() as libc::pid_t;
+        terminate_unix_process_tree(pid, pid);
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn run(
+struct RunOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+}
+
+/// Run a subprocess with process-tree containment, streaming in-memory bounded stdout/stderr
+/// (zero unbounded temp-file disk consumption), timeout, and cancellation (P1-4, P1-5).
+fn run_capturing(
     cmd: &mut Command,
     root: &Path,
     input: &[u8],
+    timeout: Duration,
     cancel: &dyn Fn() -> bool,
-) -> io::Result<Vec<u8>> {
-    let mut stdin = tempfile::tempfile()?;
-    stdin.write_all(input)?;
-    stdin.rewind()?;
-    let mut stdout = tempfile::tempfile()?;
+) -> io::Result<RunOutput> {
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -236,49 +560,211 @@ fn run(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(win_job::CREATE_SUSPENDED);
+    }
+    let has_input = !input.is_empty();
     let mut child = cmd
         .current_dir(root)
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
+        .stdin(if has_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
+
     #[cfg(unix)]
     let _tree_guard = ProcessTreeGuard {
+        pid: child.id() as libc::pid_t,
         pgid: child.id() as libc::pid_t,
     };
     #[cfg(windows)]
-    let _tree_guard = win_job::ProcessTreeGuard::attach(&child);
+    let _tree_guard = win_job::ProcessTreeGuard::attach_and_resume(&mut child)?;
 
-    let deadline = Instant::now() + process_timeout();
-    loop {
+    let stdin_handle = if has_input {
+        let mut child_stdin = child.stdin.take();
+        let data = input.to_vec();
+        Some(thread::spawn(move || {
+            if let Some(mut s) = child_stdin.take() {
+                let _ = s.write_all(&data);
+            }
+        }))
+    } else {
+        None
+    };
+
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_flag = Arc::clone(&stdout_exceeded);
+    let child_stdout = child.stdout.take();
+    let stdout_handle = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let Some(mut pipe) = child_stdout else {
+            return Ok(out);
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > MAX_SUBPROCESS_OUTPUT_BYTES {
+                        exceeded_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    });
+
+    let stderr_exceeded = Arc::new(AtomicBool::new(false));
+    let stderr_flag = Arc::clone(&stderr_exceeded);
+    let child_stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let Some(mut pipe) = child_stderr else {
+            return;
+        };
+        let mut buf = [0u8; 8192];
+        let mut total = 0usize;
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if total > MAX_SUBPROCESS_STDERR_BYTES {
+                        stderr_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    let _ = io::stderr().write_all(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
         if cancel() {
             kill_child_tree(&mut child);
+            drop(_tree_guard);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             return Err(io::Error::other("conflict"));
+        }
+        if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
+            kill_child_tree(&mut child);
+            drop(_tree_guard);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(io::Error::other("subprocess output exceeded limit"));
+        }
+        if Instant::now() >= deadline {
+            kill_child_tree(&mut child);
+            drop(_tree_guard);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(io::Error::other("process timed out"));
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    drop(_tree_guard);
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let bytes = stdout_handle
+        .join()
+        .map_err(|_| io::Error::other("stdout reader thread panicked"))??;
+    let _ = stderr_handle.join();
+    if stdout_exceeded.load(Ordering::Acquire) || stderr_exceeded.load(Ordering::Acquire) {
+        return Err(io::Error::other("subprocess output exceeded limit"));
+    }
+    Ok(RunOutput {
+        status,
+        stdout: bytes,
+    })
+}
+
+fn run_with_timeout(
+    cmd: &mut Command,
+    root: &Path,
+    input: &[u8],
+    timeout: Duration,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    let out = run_capturing(cmd, root, input, timeout, cancel)?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("command failed ({})", out.status)));
+    }
+    Ok(out.stdout)
+}
+
+/// Execute a command with an explicit wall-clock deadline and full process-tree cleanup on
+/// timeout or exit (used for Git cleanliness checks and synchronous consumer bookkeeping) (P1-10).
+pub fn run_bounded_status(cmd: &mut Command, timeout: Duration) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(win_job::CREATE_SUSPENDED);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    #[cfg(unix)]
+    let _tree_guard = ProcessTreeGuard {
+        pid: child.id() as libc::pid_t,
+        pgid: child.id() as libc::pid_t,
+    };
+    #[cfg(windows)]
+    let _tree_guard = win_job::ProcessTreeGuard::attach_and_resume(&mut child)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(st);
         }
         if Instant::now() >= deadline {
             kill_child_tree(&mut child);
             return Err(io::Error::other("process timed out"));
         }
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(format!("command failed ({status})")));
-            }
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(15));
     }
-    drop(_tree_guard);
-    stdout.rewind()?;
-    let mut bytes = vec![];
-    stdout
-        .take(MAX_SUBPROCESS_OUTPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SUBPROCESS_OUTPUT_BYTES {
-        return Err(io::Error::other("subprocess output exceeded limit"));
-    }
-    Ok(bytes)
 }
 
 const MAX_ANSWER_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const ANSWERS_MANIFEST_NAME: &str = ".pdd-answers-manifest.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AnswersManifest {
+    owner: String,
+    expected_stories: BTreeSet<String>,
+    story_hashes: BTreeMap<String, String>,
+    files: BTreeMap<String, String>,
+}
 
 fn ensure_no_symlinks_under(base: &Path, rel: &Path) -> io::Result<()> {
     let mut cur = base.to_path_buf();
@@ -344,8 +830,108 @@ fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn copy_answers_inner(from: &Path, to: &Path, require_json: bool) -> io::Result<()> {
-    let meta = match fs::symlink_metadata(from) {
+/// Validate that an answer cache record read from `.pdd/cache/test` is a genuine JSON object
+/// bound to the expected Stories or scenarios (P1-2), never an arbitrary workspace-planted blob.
+fn is_valid_answer_cache_record(
+    val: &Value,
+    expected_stories: &BTreeSet<String>,
+    expected_scenarios: &BTreeSet<String>,
+) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if let Some(story) = obj.get("story").and_then(Value::as_str) {
+        if !expected_stories.contains(story) {
+            return false;
+        }
+        return obj.get("status").is_some()
+            || obj.get("passed").is_some()
+            || obj.get("fingerprint").is_some()
+            || obj.get("result").is_some();
+    }
+    if let Some(scenario) = obj.get("scenario").and_then(Value::as_str) {
+        if !expected_scenarios.contains(scenario) {
+            return false;
+        }
+        return obj.get("status").is_some()
+            || obj.get("passed").is_some()
+            || obj.get("fingerprint").is_some()
+            || obj.get("result").is_some();
+    }
+    false
+}
+
+/// Stage authenticated entries from persistent `answers` (outside `copy`) into `copy/.pdd/cache/test`
+/// ONLY when they match the signed manifest for `(owner, expected_stories, story_hashes)` (P1-2).
+fn stage_verified_answers(
+    answers_dir: &Path,
+    copy: &Path,
+    cache_rel: &Path,
+    owner: &str,
+    expected_stories: &BTreeSet<String>,
+    story_hashes: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    ensure_no_symlinks_under(copy, cache_rel)?;
+    let manifest_path = answers_dir.join(ANSWERS_MANIFEST_NAME);
+    let Some(manifest) = read::<AnswersManifest>(&manifest_path)? else {
+        return Ok(());
+    };
+    if manifest.owner != owner
+        || &manifest.expected_stories != expected_stories
+        || &manifest.story_hashes != story_hashes
+    {
+        return Ok(());
+    }
+    create_dir_all_no_symlinks(copy, cache_rel)?;
+    let dst_dir = copy.join(cache_rel);
+    for (name, expected_sha) in &manifest.files {
+        if name.contains('/')
+            || name.contains('\\')
+            || name.starts_with('.')
+            || !name.ends_with(".json")
+        {
+            continue;
+        }
+        let src = answers_dir.join(name);
+        let Ok(bytes) = read_regular_nofollow(&src, MAX_ANSWER_FILE_BYTES) else {
+            continue;
+        };
+        if hash(&bytes) != *expected_sha {
+            continue;
+        }
+        let dst = dst_dir.join(name);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
+                return Err(io::Error::other(
+                    "unsafe symlink at answer cache destination",
+                ));
+            }
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pdd-ans-")
+            .tempfile_in(&dst_dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&dst).map_err(|err| err.error)?;
+    }
+    Ok(())
+}
+
+/// Admit validated Prompt Interpreter answer cache entries into persistent `answers` (outside `copy`)
+/// ONLY AFTER `pdd test` report validation succeeds with `interpreter.exit_code == 0` and complete
+/// Story coverage, recording a SHA-256 manifest bound to `(owner, expected_stories, story_hashes)` (P1-2).
+fn admit_verified_answers(
+    copy: &Path,
+    cache_rel: &Path,
+    answers_dir: &Path,
+    owner: &str,
+    expected_stories: &BTreeSet<String>,
+    expected_scenarios: &BTreeSet<String>,
+    story_hashes: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    ensure_no_symlinks_under(copy, cache_rel)?;
+    let src_dir = copy.join(cache_rel);
+    let meta = match fs::symlink_metadata(&src_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -353,78 +939,69 @@ fn copy_answers_inner(from: &Path, to: &Path, require_json: bool) -> io::Result<
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::other("unsafe symlink in answer cache source"));
     }
-    if from == to {
-        return Ok(());
+    fs::create_dir_all(answers_dir)?;
+    if fs::symlink_metadata(answers_dir)?.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "unsafe symlink in answer cache destination",
+        ));
     }
-    match fs::symlink_metadata(to) {
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_dir() {
-                return Err(io::Error::other(
-                    "unsafe symlink in answer cache destination",
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(to)?;
-        }
-        Err(e) => return Err(e),
-    }
-    for e in fs::read_dir(from)? {
-        let e = e?;
-        let name = e.file_name();
-        let ty = e.file_type()?;
+    let mut admitted_files = BTreeMap::new();
+    for entry in fs::read_dir(&src_dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
         if ty.is_symlink() {
             return Err(io::Error::other("symlink rejected inside answer cache"));
         }
-        let dst = to.join(&name);
-        if ty.is_dir() {
-            copy_answers_inner(&e.path(), &dst, require_json)?;
-        } else if ty.is_file() {
-            let bytes = read_regular_nofollow(&e.path(), MAX_ANSWER_FILE_BYTES)?;
-            if require_json && serde_json::from_slice::<Value>(&bytes).is_err() {
-                continue;
-            }
-            if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
-                if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
-                    return Err(io::Error::other(
-                        "unsafe symlink at answer cache destination",
-                    ));
-                }
-            }
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".pdd-ans-")
-                .tempfile_in(to)?;
-            tmp.write_all(&bytes)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&dst).map_err(|err| err.error)?;
+        if !ty.is_file() {
+            continue;
         }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let bytes = read_regular_nofollow(&entry.path(), MAX_ANSWER_FILE_BYTES)?;
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !is_valid_answer_cache_record(&val, expected_stories, expected_scenarios) {
+            continue;
+        }
+        let dst = answers_dir.join(&name);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if dst_meta.file_type().is_symlink() || !dst_meta.is_file() {
+                return Err(io::Error::other(
+                    "unsafe symlink at answer cache destination",
+                ));
+            }
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".pdd-ans-")
+            .tempfile_in(answers_dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&dst).map_err(|err| err.error)?;
+        admitted_files.insert(name, hash(&bytes));
+    }
+    if !admitted_files.is_empty() {
+        save(
+            &answers_dir.join(ANSWERS_MANIFEST_NAME),
+            &AnswersManifest {
+                owner: owner.to_owned(),
+                expected_stories: expected_stories.clone(),
+                story_hashes: story_hashes.clone(),
+                files: admitted_files,
+            },
+        )?;
     }
     Ok(())
 }
 
-fn copy_answers(
-    from_base: &Path,
-    from_rel: &Path,
-    to_base: &Path,
-    to_rel: &Path,
-    require_json: bool,
-) -> io::Result<()> {
-    ensure_no_symlinks_under(from_base, from_rel)?;
-    let from = from_base.join(from_rel);
-    if fs::symlink_metadata(&from).is_err() {
-        return Ok(());
-    }
-    create_dir_all_no_symlinks(to_base, to_rel)?;
-    copy_answers_inner(&from, &to_base.join(to_rel), require_json)
-}
-
-/// Collect a bounded, secret-free snapshot of project layout, detected languages, and key
-/// manifest/source files from `copy` so hosted inference can run inside an EMPTY isolated
-/// directory without direct filesystem access to the repository or host.
-/// Conservative allowlist for files serialized into hosted inference `context_snippets` (P0-4):
-/// ONLY source code, build manifests, `pdd.json`, prompts, and contracts — NEVER ordinary
-/// application configuration/data files (such as `appsettings.json`, `auth.json`, `.dev.vars`,
-/// or `application_default_credentials.json`).
+/// Conservative allowlist for files serialized into hosted inference `context_snippets` /
+/// `existing`: ONLY source code, build manifests, `pdd.json`, prompts, and contracts — NEVER
+/// ordinary application configuration/data files (`appsettings.json`, `auth.json`, `.dev.vars`,
+/// `application_default_credentials.json`).
 fn is_hosted_context_snippet_file(rel_slash: &str) -> bool {
     if !safe(rel_slash) || is_secret_path(rel_slash) {
         return false;
@@ -451,14 +1028,65 @@ fn is_hosted_context_snippet_file(rel_slash: &str) -> bool {
 }
 
 fn contains_inline_secret_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     text.contains("-----BEGIN ")
         || text.contains("PRIVATE KEY")
         || text.contains("AKIA")
+        || text.contains("ASIA")
         || text.contains("ghp_")
         || text.contains("gho_")
         || text.contains("github_pat_")
         || text.contains("sk-ant-")
         || text.contains("sk-proj-")
+        || text.contains("sk-live-")
+        || text.contains("sk_live_")
+        || text.contains("AIza")
+        || text.contains("xoxb-")
+        || text.contains("xoxp-")
+        || text.contains("Bearer eyJ")
+        || lower.contains("aws_secret_access_key")
+        || lower.contains("openai_api_key=")
+        || lower.contains("anthropic_api_key=")
+        || lower.contains("authorization: basic ")
+}
+
+fn value_contains_inline_secret(v: &Value) -> bool {
+    match v {
+        Value::String(s) => contains_inline_secret_marker(s),
+        Value::Array(arr) => arr.iter().any(value_contains_inline_secret),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| contains_inline_secret_marker(k) || value_contains_inline_secret(val)),
+        _ => false,
+    }
+}
+
+/// Single outbound-data policy applied to the ENTIRE serialized hosted inference request
+/// (`owner`, `prompt`, `prompt_diff`, `existing`, and `project_context`) (P0-4).
+/// Rejects any protected secret material, non-allowlisted `existing` paths, or oversized payloads.
+pub(crate) fn validate_hosted_request_payload(req_val: &Value, raw_json: &str) -> io::Result<()> {
+    if raw_json.len() > MAX_HOSTED_REQUEST_BYTES {
+        return Err(io::Error::other(format!(
+            "hosted request exceeds maximum allowed size ({} > {} bytes)",
+            raw_json.len(),
+            MAX_HOSTED_REQUEST_BYTES
+        )));
+    }
+    if let Some(existing) = req_val.get("existing").and_then(Value::as_object) {
+        for path in existing.keys() {
+            if !is_hosted_context_snippet_file(path) {
+                return Err(io::Error::other(format!(
+                    "hosted request rejected: disallowed existing file path ({path})"
+                )));
+            }
+        }
+    }
+    if value_contains_inline_secret(req_val) {
+        return Err(io::Error::other(
+            "hosted request rejected: protected secret material detected in outbound payload",
+        ));
+    }
+    Ok(())
 }
 
 pub fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::Result<Value> {
@@ -519,6 +1147,97 @@ pub fn collect_bounded_project_context(copy: &Path, owner: &str) -> io::Result<V
     }))
 }
 
+/// Snapshot all protected non-artifact workspace inputs inside `copy` before/after build
+/// to prove build execution never mutated prompts, contracts, Stories, scenarios, `pdd.json`,
+/// or source files (P1-1).
+fn snapshot_protected_verify_inputs(copy: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(copy.join(&dir)) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !dir.as_os_str().is_empty() => {
+                continue
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = dir.join(entry.file_name());
+            let Some(name) = rel.to_str() else { continue };
+            let rel_slash = name.replace(std::path::MAIN_SEPARATOR, "/");
+            if !safe(&rel_slash) || is_secret_path(&rel_slash) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_symlink() {
+                return Err(io::Error::other(format!(
+                    "unexpected symlink in verification copy: {rel_slash}"
+                )));
+            }
+            if ty.is_dir() {
+                if entry.file_name().to_str().is_some_and(artifact_dir) {
+                    continue;
+                }
+                dirs.push(rel);
+            } else if ty.is_file() && is_workspace_input(&rel_slash) {
+                files.insert(rel_slash, hash(fs::read(entry.path())?));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Platform-exact path resolution for a declared native start artifact (P1-6).
+/// On Unix, ONLY the exact declared path `copy.join(rel)` is valid (never falling back to `.exe`).
+/// On Windows, if `copy.join(rel)` exists it is validated directly; otherwise `{rel}.exe` is checked.
+fn resolve_native_artifact_path(copy: &Path, rel: &str) -> Option<PathBuf> {
+    let primary = copy.join(rel);
+    #[cfg(not(windows))]
+    {
+        Some(primary)
+    }
+    #[cfg(windows)]
+    {
+        if primary.symlink_metadata().is_ok() || rel.to_ascii_lowercase().ends_with(".exe") {
+            Some(primary)
+        } else {
+            Some(copy.join(format!("{rel}.exe")))
+        }
+    }
+}
+
+fn is_valid_native_executable(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return false;
+        }
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    magic == [0x7f, b'E', b'L', b'F']
+        || magic == [0xfe, 0xed, 0xfa, 0xce]
+        || magic == [0xce, 0xfa, 0xed, 0xfe]
+        || magic == [0xfe, 0xed, 0xfa, 0xcf]
+        || magic == [0xcf, 0xfa, 0xed, 0xfe]
+        || magic == [0xca, 0xfe, 0xba, 0xbe]
+        || magic == [0xbe, 0xba, 0xfe, 0xca]
+        || &magic[..2] == b"MZ"
+}
+
 /// Language-neutral instructions for the built-in Code-Space JIT builder.
 pub fn builder_instructions(owner: &str, request_json: &str) -> String {
     let example_config = serde_json::json!({
@@ -572,6 +1291,7 @@ impl Adapter for ProcessAdapter {
         }
         Ok(())
     }
+
     fn generate(
         &self,
         copy: &Path,
@@ -582,10 +1302,9 @@ impl Adapter for ProcessAdapter {
         let scratch = tempfile::Builder::new()
             .prefix("builder-tmp-")
             .tempdir_in(scratch_parent)?;
+        let timeout = self.effective_timeout();
 
         if let Some(bin) = &self.builder {
-            // Custom local builder runs inside the strictly network-denied sandbox with
-            // read-only access to the secret-filtered workspace copy.
             let raw_request = serde_json::to_string(r)?;
             let limit = resolve_builder_read_limit(
                 copy,
@@ -595,24 +1314,26 @@ impl Adapter for ProcessAdapter {
                 self.repo_root.as_deref(),
             );
             let mut cmd = prepare_builder_command(&bin.to_string_lossy(), &[], &limit)?;
-            return Ok(serde_json::from_slice(&run(
+            return Ok(serde_json::from_slice(&run_with_timeout(
                 &mut cmd,
                 copy,
                 raw_request.as_bytes(),
+                timeout,
                 cancel,
             )?)?);
         }
 
-        // Default hosted inference (`codex exec`): separate project inspection from hosted
-        // inference. Collect a bounded, secret-stripped project context first, then run
-        // `codex exec` inside an EMPTY working directory with zero filesystem access to the
-        // repository or workspace copy, minimal allowlisted env, and HTTPS/DNS-only egress.
+        // Default hosted inference (`codex exec`): apply ONE outbound-data policy across the
+        // ENTIRE serialized request (`prompt`, `prompt_diff`, `existing`, `project_context`)
+        // before spawning `codex` in an empty isolated working directory (P0-4, P1-11).
         let context = collect_bounded_project_context(copy, &r.owner)?;
         let mut req_val = serde_json::to_value(r)?;
         if let Some(obj) = req_val.as_object_mut() {
             obj.insert("project_context".to_string(), context);
         }
         let raw_request = serde_json::to_string(&req_val)?;
+        validate_hosted_request_payload(&req_val, &raw_request)?;
+
         let empty_dir = tempfile::Builder::new()
             .prefix("hosted-infer-")
             .tempdir_in(scratch_parent)?;
@@ -621,7 +1342,7 @@ impl Adapter for ProcessAdapter {
             scratch.path(),
             dirs::home_dir().as_deref(),
             self.repo_root.as_deref(),
-        );
+        )?;
         let mut args = vec![
             "exec".to_string(),
             "--skip-git-repo-check".to_string(),
@@ -642,13 +1363,15 @@ impl Adapter for ProcessAdapter {
         args.push("-".to_string());
         let prompt_bytes = builder_instructions(&r.owner, &raw_request).into_bytes();
         let mut cmd = prepare_builder_command("codex", &args, &limit)?;
-        Ok(serde_json::from_slice(&run(
+        Ok(serde_json::from_slice(&run_with_timeout(
             &mut cmd,
             empty_dir.path(),
             &prompt_bytes,
+            timeout,
             cancel,
         )?)?)
     }
+
     fn verify(
         &self,
         owner: &str,
@@ -657,43 +1380,46 @@ impl Adapter for ProcessAdapter {
         answers: &Path,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<Proof> {
-        // The existing Story runner requires a Git root and parity requires a
-        // commit. Only empty metadata is created, never a checkout or stash.
-        run(
-            Command::new("git")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args(["init", "-q", "--template="]),
-            copy,
-            &[],
-            cancel,
-        )?;
+        let timeout = self.effective_timeout();
+        let scratch_parent = copy.parent().unwrap_or(copy);
+        let git_scratch = tempfile::Builder::new()
+            .prefix("git-tmp-")
+            .tempdir_in(scratch_parent)?;
+
+        // P0-3: Invoke ONLY a trusted absolute system `git` binary with cleared env and
+        // disabled hooks/fsmonitor/ext-protocol (never ambient `PATH` or host credentials).
+        let git_bin = trusted_git_bin(self.repo_root.as_deref())?;
+        let mut git_init = safe_git_command(&git_bin, copy, Some(git_scratch.path()));
+        git_init.args(["init", "-q", "--template="]);
+        run_with_timeout(&mut git_init, copy, &[], timeout, cancel)?;
         if !local {
-            run(
-                Command::new("git")
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .args([
-                        "-c",
-                        "user.name=pdd",
-                        "-c",
-                        "user.email=pdd@local",
-                        "-c",
-                        "commit.gpgSign=false",
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "commit",
-                        "--allow-empty",
-                        "-qm",
-                        "Temporary verification root",
-                    ]),
-                copy,
-                &[],
-                cancel,
-            )?;
+            let mut git_commit = safe_git_command(&git_bin, copy, Some(git_scratch.path()));
+            git_commit.args([
+                "-c",
+                "user.name=pdd",
+                "-c",
+                "user.email=pdd@local",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Temporary verification root",
+            ]);
+            run_with_timeout(&mut git_commit, copy, &[], timeout, cancel)?;
         }
-        // Discover the complete expected suite BEFORE running verification so incomplete
-        // reports or dropped Stories can never satisfy proof.
+
+        // Check answer cache symlink safety BEFORE build / verification so symlinked `.pdd/`
+        // paths fail closed immediately.
+        let cache_rel = Path::new(".pdd/cache/test");
+        ensure_no_symlinks_under(copy, cache_rel)?;
+        if copy.join(".pdd").symlink_metadata().is_ok() {
+            return Err(io::Error::other(
+                "verification copy must not contain pre-existing .pdd metadata",
+            ));
+        }
+
+        // Discover the complete expected suite BEFORE running the build.
         let found = pdd_core::discovery::discover_project(copy, true)
             .map_err(|e| io::Error::other(e.message().to_owned()))?;
         let expected_scenarios: BTreeSet<String> =
@@ -723,11 +1449,18 @@ impl Adapter for ProcessAdapter {
                 "no complete Story proof for selected prompt",
             ));
         }
+        let pre_build_inputs = snapshot_protected_verify_inputs(copy)?;
+        let copy_story_hashes = snapshot_stories(copy, owner)?;
 
-        // Build once inside the isolated, network-denied build sandbox, and when the start
-        // command invokes a native compiled artifact, prove the build produced it freshly.
+        // Build once inside the isolated, network-denied, READ-ONLY-copy build sandbox,
+        // validating BOTH build and start commands through the full language policy (P1-1, P1-7).
         if let Some(bound) = binding(copy, owner)? {
             let project_langs = detect_project_languages(copy, Some(owner), &[])?;
+            validate_binding_languages(&project_langs, &bound)?;
+            if is_package_install_command(&bound.build) || is_package_install_command(&bound.start)
+            {
+                return Err(io::Error::other("package approval required"));
+            }
             let native_artifact = native_start_artifact_path(&bound.start, &project_langs)?;
             if let Some(rel) = native_artifact.as_deref() {
                 if bound.build.is_empty() {
@@ -735,12 +1468,12 @@ impl Adapter for ProcessAdapter {
                         "native start artifact requires a build command",
                     ));
                 }
-                let primary = copy.join(rel);
-                let win_exe = copy.join(format!("{rel}.exe"));
-                if primary.symlink_metadata().is_ok() || win_exe.symlink_metadata().is_ok() {
-                    return Err(io::Error::other(
-                        "start artifact must be produced by build, not pre-existing",
-                    ));
+                if let Some(expected_path) = resolve_native_artifact_path(copy, rel) {
+                    if expected_path.symlink_metadata().is_ok() {
+                        return Err(io::Error::other(
+                            "start artifact must be produced by build, not pre-existing",
+                        ));
+                    }
                 }
             }
             if let Some((program, args)) = bound.build.split_first() {
@@ -756,10 +1489,23 @@ impl Adapter for ProcessAdapter {
                     build_args.push("--target-dir".to_string());
                     build_args.push(target_dir.to_string_lossy().into_owned());
                 }
-                let scratch_parent = copy.parent().unwrap_or(copy);
                 let build_scratch = tempfile::Builder::new()
                     .prefix("build-tmp-")
                     .tempdir_in(scratch_parent)?;
+
+                // Keep `copy/` strictly READ-ONLY during `cargo build`: when a project has no
+                // Cargo.lock yet, point `copy/Cargo.lock` via symlink at a writable file in
+                // `build_scratch` and remove that symlink immediately after build (P1-1).
+                let mut temp_cargo_lock_symlink: Option<PathBuf> = None;
+                #[cfg(unix)]
+                if is_cargo && copy.join("Cargo.lock").symlink_metadata().is_err() {
+                    let scratch_lock = build_scratch.path().join("Cargo.lock");
+                    fs::File::create(&scratch_lock)?;
+                    let link_path = copy.join("Cargo.lock");
+                    std::os::unix::fs::symlink(&scratch_lock, &link_path)?;
+                    temp_cargo_lock_symlink = Some(link_path);
+                }
+
                 let limit = resolve_build_sandbox(
                     copy,
                     build_scratch.path(),
@@ -768,63 +1514,53 @@ impl Adapter for ProcessAdapter {
                     self.repo_root.as_deref(),
                 );
                 let mut build = prepare_builder_command(program, &build_args, &limit)?;
-                run(&mut build, copy, &[], cancel)?;
+                let build_res = run_with_timeout(&mut build, copy, &[], timeout, cancel);
+                if let Some(link_path) = temp_cargo_lock_symlink {
+                    let _ = fs::remove_file(link_path);
+                }
+                build_res?;
             }
+            // P1-1: Prove build created zero `.pdd/` metadata and mutated zero protected inputs
+            // before invoking the Story runner.
+            if copy.join(".pdd").symlink_metadata().is_ok() {
+                return Err(io::Error::other(
+                    "build created unexpected verification metadata under .pdd",
+                ));
+            }
+            if snapshot_protected_verify_inputs(copy)? != pre_build_inputs
+                || snapshot_stories(copy, owner)? != copy_story_hashes
+            {
+                return Err(io::Error::other("build modified verification inputs"));
+            }
+            // P1-6: Validate the exact platform-selected executable path (never `.exe` fallback on Unix).
             if let Some(rel) = native_artifact.as_deref() {
-                let produced = [copy.join(rel), copy.join(format!("{rel}.exe"))]
-                    .into_iter()
-                    .find_map(|p| {
-                        let meta = p.symlink_metadata().ok()?;
-                        if !meta.is_file() {
-                            return None;
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            if (meta.permissions().mode() & 0o111) == 0 {
-                                return None;
-                            }
-                        }
-                        // Verify genuine compiled native binary magic (ELF, Mach-O, or PE)
-                        // so a script cannot masquerade as a compiled native artifact (P1-6).
-                        let mut f = fs::File::open(&p).ok()?;
-                        let mut magic = [0u8; 4];
-                        f.read_exact(&mut magic).ok()?;
-                        let is_native_magic = magic == [0x7f, b'E', b'L', b'F']
-                            || magic == [0xfe, 0xed, 0xfa, 0xce]
-                            || magic == [0xce, 0xfa, 0xed, 0xfe]
-                            || magic == [0xfe, 0xed, 0xfa, 0xcf]
-                            || magic == [0xcf, 0xfa, 0xed, 0xfe]
-                            || magic == [0xca, 0xfe, 0xba, 0xbe]
-                            || magic == [0xbe, 0xba, 0xfe, 0xca]
-                            || &magic[..2] == b"MZ";
-                        if !is_native_magic {
-                            return None;
-                        }
-                        Some(p)
-                    });
-                if produced.is_none() {
+                let valid = resolve_native_artifact_path(copy, rel)
+                    .is_some_and(|p| is_valid_native_executable(&p));
+                if !valid {
                     return Err(io::Error::other(
                         "build did not produce declared start artifact",
                     ));
                 }
             }
         }
-        let cache_rel = Path::new(".pdd/cache/test");
-        if let Some(ans_parent) = answers.parent() {
-            let ans_name = answers
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("answers"));
-            copy_answers(ans_parent, Path::new(ans_name), copy, cache_rel, false)?;
+
+        if !local {
+            stage_verified_answers(
+                answers,
+                copy,
+                cache_rel,
+                owner,
+                &expected_stories,
+                &copy_story_hashes,
+            )?;
         }
+
         let target = if local { "code" } else { "both" };
-        let scratch_parent = copy.parent().unwrap_or(copy);
         let test_scratch = tempfile::Builder::new()
             .prefix("verify-tmp-")
             .tempdir_in(scratch_parent)?;
         let mut test_cmd = Command::new(&self.pdd);
         test_cmd.env_clear();
-        // Explicit minimal allowlist (never forwarding wildcard `PDD_*` or ambient secrets) (P1-3).
         const ALLOWED_TEST_ENV: &[&str] = &[
             "PATH",
             "USER",
@@ -895,28 +1631,15 @@ impl Adapter for ProcessAdapter {
             .args(["test", "--target", target, "--json"])
             .env("CARGO_TARGET_DIR", copy.join("target"))
             .env("PDD_JIT_VERIFY", "1");
-        let result = run(&mut test_cmd, copy, &[], cancel);
-        let cancelled_or_timed_out = matches!(
-            &result,
-            Err(e) if matches!(e.to_string().as_str(), "conflict" | "process timed out")
-        );
-        if !local && !cancelled_or_timed_out {
-            if let Some(ans_parent) = answers.parent() {
-                let ans_name = answers
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("answers"));
-                copy_answers(copy, cache_rel, ans_parent, Path::new(ans_name), true)?;
-            }
+        let run_out = run_capturing(&mut test_cmd, copy, &[], timeout, cancel)?;
+
+        // Parse & validate report BEFORE admitting any answer cache entries (P1-2).
+        let report: Value = serde_json::from_slice(&run_out.stdout)
+            .map_err(|_| io::Error::other(if local { "stories" } else { "parity" }))?;
+        if !run_out.status.success() && local {
+            return Err(io::Error::other("stories"));
         }
-        let report: Value = serde_json::from_slice(&result.map_err(|e| {
-            if matches!(e.to_string().as_str(), "process timed out" | "conflict") {
-                e
-            } else {
-                io::Error::other(if local { "stories" } else { "parity" })
-            }
-        })?)?;
-        // Require complete coverage of EVERY discovered scenario and Story, with zero
-        // missing or duplicate rows.
+
         let code = crate::compiled_test::exact_json::parse_exact_json(&fs::read_to_string(
             copy.join(".pdd/code-test/latest.json"),
         )?)
@@ -945,6 +1668,24 @@ impl Adapter for ProcessAdapter {
         if reported_stories != expected_stories {
             return Err(io::Error::other("incomplete Story suite coverage"));
         }
+
+        // P1-2: Admit verified Prompt Interpreter answers ONLY after full report validation and
+        // `interpreter.exit_code == 0`, validating every JSON record against expected Stories.
+        if !local && report["interpreter"]["exit_code"] == 0 {
+            admit_verified_answers(
+                copy,
+                cache_rel,
+                answers,
+                owner,
+                &expected_stories,
+                &expected_scenarios,
+                &copy_story_hashes,
+            )?;
+        }
+        if !run_out.status.success() {
+            return Err(io::Error::other("parity"));
+        }
+
         let passed = rows
             .iter()
             .filter(|s| {
@@ -974,5 +1715,183 @@ impl Adapter for ProcessAdapter {
                 && parity_rows_complete
                 && report["interpreter"]["exit_code"] == 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_request_policy_rejects_secrets_in_existing_prompt_diff_and_oversized_payloads() {
+        let ok = json!({
+            "owner": "prompts/add.prompt.md",
+            "prompt": "# Add two numbers",
+            "existing": { "src/add.py": "# Prompt: prompts/add.prompt.md\ndef add(a,b): return a+b\n" },
+            "prompt_diff": null,
+            "project_context": {}
+        });
+        let raw_ok = serde_json::to_string(&ok).unwrap();
+        assert!(validate_hosted_request_payload(&ok, &raw_ok).is_ok());
+
+        // Secret inside `existing` (previously bypassed collect_bounded_project_context!) (P0-4).
+        let secret_existing = json!({
+            "owner": "prompts/add.prompt.md",
+            "prompt": "# Add",
+            "existing": { "src/add.py": "TOKEN = 'ghp_1234567890abcdef1234567890abcdef1234'\n" },
+            "prompt_diff": null,
+        });
+        let raw_sec = serde_json::to_string(&secret_existing).unwrap();
+        assert!(validate_hosted_request_payload(&secret_existing, &raw_sec).is_err());
+
+        // Secret inside `prompt` or `prompt_diff`.
+        let secret_prompt = json!({
+            "owner": "prompts/add.prompt.md",
+            "prompt": "Use -----BEGIN RSA PRIVATE KEY-----\n",
+            "existing": {},
+        });
+        let raw_sp = serde_json::to_string(&secret_prompt).unwrap();
+        assert!(validate_hosted_request_payload(&secret_prompt, &raw_sp).is_err());
+
+        // Disallowed app config path inside `existing`.
+        let bad_path = json!({
+            "owner": "prompts/add.prompt.md",
+            "prompt": "# Add",
+            "existing": { "appsettings.json": "{\"k\":\"v\"}" },
+        });
+        let raw_bp = serde_json::to_string(&bad_path).unwrap();
+        assert!(validate_hosted_request_payload(&bad_path, &raw_bp).is_err());
+
+        // Oversized payload.
+        let big = json!({
+            "owner": "prompts/add.prompt.md",
+            "prompt": "# Add",
+            "existing": { "src/big.py": "x".repeat(MAX_HOSTED_REQUEST_BYTES + 1024) },
+        });
+        let raw_big = serde_json::to_string(&big).unwrap();
+        assert!(validate_hosted_request_payload(&big, &raw_big).is_err());
+    }
+
+    #[test]
+    fn parse_binding_rejects_malformed_field_types() {
+        assert!(parse_binding(&json!({
+            "kind": "cli",
+            "command": ["python3", "add.py"],
+            "env": "NOT_AN_ARRAY"
+        }))
+        .is_err());
+        assert!(parse_binding(&json!({
+            "kind": "cli",
+            "command": ["python3", "add.py"],
+            "inputs": "src/helper.py"
+        }))
+        .is_err());
+        assert!(parse_binding(&json!({
+            "kind": 123,
+            "command": ["python3", "add.py"]
+        }))
+        .is_err());
+        assert!(parse_binding(&json!({
+            "kind": "cli",
+            "command": ["python3", "add.py"],
+            "env": ["FOO"],
+            "inputs": ["src/helper.py"]
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn answer_cache_admission_rejects_unmatched_blobs_and_verifies_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("copy");
+        let answers = tmp.path().join("answers");
+        let cache_dir = copy.join(".pdd/cache/test");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&answers).unwrap();
+
+        let stories = BTreeSet::from(["user_stories/add.md".to_string()]);
+        let scenarios = BTreeSet::from(["tests/add.json".to_string()]);
+        let story_hashes = BTreeMap::from([("user_stories/add.md".to_string(), "abc".to_string())]);
+
+        // Write one valid record and two untrusted blobs (wrong story + arbitrary object).
+        fs::write(
+            cache_dir.join("valid.json"),
+            r#"{"story":"user_stories/add.md","status":"passed","fingerprint":"abc"}"#,
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join("wrong_story.json"),
+            r#"{"story":"user_stories/other.md","status":"passed"}"#,
+        )
+        .unwrap();
+        fs::write(cache_dir.join("forged.json"), r#"{"arbitrary":"blob"}"#).unwrap();
+
+        admit_verified_answers(
+            &copy,
+            Path::new(".pdd/cache/test"),
+            &answers,
+            "prompts/add.prompt.md",
+            &stories,
+            &scenarios,
+            &story_hashes,
+        )
+        .unwrap();
+        assert!(answers.join("valid.json").is_file());
+        assert!(!answers.join("wrong_story.json").exists());
+        assert!(!answers.join("forged.json").exists());
+        assert!(answers.join(ANSWERS_MANIFEST_NAME).is_file());
+
+        // Staging back into a fresh copy admits valid.json, rejects tampered file or changed Story hash.
+        let copy2 = tmp.path().join("copy2");
+        fs::create_dir_all(&copy2).unwrap();
+        stage_verified_answers(
+            &answers,
+            &copy2,
+            Path::new(".pdd/cache/test"),
+            "prompts/add.prompt.md",
+            &stories,
+            &story_hashes,
+        )
+        .unwrap();
+        assert!(copy2.join(".pdd/cache/test/valid.json").is_file());
+
+        // Tamper stored answer file -> must not be staged!
+        fs::write(
+            answers.join("valid.json"),
+            r#"{"story":"user_stories/add.md","status":"tampered"}"#,
+        )
+        .unwrap();
+        let copy3 = tmp.path().join("copy3");
+        fs::create_dir_all(&copy3).unwrap();
+        stage_verified_answers(
+            &answers,
+            &copy3,
+            Path::new(".pdd/cache/test"),
+            "prompts/add.prompt.md",
+            &stories,
+            &story_hashes,
+        )
+        .unwrap();
+        assert!(!copy3.join(".pdd/cache/test/valid.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_stdout_limit_terminates_noisy_subprocess_without_disk_growth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import sys; chunk = b'A' * 65536\nfor _ in range(512):\n    sys.stdout.buffer.write(chunk)\n    sys.stdout.buffer.flush()\n",
+        ]);
+        let err = run_with_timeout(&mut cmd, tmp.path(), &[], Duration::from_secs(10), &|| {
+            false
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("output exceeded limit"),
+            "expected output limit error, got: {err}"
+        );
     }
 }
